@@ -53,15 +53,31 @@ impl MethodHandler {
         }
         let strong = crate::license_runtime::strong_fingerprint();
         let effective = crate::license_runtime::cached_fingerprint();
-        WsFrame::ok_response(
-            "",
-            json!({
-                "fingerprint": strong,
-                "effective": effective,
-                "legacy_binding": effective != strong,
-                "fingerprint_strength": crate::license_runtime::preferred_fingerprint_strength(),
-            }),
-        )
+        let mut payload = json!({
+            "fingerprint": strong,
+            "effective": effective,
+            "legacy_binding": effective != strong,
+            "fingerprint_strength": crate::license_runtime::preferred_fingerprint_strength(),
+        });
+        if let Some(object) = payload.as_object_mut() {
+            if let Some(runtime) = self.license_runtime.as_ref().or_else(|| crate::license_runtime::global()) {
+                let snap = runtime.snapshot_for_admin().await.for_admin(true);
+                object.insert("binding_format".into(), json!(snap.binding_format));
+                object.insert("binding_migration".into(), json!(snap.binding_migration));
+                object.insert("rebind_state".into(), json!(snap.rebind_state));
+                object.insert("phone_home_overdue".into(), json!(snap.phone_home_overdue));
+                object.insert("grace_days_remaining".into(), json!(snap.grace_days_remaining));
+            } else {
+                // No runtime means no installed license. Match `license.status`,
+                // which reports `unbound` rather than the local fingerprint class.
+                object.insert("binding_format".into(), json!("unbound"));
+                object.insert("binding_migration".into(), Value::Null);
+                object.insert("rebind_state".into(), Value::Null);
+                object.insert("phone_home_overdue".into(), Value::Null);
+                object.insert("grace_days_remaining".into(), Value::Null);
+            }
+        }
+        WsFrame::ok_response("", payload)
     }
 
     /// `license.activate {key}` — install a purchased license from the
@@ -163,6 +179,7 @@ impl MethodHandler {
     /// The `license.status` payload: snapshot plus seat fields.
     async fn license_status_payload(&self, is_admin: bool) -> Result<Value, String> {
         let snapshot = match self.license_runtime.as_ref().or_else(|| crate::license_runtime::global()) {
+            Some(runtime) if is_admin => runtime.snapshot_for_admin().await,
             Some(runtime) => runtime.snapshot().await,
             None => crate::license_runtime::LicenseSnapshot {
                 tier: duduclaw_license::LicenseTier::OpenSource,
@@ -170,6 +187,9 @@ impl MethodHandler {
                 installed: false,
                 validation_warning: None,
                 rebind_state: None, binding_migration: None,
+                binding_format: Some("unbound"),
+                phone_home_overdue: None,
+                grace_days_remaining: None,
                 customer_id: None,
                 subscription_id: None,
                 expires_at: None,

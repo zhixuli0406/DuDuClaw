@@ -307,6 +307,7 @@ pub mod distributor_store;
 mod image_data;
 pub mod license_rev;
 pub mod license_runtime;
+pub(crate) mod license_notice;
 pub mod license_settings;
 pub mod license_seed;
 pub mod license_serve;

@@ -597,9 +597,22 @@ impl RebindState {
         }
         result.unwrap_or(Self::Unresolved)
     }
+
+    /// Dedupe key for a terminal rebind notice. Pending and transport hints
+    /// are not pushed.
+    pub(crate) fn notice_key(self) -> Option<&'static str> {
+        match self {
+            Self::Rejected => Some("rejected"),
+            Self::Expired => Some("expired"),
+            Self::Closed => Some("closed"),
+            Self::NfrReissueRequired => Some("nfr_reissue_required"),
+            Self::Pending | Self::PendingManufacturer | Self::RateLimited
+                | Self::Unavailable | Self::Unresolved => None,
+        }
+    }
 }
 
-fn recoverable_warning(reason: &str) -> bool {
+pub(crate) fn recoverable_warning(reason: &str) -> bool {
     matches!(reason, "machine_mismatch" | "weak_binding" | "grace_period_expired")
 }
 
@@ -756,6 +769,131 @@ struct LicenseRuntimeInner {
     /// reject replays of an older (e.g. pre-revocation) CRL. Loaded from disk
     /// at bootstrap so the freshness floor survives restarts.
     last_seen_crl_at: Option<chrono::DateTime<Utc>>,
+    /// Verified binding kept for admin display after entitlement was refused.
+    /// Cleared on a valid license and on revoked, unreadable or bad-signature
+    /// files. Not an authorization input.
+    bound: Option<BoundView>,
+    /// First 8 characters of a recovery rebind proposal. Never logged.
+    notice_proposal_prefix: Option<String>,
+}
+
+/// Verified license fields kept after entitlement is refused. Not `Debug`:
+/// the fingerprint must not reach a log through `{:?}`.
+#[derive(Clone)]
+struct BoundView {
+    subscription_id: String,
+    fingerprint: String,
+    tier: LicenseTier,
+    last_phone_home: chrono::DateTime<Utc>,
+}
+
+fn bound_view_of(license: &License) -> BoundView {
+    BoundView {
+        subscription_id: license.subscription_id.clone(),
+        fingerprint: license.machine_fingerprint.clone(),
+        tier: license.tier,
+        last_phone_home: license.last_phone_home,
+    }
+}
+
+/// `None` when the store is revoked, unreadable or the signature does not verify.
+fn verified_bound(registry: &PublicKeyRegistry, contents: &storage::StoreContents) -> Option<BoundView> {
+    if contents.revoked() {
+        return None;
+    }
+    let license = contents.license().ok()??;
+    registry.verify(&license).ok()?;
+    Some(bound_view_of(&license))
+}
+
+fn retain_bound(entitled: bool, warning: Option<&'static str>, bound: Option<BoundView>) -> Option<BoundView> {
+    if entitled || matches!(warning, Some("unreadable" | "revoked" | "invalid_signature")) {
+        None
+    } else {
+        bound
+    }
+}
+
+fn notice_view(inner: &LicenseRuntimeInner) -> Option<BoundView> {
+    if let Some(license) = inner.license.as_ref() {
+        return Some(bound_view_of(license));
+    }
+    inner.bound.clone()
+}
+
+fn displayed_warning(stored: Option<&'static str>, license: Option<&License>, gate: &FeatureGate) -> Option<&'static str> {
+    stored.or_else(|| {
+        license.and_then(|license| {
+            if license.is_expired() {
+                Some("expired")
+            } else if gate.grace_period_days(license.tier) > 0
+                && license.grace_period_exceeded(gate.grace_period_days(license.tier))
+            {
+                Some("grace_period_expired")
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// Classify a fingerprint without echoing it. Anchored on `strip_prefix` and
+/// an exact 32-character lowercase hex length. Uppercase hex is `other`.
+pub(crate) fn binding_format_of(fp: &str) -> &'static str {
+    const PREFIX: &str = "macos-uuid-v2:";
+    if let Some(rest) = fp.strip_prefix(PREFIX) {
+        return if is_lower_hex32(rest) { "macos_uuid_v2" } else { "other" };
+    }
+    if fp.is_empty() {
+        return "unbound";
+    }
+    if is_lower_hex32(fp) { "legacy_hash" } else { "other" }
+}
+
+fn is_lower_hex32(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn binding_migration_label(migrated: bool, fingerprint: &str, home: &Path) -> Option<&'static str> {
+    if migrated {
+        return Some("migrated");
+    }
+    match binding_format_of(fingerprint) {
+        "legacy_hash" => {
+            // Proof IO only for a legacy hash, and only after the caller has
+            // dropped the runtime lock.
+            if crate::license_settings::auto_binding_update(home)
+                && duduclaw_license::migration_proof(fingerprint).is_some()
+            {
+                Some("pending_auto")
+            } else {
+                Some("needs_approval")
+            }
+        }
+        "other" => Some("needs_approval"),
+        _ => None,
+    }
+}
+
+/// Interval `0` disables phone-home. A positive `since` alone is not overdue.
+fn phone_home_overdue(interval_days: i64, days_since: i64) -> bool {
+    interval_days > 0 && days_since > interval_days
+}
+
+fn grace_days_remaining(grace_days: i64, days_since: i64) -> Option<i64> {
+    (grace_days > 0).then_some(grace_days - days_since)
+}
+
+/// Schedules an admin notice after the caller drops any write lock. No-ops
+/// unless this process holds `gateway.lock`.
+struct NoticeOnDrop<'a> {
+    runtime: &'a LicenseRuntime,
+}
+
+impl Drop for NoticeOnDrop<'_> {
+    fn drop(&mut self) {
+        self.runtime.schedule_notice();
+    }
 }
 
 /// File (under `home_dir`) that persists the last-seen CRL `generated_at`
@@ -802,7 +940,7 @@ impl LicenseRuntime {
                 .expect("embedded features.toml is malformed"),
         );
 
-        let (license, validation_warning) = load_and_validate(&home_dir, &registry, &gate).await;
+        let (license, validation_warning, loaded_bound) = load_and_validate(&home_dir, &registry, &gate).await;
 
         // §10.5: resolve the control-plane URL AFTER loading the license so a
         // self-carried `license.control_url` (baked in by the issuer) is honored
@@ -848,13 +986,16 @@ impl LicenseRuntime {
             &home_dir, &registry, license.as_ref().map(|l| l.subscription_id.as_str()),
         );
 
-        Self {
+        let bound = retain_bound(license.is_some(), validation_warning, loaded_bound);
+        let runtime = Self {
             state: Arc::new(RwLock::new(LicenseRuntimeInner {
                 revision: 0,
                 license,
                 validation_warning,
                 rebind_state: None, binding_migrated: false,
                 last_seen_crl_at,
+                bound,
+                notice_proposal_prefix: None,
             })),
             gate,
             registry: Arc::new(registry),
@@ -862,7 +1003,9 @@ impl LicenseRuntime {
             control_url,
             sync: Arc::default(),
             store_ops: STORE_OPS.clone(),
-        }
+        };
+        runtime.schedule_notice();
+        runtime
     }
 
     /// Spawn background phone-home and CRL polling tasks. Returns
@@ -963,24 +1106,54 @@ impl LicenseRuntime {
 
     /// Snapshot of the current license, if any. Returned by reference
     /// for read-only inspection (dashboard `license.status` RPC, etc.).
+    ///
+    /// Does not read `config.toml` or the migration proof. Admin surfaces
+    /// that show `binding_migration` use [`Self::snapshot_for_admin`].
     pub async fn snapshot(&self) -> LicenseSnapshot {
-        let inner = self.state.read().await;
-        let tier = self.live_tier(inner.license.as_ref());
-        let mut snapshot = LicenseSnapshot::from_state(inner.license.as_ref(), tier);
-        snapshot.rebind_state = inner.rebind_state;
-        snapshot.binding_migration = inner.binding_migrated.then_some("migrated");
-        snapshot.validation_warning = inner.validation_warning.or_else(|| {
-            inner.license.as_ref().and_then(|license| {
-                if license.is_expired() { Some("expired") }
-                else if self.gate.grace_period_days(license.tier) > 0
-                    && license.grace_period_exceeded(self.gate.grace_period_days(license.tier)) {
-                    Some("grace_period_expired")
-                } else { None }
-            })
-        });
-        // An invalid installed file is different from a fresh personal install.
-        snapshot.installed |= snapshot.validation_warning.is_some();
-        if snapshot.validation_warning.is_some() { snapshot.mode = "opensource"; }
+        self.snapshot_inner(false).await
+    }
+
+    /// [`Self::snapshot`] plus the admin-only binding-migration label.
+    /// That label parses `config.toml` and, for a legacy hash, the
+    /// migration proof, so non-admin callers never pay for it.
+    pub(crate) async fn snapshot_for_admin(&self) -> LicenseSnapshot {
+        self.snapshot_inner(true).await
+    }
+
+    async fn snapshot_inner(&self, include_binding_migration: bool) -> LicenseSnapshot {
+        let (mut snapshot, migrated, view) = {
+            let inner = self.state.read().await;
+            let tier = self.live_tier(inner.license.as_ref());
+            let mut snapshot = LicenseSnapshot::from_state(inner.license.as_ref(), tier);
+            snapshot.rebind_state = inner.rebind_state;
+            snapshot.validation_warning = displayed_warning(
+                inner.validation_warning,
+                inner.license.as_ref(),
+                &self.gate,
+            );
+            // An invalid installed file is different from a fresh personal install.
+            snapshot.installed |= snapshot.validation_warning.is_some();
+            if snapshot.validation_warning.is_some() { snapshot.mode = "opensource"; }
+            let view = notice_view(&inner);
+            let migrated = inner.binding_migrated;
+            (snapshot, migrated, view)
+        };
+        // Hardware proof and the settings file are read after the lock drops.
+        if let Some(view) = view {
+            let since = (Utc::now() - view.last_phone_home).num_days();
+            snapshot.binding_format = Some(binding_format_of(&view.fingerprint));
+            if include_binding_migration {
+                snapshot.binding_migration = binding_migration_label(migrated, &view.fingerprint, &self.home_dir);
+            }
+            snapshot.phone_home_overdue = Some(phone_home_overdue(
+                self.gate.phone_home_interval_days(view.tier), since,
+            ));
+            snapshot.grace_days_remaining = grace_days_remaining(
+                self.gate.grace_period_days(view.tier), since,
+            );
+        } else {
+            snapshot.binding_format = Some("unbound");
+        }
         snapshot
     }
 
@@ -1041,9 +1214,12 @@ impl LicenseRuntime {
             StoreReadError::Busy => "授權檔正被其他程序使用，請稍後再試".to_string(),
             other => format!("寫入授權檔失敗：{other}"),
         })?;
-        let validated = match contents {
-            Ok(contents) => validate_store_contents(&self.registry, &self.gate, &contents),
-            Err(_) => Err("unreadable"),
+        let (validated, loaded_bound) = match contents {
+            Ok(contents) => {
+                let bound = verified_bound(&self.registry, &contents);
+                (validate_store_contents(&self.registry, &self.gate, &contents), bound)
+            }
+            Err(_) => (Err("unreadable"), None),
         };
         let (validated, validation_warning) = match validated {
             Ok(license) => (license, None),
@@ -1058,6 +1234,8 @@ impl LicenseRuntime {
         inner.binding_migrated = false;
         inner.license = validated;
         inner.validation_warning = validation_warning;
+        inner.notice_proposal_prefix = None;
+        inner.bound = retain_bound(inner.license.is_some(), validation_warning, loaded_bound);
         inner.revision += 1;
         if ok {
             if matched.legacy { warn_legacy_binding_once(); }
@@ -1065,6 +1243,7 @@ impl LicenseRuntime {
         }
         drop(store);
         drop(inner);
+        self.schedule_notice();
         if !ok {
             return Err(
                 "授權已寫入但完整驗證未通過（詳見 gateway 日誌），目前仍為 OpenSource 模式"
@@ -1073,7 +1252,50 @@ impl LicenseRuntime {
         }
         crate::distributor_notice::runtime::spawn_fetch_now(self.clone());
         crate::distributor_brand::runtime::spawn_fetch_now(self.clone());
-        Ok(self.snapshot().await)
+        Ok(self.snapshot_for_admin().await)
+    }
+
+    fn schedule_notice(&self) {
+        if !duduclaw_core::gateway_instance::held(&self.home_dir) {
+            return;
+        }
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            runtime.emit_notices().await;
+        });
+    }
+
+    async fn emit_notices(&self) {
+        let prepared = {
+            let inner = self.state.read().await;
+            let Some(view) = notice_view(&inner) else { return };
+            let warning = displayed_warning(inner.validation_warning, inner.license.as_ref(), &self.gate);
+            let proposed = if warning.is_some_and(recoverable_warning) {
+                inner.notice_proposal_prefix.clone()
+            } else {
+                None
+            };
+            let since = (Utc::now() - view.last_phone_home).num_days();
+            (
+                view.subscription_id,
+                warning,
+                inner.rebind_state,
+                proposed,
+                grace_days_remaining(self.gate.grace_period_days(view.tier), since),
+            )
+        };
+        let (subscription_id, warning, rebind_state, proposed, grace_days_remaining) = prepared;
+        crate::license_notice::observe(
+            &self.home_dir,
+            crate::license_notice::NoticeInput {
+                subscription_id: &subscription_id,
+                warning,
+                rebind_state,
+                proposed_fingerprint: proposed.as_deref(),
+                grace_days_remaining,
+            },
+        )
+        .await;
     }
 }
 
@@ -1106,8 +1328,17 @@ pub struct LicenseSnapshot {
     pub validation_warning: Option<&'static str>,
     /// Admin-only, display-only rebind hint; never an authorization input.
     pub rebind_state: Option<RebindState>,
-    /// Set only after a verified binding change was installed this process.
+    /// Set only after a verified binding change was installed this process,
+    /// or to the admin-only migration hint (`pending_auto` / `needs_approval`).
     pub binding_migration: Option<&'static str>,
+    /// Admin-only class of the installed fingerprint. Never the raw value.
+    pub binding_format: Option<&'static str>,
+    /// Admin-only. `None` until a verified license view exists. Interval `0`
+    /// (phone-home disabled) is never overdue.
+    pub phone_home_overdue: Option<bool>,
+    /// Admin-only days of offline grace left. Negative once the plan is past.
+    /// `None` when the tier has no grace plan, or before a verified view exists.
+    pub grace_days_remaining: Option<i64>,
     pub customer_id: Option<String>,
     pub subscription_id: Option<String>,
     pub expires_at: Option<chrono::DateTime<Utc>>,
@@ -1134,6 +1365,9 @@ impl LicenseSnapshot {
             self.validation_warning = None;
             self.rebind_state = None;
             self.binding_migration = None;
+            self.binding_format = None;
+            self.phone_home_overdue = None;
+            self.grace_days_remaining = None;
         }
         self
     }
@@ -1155,6 +1389,9 @@ impl LicenseSnapshot {
             installed,
             validation_warning: None,
             rebind_state: None, binding_migration: None,
+            binding_format: None,
+            phone_home_overdue: None,
+            grace_days_remaining: None,
             customer_id: license.map(|l| l.customer_id.clone()),
             subscription_id: license.map(|l| l.subscription_id.clone()),
             expires_at: license.map(|l| l.expires_at),
@@ -1404,15 +1641,17 @@ fn boot_read_store(path: &Path) -> Result<Option<storage::StoreContents>, StoreR
     Ok(Some(store.read_contents()?))
 }
 
-async fn load_and_validate(home_dir: &Path, registry: &PublicKeyRegistry, gate: &FeatureGate) -> (Option<License>, Option<&'static str>) {
+async fn load_and_validate(home_dir: &Path, registry: &PublicKeyRegistry, gate: &FeatureGate) -> (Option<License>, Option<&'static str>, Option<BoundView>) {
     let path = home_dir.join(storage::DEFAULT_LICENSE_FILENAME);
     load_and_validate_from(registry, gate, &STORE_OPS, BOOT_LOAD_DEADLINE, move || boot_read_store(&path)).await
 }
 
 /// [`load_and_validate`] with the disk read, its permits and its overall
-/// bound injected (tests).
+/// bound injected (tests). The third element is a verified binding view for
+/// a license that did not become the entitlement. It is `None` when the
+/// license is entitled, revoked, unreadable or badly signed.
 async fn load_and_validate_from<F>(registry: &PublicKeyRegistry, gate: &FeatureGate, ops: &StoreOps,
-    deadline: StdDuration, read: F) -> (Option<License>, Option<&'static str>)
+    deadline: StdDuration, read: F) -> (Option<License>, Option<&'static str>, Option<BoundView>)
 where
     F: FnOnce() -> Result<Option<storage::StoreContents>, StoreReadError> + Send + 'static,
 {
@@ -1421,15 +1660,18 @@ where
     // own bound, not the running 5 s / 10 s bounds; past it the read keeps
     // its permit until it really ends and the watcher applies the licence.
     let contents = run_store_op_within(ops, deadline, read).await;
-    let validated = match contents {
-        Ok(Some(contents)) => validate_store_contents(registry, gate, &contents),
-        Ok(None) => Ok(None),
+    let (validated, verified) = match contents {
+        Ok(Some(contents)) => {
+            let verified = verified_bound(registry, &contents);
+            (validate_store_contents(registry, gate, &contents), verified)
+        }
+        Ok(None) => (Ok(None), None),
         Err(StoreReadError::Busy) => {
             clear_effective_fingerprint();
             warn!("license file not readable within the boot deadline; running in OpenSource mode until the license watcher can read it");
-            return (None, Some("unreadable"));
+            return (None, Some("unreadable"), None);
         }
-        Err(_) => Err("unreadable"),
+        Err(_) => (Err("unreadable"), None),
     };
     // One warning per boot: the deadline / lock timeout above, or the one below.
     match validated {
@@ -1441,23 +1683,28 @@ where
                 Ok(matched) => {
                     if matched.legacy { warn_legacy_binding_once(); }
                     set_effective_fingerprint(&matched.fingerprint);
-                    (Some(license), None)
+                    (Some(license), None, None)
                 }
                 Err(e) => {
                     clear_effective_fingerprint();
-                    (None, Some(validation_warning(&e)))
+                    (None, Some(validation_warning(&e)), Some(bound_view_of(&license)))
                 }
             }
         }
         Ok(None) => {
             clear_effective_fingerprint();
             debug!("no license file found; running in OpenSource mode");
-            (None, None)
+            (None, None, None)
         }
         Err(reason) => {
             clear_effective_fingerprint();
             warn!(reason, "installed license validation failed; running in OpenSource mode");
-            (None, Some(reason))
+            let bound = if matches!(reason, "unreadable" | "revoked" | "invalid_signature") {
+                None
+            } else {
+                verified
+            };
+            (None, Some(reason), bound)
         }
     }
 }
@@ -1878,7 +2125,7 @@ impl LicenseRuntime {
             Ok(Some(license)) => {
                 if !contents.same_license(inner.license.as_ref().unwrap_or(&license)).unwrap_or(false)
                     || inner.license.is_none() {
-                    self.install_reconciled(&mut inner, Ok(Some(license)));
+                    self.install_reconciled(&mut inner, Ok(Some(license)), None);
                     return Err(PhoneHomeError::StaleResponse);
                 }
                 (license, false)
@@ -1886,7 +2133,8 @@ impl LicenseRuntime {
             other => {
                 let warning = other.as_ref().err().copied();
                 if inner.license.is_some() || inner.validation_warning != warning {
-                    self.install_reconciled(&mut inner, other);
+                    let bound = verified_bound(&self.registry, &contents);
+                    self.install_reconciled(&mut inner, other, bound);
                 }
                 let candidate = RecoveryCandidate::from_store(&self.registry, &self.gate, &contents,
                     enabled, duduclaw_license::fingerprint_hardware_unavailable())
@@ -1922,15 +2170,17 @@ impl LicenseRuntime {
     /// reconcile the phone-home / CRL loops have always done; it was only
     /// moved here so [`Self::reload_from_disk_if_changed`] shares it.
     fn install_reconciled(&self, inner: &mut LicenseRuntimeInner,
-        validated: Result<Option<License>, &'static str>) {
+        validated: Result<Option<License>, &'static str>, bound: Option<BoundView>) {
         let (license, warning) = match validated {
             Ok(license) => (license, None),
             Err(reason) => (None, Some(reason)),
         };
         inner.rebind_state = None;
         inner.binding_migrated = false;
+        inner.notice_proposal_prefix = None;
         inner.license = license;
         inner.validation_warning = warning;
+        inner.bound = retain_bound(inner.license.is_some(), warning, bound);
         inner.revision += 1;
         clear_effective_fingerprint();
         if let Some(license) = inner.license.as_ref() {
@@ -1950,7 +2200,8 @@ impl LicenseRuntime {
         }
         let changed = inner.license.is_some() || inner.validation_warning != Some("unreadable");
         if changed {
-            self.install_reconciled(inner, Err("unreadable"));
+            self.install_reconciled(inner, Err("unreadable"), None);
+            self.schedule_notice();
         }
         changed
     }
@@ -2063,7 +2314,8 @@ impl LicenseRuntime {
                 if unchanged {
                     false
                 } else {
-                    self.install_reconciled(&mut inner, validated);
+                    let bound = verified_bound(&self.registry, &contents);
+                    self.install_reconciled(&mut inner, validated, bound);
                     true
                 }
             }
@@ -2077,6 +2329,7 @@ impl LicenseRuntime {
             *rejected = None;
         }
         if changed {
+            self.schedule_notice();
             let snapshot = self.snapshot().await;
             info!(tier = %snapshot.tier, installed = snapshot.installed,
                 "license file changed on disk; applied without restart");
@@ -2131,6 +2384,9 @@ impl LicenseRuntime {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<PhoneHomeOk, PhoneHomeError>>,
     {
+        // Dropped on every exit, including Busy, after the caller has released
+        // the state lock. A second schedule is safe: dedupe keeps one push.
+        let _notice = NoticeOnDrop { runtime: self };
         use std::sync::atomic::Ordering;
         let seen = self.sync.generation.load(Ordering::Acquire);
         let mut flight = match self.sync.flight.try_lock() {
@@ -2251,6 +2507,14 @@ impl LicenseRuntime {
         let (_store, contents) = self.locked_store().await.map_err(PhoneHomeError::from_store)?;
         if contents.snapshot() != request.disk { return Err(PhoneHomeError::StaleResponse); }
         inner.rebind_state = state;
+        if request.recovery && request.proposed_fingerprint != request.machine_fingerprint {
+            // First 8 characters. For `macos-uuid-v2:` that is the format tag
+            // `macos-uu`, so the notice dedupe key is once per subscription.
+            let prefix = duduclaw_core::plain_line(&request.proposed_fingerprint, 8);
+            inner.notice_proposal_prefix = if prefix.is_empty() { None } else { Some(prefix) };
+        } else {
+            inner.notice_proposal_prefix = None;
+        }
         Ok(())
     }
 
@@ -2276,6 +2540,8 @@ impl LicenseRuntime {
         inner.rebind_state = rebind;
         inner.license = Some(license);
         inner.validation_warning = None;
+        inner.bound = None;
+        inner.notice_proposal_prefix = None;
         inner.revision += 1;
         if matched.legacy { warn_legacy_binding_once(); }
         set_effective_fingerprint(&matched.fingerprint);
@@ -2314,6 +2580,8 @@ impl LicenseRuntime {
         inner.validation_warning = Some("revoked");
         inner.rebind_state = None;
         inner.binding_migrated = false;
+        inner.bound = None;
+        inner.notice_proposal_prefix = None;
         clear_effective_fingerprint();
         crate::distributor_notice::runtime::reset(&self.home_dir);
         crate::distributor_brand::runtime::reset(&self.home_dir);
@@ -2814,7 +3082,7 @@ pub(crate) mod tests {
             let runtime = LicenseRuntime {
                 state: Arc::new(RwLock::new(LicenseRuntimeInner {
                 revision: 0,
-                    license: Some(fake_license(tier, "fp_mfa")), validation_warning: None, rebind_state: None, binding_migrated: false, last_seen_crl_at: None,
+                    license: Some(fake_license(tier, "fp_mfa")), validation_warning: None, rebind_state: None, binding_migrated: false, last_seen_crl_at: None, bound: None, notice_proposal_prefix: None,
                 })),
                 gate: Arc::new(FeatureGate::from_str(EMBEDDED_FEATURES_TOML).unwrap()),
                 registry: Arc::new(PublicKeyRegistry::new()),
@@ -2874,6 +3142,7 @@ pub(crate) mod tests {
                 validation_warning: None,
                 rebind_state: None, binding_migrated: false,
                 last_seen_crl_at: None,
+                bound: None, notice_proposal_prefix: None,
             })),
             gate: Arc::new(FeatureGate::from_str(EMBEDDED_FEATURES_TOML).unwrap()),
             registry: Arc::new(PublicKeyRegistry::new()),
@@ -3208,6 +3477,66 @@ pub(crate) mod tests {
         }).await;
     }
 
+    #[tokio::test]
+    async fn new_snapshot_fields_hidden_from_non_admin() {
+        let fingerprint = "0123456789abcdef0123456789abcdef";
+        let home = tempfile::tempdir().unwrap();
+        let license = fake_license(LicenseTier::SelfHostPro, fingerprint);
+        let runtime = LicenseRuntime {
+            state: Arc::new(RwLock::new(LicenseRuntimeInner {
+                revision: 0,
+                license: Some(license),
+                validation_warning: None,
+                rebind_state: Some(RebindState::Pending),
+                binding_migrated: false,
+                last_seen_crl_at: None,
+                bound: None,
+                notice_proposal_prefix: None,
+            })),
+            gate: Arc::new(FeatureGate::from_str(EMBEDDED_FEATURES_TOML).unwrap()),
+            registry: Arc::new(PublicKeyRegistry::new()),
+            home_dir: home.path().into(),
+            control_url: "https://control.invalid".into(),
+            sync: Arc::default(),
+            store_ops: STORE_OPS.clone(),
+        };
+        let plain = runtime.snapshot().await;
+        assert_eq!(plain.binding_format, Some("legacy_hash"));
+        assert_eq!(plain.binding_migration, None, "migration proof is admin-only work");
+        let snap = runtime.snapshot_for_admin().await;
+        assert_eq!(snap.binding_format, Some("legacy_hash"));
+        assert_eq!(snap.binding_migration, Some("needs_approval"));
+        assert_eq!(snap.rebind_state, Some(RebindState::Pending));
+        assert_eq!(snap.phone_home_overdue, Some(false));
+        assert_eq!(snap.grace_days_remaining, Some(30));
+        let admin = serde_json::to_value(snap.clone().for_admin(true)).unwrap();
+        assert_eq!(admin["binding_format"], "legacy_hash");
+        assert_eq!(admin["binding_migration"], "needs_approval");
+        assert_eq!(admin["rebind_state"], "pending");
+        assert_eq!(admin["phone_home_overdue"], false);
+        assert_eq!(admin["grace_days_remaining"], 30);
+        assert!(!admin.to_string().contains(fingerprint));
+        let hidden = serde_json::to_value(snap.for_admin(false)).unwrap();
+        for key in [
+            "binding_format", "binding_migration", "rebind_state",
+            "phone_home_overdue", "grace_days_remaining", "validation_warning",
+        ] {
+            assert!(hidden[key].is_null(), "{key}");
+        }
+        let hidden_text = hidden.to_string();
+        assert!(!hidden_text.contains(fingerprint));
+        assert!(!hidden_text.contains("legacy_hash"));
+        assert!(!hidden_text.contains("needs_approval"));
+        assert_eq!(binding_format_of(""), "unbound");
+        assert_eq!(binding_format_of(fingerprint), "legacy_hash");
+        assert_eq!(binding_format_of("0123456789ABCDEF0123456789ABCDEF"), "other");
+        assert_eq!(binding_format_of(&format!("macos-uuid-v2:{fingerprint}")), "macos_uuid_v2");
+        assert_eq!(binding_format_of("macos-uuid-v2:0123456789abcdef0123456789abcde"), "other");
+        assert_eq!(binding_format_of(&format!("macos-uuid-v2:{fingerprint}x")), "other");
+        assert_eq!(binding_format_of("macos-uuid-v2:"), "other");
+        assert_eq!(binding_format_of("not-a-fingerprint"), "other");
+    }
+
     #[test]
     fn validation_warning_is_only_exposed_to_admin() {
         let mut snapshot = LicenseSnapshot::from_state(None, LicenseTier::OpenSource);
@@ -3433,7 +3762,8 @@ pub(crate) mod tests {
         let license = valid_license_for("fp");
         let request = test_refresh_snapshot(&license);
         let mut inner = LicenseRuntimeInner { revision: 0, license: Some(license.clone()),
-            validation_warning: None, rebind_state: None, binding_migrated: false, last_seen_crl_at: None };
+            validation_warning: None, rebind_state: None, binding_migrated: false, last_seen_crl_at: None,
+            bound: None, notice_proposal_prefix: None };
         assert!(request.matches(&inner));
         inner.license.as_mut().unwrap().subscription_id = "other".into();
         assert!(!request.matches(&inner));
@@ -4190,8 +4520,9 @@ pub(crate) mod tests {
             sign_license(&mut license, &kp);
             let body = active_response(&kp, &license, &request, json!(["rebind_pending"]));
             runtime.handle_phone_home_response(&request, "nonce", &body).await.unwrap();
-            let snapshot = runtime.snapshot().await;
+            let snapshot = runtime.snapshot_for_admin().await;
             assert_eq!(snapshot.binding_migration, Some("migrated"));
+            assert_eq!(runtime.snapshot().await.binding_migration, None);
             assert_eq!(snapshot.rebind_state, None);
             assert_eq!(snapshot.for_admin(false).binding_migration, None);
         }).await;
