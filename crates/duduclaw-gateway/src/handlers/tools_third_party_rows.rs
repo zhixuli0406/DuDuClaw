@@ -82,6 +82,10 @@ fn rows_payload(home: &Path, agent: &str) -> Result<Value, &'static str> {
                 }
             },
         };
+        let default_policy = match policy.company {
+            CompanySourceView::Enabled { default_policy } => default_policy.as_str(),
+            _ => "ask_all",
+        };
         data.tools.truncate(500);
         data.tools.sort_by(|a, b| a.name.cmp(&b.name));
         data.tools.dedup_by(|a, b| a.name == b.name);
@@ -90,7 +94,7 @@ fn rows_payload(home: &Path, agent: &str) -> Result<Value, &'static str> {
                 "upstream_read_only_claim":false,"effect":null,"verdict":"block",
                 "reason":company_reason(policy.company).unwrap_or("none"),
                 "editable_use":false,"editable_ask":false,"seen_at":null,"seen_by":data.seen_by,
-                "placeholder":true}));
+                "default_policy":default_policy,"placeholder":true}));
             continue;
         }
         for tool in &data.tools {
@@ -105,7 +109,7 @@ fn rows_payload(home: &Path, agent: &str) -> Result<Value, &'static str> {
                 "upstream_read_only_claim":tool.annotations.read_only == Some(true),
                 "effect":effect.as_str(),"verdict":verdict,"reason":reason,
                 "editable_use":editable_use,"editable_ask":editable_ask,
-                "seen_at":data.at,"seen_by":data.seen_by,"placeholder":false}));
+                "seen_at":data.at,"seen_by":data.seen_by,"default_policy":default_policy,"placeholder":false}));
         }
     }
     let config = std::fs::read_to_string(home.join("config.toml")).ok()

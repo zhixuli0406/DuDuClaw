@@ -1,6 +1,37 @@
-import type { ActionRule, ActionVerdict, ToolEffect } from '@/lib/api';
+import type { ActionRule, ActionVerdict, ToolEffect, ThirdPartyPermissionRows, ThirdPartyPermissionRow } from '@/lib/api';
 import { ACTION_VERDICTS, TOOL_EFFECTS } from './actionRules';
 import { entryMatches, isProtectedEntry } from './toolPermissionModel';
+
+/** RPC payloads may come from older gateways. Reject incomplete rows before
+ * rendering or replaying edits; missing company flags must never enable tools. */
+export function parsePermissionRows(raw: unknown): ThirdPartyPermissionRows {
+  if (!raw || typeof raw !== 'object' || !('rows' in raw) || !Array.isArray(raw.rows)) {
+    throw new Error('Invalid third-party permission rows');
+  }
+  const rows = raw.rows.map((value: unknown): ThirdPartyPermissionRow => {
+    if (!value || typeof value !== 'object') throw new Error('Invalid third-party permission row');
+    const row = value as ThirdPartyPermissionRow;
+    if (typeof row.server !== 'string' || !/^[A-Za-z0-9_-]+$/.test(row.server)
+      || typeof row.placeholder !== 'boolean'
+      || (row.placeholder ? row.tool !== null : typeof row.tool !== 'string' || !row.tool)
+      || (!row.placeholder && !TOOL_EFFECTS.includes(row.effect as ToolEffect))
+      || !ACTION_VERDICTS.includes(row.verdict)
+      || !['company_disabled', 'company_unreadable', 'fingerprint', 'rule_tool_exact',
+        'rule_tool_wildcard', 'rule_effect', 'default_ask', 'none'].includes(row.reason)
+      || typeof row.editable_use !== 'boolean' || typeof row.editable_ask !== 'boolean'
+      || (row.default_policy != null && !['legacy', 'allow', 'ask_all'].includes(row.default_policy))) {
+      throw new Error('Invalid third-party permission row');
+    }
+    return { ...row, description: typeof row.description === 'string' ? row.description : '',
+      default_policy: row.default_policy ?? 'ask_all' };
+  });
+  const company = 'builtin_company_state' in raw && raw.builtin_company_state
+    && typeof raw.builtin_company_state === 'object' ? raw.builtin_company_state : {};
+  return { rows, builtin_company_state: {
+    google_workspace: 'google_workspace' in company && company.google_workspace === true,
+    github: 'github' in company && company.github === true,
+  } };
+}
 
 export type RuleReason = 'rule_tool_exact' | 'rule_tool_wildcard' | 'rule_effect' | 'malformed' | 'none';
 export interface Resolution {
@@ -62,7 +93,7 @@ export interface ThirdPartyTool {
   /** Full identity: mcp__<server>__<tool>. */
   tool: string;
   effect: ToolEffect;
-  defaultPolicy: 'legacy' | 'allow' | 'ask_all';
+  defaultPolicy?: 'legacy' | 'allow' | 'ask_all';
   companyBlock?: CompanyBlock;
 }
 export interface ThirdPartyRowState {
@@ -78,9 +109,11 @@ export interface RuleChange {
   locked: boolean;
 }
 
+const requiresDefaultApproval = (row: ThirdPartyTool) => (row.defaultPolicy ?? 'ask_all') === 'ask_all';
+
 function effective(row: ThirdPartyTool, rules: unknown): ActionVerdict {
   return row.companyBlock ? 'block' : resolve(row.tool, row.effect, rules).decision
-    ?? (row.defaultPolicy === 'ask_all' ? 'ask' : 'allow');
+    ?? (requiresDefaultApproval(row) ? 'ask' : 'allow');
 }
 
 /** Only exact tool entries are added/deleted. Thus all other tool identities,
@@ -113,7 +146,7 @@ export function setPermission(
   } else if (checked) {
     if (before === 'block') return refuse();
     next = [...rules, { tool: row.tool, verdict: 'ask' }];
-  } else if (row.defaultPolicy === 'ask_all' && resolution.decision === null) {
+  } else if (requiresDefaultApproval(row) && resolution.decision === null) {
     next = [...rules, { tool: row.tool, verdict: 'allow' }];
   } else {
     next = rules.filter((r) => !exact(r, 'ask'));
@@ -132,9 +165,22 @@ export function rowState(row: ThirdPartyTool, rules: readonly unknown[]): ThirdP
   const decision = effective(row, rules);
   return {
     decision, allowed: decision !== 'block', approval: decision === 'ask',
-    reason: row.companyBlock ?? (result.decision === null && row.defaultPolicy === 'ask_all'
+    reason: row.companyBlock ?? (result.decision === null && requiresDefaultApproval(row)
       ? 'default_ask' : result.reason),
     editableUse: !setPermission(row, rules, 'use', decision === 'block').locked,
     editableAsk: decision !== 'block' && !setPermission(row, rules, 'ask', decision !== 'ask').locked,
   };
+}
+
+/** A server with no snapshot can only be narrowed as a whole. Never remove or
+ * expand existing rules, including rules for tools not yet discovered. */
+export function blockServer(server: string, rules: readonly ActionRule[]): ActionRule[] {
+  if (!/^[A-Za-z0-9_-]+$/.test(server)) return [...rules];
+  const tool = `mcp__${server}__*`;
+  if (rules.some((r) => r.tool === tool && r.verdict === 'block')) return [...rules];
+  return [...rules, { tool, verdict: 'block' }];
+}
+
+export function isTableManagedRule(rule: ActionRule): boolean {
+  return !!rule.tool && /^mcp__(?!duduclaw__)[A-Za-z0-9_-]+__[A-Za-z0-9_.-]+$/.test(rule.tool);
 }

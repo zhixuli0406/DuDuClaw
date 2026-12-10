@@ -1,4 +1,4 @@
-import type { ActionRule, BuiltinToolEntry } from '@/lib/api';
+import type { ActionRule, BuiltinToolEntry, BuiltinCompanyState } from '@/lib/api';
 
 /**
  * RM-026 — pure mapping between the 「工具權限」 table and the three
@@ -50,6 +50,7 @@ export interface ToolLists {
   denied: ReadonlyArray<string>;
   approval: ReadonlyArray<string>;
   actionRules?: ReadonlyArray<ActionRule>;
+  companyState?: Partial<BuiltinCompanyState>;
 }
 
 export interface Desired {
@@ -140,6 +141,9 @@ function exactMatchesTool(entry: string, tool: BuiltinToolEntry): boolean {
 // ── Per-row state ────────────────────────────────────────────────────────────
 
 export function rowState(tool: BuiltinToolEntry, lists: ToolLists): RowState {
+  const companyDisabled = lists.companyState != null && (
+    (tool.category === 'google' && lists.companyState.google_workspace !== true)
+    || (tool.category === 'github' && lists.companyState.github !== true));
   const deniedHit = lists.denied.filter((e) => matchesTool(e, tool));
   const allowed =
     deniedHit.length === 0 && (lists.allowed.length === 0 || listMatchesTool(lists.allowed, tool));
@@ -148,9 +152,9 @@ export function rowState(tool: BuiltinToolEntry, lists: ToolLists): RowState {
     (r) => r.verdict === 'ask' && !!r.tool && matchesTool(r.tool, tool),
   );
   return {
-    allowed,
+    allowed: allowed && !companyDisabled,
     approval: approvalHit.length > 0 || ruleAsk,
-    allowLocked: deniedHit.some(isProtectedEntry),
+    allowLocked: companyDisabled || deniedHit.some(isProtectedEntry),
     approvalLocked: ruleAsk || approvalHit.some(isProtectedEntry),
   };
 }
@@ -211,7 +215,7 @@ export function summarize(
       if (want.allowed) addedAllowed++;
       else removedAllowed++;
     }
-    if (want.approval !== cur.approval && !(!want.approval && cur.approvalLocked)) {
+    if (!(cur.allowLocked && !cur.allowed) && want.approval !== cur.approval && !(!want.approval && cur.approvalLocked)) {
       item.approval = { from: cur.approval, to: want.approval };
       approvalChanged++;
     }

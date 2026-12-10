@@ -3,8 +3,12 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { IntlProvider } from 'react-intl';
 import en from '@/i18n/en.json';
-import type { BuiltinToolEntry } from '@/lib/api';
+import type { BuiltinToolEntry, ThirdPartyPermissionRow, ThirdPartyPermissionRows } from '@/lib/api';
 import { ToolPermissionMatrix } from './ToolPermissionMatrix';
+import { ActionRulesEditor } from './ActionRulesEditor';
+
+vi.mock('@/lib/api', () => ({ api: { tools: { thirdPartyRows: vi.fn(), refreshThirdPartyTools: vi.fn() } } }));
+import { api } from '@/lib/api';
 
 vi.mock('@/components/shared/ToolCatalogPicker', () => ({ fetchCatalog: vi.fn() }));
 import { fetchCatalog } from '@/components/shared/ToolCatalogPicker';
@@ -53,6 +57,8 @@ const approval = (name: string) => screen.getByRole('checkbox', { name: `${name}
 
 beforeEach(() => {
   vi.mocked(fetchCatalog).mockResolvedValue(CATALOG);
+  vi.mocked(api.tools.thirdPartyRows).mockResolvedValue({ rows: [], builtin_company_state: { google_workspace: true, github: true } });
+  vi.clearAllMocks();
 });
 
 describe('ToolPermissionMatrix', () => {
@@ -175,4 +181,163 @@ describe('ToolPermissionMatrix', () => {
     await user.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByText('read_file')).toBeInTheDocument();
   });
+});
+
+const thirdRow = (overrides: Partial<ThirdPartyPermissionRow> = {}): ThirdPartyPermissionRow => ({
+  server: 'crm', tool: 'put', description: 'Update CRM', effect: 'modify', verdict: 'ask',
+  reason: 'default_ask', editable_use: true, editable_ask: true, default_policy: 'ask_all',
+  upstream_read_only_claim: false, seen_at: null, seen_by: 'company', placeholder: false,
+  ...overrides,
+});
+function thirdRows(rows: ThirdPartyPermissionRow[], enabled = true) {
+  vi.mocked(api.tools.thirdPartyRows).mockResolvedValue({ rows,
+    builtin_company_state: { google_workspace: enabled, github: enabled } });
+}
+
+describe('third-party permission groups', () => {
+  it.each([undefined, null, {}, { rows: undefined }, { rows: null }, { rows: {} },
+    { rows: [null] }, { rows: [{ server: 'crm' }] },
+  ])('keeps built-in permissions usable for an incomplete rows response: %j', async (response) => {
+    vi.mocked(api.tools.thirdPartyRows).mockResolvedValueOnce(response as ThirdPartyPermissionRows);
+    const user = userEvent.setup();
+    const { onApply } = renderMatrix({ agentId: 'bot' });
+    expect(await screen.findByText(en['agents.perm.third.error'])).toBeInTheDocument();
+    expect(use('read_file')).toBeChecked();
+    expect(screen.queryByRole('region', { name: /Third-party tools/ })).not.toBeInTheDocument();
+    await user.click(use('read_file'));
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await user.click(await screen.findByRole('button', { name: 'Confirm and save' }));
+    expect(onApply).toHaveBeenCalledWith({ denied_tools: ['mcp__duduclaw__read_file'] });
+  });
+
+  it('shows an empty state for an empty third-party list', async () => {
+    renderMatrix({ agentId: 'bot' });
+    expect(await screen.findByText(en['agents.perm.matrix.empty'])).toBeInTheDocument();
+    expect(use('read_file')).toBeChecked();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('defaults missing policy to approval and missing company flags to locked', async () => {
+    vi.mocked(fetchCatalog).mockResolvedValue([...CATALOG, mcp('gmail_search', 'google'), mcp('github_issue', 'github')]);
+    vi.mocked(api.tools.thirdPartyRows).mockResolvedValueOnce({
+      rows: [thirdRow({ default_policy: undefined })], builtin_company_state: { google_workspace: true },
+    } as ThirdPartyPermissionRows);
+    const user = userEvent.setup();
+    renderMatrix({ agentId: 'bot' });
+    await screen.findByRole('region', { name: 'Third-party tools · crm' });
+    expect(approval('crm.put')).toBeChecked();
+    await user.type(screen.getByRole('textbox', { name: 'Search tools' }), 'github');
+    expect(use('github_issue')).not.toBeChecked();
+    expect(isDisabled(use('github_issue'))).toBe(true);
+    await user.clear(screen.getByRole('textbox', { name: 'Search tools' }));
+    await user.type(screen.getByRole('textbox', { name: 'Search tools' }), 'gmail');
+    expect(use('gmail_search')).toBeChecked();
+    expect(isDisabled(use('gmail_search'))).toBe(false);
+  });
+
+  it('clears stale third-party rows if refreshing returns undefined rows', async () => {
+    thirdRows([thirdRow({ tool: null, effect: null, placeholder: true })]);
+    const user = userEvent.setup();
+    renderMatrix({ agentId: 'bot' });
+    await screen.findByText('Tool list not fetched yet');
+    vi.mocked(api.tools.thirdPartyRows).mockResolvedValueOnce({} as ThirdPartyPermissionRows);
+    await user.click(screen.getByRole('button', { name: 'Fetch tool list' }));
+    expect(await screen.findByText(en['agents.perm.third.error'])).toBeInTheDocument();
+    expect(screen.queryByText('Tool list not fetched yet')).not.toBeInTheDocument();
+    expect(use('read_file')).toBeChecked();
+  });
+
+  it('groups by server and writes exact rules through the model, preserving built-in lists', async () => {
+    thirdRows([thirdRow(), thirdRow({ server: 'notes', tool: 'read', effect: 'read' })]);
+    const user = userEvent.setup();
+    const { onApply } = renderMatrix({ agentId: 'bot', actionRules: [] });
+    await screen.findByRole('region', { name: 'Third-party tools · crm' });
+    expect(screen.getByRole('region', { name: 'Third-party tools · notes' })).toBeInTheDocument();
+    await user.click(approval('crm.put'));
+    expect(onApply).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await user.click(await screen.findByRole('button', { name: 'Confirm and save' }));
+    expect(onApply).toHaveBeenCalledWith({ action_rules: [{ tool: 'mcp__crm__put', verdict: 'allow' }] });
+  });
+
+  it.each(['rule_effect', 'rule_tool_wildcard'] as const)('explains %s locks and never loosens a block', async (reason) => {
+    thirdRows([thirdRow({ verdict: 'block', reason, editable_use: false, editable_ask: false })]);
+    const rules = reason === 'rule_effect'
+      ? [{ effect: 'modify' as const, verdict: 'block' as const }]
+      : [{ tool: 'mcp__crm__*', verdict: 'block' as const }];
+    renderMatrix({ agentId: 'bot', actionRules: rules });
+    await screen.findByText(en[`agents.perm.third.${reason}`]);
+    expect(isDisabled(use('crm.put'))).toBe(true);
+    expect(isDisabled(approval('crm.put'))).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
+  });
+
+  it('shows a missing snapshot, fetches it, and supports blocking the whole server', async () => {
+    thirdRows([thirdRow({ tool: null, effect: null, placeholder: true, verdict: 'block', reason: 'none', editable_use: false, editable_ask: false })]);
+    const user = userEvent.setup();
+    const { onApply } = renderMatrix({ agentId: 'bot' });
+    await screen.findByText('Tool list not fetched yet');
+    await user.click(screen.getByRole('button', { name: 'Block entire server' }));
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await user.click(await screen.findByRole('button', { name: 'Confirm and save' }));
+    expect(onApply).toHaveBeenCalledWith({ action_rules: [{ tool: 'mcp__crm__*', verdict: 'block' }] });
+    thirdRows([thirdRow()]);
+    await user.click(screen.getByRole('button', { name: 'Fetch tool list' }));
+    expect(api.tools.refreshThirdPartyTools).toHaveBeenCalledWith('bot', 'crm');
+    await screen.findByText('put');
+  });
+
+  it('locks third-party and built-in company-disabled rows', async () => {
+    thirdRows([thirdRow({ reason: 'company_disabled', verdict: 'block', editable_use: false, editable_ask: false })], false);
+    vi.mocked(fetchCatalog).mockResolvedValue([mcp('gmail_search', 'google'), mcp('github_issue', 'github')]);
+    renderMatrix({ agentId: 'bot' });
+    await screen.findByRole('region', { name: 'Third-party tools · crm' });
+    expect(screen.getAllByText('Not enabled by company').length).toBeGreaterThan(0);
+    for (const name of ['crm.put', 'gmail_search', 'github_issue']) {
+      expect(use(name)).not.toBeChecked();
+      expect(isDisabled(use(name))).toBe(true);
+      expect(isDisabled(approval(name))).toBe(true);
+    }
+    expect(screen.getByRole('link', { name: 'Go to company tools' })).toHaveAttribute('href', '/manage/tools');
+  });
+
+  it('does not request or disclose third-party rows to non-admins', async () => {
+    thirdRows([thirdRow()]);
+    renderMatrix({ agentId: 'bot', isAdmin: false });
+    await screen.findByText('read_file');
+    expect(api.tools.thirdPartyRows).not.toHaveBeenCalled();
+    expect(screen.queryByRole('region', { name: /Third-party tools/ })).not.toBeInTheDocument();
+    expect(screen.getByText('Only administrators can view third-party tools')).toBeInTheDocument();
+  });
+
+  it('restores the original rules when a third-party draft is toggled back', async () => {
+    thirdRows([thirdRow()]);
+    const user = userEvent.setup();
+    renderMatrix({ agentId: 'bot' });
+    await screen.findByRole('region', { name: 'Third-party tools · crm' });
+    await user.click(approval('crm.put'));
+    await user.click(approval('crm.put'));
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
+  });
+
+  it('reports RPC failure with a retry instead of allowing edits', async () => {
+    vi.mocked(api.tools.thirdPartyRows).mockRejectedValueOnce(new Error('unavailable'));
+    const user = userEvent.setup();
+    renderMatrix({ agentId: 'bot' });
+    await screen.findByText(en['agents.perm.third.error']);
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(api.tools.thirdPartyRows).toHaveBeenCalledTimes(2);
+  });
+});
+
+
+it('marks only exact third-party overrides as managed by the permission table', () => {
+  render(<IntlProvider messages={en} locale="en" defaultLocale="en">
+    <ActionRulesEditor rules={[
+      { tool: 'mcp__crm__put', verdict: 'block' },
+      { tool: 'mcp__crm__*', verdict: 'ask' },
+      { tool: 'mcp__duduclaw__read_file', verdict: 'ask' },
+    ]} onChange={vi.fn()} />
+  </IntlProvider>);
+  expect(screen.getAllByText('Managed by permission table')).toHaveLength(1);
 });

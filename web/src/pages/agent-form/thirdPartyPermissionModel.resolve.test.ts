@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ToolEffect } from '@/lib/api';
 import cases from '../../../../crates/duduclaw-core/tests/fixtures/action_rules_resolve_cases.json';
-import { resolve, rowState, setPermission, type ThirdPartyTool } from './thirdPartyPermissionModel';
+import { resolve, rowState, setPermission, blockServer, isTableManagedRule, parsePermissionRows, type ThirdPartyTool } from './thirdPartyPermissionModel';
 
 const row: ThirdPartyTool = { tool: 'mcp__crm__put', effect: 'modify', defaultPolicy: 'legacy' };
 
@@ -16,6 +16,20 @@ describe('shared ActionRules resolution fixture', () => {
 });
 
 describe('third-party permission writes', () => {
+  it('requires approval when the default policy is missing', () => {
+    const incomplete = { ...row, defaultPolicy: undefined };
+    expect(rowState(incomplete, [])).toMatchObject({ decision: 'ask', reason: 'default_ask' });
+    expect(setPermission(incomplete, [], 'ask', false)).toEqual({
+      rules: [{ tool: row.tool, verdict: 'allow' }], locked: false,
+    });
+  });
+
+  it('normalizes absent company state without enabling company integrations', () => {
+    expect(parsePermissionRows({ rows: [] })).toEqual({
+      rows: [], builtin_company_state: { google_workspace: false, github: false },
+    });
+  });
+
   it('never_writes_rule_that_loosens_effect_block', () => {
     for (const field of ['use', 'ask'] as const) {
       for (const checked of [true, false]) {
@@ -97,5 +111,25 @@ describe('third-party permission writes', () => {
       expect(setPermission(row, rules, 'ask', false)).toEqual({ rules, locked: true });
     }
     expect(rowState(row, [{ effect: 'modify', verdict: 'block' }]).editableAsk).toBe(false);
+  });
+});
+
+
+describe('table-managed rules', () => {
+  it('blocks an unfetched server without touching other rules', () => {
+    const rules = [{ tool: 'mcp__other__*', verdict: 'ask' as const }];
+    const next = blockServer('crm', rules);
+    expect(next).toEqual([...rules, { tool: 'mcp__crm__*', verdict: 'block' }]);
+    expect(resolve('mcp__crm__unknown', 'modify', next).decision).toBe('block');
+    expect(blockServer('crm', next)).toEqual(next);
+    expect(blockServer('crm*', rules)).toEqual(rules);
+    expect(rules).toHaveLength(1);
+  });
+
+  it('marks exact third-party rules without adding metadata to rules', () => {
+    expect(isTableManagedRule({ tool: 'mcp__crm__put', verdict: 'block' })).toBe(true);
+    expect(isTableManagedRule({ tool: 'mcp__crm__*', verdict: 'block' })).toBe(false);
+    expect(isTableManagedRule({ tool: 'mcp__duduclaw__read_file', verdict: 'ask' })).toBe(false);
+    expect(isTableManagedRule({ effect: 'modify', verdict: 'block' })).toBe(false);
   });
 });
