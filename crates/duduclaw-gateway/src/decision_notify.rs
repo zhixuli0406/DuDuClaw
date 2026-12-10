@@ -64,9 +64,9 @@ pub fn notify_level(source: DecisionSource) -> NotifyLevel {
             NotifyLevel::Act
         }
         DecisionSource::Kickoff | DecisionSource::Autopilot => NotifyLevel::Confirm,
-        // RM-155: someone has to walk to the Mac — worth knowing, not worth
-        // waking anyone for. Deferred through quiet hours.
-        DecisionSource::FolderAccess => NotifyLevel::Confirm,
+        // RM-155 / RM235-P7: worth knowing, not worth waking anyone for.
+        // Deferred through quiet hours.
+        DecisionSource::FolderAccess | DecisionSource::LicenseNotice => NotifyLevel::Confirm,
         // A digest is a report: nothing waits on it.
         DecisionSource::Digest => NotifyLevel::Fyi,
     }
@@ -86,6 +86,9 @@ pub fn notify_type(source: DecisionSource) -> &'static str {
         DecisionSource::Autopilot => "decision.autopilot",
         DecisionSource::Digest => "digest.feedback",
         DecisionSource::FolderAccess => "system.macos_folder_access",
+        // Not `decision.*`: this source accepts no button, so it stays out of
+        // the decision-namespace stats subset.
+        DecisionSource::LicenseNotice => "license.notice",
     }
 }
 
@@ -890,8 +893,10 @@ async fn dispatch_inner(
             )
             .await
         }
-        // Unreachable in practice: `parse` refuses every act for this source.
-        DecisionSource::FolderAccess => Err("這則通知沒有可以按的決定。".to_string()),
+        // Unreachable in practice: `parse` refuses every act for these sources.
+        DecisionSource::FolderAccess | DecisionSource::LicenseNotice => {
+            Err("這則通知沒有可以按的決定。".to_string())
+        }
     }
 }
 
@@ -937,6 +942,7 @@ pub fn reason_prefix(source: DecisionSource) -> &'static str {
         DecisionSource::Autopilot => "🔁 自動規則已暫停",
         DecisionSource::Digest => "📬 你不在的時候",
         DecisionSource::FolderAccess => "🔒 macOS 資料夾權限",
+        DecisionSource::LicenseNotice => "🔑 授權提醒",
     }
 }
 

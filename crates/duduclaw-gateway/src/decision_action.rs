@@ -73,6 +73,10 @@ pub enum DecisionSource {
     /// for it, so no button is ever rendered or accepted. It exists as a
     /// source so the card rides `notify_push` and its quiet-hours deferral.
     FolderAccess,
+    /// RM235-P7: a license binding, grace or rebind notice pushed to admins
+    /// (`license_notice`). A notice, not a decision — no act is valid, so no
+    /// button is rendered or accepted. Quiet hours apply through `notify_push`.
+    LicenseNotice,
 }
 
 impl DecisionSource {
@@ -87,6 +91,7 @@ impl DecisionSource {
             Self::Autopilot => "auto",
             Self::Digest => "dig",
             Self::FolderAccess => "tcc",
+            Self::LicenseNotice => "lic",
         }
     }
 
@@ -100,6 +105,7 @@ impl DecisionSource {
             "auto" => Some(Self::Autopilot),
             "dig" => Some(Self::Digest),
             "tcc" => Some(Self::FolderAccess),
+            "lic" => Some(Self::LicenseNotice),
             _ => None,
         }
     }
@@ -118,6 +124,7 @@ impl DecisionSource {
             Self::Autopilot => "autopilot_circuit",
             Self::Digest => "digest_feedback",
             Self::FolderAccess => "macos_folder_access",
+            Self::LicenseNotice => "license_notice",
         }
     }
 }
@@ -205,8 +212,8 @@ impl DecisionAct {
             }
             DecisionSource::Autopilot => matches!(self, Self::Pause),
             DecisionSource::Digest => matches!(self, Self::Up | Self::Down | Self::Changes),
-            // A notice: nothing to press.
-            DecisionSource::FolderAccess => false,
+            // Notices: nothing to press.
+            DecisionSource::FolderAccess | DecisionSource::LicenseNotice => false,
         }
     }
 }
@@ -348,7 +355,7 @@ fn parse_legacy(data: &str) -> Option<DecisionAction> {
 mod tests {
     use super::*;
 
-    const ALL_SOURCES: [DecisionSource; 8] = [
+    const ALL_SOURCES: [DecisionSource; 9] = [
         DecisionSource::OwnerAsk,
         DecisionSource::Goal,
         DecisionSource::Kickoff,
@@ -357,6 +364,7 @@ mod tests {
         DecisionSource::Autopilot,
         DecisionSource::Digest,
         DecisionSource::FolderAccess,
+        DecisionSource::LicenseNotice,
     ];
 
     #[test]
@@ -366,6 +374,15 @@ mod tests {
             assert_eq!(parse(&encode(DecisionSource::FolderAccess, act, "x")), None);
         }
         assert_eq!(DecisionSource::from_token("tcc"), Some(DecisionSource::FolderAccess));
+    }
+
+    #[test]
+    fn license_notice_accepts_no_act() {
+        for act in ALL_ACTS {
+            assert!(!act.valid_for(DecisionSource::LicenseNotice));
+            assert_eq!(parse(&encode(DecisionSource::LicenseNotice, act, "x")), None);
+        }
+        assert_eq!(DecisionSource::from_token("lic"), Some(DecisionSource::LicenseNotice));
     }
     const ALL_ACTS: [DecisionAct; 11] = [
         DecisionAct::Retry,

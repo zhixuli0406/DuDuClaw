@@ -1,0 +1,618 @@
+//! Admin notices for license binding, grace and rebind (RM235-P7).
+//!
+//! Bodies never include a fingerprint, subscription id, UUID or hostname.
+//! Dedupe state is `<home>/license_notice_state.json`: only the process that
+//! holds `gateway.lock` writes it, under `with_file_lock`, via a unique temp
+//! file, fsync and rename. Subscription ids are stored as the first 16 hex
+//! characters of SHA-256. An unreadable or malformed file is treated as empty
+//! so a notice is repeated rather than dropped.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use crate::license_runtime::{RebindState, recoverable_warning};
+
+const STATE_FILE: &str = "license_notice_state.json";
+const MAX_STATE_BYTES: u64 = 64 * 1024;
+const NO_BUTTON_HINT: &str = "這則通知不需要按鈕操作；請打開儀表板的授權頁查看。";
+
+/// What the license runtime observed. `proposed_fingerprint` is set only for
+/// a recovery rebind request; the notice stores at most its first 8 characters
+/// and never puts them in the body.
+pub(crate) struct NoticeInput<'a> {
+    pub subscription_id: &'a str,
+    pub warning: Option<&'static str>,
+    pub rebind_state: Option<RebindState>,
+    pub proposed_fingerprint: Option<&'a str>,
+    pub grace_days_remaining: Option<i64>,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct NoticeFile {
+    #[serde(default)]
+    subs: BTreeMap<String, SubNotice>,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct SubNotice {
+    #[serde(default)]
+    keys: BTreeSet<String>,
+    /// Set when a recoverable downgrade was observed. Cleared, along with
+    /// every key, once a later observation is not a downgrade.
+    #[serde(default)]
+    down: bool,
+}
+
+/// Record new notices and push them to linked admins.
+///
+/// Returns the bodies handed to `notify_push` this call (empty when the
+/// gateway lock is not held, the subscription id is empty, or every event
+/// was already recorded). Quiet hours are applied by `notify_push` from
+/// `DecisionSource::LicenseNotice`'s confirm level.
+pub(crate) async fn observe(home: &Path, input: NoticeInput<'_>) -> Vec<String> {
+    if !duduclaw_core::gateway_instance::held(home) || input.subscription_id.is_empty() {
+        return Vec::new();
+    }
+    let hash = subscription_hash(input.subscription_id);
+    let downgrade = input.warning.is_some_and(recoverable_warning);
+    let events = classify(&input);
+    let path = home.join(STATE_FILE);
+    let bodies = match duduclaw_core::with_file_lock(&path, || {
+        record(&path, &hash, &events, downgrade)
+    }) {
+        Ok(bodies) => bodies,
+        Err(err) => {
+            tracing::warn!(
+                kind = %err.kind(),
+                "license notice state could not be updated"
+            );
+            return Vec::new();
+        }
+    };
+    if !bodies.is_empty() {
+        push_admins(home, &bodies).await;
+    }
+    bodies
+}
+
+fn classify(input: &NoticeInput<'_>) -> Vec<(String, String)> {
+    let mut events = Vec::new();
+    if let Some(detail) = input.warning.and_then(downgrade_detail) {
+        events.push((input.warning.unwrap_or("").to_string(), compose(detail)));
+    }
+    if let Some(proposed) = input.proposed_fingerprint {
+        let prefix = duduclaw_core::plain_line(proposed, 8);
+        if !prefix.is_empty() {
+            events.push((
+                format!("rebind_requested:{prefix}"),
+                compose("已自動向原廠送出換綁申請。核准後會自動恢復，不需要重新匯入授權。"),
+            ));
+        }
+    }
+    if let Some(key) = input.rebind_state.and_then(RebindState::notice_key) {
+        let detail = if key == "nfr_reissue_required" {
+            "NFR 測試授權需要原廠重新發放，請聯絡原廠。"
+        } else {
+            "換綁申請已被拒絕、過期或關閉，請聯絡經銷商。"
+        };
+        events.push((key.to_string(), compose(detail)));
+    }
+    // A downgrade already says the commercial license is gone. The grace
+    // countdown is only for a license that is still entitled.
+    if input.warning.is_none_or(|reason| !recoverable_warning(reason)) {
+        if let Some(days) = input.grace_days_remaining {
+            if (2..=7).contains(&days) {
+                events.push((
+                    "grace:7".to_string(),
+                    compose(&format!(
+                        "授權離線寬限剩 {days} 天，之後會降為免費版。請檢查網路或聯絡經銷商。"
+                    )),
+                ));
+            } else if days == 1 {
+                events.push((
+                    "grace:1".to_string(),
+                    compose("授權離線寬限剩 1 天，之後會降為免費版。請檢查網路或聯絡經銷商。"),
+                ));
+            }
+        }
+    }
+    events
+}
+
+fn downgrade_detail(reason: &str) -> Option<&'static str> {
+    match reason {
+        "machine_mismatch" => Some(
+            "授權已降為免費版：這台電腦與授權的機器綁定不符。請到儀表板的授權頁查看，或聯絡經銷商。",
+        ),
+        "weak_binding" => {
+            Some("授權已降為免費版：目前的機器綁定強度不足。請到儀表板的授權頁查看，或聯絡經銷商。")
+        }
+        "grace_period_expired" => {
+            Some("授權已降為免費版：已超過離線寬限期。請檢查網路或聯絡經銷商。")
+        }
+        _ => None,
+    }
+}
+
+fn compose(detail: &str) -> String {
+    let prefix = crate::decision_notify::reason_prefix(
+        crate::decision_action::DecisionSource::LicenseNotice,
+    );
+    format!("{prefix}\n{detail}")
+}
+
+/// First 16 hex chars of SHA-256. Built from digest bytes, never by slicing
+/// the subscription id.
+fn subscription_hash(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+fn record(
+    path: &Path,
+    hash: &str,
+    events: &[(String, String)],
+    downgrade: bool,
+) -> std::io::Result<Vec<String>> {
+    let mut state = read_state(path);
+    let bodies = plan(&mut state, hash, events, downgrade);
+    let bytes = serde_json::to_vec(&state).map_err(std::io::Error::other)?;
+    write_atomic(path, &bytes)?;
+    Ok(bodies)
+}
+
+fn plan(
+    state: &mut NoticeFile,
+    hash: &str,
+    events: &[(String, String)],
+    downgrade: bool,
+) -> Vec<String> {
+    let empty = {
+        let entry = state.subs.entry(hash.to_string()).or_default();
+        // A license that was downgraded and is valid again drops every key
+        // for that subscription. The next real event can notify once more.
+        if !downgrade && entry.down {
+            entry.keys.clear();
+            entry.down = false;
+        }
+        if downgrade {
+            entry.down = true;
+        }
+        let mut bodies = Vec::new();
+        for (key, body) in events {
+            if key.is_empty() || key.chars().count() > 64 {
+                continue;
+            }
+            if entry.keys.insert(key.clone()) {
+                bodies.push(body.clone());
+            }
+        }
+        let empty = entry.keys.is_empty() && !entry.down;
+        (empty, bodies)
+    };
+    if empty.0 {
+        state.subs.remove(hash);
+    }
+    empty.1
+}
+
+fn read_state(path: &Path) -> NoticeFile {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > MAX_STATE_BYTES {
+            tracing::warn!("license notice state file is too large; treating it as empty");
+            return NoticeFile::default();
+        }
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return NoticeFile::default(),
+        Err(err) => {
+            tracing::warn!(
+                kind = %err.kind(),
+                "license notice state file is unreadable; treating it as empty"
+            );
+            return NoticeFile::default();
+        }
+    };
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        tracing::warn!("license notice state file is too large; treating it as empty");
+        return NoticeFile::default();
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(state) => state,
+        Err(_) => {
+            tracing::warn!("license notice state file is malformed; treating it as empty");
+            NoticeFile::default()
+        }
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("license notice state has no parent"))?;
+    let tmp = temp_path(parent);
+    if let Err(err) = write_temp(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = replace_file(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn temp_path(parent: &Path) -> PathBuf {
+    parent.join(format!(
+        ".license_notice_state.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().as_simple()
+    ))
+}
+
+fn write_temp(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    if let Err(err) = std::fs::rename(tmp, dest) {
+        // Windows rename does not replace an existing file.
+        if cfg!(windows) {
+            let _ = std::fs::remove_file(dest);
+            return std::fs::rename(tmp, dest);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn push_admins(home: &Path, bodies: &[String]) {
+    let targets = crate::macos_folder_access::admin_links(home);
+    let mut attempted = 0usize;
+    let mut delivered = 0usize;
+    for body in bodies {
+        let id = uuid::Uuid::new_v4().to_string();
+        let link = crate::deep_link::public_deep_link(
+            home,
+            crate::deep_link::DeepLinkKind::System,
+            "",
+        );
+        let card = crate::notify_push::NotifyCard {
+            source: crate::decision_action::DecisionSource::LicenseNotice,
+            decision_id: &id,
+            body,
+            link: link.as_deref(),
+            no_button_hint: NO_BUTTON_HINT,
+        };
+        let receipt = crate::notify_push::push(
+            home,
+            &card,
+            &crate::notify_push::NotifyDest::LinkedUsers {
+                targets: targets.clone(),
+            },
+        )
+        .await;
+        attempted += receipt.attempted;
+        if receipt.delivered.is_some() {
+            delivered += 1;
+        }
+    }
+    tracing::info!(attempted, delivered, "license notice pushed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::license_runtime::RebindState;
+
+    fn locked_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().expect("temp home");
+        duduclaw_core::gateway_instance::acquire(home.path()).expect("gateway lock");
+        home
+    }
+
+    fn input<'a>(
+        subscription_id: &'a str,
+        warning: Option<&'static str>,
+        rebind_state: Option<RebindState>,
+        proposed_fingerprint: Option<&'a str>,
+        grace_days_remaining: Option<i64>,
+    ) -> NoticeInput<'a> {
+        NoticeInput {
+            subscription_id,
+            warning,
+            rebind_state,
+            proposed_fingerprint,
+            grace_days_remaining,
+        }
+    }
+
+    async fn once(home: &Path, notice: NoticeInput<'_>) -> Vec<String> {
+        let first = observe(home, notice).await;
+        let second = observe(
+            home,
+            NoticeInput {
+                subscription_id: notice.subscription_id,
+                warning: notice.warning,
+                rebind_state: notice.rebind_state,
+                proposed_fingerprint: notice.proposed_fingerprint,
+                grace_days_remaining: notice.grace_days_remaining,
+            },
+        )
+        .await;
+        assert!(second.is_empty(), "same dedupe key pushed twice: {second:?}");
+        first
+    }
+
+    #[tokio::test]
+    async fn each_event_pushes_once_per_dedupe_key() {
+        let unlocked = tempfile::tempdir().unwrap();
+        let missed = observe(
+            unlocked.path(),
+            input("sub-unlocked", Some("machine_mismatch"), None, None, None),
+        )
+        .await;
+        assert!(missed.is_empty());
+        assert!(!unlocked.path().join(STATE_FILE).exists());
+
+        let home = locked_home();
+        let sub = "sub-events";
+        let mismatch = once(
+            home.path(),
+            input(sub, Some("machine_mismatch"), None, None, None),
+        )
+        .await;
+        assert_eq!(mismatch.len(), 1);
+        let weak = once(home.path(), input(sub, Some("weak_binding"), None, None, None)).await;
+        assert_eq!(weak.len(), 1);
+        assert_ne!(mismatch[0], weak[0]);
+        let expired = once(
+            home.path(),
+            input(sub, Some("grace_period_expired"), None, None, None),
+        )
+        .await;
+        assert_eq!(expired.len(), 1);
+
+        let proposal = "abcdef0123456789abcdef0123456789";
+        let requested = once(
+            home.path(),
+            input(sub, Some("machine_mismatch"), None, Some(proposal), None),
+        )
+        .await;
+        assert_eq!(requested.len(), 1, "rebind request is its own key");
+        let other_proposal = "1234567890abcdef1234567890abcdef";
+        let requested_again = once(
+            home.path(),
+            input(sub, Some("machine_mismatch"), None, Some(other_proposal), None),
+        )
+        .await;
+        assert_eq!(requested_again.len(), 1, "a different proposal prefix is a new key");
+
+        for state in [
+            RebindState::Rejected,
+            RebindState::Expired,
+            RebindState::Closed,
+            RebindState::NfrReissueRequired,
+        ] {
+            let id = format!("sub-terminal-{}", state.notice_key().unwrap_or("none"));
+            let bodies = once(home.path(), input(&id, None, Some(state), None, None)).await;
+            assert_eq!(bodies.len(), 1, "{state:?}");
+            // A later valid observation must not clear a terminal key that
+            // was never part of a downgrade.
+            assert!(
+                observe(home.path(), input(&id, None, None, None, None)).await.is_empty()
+            );
+            assert!(
+                observe(home.path(), input(&id, None, Some(state), None, None))
+                    .await
+                    .is_empty()
+            );
+        }
+
+        let other = once(
+            home.path(),
+            input("sub-other", Some("machine_mismatch"), None, None, None),
+        )
+        .await;
+        assert_eq!(other.len(), 1, "a different subscription hashes to a different key");
+
+        let quiet = "sub-quiet";
+        for state in [
+            RebindState::Pending,
+            RebindState::PendingManufacturer,
+            RebindState::RateLimited,
+            RebindState::Unavailable,
+            RebindState::Unresolved,
+        ] {
+            assert!(
+                observe(home.path(), input(quiet, None, Some(state), None, None))
+                    .await
+                    .is_empty(),
+                "{state:?} is not a push"
+            );
+        }
+        assert!(
+            observe(home.path(), input(quiet, Some("expired"), None, None, None))
+                .await
+                .is_empty()
+        );
+        assert!(
+            observe(home.path(), input(quiet, Some("invalid_signature"), None, None, None))
+                .await
+                .is_empty()
+        );
+        assert!(
+            observe(home.path(), input(quiet, None, None, Some(""), None))
+                .await
+                .is_empty()
+        );
+        assert!(
+            observe(home.path(), input("", Some("machine_mismatch"), None, None, None))
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn grace_thresholds_7_and_1() {
+        let home = locked_home();
+        let sub = "sub-grace";
+        for days in [8_i64, 9, 30, 0, -1] {
+            assert!(
+                observe(home.path(), input(sub, None, None, None, Some(days)))
+                    .await
+                    .is_empty(),
+                "day {days} is outside both thresholds"
+            );
+        }
+        let seven = once(home.path(), input(sub, None, None, None, Some(7))).await;
+        assert_eq!(seven.len(), 1);
+        assert!(seven[0].contains("剩 7 天"));
+        assert!(!seven[0].contains("剩 1 天"));
+        for days in [6_i64, 5, 4, 3, 2] {
+            assert!(
+                observe(home.path(), input(sub, None, None, None, Some(days)))
+                    .await
+                    .is_empty(),
+                "day {days} stays inside the grace:7 key"
+            );
+        }
+        let one = once(home.path(), input(sub, None, None, None, Some(1))).await;
+        assert_eq!(one.len(), 1);
+        assert!(one[0].contains("剩 1 天"));
+        assert!(!one[0].contains("剩 7 天"));
+        assert!(
+            observe(home.path(), input(sub, None, None, None, Some(0)))
+                .await
+                .is_empty(),
+            "zero remaining is the downgrade event, not grace:1"
+        );
+        let downgraded = once(
+            home.path(),
+            input(sub, Some("grace_period_expired"), None, None, Some(0)),
+        )
+        .await;
+        assert_eq!(downgraded.len(), 1);
+        assert!(!downgraded[0].contains("剩 1 天"));
+        assert!(!downgraded[0].contains("剩 7 天"));
+    }
+
+    #[tokio::test]
+    async fn unreadable_state_file_treated_as_empty() {
+        let home = locked_home();
+        let path = home.path().join(STATE_FILE);
+        std::fs::write(&path, b"not-json").unwrap();
+        let first = observe(
+            home.path(),
+            input("sub-bad-file", Some("weak_binding"), None, None, None),
+        )
+        .await;
+        assert_eq!(first.len(), 1);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        serde_json::from_str::<serde_json::Value>(&raw).expect("rewritten state is json");
+        assert!(
+            observe(
+                home.path(),
+                input("sub-bad-file", Some("weak_binding"), None, None, None),
+            )
+            .await
+            .is_empty()
+        );
+        std::fs::write(&path, b"not-json").unwrap();
+        let again = observe(
+            home.path(),
+            input("sub-bad-file", Some("weak_binding"), None, None, None),
+        )
+        .await;
+        assert_eq!(again.len(), 1, "a corrupt file must not suppress the notice");
+    }
+
+    #[tokio::test]
+    async fn notice_text_has_no_fingerprint_or_subscription() {
+        let home = locked_home();
+        let subscription = "sub-SECRET-9f3c1a7e-do-not-leak";
+        let fingerprint = "deadbeefcafebabe0123456789abcdefEXTRA";
+        let bodies = observe(
+            home.path(),
+            input(
+                subscription,
+                Some("machine_mismatch"),
+                Some(RebindState::Rejected),
+                Some(fingerprint),
+                Some(3),
+            ),
+        )
+        .await;
+        assert!(bodies.len() >= 2);
+        let blob = bodies.join("\n");
+        assert!(!blob.contains(subscription));
+        assert!(!blob.contains("SECRET"));
+        assert!(!blob.contains(fingerprint));
+        assert!(!blob.contains("deadbeef"));
+        assert!(!blob.contains("cafebabe"));
+        assert!(!blob.contains("9f3c1a7e"));
+        let file = std::fs::read_to_string(home.path().join(STATE_FILE)).unwrap();
+        assert!(!file.contains(subscription));
+        assert!(!file.contains("SECRET"));
+        assert!(!file.contains(fingerprint));
+        assert!(!file.contains("cafebabe"));
+        assert!(!file.contains("9f3c1a7e"));
+        let parsed: serde_json::Value = serde_json::from_str(&file).unwrap();
+        let subs = parsed["subs"].as_object().unwrap();
+        assert_eq!(subs.len(), 1);
+        let hash = subs.keys().next().unwrap();
+        assert_eq!(hash.len(), 16);
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(hash.as_str(), subscription);
+        let keys = subs[hash]["keys"].as_array().unwrap();
+        let joined = keys
+            .iter()
+            .filter_map(|key| key.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(joined.contains("rebind_requested:deadbeef"));
+        assert!(!joined.contains(fingerprint));
+    }
+
+    #[tokio::test]
+    async fn recovered_license_clears_keys() {
+        let home = locked_home();
+        let sub = "sub-recover";
+        let first = observe(
+            home.path(),
+            input(sub, Some("machine_mismatch"), None, None, None),
+        )
+        .await;
+        assert_eq!(first.len(), 1);
+        let recovered = observe(home.path(), input(sub, None, None, None, None)).await;
+        assert!(recovered.is_empty(), "recovery itself is not a notice");
+        let file = std::fs::read_to_string(home.path().join(STATE_FILE)).unwrap_or_default();
+        assert!(!file.contains("machine_mismatch"));
+        let again = observe(
+            home.path(),
+            input(sub, Some("machine_mismatch"), None, None, None),
+        )
+        .await;
+        assert_eq!(again.len(), 1, "the same downgrade notifies again after recovery");
+    }
+}
