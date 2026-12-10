@@ -11,7 +11,7 @@ impl MethodHandler {
     ) -> WsFrame {
         let guard = super::accounts_add_rpc::CredentialWriteGuard::new(&self.home_dir, ctx, conn);
         if guard.verify_admin().is_err() { return WsFrame::error_response("", "permission denied"); }
-        let actor = guard.user_id.clone();
+        let actor = ctx.user_id.clone();
         let users_db = self.home_dir.join("users.db");
         let Some(vendor) = params.get("vendor").and_then(Value::as_str)
             .filter(|id| duduclaw_agent::account_rotator::vendor::valid_vendor(id)) else {
