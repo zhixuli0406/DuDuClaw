@@ -370,6 +370,7 @@ async fn answer_stream_matrix_covers_identity_runtime_settings_and_failover() {
                         }).await;
                         assert_eq!(allowed, may_view, "{viewer:?}");
                         let seen = if allowed { deliver(&events).await } else { Vec::new() };
+                        let want = if may_view { want.clone() } else { Vec::new() };
                         assert_eq!(seen, want, "{viewer:?} {runtime:?} {failover:?} company={company} follow={follow}");
                     }
                 }

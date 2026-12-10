@@ -302,7 +302,7 @@ fn rm173_import_refuses_v181_sessions_with_planted_objects() {
         assert_eq!((refusal.store, refusal.closest, refusal.closest_extension), (Store::Sessions, SchemaVersion::V181, false), "{sql}");
         assert_eq!(refusal.differences.len(), 1, "{sql}: {:?}", refusal.differences);
         let message = refusal.to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.85, v1.87, v1.87 wave-5, v1.87 wave-6)") && message.contains("closest (v1.81)"), "{message}");
+        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.85, v1.87, v1.87 wave-5, v1.87 wave-6, v1.88)") && message.contains("closest (v1.81)"), "{message}");
     }
     let file = store(SESSION_V181, "CREATE INDEX planted_idx ON sessions(user_cleared_at);");
     assert_eq!(import(&request(SourceKind::SessionsSqlite, "sessions.db"), source(&file), None, Vec::new()), Err(Error::Schema));

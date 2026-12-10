@@ -107,13 +107,14 @@ pub(crate) fn eligibility(ctx: &NativeTurnRef, row: Option<&NativeThreadRow>) ->
     }
     if ctx.compressed || ctx.summarized_through_turn != row.summarized_through_turn { return Err(R::Compressed); }
     if ctx.base_digest.len() != 32 || ctx.base_digest != row.base_digest { return Err(R::InstructionsChanged); }
+    // CLI permission evidence includes model arguments; name the model change first.
+    if ctx.model.is_empty() || ctx.model != row.model || ctx.effort != row.effort { return Err(R::ModelChanged); }
     // Structured digest: cwd, permissions, account. P2 rows without this shape
     // restart once; never infer missing identity from the old metadata.
     if ctx.exec_digest.len() != 96 || row.exec_digest.len() != 96 { return Err(R::PermissionsChanged); }
     if ctx.exec_digest.get(..32) != row.exec_digest.get(..32) { return Err(R::WorkdirChanged); }
     if ctx.exec_digest.get(64..) != row.exec_digest.get(64..) { return Err(R::Failover); }
     if ctx.exec_digest != row.exec_digest { return Err(R::PermissionsChanged); }
-    if ctx.model.is_empty() || ctx.model != row.model || ctx.effort != row.effort { return Err(R::ModelChanged); }
     if ctx.cli_version.is_empty() || ctx.cli_version != row.cli_version { return Err(R::CliChanged); }
     Ok(())
 }
