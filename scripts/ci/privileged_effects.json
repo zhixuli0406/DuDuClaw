@@ -4284,16 +4284,12 @@
       "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
     },
     {
-      "symbol": "crates/duduclaw-gateway/src/runtime/codex.rs::CodexRuntime::prepare_utility_command",
-      "apis": {
-        "command_constructor": 1
-      },
-      "effects": [
-        "process_spawn"
-      ],
+      "symbol": "crates/duduclaw-gateway/src/runtime/codex.rs::CodexRuntime::prepare_utility_command_with_account",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
       "identity": "employee",
       "migration": "backend",
-      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
+      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. Renamed from prepare_utility_command (now a cfg(test) wrapper); same utility builder in a private run/codex directory, adding only the selected managed account's CODEX_HOME/key; launched via execute_codex_native_command -> collect_codex_output_bound."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/runtime/codex.rs::collect_codex_output_bound",
@@ -4466,18 +4462,6 @@
       "rationale": "Independent legacy runtime command oracle: asserts original argv, explicit environment overlay/removals and cwd against the production builder before LocalBackend registration; test only."
     },
     {
-      "symbol": "crates/duduclaw-gateway/src/runtime/grok.rs::AgentRuntimeforGrokRuntime::execute_prepared",
-      "apis": {
-        "backend_output_for_model_bound": 1
-      },
-      "effects": [
-        "process_spawn"
-      ],
-      "identity": "employee",
-      "migration": "backend",
-      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
-    },
-    {
       "symbol": "crates/duduclaw-gateway/src/runtime/grok.rs::AgentRuntimeforGrokRuntime::is_available",
       "apis": {
         "command_constructor": 1
@@ -4642,17 +4626,12 @@
       "rationale": "Model-list discovery probe under a PTY; no employee task prompt is passed. The additional terminal_spawn is std::thread::Builder::spawn for closing the Windows ConPTY master off-thread while the reader drains output, not another child process."
     },
     {
-      "symbol": "crates/duduclaw-gateway/src/runtime_models.rs::run_probe",
-      "apis": {
-        "command_constructor": 1,
-        "terminal_spawn": 1
-      },
-      "effects": [
-        "process_spawn"
-      ],
+      "symbol": "crates/duduclaw-gateway/src/runtime_models.rs::run_probe_with_env",
+      "apis": { "command_constructor": 1, "terminal_spawn": 1 },
+      "effects": ["process_spawn"],
       "identity": "gateway",
       "migration": "gateway_exception",
-      "rationale": "Fixed account/model discovery probe; not employee execution."
+      "rationale": "Fixed account/model discovery probe; not employee execution. Renamed from run_probe (now a wrapper); callers pass fixed --help or debug models argv, extra env is refused unless CODEX_HOME or OPENAI_API_KEY, and stdout/stderr are read under a byte budget with kill on timeout."
     },
     {
       "symbol": "crates/duduclaw-gateway/src/runtime_models.rs::tests::help_probe_does_not_inherit_messaging_token",
@@ -7558,17 +7537,12 @@
       "rationale": "Root acceptance fixture forks the trampoline serve child for in-run helper scenarios; root-test-fixture feature is required and release builds are forbidden. Not a shipped spawn path."
     },
     {
-      "symbol": "crates/duduclaw-gateway/src/mcp_start.rs::probe_entry",
-      "apis": {
-        "platform_command_factory": 1,
-        "backend_spawn_class": 1
-      },
-      "effects": [
-        "process_spawn"
-      ],
+      "symbol": "crates/duduclaw-gateway/src/mcp_start.rs::probe_entry_tools",
+      "apis": { "platform_command_factory": 1, "backend_spawn_class": 1 },
+      "effects": ["process_spawn"],
       "identity": "employee",
       "migration": "backend",
-      "rationale": "Admin install probe uses the real employee spawn gate, rewritten per-spawn identity, ThirdPartyMcp classification and BackendChild cleanup."
+      "rationale": "Admin install probe uses the real employee spawn gate, rewritten per-spawn identity, ThirdPartyMcp classification and BackendChild cleanup. Renamed from probe_entry (now a cfg(test) count wrapper); the same launch now returns at most 500 bounded tool entries for the company snapshot."
     },
     {
       "symbol": "crates/duduclaw-cli/src/third_party_mcp_tests.rs::exchange",
@@ -7975,40 +7949,20 @@
       "rationale": "Test-only command/process fixture verifying authority coordination, process-bound credentials or local IPC identity; not a production execution entry point."
     },
     {
-      "symbol": "crates/duduclaw-gateway/src/runtime/codex.rs::execute_codex_command_with_input",
-      "apis": {
-        "backend_collect_codex_output_bound": 1
-      },
-      "effects": [
-        "process_spawn"
-      ],
+      "symbol": "crates/duduclaw-gateway/src/runtime/codex.rs::execute_codex_native_command",
+      "apis": { "backend_collect_codex_output_bound": 1 },
+      "effects": ["process_spawn"],
       "identity": "employee",
       "migration": "backend",
-      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
+      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. Renamed from execute_codex_command_with_input (now a forwarding wrapper); same run identity issue and collect_codex_output_bound launch, optionally scoped to a native-resume thread."
     },
     {
-      "symbol": "crates/duduclaw-gateway/src/runtime/generic_cli.rs::GenericCliRuntime::run",
-      "apis": {
-        "backend_output_for_model_bound": 1
-      },
-      "effects": [
-        "process_spawn"
-      ],
+      "symbol": "crates/duduclaw-llm/src/mcp_client/process_binding.rs::McpClient::connect_with_lease_in",
+      "apis": { "backend_spawn_and_handshake_bound": 1 },
+      "effects": ["process_spawn"],
       "identity": "employee",
       "migration": "backend",
-      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
-    },
-    {
-      "symbol": "crates/duduclaw-llm/src/mcp_client/process_binding.rs::McpClient::connect_with_lease",
-      "apis": {
-        "backend_spawn_and_handshake_bound": 1
-      },
-      "effects": [
-        "process_spawn"
-      ],
-      "identity": "employee",
-      "migration": "backend",
-      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
+      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. Renamed from connect_with_lease (now a forwarding wrapper with no cwd); same spawn_and_handshake_bound ToolLoopMcp launch with the run lease binding, plus an optional AuthorizedCwd pin."
     },
     {
       "symbol": "crates/duduclaw-llm/src/mcp_client.rs::McpClient::spawn_and_handshake_bound",
@@ -8085,6 +8039,238 @@
       "identity": "test",
       "migration": "test_only",
       "rationale": "Test-only Unix shell fixture prints stdout/stderr and exits before binding recovery, verifying output/status preservation and permanent credential revocation; not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-llm/src/mcp_client/process_binding.rs::McpClient::connect_with_binding_in",
+      "apis": { "backend_spawn_and_handshake_bound": 1 },
+      "effects": ["process_spawn"],
+      "identity": "employee",
+      "migration": "backend",
+      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. External company-tool MCP servers launch through spawn_and_handshake_bound (ToolLoopMcp) with a pending host SpawnBinding and optional AuthorizedCwd; the env is the CLI allowlist plus declared values minus proxy-private keys, so no run proof is passed."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/company_tools_install.rs::install_to_agent",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["task_or_thread"],
+      "identity": "gateway",
+      "migration": "not_process",
+      "rationale": "Tokio Handle::spawn runs the post-install mcp_start::probe as an async task; no OS process is created here. The probe's process launch is inventoried at mcp_start.rs::probe_entry_tools."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/run_identity/bridge.rs::native_command",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "employee",
+      "migration": "backend",
+      "rationale": "Builder only, never launches: absolute resolve_duduclaw_bin with fixed mcp-remote-bridge argv, cleared env refilled from the CLI allowlist minus proxy-private keys, and the run's own agent identity. Launched only by run_identity/bridge.rs::serve."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/run_identity/bridge.rs::serve",
+      "apis": { "backend_spawn_class_bound": 1 },
+      "effects": ["process_spawn"],
+      "identity": "employee",
+      "migration": "backend",
+      "rationale": "Member bridge launch requested over local run-identity IPC: refused in protected mode or when isolation is required; needs a live run proof from the exact peer, a human principal, member_credential authorization, a company-tools transport lease and a ThirdPartyGate registration matching the fixed upstream argv; spawns via BackendChild::spawn_class_bound (ToolLoopMcp) bound to the run deadline."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/runtime/grok/native_resume.rs::execution",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "gateway",
+      "migration": "gateway_exception",
+      "rationale": "Fixed grok --version probe for native-resume evidence: CLI env allowlist, no prompt, launched through process_group::output (ModelProbe class, non-admitted) with a five-second timeout."
+    },
+    {
+      "symbol": "crates/duduclaw-cli/src/mcp_fork_exec.rs::tests::fork_strips_unregistered_server",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only command builder is never spawned; it receives the fork MCP proxy config to verify unregistered servers are stripped and registered ones route through mcp-proxy."
+    },
+    {
+      "symbol": "crates/duduclaw-cli/src/mcp_proxy.rs::tests::proxy_backend_keeps_cwd_handle_after_parent_symlink_swap",
+      "apis": { "backend_output": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only /bin/sh fixture runs through execution_gate::output (ThirdPartyMcp) and prints its physical cwd to verify the upstream keeps the pinned directory handle after a parent symlink swap; not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-cli/src/mcp_proxy.rs::tests::run_proof_reaches_only_native_bridge_and_declared_identity_cannot_override_it",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only command builders are never spawned; they inspect that the run proof reaches only the native bridge env and declared identity values cannot override it."
+    },
+    {
+      "symbol": "crates/duduclaw-core/src/company_tools/cwd_tests.rs::symlink_swap_after_admission_keeps_spawn_in_opened_directory",
+      "apis": { "command_constructor": 1, "terminal_output": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only /bin/sh fixture prints its physical cwd to verify an admitted AuthorizedCwd keeps the spawn in the opened directory after a symlink swap; not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-core/src/company_tools/tests.rs::waiting_writer_blocks_new_transport_leases_and_revokes_under_traffic",
+      "apis": { "terminal_spawn": 2 },
+      "effects": ["thread_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only scoped Rust threads race a waiting registry writer against continuous transport-lease readers; no OS process is launched."
+    },
+    {
+      "symbol": "crates/duduclaw-core/src/spawn_env.rs::managed_cli_key_tests::managed_cli_keys_are_explicit_only_after_the_allowlist",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only command builder is never spawned; inspects that managed OpenAI/xAI keys appear only when set explicitly after the CLI env allowlist."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/company_tools_install.rs::tests::install_common_commands_pins_cwd_and_approves_written_secret_refs",
+      "apis": { "command_constructor": 1, "terminal_output": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only Unix fixture executable (cleared env, PATH limited to the fixture bin) prints its cwd to verify installed commands are pinned to the employee directory; not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/company_tools_install.rs::tests::install_triggers_probe_snapshot",
+      "apis": { "command_constructor": 1, "terminal_status": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only re-execution of the current test binary with a DUDUCLAW_BIN shim verifies an install triggers the background probe and tool snapshot; not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/egress_registry.rs::tests::each_external_request_holds_registry_until_delivery_and_rechecks_revocation",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["thread_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only scoped Rust thread unassigns the external server while a request holds the registry lease; no OS process is launched."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/google_workspace/drive_document.rs::macos_confined::tests::required_isolation_does_not_use_macos_path",
+      "apis": { "command_constructor": 1, "terminal_output": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only re-execution of the current test binary with DUDUCLAW_ISOLATION_REQUIRED=1 verifies required isolation never takes the macOS confined path; not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/handlers/grok_leftovers_rpc.rs::tests::junction_grok_root_is_skipped",
+      "apis": { "command_constructor": 1, "terminal_output": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only Windows cmd /D /C mklink /J fixture creates a junction Grok root to verify the leftovers scan skips it; not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/handlers/grok_leftovers_rpc.rs::tests::link_other_root",
+      "apis": { "command_constructor": 1, "terminal_output": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only helper links another root with cmd /D /C mklink /J on Windows (a symlink on Unix); not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/model_tier/parity_tests.rs::native_spawn_boundary_revalidates_retained_permit",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only command for a nonexistent program must be refused at duduclaw_execution::command::spawn because the retained tier permit no longer revalidates; nothing starts."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/owner_ask/dispatch_barrier/tests.rs::Child::spawn",
+      "apis": { "command_constructor": 1, "terminal_spawn": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only helper re-executes the current test binary as a dispatch-stream reader child; the wrapper kills and reaps it on drop; not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/owner_ask/dispatch_barrier/tests.rs::dispatch_barrier_and_attempt_survive_client_process_boundary",
+      "apis": { "command_constructor": 1, "terminal_spawn": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only re-execution of the current test binary verifies the dispatch barrier and attempt mark are visible across a process boundary; not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/owner_ask/store/tests.rs::answer_and_timeout_race_single_winner",
+      "apis": { "terminal_spawn": 2 },
+      "effects": ["thread_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only scoped Rust threads race answer and timeout on independent store handles; no OS process is launched."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/run_identity/ipc_tests.rs::member_route_delivers_only_to_exact_bridge_not_native_descendant_or_sibling",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only re-execution of the current test binary as a member-root fixture verifies the member route answers only the exact bound bridge, not a descendant or sibling; not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/runtime/codex/native_resume_tests.rs::codex_seal_runs_on_timeout_and_cancel",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only fake Codex CLI in hang mode runs through the collector under a model-tier permit to verify the native session seal runs on timeout and cancellation; not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/runtime/codex/third_party/tests.rs::codex_run_credential_reaches_bridge_env_vars_without_persistence",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only command builder is never spawned; a bridge test lease is applied to verify the run credential reaches the bridge env_vars override without persisting to config."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/runtime/grok/third_party/tests.rs::grok_run_credential_reaches_bridge_placeholders_without_persistence",
+      "apis": { "command_constructor": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only command builder is never spawned; a bridge test lease is applied to verify the run credential reaches Grok bridge placeholders without persisting to config."
+    },
+    {
+      "symbol": "crates/duduclaw-llm/src/mcp_client.rs::execution_backend_equivalence_tests::tool_loop_stdio_keeps_cwd_handle_after_symlink_swap",
+      "apis": { "backend_spawn_and_handshake_bound": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only /bin/sh fake server writes its physical cwd and exits before handshake, verifying spawn_and_handshake_bound keeps the AuthorizedCwd handle after a symlink swap; not a production spawn path."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/process_group.rs::output_for_model_bound",
+      "apis": { "backend_output_for_model_bound_lines": 1 },
+      "effects": ["process_spawn"],
+      "identity": "employee",
+      "migration": "backend",
+      "rationale": "Model-bound output wrapper; delegates to output_for_model_bound_lines, which spawns through the registered collect_output (admission, model_handoff::revalidate, BackendChild::spawn_class_bound EmployeeMain)."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/runtime/grok.rs::GrokRuntime::execute_with_account",
+      "apis": { "backend_output_for_model_bound_lines": 1 },
+      "effects": ["process_spawn"],
+      "identity": "employee",
+      "migration": "backend",
+      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. Moved here from AgentRuntime::execute_prepared (RM-035 P6); model_tier::require + revalidate and tier_permit.scope bound the call; spawn via output_for_model_bound_lines (RM-234 P7)."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/runtime/generic_cli.rs::GenericCliRuntime::run",
+      "apis": { "backend_output_for_model_bound_lines": 1 },
+      "effects": ["process_spawn"],
+      "identity": "employee",
+      "migration": "backend",
+      "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. Streams via output_for_model_bound_lines (RM-234 P8)."
     }
   ]
 }
