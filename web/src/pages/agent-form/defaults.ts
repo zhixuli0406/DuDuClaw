@@ -67,9 +67,11 @@ export const AUTONOMY_LEVELS: ReadonlyArray<AutonomyLevel> = [
  *  from `agent.runtime` when available and falls back to these defaults
  *  otherwise. A partial update is still written only when the operator
  *  touches the tab. */
-export const DEFAULT_RUNTIME: Required<Pick<AgentRuntime, 'provider'>> & { fallback: string; utility_provider: string; timeout_secs: number; idle_timeout_secs: number | null; max_turns: number | null } = {
+export const DEFAULT_RUNTIME: Required<Pick<AgentRuntime, 'provider'>> & { native_resume: boolean; fallback: string; fallbacks: string[]; utility_provider: string; timeout_secs: number; idle_timeout_secs: number | null; max_turns: number | null } = {
   provider: 'claude',
+  native_resume: false,
   fallback: '',
+  fallbacks: [],
   // RM-205: service for background work when the engine cannot run it ('' = none).
   utility_provider: '',
   // One run-limit default for every engine (gateway DEFAULT_RUN_TIMEOUT_SECS).
@@ -250,6 +252,7 @@ export type TeamRoleForm = { runtime: string; model: string; effort: string };
 export const DEFAULT_V168: {
   daily_cap_cents: number;
   effort: AgentEffort;
+  effort_by_runtime: Record<string, AgentEffort>;
   minimal_context: boolean;
   fork_enabled: boolean;
   team_enabled: boolean;
@@ -267,6 +270,7 @@ export const DEFAULT_V168: {
 } = {
   daily_cap_cents: 0,
   effort: '',
+  effort_by_runtime: {},
   minimal_context: true,
   fork_enabled: false,
   team_enabled: true,

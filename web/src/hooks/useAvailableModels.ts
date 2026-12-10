@@ -2,13 +2,15 @@ import { useAuthStore } from '@/stores/auth-store';
 import { hasMinRole } from '@/lib/roles';
 import { useProductPolicy } from '@/lib/product-policy';
 import { useCallback, useEffect, useState } from 'react';
-import { api } from '@/lib/api';
+import { api, type BrainCatalog } from '@/lib/api';
 
 export interface AvailableModel {
   id: string;
   label: string;
   type: 'cloud' | 'local';
   provider?: string;
+  runtime?: string;
+  reasoning_levels?: string[];
   /** Discovery source: live_api / cli_catalog / cli_bundled / cli_probe / help_parse / pty_probe / fallback. */
   source?: string;
   /** RFC3339 timestamp of the last probe for this provider. */
@@ -18,6 +20,7 @@ export interface AvailableModel {
 }
 
 export interface AvailableModelsResult {
+  brainCatalog?: BrainCatalog;
   models: AvailableModel[];
   loading: boolean;
   /** Non-null when the model list could not be fetched — UI must degrade to
@@ -32,6 +35,7 @@ export interface AvailableModelsResult {
 }
 
 interface Snapshot {
+  brainCatalog?: BrainCatalog;
   models: AvailableModel[];
   discoveredAt: string | null;
 }
@@ -52,6 +56,7 @@ function fetchModels(): Promise<Snapshot> {
     .then((res) => {
       const snapshot: Snapshot = {
         models: res?.models ?? [],
+        brainCatalog: res?.brain_catalog,
         discoveredAt: res?.discovered_at ?? null,
       };
       cache = { at: Date.now(), snapshot };
@@ -69,6 +74,7 @@ function refreshModels(): Promise<Snapshot> {
   return api.models.refresh().then((res) => {
     const snapshot: Snapshot = {
       models: res?.models ?? [],
+      brainCatalog: res?.brain_catalog,
       discoveredAt: res?.discovered_at ?? null,
     };
     cache = { at: Date.now(), snapshot };
@@ -84,6 +90,7 @@ function refreshModels(): Promise<Snapshot> {
  */
 export function useAvailableModels(): AvailableModelsResult {
   const policy = useProductPolicy();
+  const [brainCatalog, setBrainCatalog] = useState<BrainCatalog | undefined>(() => isFresh() ? cache!.snapshot.brainCatalog : undefined);
   const [models, setModels] = useState<AvailableModel[]>(() =>
     isFresh() ? cache!.snapshot.models : []
   );
@@ -101,12 +108,14 @@ export function useAvailableModels(): AvailableModelsResult {
       .then((snap) => {
         if (!alive) return;
         setModels(snap.models);
+        setBrainCatalog(snap.brainCatalog);
         setDiscoveredAt(snap.discoveredAt);
         setError(null);
       })
       .catch((e: unknown) => {
         if (!alive) return;
         setModels([]);
+        setBrainCatalog(undefined);
         setError(e instanceof Error ? e.message : String(e));
       })
       .finally(() => {
@@ -123,6 +132,7 @@ export function useAvailableModels(): AvailableModelsResult {
     try {
       const snap = await refreshModels();
       setModels(snap.models);
+      setBrainCatalog(snap.brainCatalog);
       setDiscoveredAt(snap.discoveredAt);
       setError(null);
     } catch (e: unknown) {
@@ -132,5 +142,5 @@ export function useAvailableModels(): AvailableModelsResult {
     }
   }, []);
 
-  return { models: models.filter(m => m.type === 'local' || policy.allows('providers', m.provider ?? '')), loading, error, discoveredAt, refreshing, refresh };
+  return { brainCatalog, models: models.filter(m => m.type === 'local' || policy.allows('providers', m.provider ?? '')), loading, error, discoveredAt, refreshing, refresh };
 }
