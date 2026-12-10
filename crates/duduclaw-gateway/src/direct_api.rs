@@ -382,6 +382,7 @@ async fn call_direct_api_inner(
         request = request.timeout(timeout);
     }
     let admission = crate::autonomous_runtime::admit_current().await?;
+    duduclaw_core::model_handoff::revalidate()?;
     crate::autonomous_runtime::mark_handoff();
     let response = request
         .header("x-api-key", api_key)
@@ -654,6 +655,10 @@ pub async fn call_moa_model(
     use std::sync::Arc;
 
     crate::isolation_readiness::check_execution()?;
+    let permit = crate::model_tier::require(home_dir, Some(agent_id), model_id, crate::model_tier::TierSite::DirectApi)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    permit.scope(async {
+
     let name = duduclaw_llm::moa_name(model_id)
         .ok_or_else(|| format!("`{model_id}` 不是 MoA 模型 id（格式應為 `moa:<name>`）"))?;
     let registry = crate::cost_telemetry::model_registry();
@@ -681,6 +686,7 @@ pub async fn call_moa_model(
                 provider_id,
                 Arc::new(crate::claude_runner::RecordingProvider::new(
                     client,
+                    home_dir,
                     agent_id,
                     request_type,
                 )),
@@ -734,7 +740,10 @@ pub async fn call_moa_model(
     })
     .await
     .map_err(|e| format!("MoA 執行緒失敗：{e}"))?
-    .map_err(|e| format!("MoA ensemble `{name}` 執行失敗：{e}"))?;
+    .map_err(|e| match &e {
+        duduclaw_llm::LlmError::InvalidRequest(message) if crate::entry_gate::background_refusal_code(message).is_some() => message.clone(),
+        _ => format!("MoA ensemble `{name}` 執行失敗：{e}"),
+    })?;
 
     if moa.degraded {
         for (member, err) in &moa.proposer_errors {
@@ -750,6 +759,7 @@ pub async fn call_moa_model(
         "MoA ensemble completed"
     );
     Ok(moa.response.text())
+    }).await
 }
 
 /// The MoA future is not Send, but its factory is. Reinstall the host-owned
@@ -761,9 +771,13 @@ where
     T: Send + 'static,
 {
     let snapshot = crate::autonomous_runtime::capture();
+    let owners = crate::model_tier::owner_subjects();
+    let tier = duduclaw_core::model_handoff::capture();
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        handle.block_on(crate::autonomous_runtime::restore(snapshot, make_future()))
+        handle.block_on(crate::model_tier::restore_owners(owners,
+            duduclaw_core::model_handoff::restore(tier,
+                crate::autonomous_runtime::restore(snapshot, make_future()))))
     }).await
 }
 

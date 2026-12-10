@@ -319,8 +319,8 @@ fn isolated_round4_inventory_has_no_implicit_resource_fallback() {
     // Includes nine RM-131 Drive writes with explicit routes and intentional refusal.
     // RM-194: both admin settings tools are refused and hidden in protected mode.
     // RM-141: includes four Odoo write-back tools with connector routes.
-    // 060-P10: includes goal_ask, routed to its authenticated goal-round handler.
-    assert_eq!(tools.len(), 287, "review every new tool's isolation disposition");
+    // Includes ask_owner and goal_ask, routed to authenticated question handlers.
+    assert_eq!(tools.len(), 288, "review every new tool's isolation disposition");
     for tool in tools {
         if intentional_refusal(tool.name).is_some() { continue; }
         let route = boundary_route(tool.name).expect("exact route");
@@ -368,7 +368,7 @@ fn isolated_round4_boot_manifest_distinguishes_refusal_from_missing_factory() {
     let home = tempfile::tempdir().unwrap();
     let dispatcher = adapter(home.path());
     let manifest = dispatcher.service_manifest();
-    assert_eq!(manifest.len(), 287);
+    assert_eq!(manifest.len(), 288);
     for tool in duduclaw_core::mcp_person_tools::PERSON_TOOLS {
         let without_provider = match tool.executes_in {
             PersonToolHost::Gateway => {

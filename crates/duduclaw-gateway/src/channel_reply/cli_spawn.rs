@@ -517,7 +517,7 @@ pub(crate) async fn call_claude_cli_rotated(
     // choke-point) wins; otherwise fall back to the answering agent's own
     // `agent.toml [model] effort`. `work_dir` is the agent directory. Both
     // absent ⇒ `None` and the argv is byte-identical.
-    let effort = effort.or_else(|| crate::runtime_dispatch::chat_effort(work_dir));
+    let effort = effort.or_else(|| crate::runtime_dispatch::chat_effort_for(work_dir, duduclaw_core::types::RuntimeType::Claude));
     let rotator = chat_rotator_or_default(crate::claude_runner::get_rotator_cached(home_dir).await).await?;
     let Some(rotator) = rotator else {
         // Fresh install — no accounts configured. Use ambient env.
@@ -687,6 +687,9 @@ where
         tried.push(selected.id.clone());
         info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), attempt, "Channel CLI attempt");
 
+        if attempt > 0 {
+            crate::thinking::answer_stream::attempt_started("account");
+        }
         match spawn(selected.env_vars.clone(), retry_hint.clone()).await {
             Ok(text) => {
                 // Channel calls don't extract token usage from streams, so cost
@@ -703,6 +706,7 @@ where
             Err(e) => {
                 // Host exhaustion cannot be repaired by rotating accounts.
                 if crate::process_group::current_spawn_failure().is_some() { return Err(e); }
+                if crate::entry_gate::background_refusal_code(&e).is_some() { return Err(e); }
                 if crate::work_outcome::is_work_result(&e) { return Err(e); }
                 if crate::credential_fingerprint::account_refusal_message(&e).is_some() { return Err(e); }
                 // `.mcp.json` spawn gate: the employee's MCP configuration
@@ -941,13 +945,14 @@ mod utility_profile_tests {
         let mut runtimes: std::collections::HashMap<RuntimeType, Box<dyn AgentRuntime>> = std::collections::HashMap::new();
         runtimes.insert(RuntimeType::Codex, Box::new(VendorRuntime { rotator, calls: calls.clone() }));
         let context = RuntimeContext {
+            native: None,
             agent_dir: None, home_dir: home.path().to_owned(), agent_id: "worker".into(),
             system_prompt: String::new(), model: "claude-sonnet-4-6".into(), max_tokens: 8,
             preferred_provider: None, conversation_history: vec![], capabilities: None,
-            account_pool: vec![], effort: None, allow_cross_family_failover: true,
+            account_pool: vec![], effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None, allow_cross_family_failover: true,
         };
         let response = crate::failover::FailoverManager::new(120).after_claude_failure(
-            &RuntimeRegistry::with_runtimes(runtimes), Some(&RuntimeType::Codex),
+            &RuntimeRegistry::with_runtimes(runtimes), &[RuntimeType::Codex],
             "hello", &context, &["gpt-5.4".into()], &error).await.unwrap();
         assert_eq!(response.runtime_name, "codex");
         assert_eq!(calls.load(Ordering::SeqCst), 1);

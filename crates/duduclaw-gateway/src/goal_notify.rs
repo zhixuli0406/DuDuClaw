@@ -687,7 +687,8 @@ fn pending_question_text(task: &TaskRow) -> Option<String> {
     let question: crate::task_store::PendingQuestion = serde_json::from_str(task.pending_question_json.as_deref()?).ok()?;
     let mut text = duduclaw_core::truncate_chars(&question.question, 1000);
     for (index, option) in question.options.iter().take(5).enumerate() {
-        text.push_str(&format!("\n{}. {}", index + 1, duduclaw_core::truncate_chars(option, 60)));
+        text.push_str(&format!("\n{}. {}{}", index + 1, duduclaw_core::truncate_chars(option, 60),
+            if question.default_index == Some(index) { "（預設）" } else { "" }));
     }
     Some(text)
 }
@@ -701,9 +702,20 @@ fn pending_question_text(task: &TaskRow) -> Option<String> {
 /// line since those actions are still reachable via a second row/overflow
 /// menu there.
 fn needs_human_body(task: &TaskRow, trajectory: Option<&str>, channel: &str) -> String {
+    needs_human_body_in(task, trajectory, channel, crate::owner_ask::text::Language::ZhTw)
+}
+
+fn needs_human_body_in(task: &TaskRow, trajectory: Option<&str>, channel: &str, language: crate::owner_ask::text::Language) -> String {
     if task.status == "needs_human" && task.pause_reason.as_deref() == Some("awaiting_reply") {
-        let question = pending_question_text(task).unwrap_or_else(|| "問題內容目前無法顯示".into());
-        return format!("❓ 等你回答\n任務：{}\n問題：{question}\n可選擇選項，或直接回覆這則問題卡（最多 2000 字）；也可在原本的網頁對話回答。\n編號：{}", task.title, task.id);
+        return match task.pending_question_json.as_deref()
+            .and_then(|raw| serde_json::from_str::<crate::task_store::PendingQuestion>(raw).ok()) {
+            Some(question) => language.question(&question.question, &question.options, question.default_index),
+            None => format!("{}\n{}", match language {
+                crate::owner_ask::text::Language::ZhTw => "問題內容目前無法顯示",
+                crate::owner_ask::text::Language::En => "The question is currently unavailable.",
+                crate::owner_ask::text::Language::Ja => "現在、質問を表示できません。",
+            }, language.hint()),
+        };
     }
     let reason = task
         .judge_feedback
@@ -776,7 +788,8 @@ const TRAJECTORY_FEEDBACK_MAX_CHARS: usize = 300;
 /// before this feature existed.
 async fn build_needs_human_trajectory(home_dir: &Path, task: &TaskRow) -> Option<String> {
     if matches!(crate::pause_reason::PauseReason::from_stored(task.pause_reason.as_deref()),
-        crate::pause_reason::PauseReason::OperatorPaused | crate::pause_reason::PauseReason::AwaitingReply)
+        crate::pause_reason::PauseReason::OperatorPaused | crate::pause_reason::PauseReason::AwaitingReply
+            | crate::pause_reason::PauseReason::ModelTierExceeded)
     {
         return None;
     }
@@ -980,12 +993,27 @@ pub async fn notify_goal_needs_human(home_dir: &Path, task: &TaskRow) -> NotifyO
 /// `http://localhost…` one), and the text keeps telling the reader to open
 /// the dashboard's pending-decisions page.
 pub async fn notify_goal_needs_human_detailed(home_dir: &Path, task: &TaskRow) -> NeedsHumanNotice {
+    if let Some(id) = task.pending_question_json.as_deref()
+        .and_then(|raw| serde_json::from_str::<crate::task_store::PendingQuestion>(raw).ok())
+        .and_then(|question| question.owner_ask_id) {
+        let ask = crate::owner_ask::store::Store::existing(home_dir).and_then(|store| store.get(&id));
+        let Ok(Some(ask)) = ask else { return NeedsHumanNotice::nothing(NotifyOutcome::SendFailed); };
+        return match crate::owner_ask::channel::deliver(home_dir, &ask).await {
+            Ok(target) => NeedsHumanNotice { outcome: NotifyOutcome::Sent,
+                buttons: crate::channel_capabilities::supports(&target.channel, crate::channel_capabilities::Capability::InteractiveButtons),
+                destination: Some((target.channel, target.chat)) },
+            Err(error) => {
+                tracing::warn!(ask_id = %id, %error, "owner question delivery refused");
+                NeedsHumanNotice::nothing(NotifyOutcome::SendFailed)
+            }
+        };
+    }
     // H3: same source gate as every other goal push; a refusal never falls
     // back to the [proactive] destination.
     let (channel, chat_id, proof) = match goal_target(home_dir, task) {
         GoalTarget::Send { channel, chat_id, proof } => (channel, chat_id, proof),
         GoalTarget::WebChat { session, .. } => {
-            let text = needs_human_body(task, None, "webchat");
+            let text = needs_human_body_in(task, None, "webchat", crate::owner_ask::text::Language::load(home_dir).await);
             let outcome = crate::goal_webchat::deliver(home_dir, task,
                 if task.pause_reason.as_deref() == Some("awaiting_reply") { "goal.question" } else { "needs_human" }, &text).await;
             return NeedsHumanNotice {
@@ -1017,7 +1045,7 @@ pub async fn notify_goal_needs_human_detailed(home_dir: &Path, task: &TaskRow) -
         return NeedsHumanNotice { outcome, destination, buttons: false };
     }
     if task.pause_reason.as_deref() == Some("awaiting_reply") {
-        let body = needs_human_body(task, None, &channel);
+        let body = needs_human_body_in(task, None, &channel, crate::owner_ask::text::Language::load(home_dir).await);
         if crate::takeover::is_target_paused(home_dir, &channel, &chat_id) {
             let text = format!("{}\n請在原本的網頁對話回答；此延後通知不接受回覆。", pending_question_text(task).unwrap_or_default());
             let outcome = send_private_notice(home_dir, task, &channel, &chat_id, "goal.question", &text, proof.as_deref()).await;
@@ -1052,7 +1080,7 @@ pub async fn notify_goal_needs_human_detailed(home_dir: &Path, task: &TaskRow) -
             && matches!(outcome, NotifyOutcome::Sent | NotifyOutcome::Deferred),
     };
     if crate::takeover::is_target_paused(home_dir, &channel, &chat_id) {
-        let body = needs_human_body(task, None, &channel);
+        let body = needs_human_body_in(task, None, &channel, crate::owner_ask::text::Language::load(home_dir).await);
         let link = crate::deep_link::public_deep_link(
             home_dir,
             crate::deep_link::DeepLinkKind::Task,
@@ -1088,7 +1116,7 @@ pub async fn notify_goal_needs_human_detailed(home_dir: &Path, task: &TaskRow) -
         return NeedsHumanNotice::nothing(NotifyOutcome::NoTarget);
     }
     let trajectory = build_needs_human_trajectory(home_dir, task).await;
-    let body = needs_human_body(task, trajectory.as_deref(), &channel);
+    let body = needs_human_body_in(task, trajectory.as_deref(), &channel, crate::owner_ask::text::Language::load(home_dir).await);
     // A clickable deep link straight to this task's detail page — the
     // page that actually shows it (`/tasks/<id>`), never the homepage. `None`
     // when no public dashboard address is configured — the message then

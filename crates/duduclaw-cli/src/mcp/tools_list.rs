@@ -719,6 +719,43 @@ async fn visible_tools_for_principal_and_transport(
     human: Option<&str>,
     remote_bearer: bool,
 ) -> Vec<&'static ToolDef> {
+    visible_tools_with_owner_ask(principal, home_dir, default_agent, employee_process,
+        lane, human, remote_bearer, None).await
+}
+
+/// Host-only protected preflight: the gateway supplies live-turn eligibility.
+/// All config, scope, permission, grant and discovery filters remain shared with
+/// tools/list. This does not authorize dispatch or mint a run credential.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) async fn protected_owner_ask_visible(
+    principal: &crate::mcp_auth::Principal, home: &Path, agent: &str,
+    lane: &duduclaw_core::ProcessLane, eligible: bool,
+) -> bool {
+    if !eligible || !duduclaw_core::is_valid_agent_id(agent) { return false; }
+    // Unlike the legacy lenient readers, guidance must fail closed on missing
+    // or unreadable configuration, including a malformed capabilities section.
+    let Ok(raw) = std::fs::read_to_string(home.join("agents").join(agent).join("agent.toml"))
+    else { return false; };
+    if toml::from_str::<crate::mcp_dispatch::PolicyOnlyConfig>(&raw).is_err() { return false; }
+    let Ok(global) = std::fs::read_to_string(home.join("config.toml")) else { return false; };
+    let Ok(global) = toml::from_str::<toml::Table>(&global) else { return false; };
+    if let Some(section) = global.get("owner_ask") {
+        let Some(section) = section.as_table() else { return false; };
+        if section.get("enabled").is_some_and(|value| value.as_bool() != Some(true)) { return false; }
+    }
+    let human = super::host_on_behalf_of(home, agent);
+    let tools = visible_tools_with_owner_ask(principal, home, agent, true,
+        lane, human.as_deref(), false, Some(eligible)).await;
+    tools.iter().any(|tool| tool.name == "ask_owner")
+        && crate::mcp_auth::tool_requires_scope("ask_owner").is_some_and(|required|
+            principal.scopes.contains(&required) || principal.scopes.contains(&crate::mcp_auth::Scope::Admin))
+}
+
+async fn visible_tools_with_owner_ask(
+    principal: &crate::mcp_auth::Principal, home_dir: &Path, default_agent: &str,
+    employee_process: bool, lane: &duduclaw_core::ProcessLane,
+    human: Option<&str>, remote_bearer: bool, host_owner_ask: Option<bool>,
+) -> Vec<&'static ToolDef> {
     if crate::mcp_auth::is_person_principal(principal) {
         use duduclaw_core::mcp_person_tools::{person_tool, PersonToolHost};
         let policy = super::odoo_access::ToolPolicy::load_person(home_dir).ok();
@@ -993,9 +1030,16 @@ async fn visible_tools_for_principal_and_transport(
     )
     .is_some();
 
-    if super::goal_ask::round_paused(home_dir).await { return Vec::new(); }
-    let goal_ask_listed = super::goal_ask::allowed(home_dir, effective_agent).await;
+    if host_owner_ask.is_none() && (super::ask_owner::round_paused(home_dir, effective_agent).await
+        || super::goal_ask::round_paused(home_dir).await) { return Vec::new(); }
+    let ask_owner_listed = match host_owner_ask {
+        Some(eligible) => eligible,
+        None => super::ask_owner::allowed(home_dir, effective_agent).await,
+    };
+    let goal_ask_listed = host_owner_ask.is_none()
+        && super::goal_ask::allowed(home_dir, effective_agent).await;
     tools()
+        .filter(|t| t.name != "ask_owner" || ask_owner_listed)
         .filter(|t| t.name != "goal_ask" || goal_ask_listed)
         .filter(|t| super::main_principal_gate::refusal(main_restricted, t.name).is_none())
         .filter(|t| super::drive_write_refusal(home_dir, effective_agent, t.name, principal, lane).is_none())
@@ -1118,4 +1162,56 @@ pub(crate) fn advertised_tool_names(response: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod protected_guidance_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn guidance_in_protected_mode_uses_config_visibility() {
+        // No process environment, MCP subprocess, or RunCredential is needed.
+        // Eligibility is explicitly supplied by the authenticated host.
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/employee");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(home.path().join("config.toml"), "[owner_ask]\nenabled=true\n").unwrap();
+        let mut principal = test_principal(false);
+        principal.client_id = duduclaw_gateway::mcp_internal_key::INTERNAL_CLIENT_ID.into();
+        let normal = duduclaw_core::ProcessLane::Normal;
+        for (config, expected) in [
+            ("", true),
+            ("[capabilities]\nallowed_tools=['mcp__duduclaw__*']", true),
+            ("[capabilities]\nallowed_tools=['Read']", false),
+            ("[capabilities]\ndenied_tools=['ask_owner']", false),
+            ("[capabilities]\nallowed_tools=['mcp__duduclaw__*']\ndenied_tools=['mcp__duduclaw__ask_owner']", false),
+            ("[capabilities]\naction_rules=[{tool='ask_owner',verdict='block'}]", false),
+            ("[capabilities]\nscoped_tools=['ask_owner']", false),
+            ("[permissions]\ncan_create_agents=false\ncan_send_cross_agent=false\ncan_schedule_tasks=false\ncan_modify_own_skills=false", true),
+            ("[capabilities", false),
+        ] {
+            std::fs::write(dir.join("agent.toml"), config).unwrap();
+            assert_eq!(protected_owner_ask_visible(&principal, home.path(), "employee", &normal, true).await,
+                expected, "{config}");
+        }
+        std::fs::write(dir.join("agent.toml"), "").unwrap();
+        assert!(!protected_owner_ask_visible(&principal, home.path(), "employee", &normal, false).await);
+        // Explore uses the exact effect/lane table, rather than a blanket ban.
+        let explore = duduclaw_core::ProcessLane::Explore;
+        assert_eq!(protected_owner_ask_visible(&principal, home.path(), "employee", &explore, true).await,
+            explore.permits(duduclaw_core::effect_of("ask_owner")));
+        assert!(!protected_owner_ask_visible(&principal, home.path(), "employee", &duduclaw_core::ProcessLane::Invalid, true).await);
+        principal.scopes.clear();
+        assert!(!protected_owner_ask_visible(&principal, home.path(), "employee", &normal, true).await);
+        principal.scopes.insert(crate::mcp_auth::Scope::Admin);
+        std::fs::write(home.path().join("config.toml"), "[owner_ask]\nenabled=false\n").unwrap();
+        assert!(!protected_owner_ask_visible(&principal, home.path(), "employee", &normal, true).await);
+        std::fs::write(home.path().join("config.toml"), "[owner_ask").unwrap();
+        assert!(!protected_owner_ask_visible(&principal, home.path(), "employee", &normal, true).await);
+        std::fs::remove_file(home.path().join("config.toml")).unwrap();
+        assert!(!protected_owner_ask_visible(&principal, home.path(), "employee", &normal, true).await);
+        std::fs::write(home.path().join("config.toml"), "").unwrap();
+        std::fs::remove_file(dir.join("agent.toml")).unwrap();
+        assert!(!protected_owner_ask_visible(&principal, home.path(), "employee", &normal, true).await);
+    }
 }

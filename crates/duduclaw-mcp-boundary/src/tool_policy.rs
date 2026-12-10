@@ -253,6 +253,7 @@ pub const POLICIES: &[ToolPolicy] = &[
     ToolPolicy { name: "tasks_update", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
     ToolPolicy { name: "tasks_claim", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
     ToolPolicy { name: "tasks_renew", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
+    ToolPolicy { name: "ask_owner", route: Route::Service, required: &[ResourceKind::Employee] },
     ToolPolicy { name: "goal_ask", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
     ToolPolicy { name: "tasks_complete", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
     ToolPolicy { name: "responsibility_get", route: Route::Service, required: &[ResourceKind::Employee, ResourceKind::Task] },
@@ -506,6 +507,11 @@ pub fn eligible(context: &RequestContext, name: &str) -> bool {
     let record = context.record();
     if !(record.validate_resource_mode().is_ok() && record.tools.as_slice().iter().any(|tool| tool.as_str() == name)) {
         return false;
+    }
+    if name == "ask_owner" {
+        // Chat and schedule turns need no task grant; the signed live-turn
+        // route resolves their source and refuses groups and unknown turns.
+        return record.io_resources().any(|grant| grant == &own_employee(context));
     }
     if name == "goal_ask" {
         return record.io_resources().any(|grant| grant == &own_employee(context))

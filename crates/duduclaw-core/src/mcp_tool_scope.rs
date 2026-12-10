@@ -343,8 +343,8 @@ pub fn tool_requires_scope(tool_name: &str) -> Option<Scope> {
         "credential_declare" | "audit_trail_query" => Some(Scope::Admin),
         // W20-P0: Reliability Dashboard — admin-only，敏感指標資料。
         "reliability_summary" => Some(Scope::Admin),
-        // Own active goal only; scope never bypasses the record-level gate.
-        "goal_ask" => Some(Scope::Admin),
+        // Scope never bypasses the live turn / own active goal gates.
+        "ask_owner" | "goal_ask" => Some(Scope::Admin),
         // R4 review: WebSocket dashboard requires manager+ for these via
         // `require_manager!()`; mirror as Admin scope at the MCP boundary
         // since MCP scopes lack a Manager tier. `wiki_trust_audit` exposes

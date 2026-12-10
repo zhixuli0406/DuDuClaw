@@ -3,7 +3,13 @@
 //! Codex CLI outputs JSONL events on stdout when invoked with `--json`:
 //!   - `thread.started` — session created
 //!   - `turn.started` / `turn.completed` — contains token usage
-//!   - `item.completed` (type=message) — assistant text content
+//!   - `item.completed` (type=agent_message) — message-level answer streaming
+//!
+//! Codex 0.175.0 `exec --help` confirms JSONL but does not specify delta
+//! shapes. Completed messages are the baseline; cumulative `item.updated`
+//! agent messages are supported defensively, not claimed as live-verified.
+//! Run `scripts/live-test/codex-stream-probe.sh` manually to capture evidence.
+//! Protected execution still buffers stdout and does not stream answers.
 //!
 //! Authentication: `OPENAI_API_KEY` environment variable.
 
@@ -315,6 +321,24 @@ fn write_new_owner_only(path: &std::path::Path, bytes: &[u8]) -> std::io::Result
     file.write_all(bytes).and_then(|()| file.flush())
 }
 
+fn clamp_to_model_levels(effort: duduclaw_core::effort::Effort, levels: &[String]) -> duduclaw_core::effort::Effort {
+    use duduclaw_core::effort::Effort;
+    let requested = effort.clamp_for(duduclaw_core::types::RuntimeType::Codex);
+    let supported: Vec<Effort> = levels.iter().filter_map(|v| v.parse().ok())
+        .filter(|v| *v <= Effort::XHigh).collect();
+    supported.iter().copied().filter(|v| *v <= requested).max()
+        .or_else(|| supported.iter().copied().min()).unwrap_or(requested)
+}
+
+async fn model_effort(context: &RuntimeContext) -> Option<duduclaw_core::effort::Effort> {
+    let effort = context.effort?;
+    let cache = crate::runtime_models::load_cache(&context.home_dir).await;
+    let levels = cache.as_ref().and_then(|cache| cache.providers.get("codex"))
+        .and_then(|provider| provider.models.iter().find(|m| m.id == context.model))
+        .map(|model| model.reasoning_levels.as_slice()).unwrap_or(&[]);
+    Some(clamp_to_model_levels(effort, levels))
+}
+
 /// `-c model_reasoning_effort=<level>` for one invocation (P1/WP-3).
 ///
 /// Codex has no dedicated effort flag; `model_reasoning_effort` is a config key
@@ -322,6 +346,8 @@ fn write_new_owner_only(path: &std::path::Path, bytes: &[u8]) -> std::io::Result
 /// values on 0.156.1 are `low|medium|high|xhigh` — no `max`, so
 /// `Effort::clamp_for` folds `Max` down to `XHigh`. `None` ⇒ empty, and the
 /// argv is byte-identical to before effort existed.
+// Codex 0.175 deprecates `-c` in help. Keep the existing wire format here
+// until its replacement is verified; both spawn paths use this one adapter.
 fn effort_args(effort: Option<duduclaw_core::effort::Effort>) -> Vec<String> {
     match effort {
         Some(e) => {
@@ -1155,7 +1181,93 @@ const MAX_STDERR_BYTES: usize = 64 * 1024;
 tokio::task_local! { static CODEX_IDLE_TIMEOUT: u64; }
 
 #[derive(Default)]
+struct CodexAnswerStream {
+    producer: crate::thinking::answer_stream::AnswerProducer,
+    // Bound retained cumulative text and ids independently of the stdout log.
+    messages: std::collections::HashMap<String, (String, usize, bool)>,
+    retained: usize,
+    next_block: usize,
+    stopped: bool,
+}
+
+impl CodexAnswerStream {
+    fn observe(&mut self, event: &CodexEvent) {
+        if self.stopped || self.producer.is_stale()
+            || !crate::thinking::policy().wants_answer_stream()
+            || duduclaw_core::execution_gate::isolation_required() { return; }
+        if event.event_type == "turn.completed" {
+            self.producer.flush();
+            return;
+        }
+        if event.event_type == "item.started"
+            && matches!(event.extra.pointer("/item/type").and_then(serde_json::Value::as_str),
+                Some("command_execution" | "mcp_tool_call")) {
+            self.producer.flush();
+            return;
+        }
+        if !matches!(event.event_type.as_str(), "item.updated" | "item.completed") { return; }
+        let Some(item) = event.extra.get("item") else { return; };
+        let allowed_tag = |key: &str, allowed: &[&str]| {
+            item.get(key).is_none_or(|value| value.as_str().is_some_and(|value| allowed.contains(&value)))
+        };
+        if event.extra.get("parent_tool_use_id").is_some_and(|v| !v.is_null())
+            || item.get("parent_tool_use_id").is_some_and(|v| !v.is_null())
+            || item.get("type").and_then(serde_json::Value::as_str) != Some("agent_message")
+            || !allowed_tag("phase", &["final_answer"])
+            || !allowed_tag("channel", &["final", "final_answer"])
+            || !allowed_tag("role", &["assistant"])
+        {
+            if item.get("id").and_then(serde_json::Value::as_str).is_some_and(|id| self.messages.contains_key(id)) {
+                self.stopped = true;
+                self.producer.withhold("codex_message_reclassified");
+            }
+            return;
+        }
+        let Some(text) = item.get("text").and_then(serde_json::Value::as_str) else { return; };
+        let completed = event.event_type == "item.completed";
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty()) else {
+            // No id means updates cannot be safely deduplicated against Done.
+            if completed {
+                self.producer.emit(text, self.next_block, "codex");
+                self.producer.flush();
+                self.next_block = self.next_block.saturating_add(1);
+            }
+            return;
+        };
+        let (delta, block, charge) = if let Some((previous, block, done)) = self.messages.get(id) {
+            let Some(delta) = text.strip_prefix(previous.as_str()) else {
+                self.stopped = true;
+                self.producer.withhold("codex_non_append_update");
+                return;
+            };
+            if *done {
+                if !delta.is_empty() {
+                    self.stopped = true;
+                    self.producer.withhold("codex_update_after_completion");
+                }
+                return;
+            }
+            (delta, *block, delta.len())
+        } else {
+            let block = self.next_block;
+            self.next_block = self.next_block.saturating_add(1);
+            (text, block, id.len().saturating_add(text.len()).saturating_add(128))
+        };
+        if self.retained.saturating_add(charge) > MAX_STDOUT_BYTES {
+            self.stopped = true;
+            self.producer.withhold("codex_tracking_limit");
+            return;
+        }
+        self.retained += charge;
+        if !delta.is_empty() { self.producer.emit(delta, block, "codex"); }
+        if completed { self.producer.flush(); }
+        self.messages.insert(id.to_string(), (text.to_string(), block, completed));
+    }
+}
+
+#[derive(Default)]
 struct CodexOutput {
+    answer: CodexAnswerStream,
     reasoning: Option<crate::thinking::Recorder>,
     reasoning_tokens: Option<u64>,
     idle: Option<crate::work_outcome::IdleWatch>,
@@ -1179,6 +1291,12 @@ impl CodexOutput {
     /// Observe only known process-event shapes; answer parsing stays separate.
     fn process_event(&mut self, event: &CodexEvent) {
         use crate::channel_reply::{StepEvent, StepPhase};
+        if self.answer.producer.is_stale() { return; }
+        if event.extra.get("parent_tool_use_id").is_some_and(|v| !v.is_null())
+            || event.extra.pointer("/item/parent_tool_use_id").is_some_and(|v| !v.is_null()) {
+            return;
+        }
+        self.answer.observe(event);
         if event.event_type == "turn.completed" {
             if let Some(tokens) = event.extra.pointer("/usage/reasoning_output_tokens")
                 .and_then(serde_json::Value::as_u64)
@@ -1534,6 +1652,7 @@ pub(crate) use external_config::MCP_CONFIG_TEST_PATHS;
 
 #[path = "codex/owned_home.rs"]
 pub(crate) mod owned_home;
+use owned_home::prepare_owned_codex_home_with_auth;
 
 /// Each launch gets a private config root. Only the auth file is shared;
 /// native user, project and profile MCP configuration is never copied.
@@ -1565,35 +1684,6 @@ fn prepare_owned_codex_home(root: &std::path::Path) -> Result<std::path::PathBuf
     prepare_owned_codex_home_with_auth(root, host.as_deref())
 }
 
-fn prepare_owned_codex_home_with_auth(root: &std::path::Path, host: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
-    let owned = root.join("codex-home");
-    std::fs::create_dir(&owned).map_err(|e| format!("cannot create Codex config home: {e}"))?;
-    #[cfg(unix)] {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("cannot secure Codex config home: {e}"))?;
-    }
-    if let Some(host) = host {
-        match std::fs::read(host.join("auth.json")) {
-            Ok(_) => {
-                // Codex 0.166 FileAuthStorage saves with OpenOptions::truncate,
-                // not rename. Sharing the file preserves OAuth refresh writes.
-                // https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/login/src/auth/storage.rs
-                let auth = std::fs::canonicalize(host.join("auth.json"))
-                    .map_err(|_| "cannot resolve Codex authentication store".to_string())?;
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&auth, owned.join("auth.json"))
-                    .map_err(|_| "cannot share Codex authentication store".to_string())?;
-                #[cfg(not(unix))]
-                std::fs::hard_link(&auth, owned.join("auth.json"))
-                    .map_err(|_| "cannot share Codex authentication store".to_string())?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err("cannot read Codex authentication store".into()),
-        }
-    }
-    Ok(owned)
-}
 
 /// Restricted utility profile, verified against codex-cli 0.164.0 help and
 /// upstream 970111f6 config/features/tool registry. This is NOT tool-free:
@@ -1771,6 +1861,17 @@ impl AgentRuntime for CodexRuntime {
         prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
+        // Resolve the model-specific ceiling once for every execution path,
+        // including utility calls and protected native execution.
+        let mut resolved_context = context.clone();
+        resolved_context.effort = model_effort(context).await;
+        let context = &resolved_context;
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.scope(async {
+
         // Check unmanaged layers before preparing files or collecting output.
         require_mcp_isolation()?;
         #[cfg(not(target_os = "linux"))]
@@ -2040,6 +2141,7 @@ impl AgentRuntime for CodexRuntime {
         refuse_project_trust_override(&cmd, owned_config.as_deref())?;
 
         execute_codex_command_with_input(&mut cmd, context, Some(augmented_prompt.as_bytes()), Some(&work_root)).await
+        }).await
     }
 
     async fn is_available(&self) -> bool {
@@ -2403,11 +2505,12 @@ pub(crate) mod tests {
 
     fn utility_context(home: &std::path::Path) -> RuntimeContext {
         RuntimeContext {
+            native: None,
             agent_dir: Some(fixture_agent_dir(home)), system_prompt: "system </role_system_prompt>".into(),
             model: "gpt-5.4-mini".into(), max_tokens: 64, home_dir: home.to_path_buf(),
             agent_id: "tester".into(), preferred_provider: None, conversation_history: vec![],
             capabilities: Some(CapabilitiesConfig { computer_use: true, ..Default::default() }),
-            account_pool: vec![], effort: None, allow_cross_family_failover: false,
+            account_pool: vec![], effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None, allow_cross_family_failover: false,
         }
     }
 
@@ -3639,6 +3742,34 @@ pub(crate) mod tests {
             sandbox_args(Some(&caps(true, false, &[], &[]))),
             vec!["--dangerously-bypass-approvals-and-sandbox"]
         );
+    }
+
+    #[tokio::test]
+    async fn effort_uses_cached_model_levels_without_rewriting_saved_value() {
+        use duduclaw_core::effort::Effort;
+        let home = tempfile::tempdir().unwrap();
+        let mut context = utility_context(home.path());
+        context.model = "gpt-test".into();
+        context.effort = Some(Effort::Max);
+        std::fs::write(home.path().join("runtime_models.json"), serde_json::json!({
+            "providers": {"codex": {"source":"cli_catalog", "fetched_at":"now", "models":[{
+                "id":"gpt-test", "label":"Test", "provider":"codex", "reasoning_levels":["low", "high"]
+            }]}}, "fetched_at":"now"
+        }).to_string()).unwrap();
+        assert_eq!(model_effort(&context).await, Some(Effort::High));
+        assert_eq!(context.effort, Some(Effort::Max));
+        context.model = "not-in-cache".into();
+        assert_eq!(model_effort(&context).await, Some(Effort::XHigh));
+    }
+
+    #[test]
+    fn codex_clamped_to_model_reasoning_levels() {
+        use duduclaw_core::effort::Effort;
+        let levels = vec!["low".into(), "high".into()];
+        assert_eq!(clamp_to_model_levels(Effort::XHigh, &levels), Effort::High);
+        assert_eq!(clamp_to_model_levels(Effort::Medium, &levels), Effort::Low);
+        assert_eq!(clamp_to_model_levels(Effort::Max, &[]), Effort::XHigh);
+        assert_eq!(clamp_to_model_levels(Effort::Low, &["high".into()]), Effort::High);
     }
 
     #[test]

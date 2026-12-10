@@ -36,6 +36,12 @@ impl OpenAiCompatRuntime {
         validate_model(&context.model)?;
         crate::product_policy::require_runtime(&context.home_dir, "openai_compat")?;
         crate::product_policy::require_model(crate::product_policy::load(&context.home_dir)?, &context.model)?;
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id),
+            &context.model, crate::model_tier::TierSite::Primary)
+            .map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.scope(async {
+
         // No silent loss of host interceptors or disclosure leases. These modes
         // need a separate typed worker adapter before protected API execution.
         if crate::ccr_runtime::for_agent(&context.home_dir, &context.agent_id).is_some()
@@ -48,6 +54,7 @@ impl OpenAiCompatRuntime {
             provider: context.preferred_provider.clone(), model: context.model.clone(), messages, max_tokens: context.max_tokens,
             timeout_secs: crate::runtime_config::call_timeout_secs(context.agent_dir.as_deref()) };
         crate::isolation_mcp::runtime::execute_api_worker(authorization, request, context).await
+        }).await
     }
 
     pub fn new() -> Self {
@@ -191,6 +198,10 @@ fn http_status_error(status: reqwest::StatusCode, body: &str, message: String) -
 
 /// L2: a duduclaw-llm error as text plus its typed kind.
 fn llm_error_text(error: &LlmError, message: String) -> String {
+    if let LlmError::InvalidRequest(message) = error {
+        if crate::entry_gate::background_refusal_code(message).is_some() { return message.clone(); }
+    }
+
     match crate::failover::failure_kind::from_llm(error) {
         Some(kind) => crate::failover::failure_kind::typed(kind, message),
         None => message,
@@ -239,6 +250,12 @@ impl AgentRuntime for OpenAiCompatRuntime {
         validate_model(&context.model)?;
         // Look up provider config from config.toml accounts, honouring agent's preferred_provider
         crate::product_policy::require_model(crate::product_policy::load(&context.home_dir)?, &context.model)?;
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id),
+            &context.model, crate::model_tier::TierSite::Primary)
+            .map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.scope(async {
+
         let (api_key, base_url, provider_name) = resolve_provider_config(
             &context.home_dir,
             &context.agent_id,
@@ -280,6 +297,7 @@ impl AgentRuntime for OpenAiCompatRuntime {
 
         self.execute_plain(prompt, context, &api_key, &base_url)
             .await
+        }).await
     }
 
     async fn is_available(&self) -> bool {
@@ -323,6 +341,28 @@ impl OpenAiCompatRuntime {
         api_key: &str,
         base_url: &str,
     ) -> Result<RuntimeResponse, String> {
+        let display = crate::thinking::policy();
+        if display.wants_live() || display.wants_answer_stream() {
+            let auth = ApiAuth::new(api_key.to_string()).with_base_url(base_url.to_string());
+            let provider = crate::thinking::llm_tap::ReasoningTap::new(
+                OpenAiCompatProvider::new("openai_compat".into(), auth, base_url.to_string())
+                    .with_request_timeout(request_timeout(context)),
+                "openai_compat", crate::thinking::ThinkingKind::Raw, true,
+            );
+            let req = build_tool_chat_request(context, prompt,
+                compose_model_id("openai_compat", &context.model));
+            let response = provider.complete(&req).await.map_err(|error|
+                llm_error_text(&error, format!("openai-compat plain completion error: {error}")))?;
+            return Ok(RuntimeResponse {
+                partial_timeout_secs: None,
+                content: classify_final_text(&response, &context.model)?,
+                input_tokens: response.usage.input_tokens,
+                output_tokens: response.usage.output_tokens + response.usage.reasoning_tokens,
+                cache_read_tokens: response.usage.cache_read_tokens,
+                model_used: context.model.clone(),
+                runtime_name: "openai_compat".into(),
+            });
+        }
         info!(
             agent = %context.agent_id,
             model = %context.model,
@@ -343,6 +383,7 @@ impl OpenAiCompatRuntime {
 
         let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         let admission = crate::autonomous_runtime::admit_current().await?;
+        duduclaw_core::model_handoff::revalidate()?;
         crate::autonomous_runtime::mark_handoff();
         let response = completion_request(&url, context)
             .header("Authorization", format!("Bearer {api_key}"))
@@ -502,7 +543,7 @@ impl OpenAiCompatRuntime {
         // usage is the true billed cost fed back into RuntimeResponse).
         // Thinking display: a read-only tap reports `reasoning_content` /
         // `reasoning` / a leading `<think>` block as raw thinking; it streams
-        // only when this reply turn's viewer reads thinking text live, and
+        // when this reply turn's viewer reads thinking or answer text live, and
         // never changes what the loop gets back.
         let provider = UsageTap::new(crate::thinking::llm_tap::ReasoningTap::new(
             base_provider,
@@ -514,6 +555,7 @@ impl OpenAiCompatRuntime {
         let model_id = compose_model_id(provider_name, &context.model);
         let mut req = build_tool_chat_request(context, prompt, model_id);
         req.tools = tools;
+        crate::prompt_identity::add_owner_ask_to_request(&mut req, &context.home_dir).await;
 
         // PolicyKernel static policy (complete mediation, I3). Empty policy ⇒
         // the kernel abstains (passthrough) — byte-identical to no policy.
@@ -1042,6 +1084,12 @@ impl OpenAiCompatRuntime {
                 .and_then(|_| Err("protected runtime unavailable on this platform".into()));
         }
         crate::product_policy::require_model(crate::product_policy::load(&context.home_dir)?, &context.model)?;
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id),
+            &context.model, crate::model_tier::TierSite::Primary)
+            .map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.scope(async {
+
         let (api_key, base_url, _provider_name) = resolve_provider_config(
             &context.home_dir,
             &context.agent_id,
@@ -1066,6 +1114,7 @@ impl OpenAiCompatRuntime {
         };
         let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         let admission = crate::autonomous_runtime::admit_current().await?;
+        duduclaw_core::model_handoff::revalidate()?;
         crate::autonomous_runtime::mark_handoff();
         let total_deadline = tokio::time::Instant::now() + request_timeout(context);
         let response = completion_request(&url, context)
@@ -1087,6 +1136,7 @@ impl OpenAiCompatRuntime {
         }
 
         Self::collect_sse(response.bytes_stream(), context, total_deadline).await
+        }).await
     }
 
     async fn collect_sse<S, B>(
@@ -1300,6 +1350,52 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn plain_path_streams_through_answer_gate_without_tools() {
+        use axum::{Router, body::Bytes, extract::State, response::IntoResponse};
+        use std::sync::{Arc, Mutex};
+        type Requests = Arc<Mutex<Vec<serde_json::Value>>>;
+        async fn chat(State(seen): State<Requests>, body: Bytes) -> impl IntoResponse {
+            seen.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+            let mut sse = String::new();
+            for delta in ["<th", "ink>PRIVATE-REASONING</th", "ink>串流", "答案🐾"] {
+                let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":delta}}]});
+                sse.push_str(&format!("data: {event}\n\n"));
+            }
+            sse.push_str("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n");
+            sse.push_str("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7}}\n\n");
+            sse.push_str("data: [DONE]\n\n");
+            ([("content-type", "text/event-stream")], sse).into_response()
+        }
+        let seen = Requests::default();
+        let app = Router::new().route("/v1/chat/completions", axum::routing::post(chat)).with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let home = crate::thinking::answer_stream::tests::home();
+        let (sink, got) = crate::thinking::answer_stream::tests::rig(home.path());
+        let mut context = tool_ctx("system", "org/model");
+        context.home_dir = home.path().to_path_buf();
+        let result = crate::thinking::scope_turn(Some(Arc::new(sink)), async {
+            OpenAiCompatRuntime::new().execute_plain("hello", &context, "test-key", &base).await
+        }).await;
+        server.abort();
+        let response = result.unwrap();
+        assert_eq!(response.content, "串流答案🐾");
+        assert_eq!((response.input_tokens, response.output_tokens), (5, 7));
+        let events = got.lock().unwrap();
+        let answer: String = events.iter().filter_map(|event| match event {
+            crate::channel_reply::ProgressEvent::AnswerDelta(delta) => Some(delta.text.as_str()), _ => None,
+        }).collect();
+        assert_eq!(answer, "串流答案🐾");
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["stream"], true);
+        assert_eq!(requests[0]["model"], "org/model");
+        assert!(requests[0].get("tools").is_none());
+        assert_eq!(requests[0]["messages"].as_array().unwrap().last().unwrap()["content"], "hello");
+    }
+
     #[test]
     fn test_provider_presets() {
         assert_eq!(PROVIDERS.len(), 6);
@@ -1352,6 +1448,7 @@ mod tests {
 
     fn tool_ctx(system: &str, model: &str) -> RuntimeContext {
         RuntimeContext {
+            native: None,
             agent_dir: None,
             system_prompt: system.to_string(),
             model: model.to_string(),
@@ -1362,7 +1459,7 @@ mod tests {
             conversation_history: vec![],
             capabilities: None,
             account_pool: vec![],
-            effort: None,
+            effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
             allow_cross_family_failover: true,
         }
     }

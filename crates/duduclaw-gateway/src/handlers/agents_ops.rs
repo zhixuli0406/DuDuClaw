@@ -74,6 +74,7 @@ impl MethodHandler {
                 .unwrap_or("You are a helpful AI agent.")
                 .to_string();
             match crate::channel_reply::call_direct_api_delegate(
+                agent_id,
                 prompt,
                 &model,
                 &system_prompt,

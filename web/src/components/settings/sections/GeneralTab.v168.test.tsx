@@ -263,3 +263,31 @@ describe('GeneralTab default-on relaxations', () => {
     await waitFor(() => expect(updateConfigMock).toHaveBeenCalledWith({ dashboard: { task_webchat_writeback: true } }));
   });
 });
+
+
+describe('GeneralTab answer streaming', () => {
+  beforeEach(() => useAuthStore.setState({ user: { id: 'admin', role: 'admin' } } as never));
+  it('defaults on after loading and sends only the changed webchat key', async () => {
+    configMock.mockResolvedValue({ config: '' });
+    renderWithProviders(<GeneralTab />);
+    const toggle = screen.getByRole('switch', { name: 'Stream replies in web conversations' });
+    expect(toggle).toHaveAttribute('aria-disabled', 'true');
+    await waitFor(() => expect(toggle).toBeChecked());
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(updateConfigMock).toHaveBeenCalledWith({ webchat: { stream_reply: false } }));
+  });
+  it('disables streaming on a failed load and explains why', async () => {
+    configMock.mockRejectedValue(new Error('offline'));
+    renderWithProviders(<GeneralTab />);
+    await screen.findByText('Settings could not be loaded. Replies will not stream for now.');
+    expect(screen.getByRole('switch', { name: 'Stream replies in web conversations' })).toHaveAttribute('aria-disabled', 'true');
+  });
+  it('disables a mistyped setting instead of displaying the default as active', async () => {
+    configMock.mockResolvedValue({ config: '[webchat]\nstream_reply = "true"\n' });
+    renderWithProviders(<GeneralTab />);
+    await screen.findByText('Settings could not be loaded. Replies will not stream for now.');
+    expect(screen.getByRole('switch', { name: 'Stream replies in web conversations' })).not.toBeChecked();
+    expect(screen.getByRole('switch', { name: 'Stream replies in web conversations' })).toHaveAttribute('aria-disabled', 'true');
+  });
+});

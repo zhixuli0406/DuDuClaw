@@ -60,6 +60,7 @@ pub(crate) fn spawn_model_bound(
     // Keep the wrapper small while clearing the slot only when first polled.
     Box::pin(async move {
         let _ = MODEL_SPAWN_FAILURE.try_with(|slot| *slot.borrow_mut() = None);
+        duduclaw_core::model_handoff::revalidate().map_err(std::io::Error::other)?;
         let (result, failure) = duduclaw_execution::command::spawn_failure::capture(
             BackendChild::spawn_class_bound(cmd, class, binding),
         ).await;
@@ -78,6 +79,7 @@ pub(crate) fn backend_error(error: std::io::Error, operation: &str) -> String {
 
 fn render_backend_error(required: bool, error: std::io::Error, operation: &str) -> String {
     let detail = error.to_string();
+    if crate::entry_gate::background_refusal_code(&detail).is_some() { return detail; }
     if required {
         duduclaw_agent::mcp_spawn_gate::spawn_gate_error(&format!(
             "受保護模式無法執行此工作，請由管理員檢查隔離服務與執行授權：{detail}"

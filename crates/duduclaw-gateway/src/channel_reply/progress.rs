@@ -52,6 +52,18 @@ pub enum ProgressEvent {
     /// Between-tool text, already masked, contract-checked and truncated by the sink.
     /// Dashboard-only; never forwarded as channel text.
     Narration(NarrationEvent),
+    /// Ephemeral answer text accepted by the answer gate; never channel text.
+    AnswerDelta(AnswerDeltaEvent),
+    /// Discard the current streamed prefix and wait for the final answer.
+    AnswerReset { reason: &'static str },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerDeltaEvent {
+    pub block: usize,
+    pub epoch: u64,
+    pub text: String,
+    pub ts_ms: u64,
 }
 
 /// One gated, dashboard-only explanation between tool calls.
@@ -448,7 +460,7 @@ impl ProgressEvent {
             Self::ModelInfo { .. } => String::new(),
             Self::Interim { text } => text.clone(),
             // Dashboard-only — same contract as `Step`.
-            Self::Thinking(_) | Self::Narration(_) => String::new(),
+            Self::Thinking(_) | Self::Narration(_) | Self::AnswerDelta(_) | Self::AnswerReset { .. } => String::new(),
         }
     }
 
@@ -461,7 +473,8 @@ impl ProgressEvent {
             Self::Keepalive | Self::ToolUse { .. } | Self::TodoUpdate { .. } | Self::Interim { .. } => {
                 true
             }
-            Self::Step(_) | Self::ModelInfo { .. } | Self::Thinking(_) | Self::Narration(_) => false,
+            Self::Step(_) | Self::ModelInfo { .. } | Self::Thinking(_) | Self::Narration(_)
+                | Self::AnswerDelta(_) | Self::AnswerReset { .. } => false,
         }
     }
 }

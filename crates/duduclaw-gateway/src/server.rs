@@ -1458,6 +1458,14 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                         Err(error) => warn!(%error, "approval cancellation fence sweep worker failed"),
                     }
                 }
+                if duduclaw_core::gateway_instance::held(&hd) {
+                    let home = hd.clone();
+                    match tokio::task::spawn_blocking(move || crate::owner_ask::dispatch_barrier::maintenance(&home)).await {
+                        Ok(Ok(())) => {},
+                        Ok(Err(error)) => warn!(%error, "owner ask dispatch cleanup deferred"),
+                        Err(error) => warn!(%error, "owner ask dispatch cleanup worker failed"),
+                    }
+                }
                 crate::cost_telemetry::adaptive_routing_check(&hd).await;
             }
         });
@@ -1710,6 +1718,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
 
     // Store background task handles for graceful shutdown (BE-L4)
     let mut bg_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    bg_handles.push(crate::owner_ask::resume::spawn(reply_ctx.clone()));
 
     // ── OS security line P0 (C1 producer 乙): SecurityPosture poll loop ──
     // Independent of the autopilot engine's own enable/disable gate below —
@@ -3649,6 +3658,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             Some(_license_runtime.clone()),
         ),
     )));
+    app = app.merge(crate::model_tier::remote::router(home_dir.clone()));
     app = app.merge(crate::admin_ai::route::router(Arc::new(crate::admin_ai::route::RouteState::with_executor(home_dir.clone(), state.clone()))));
     // RouteState synchronously restores durable sink fences (or records a
     // fail-closed store error) before the listener below can serve any request.
@@ -3659,6 +3669,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     app = app.merge(crate::conversation_ledger::route::router(
         home_dir.clone(), state.handler.registry().clone(),
     ));
+    app = app.merge(crate::owner_ask::route::router(home_dir.clone()));
     // ── Document knowledge base (internal) ────────────────────────
     // `POST /api/internal/knowledge` behind the read-only `knowledge_*` MCP
     // tools: same loopback + signed-identity authentication as the

@@ -544,6 +544,16 @@ impl CronScheduler {
             if duduclaw_core::gateway_instance::held(&self.home_dir) {
                 let home = self.home_dir.clone();
                 let registry = self.registry.clone();
+                let store = self.store.clone();
+                let semaphore = self.semaphore.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = semaphore.acquire().await else { return; };
+                    if let Err(error) = resume_owner_asks(&home, &store, &registry, &RealAgentInvoker).await {
+                        warn!(%error, "cron owner-answer resume refused");
+                    }
+                });
+                let home = self.home_dir.clone();
+                let registry = self.registry.clone();
                 tokio::spawn(async move {
                     if let Err(e) = crate::assign_schedule::fire::tick(&home, &registry, Utc::now()).await {
                         warn!("scheduled assignments tick failed: {e}");
@@ -808,6 +818,16 @@ pub(crate) async fn dispatch_cron_task_checked(
             return;
         }
     };
+    // A continuation retains immutable source identity, but acquires all
+    // permissions afresh below. A changed/deleted/disabled record cannot run.
+    if let Some(run) = crate::owner_ask::schedule::current_resume() {
+        if !crate::owner_ask::schedule::matches_current(&run, &task) { return; }
+    } else {
+        match crate::owner_ask::schedule::blocked(home_dir, &task.id) {
+            Ok(false) => (),
+            _ => return,
+        }
+    }
     if let Some(principal) = scoped_principal {
         if !matches!(store.workflow_binding(&task.id).await, Ok(None)) { return; }
         // A trial must attest the stored revision, not an ephemeral owner rewrite.
@@ -943,6 +963,11 @@ async fn dispatch_effective_cron_task(
             );
             return;
         }
+    }
+
+    if crate::owner_ask::schedule::current_resume().is_some() {
+        execute_cron_task(home_dir, store, registry, task, None, invoker).await;
+        return;
     }
 
     match TriggerKind::from_db(&task.trigger_kind) {
@@ -1161,6 +1186,10 @@ async fn execute_cron_task(
         _ => Ok(format!("[Scheduled Task: {}] {}", task.name, task.task)),
     };
 
+    let prompt_result = if let Some(run) = crate::owner_ask::schedule::current_resume() {
+        crate::owner_ask::schedule::resume_prompt(home_dir, &run)
+    } else { prompt_result };
+
     // Wrap cron execution in DELEGATION_ENV scope so the Claude CLI subprocess
     // receives delegation context. Cron tasks start at depth 0 with origin="cron".
     let mut delegation_env = std::collections::HashMap::new();
@@ -1204,6 +1233,22 @@ async fn execute_cron_task(
         return;
     }
     if !cron_principal_allowed(home_dir, store, registry, task).await { return; }
+    // Re-read the effective record immediately before entering the runtime.
+    // The record scope above still performs its own current authorization check.
+    if let Some(run) = crate::owner_ask::schedule::current_resume() {
+        if !store.get(&task.id).await.ok().flatten().as_ref()
+            .is_some_and(|row| crate::owner_ask::schedule::matches_current(&run, row)) { return; }
+    }
+    let attempt = match &prompt_result {
+        Ok(prompt) => match crate::owner_ask::schedule::start(home_dir, task, prompt) {
+            Ok(attempt) => attempt,
+            Err(error) => {
+                warn!(%error, "cron attempt persistence refused");
+                return;
+            }
+        },
+        Err(_) => None,
+    };
     let dispatch_fut = crate::claude_runner::DELEGATION_ENV.scope(delegation_env, async {
         match prompt_result {
             Ok(prompt) => {
@@ -1223,6 +1268,29 @@ async fn execute_cron_task(
         None => dispatch_fut.await,
     };
     drop(typing_guard);
+
+    if let Some(attempt) = attempt {
+        match crate::owner_ask::schedule::finish(home_dir, &attempt,
+            result.as_ref().map(String::as_str).unwrap_or("本次執行在等待回答時結束。")) {
+            Ok(Some(ask)) => {
+                if let Err(error) = store.record_awaiting_reply(&task.id).await {
+                    warn!(%error, "cron awaiting-reply marker failed");
+                    return;
+                }
+                // Only the question is delivered. Partial task output remains
+                // in prior_attempt and must not be reported as completed work.
+                if let Err(error) = deliver_schedule_question(home_dir, registry, task, &ask).await {
+                    warn!(%error, "cron owner question delivery failed");
+                }
+                return;
+            }
+            Ok(None) => (),
+            Err(error) => {
+                warn!(%error, "cron attempt could not be sealed; withholding result");
+                return;
+            }
+        }
+    }
 
     match result {
         Ok(response) => {
@@ -1334,6 +1402,37 @@ async fn execute_cron_task(
     }
 }
 
+/// Shared by the lock-holder tick and the injected scheduler tests. Claims are
+/// durable and single-use. A crash during a claimed run never replays effects.
+async fn resume_owner_asks(home: &Path, store: &Arc<CronStore>, registry: &Arc<RwLock<AgentRegistry>>,
+    invoker: &dyn AgentInvoker) -> Result<(), String> {
+    use crate::owner_ask::schedule;
+    for run in schedule::active_runs(home)? {
+        let row = store.get(&run.schedule_id).await?;
+        let Some(row) = row.filter(|row| schedule::matches_current(&run, row)) else {
+            schedule::cancel(home, &run)?;
+            continue;
+        };
+        if !schedule::claim(home, &run)? { continue; }
+        // Reenter the complete dispatch rail: live principal + Operator binding,
+        // scoped schedule, ownership, autonomy, workflow binding, record approval,
+        // and runtime gates. Never restore an ActionGrant from the earlier run.
+        crate::owner_ask::schedule::RESUMING.scope(run.clone(), MAIL_TRIAL.scope(run.source.trial,
+            dispatch_cron_task_checked(home, store, registry, &row, invoker, None, None))).await;
+        if schedule::remains_claimed(home, &run)? {
+            schedule::cancel(home, &run)?;
+            store.record_autonomy_skip(&row.id, "回答已收到，但目前排程權限或執行條件不允許接續。").await?;
+        }
+    }
+    Ok(())
+}
+
+async fn deliver_schedule_question(home: &Path, registry: &Arc<RwLock<AgentRegistry>>,
+    task: &CronTaskRow, ask: &crate::owner_ask::store::Ask) -> Result<(), String> {
+    let _ = (registry, task);
+    crate::owner_ask::channel::deliver(home, ask).await.map(|_| ())
+}
+
 /// Deliver a successful cron task's response text to the configured
 /// notification channel. Resolves the bot token via the same cascade used
 /// by channel_reply / dispatcher (per-agent token first, then global
@@ -1350,6 +1449,13 @@ async fn deliver_cron_result_with_registry(
     home_dir: &Path, task: &CronTaskRow, response: &str,
     registry: Option<&Arc<RwLock<AgentRegistry>>>,
 ) -> Result<(), CronDeliveryError> {
+    deliver_cron_message(home_dir, task, response, registry, None).await
+}
+
+async fn deliver_cron_message(
+    home_dir: &Path, task: &CronTaskRow, response: &str,
+    registry: Option<&Arc<RwLock<AgentRegistry>>>, question: Option<&crate::owner_ask::store::Ask>,
+) -> Result<(), CronDeliveryError> {
     let channel = task
         .notify_channel
         .as_deref()
@@ -1363,7 +1469,7 @@ async fn deliver_cron_result_with_registry(
     // into that conversation's history. No bot token / sender is involved;
     // the ownership re-check replaces the external-recipient policy.
     if channel == crate::scheduled_webchat::CHANNEL {
-        return deliver_cron_result_webchat(home_dir, task, chat_id, response).await;
+        return deliver_cron_result_webchat(home_dir, task, chat_id, response, question).await;
     }
 
     // Discord threads are addressed as the channel_id — forwarding routes
@@ -1468,9 +1574,11 @@ async fn deliver_cron_result_with_registry(
             sender_agent.as_deref(), &task.agent_id,
             registry.as_deref())).await.ok()
     };
-    let body = prepare_cron_message(home_dir, task, response, sender.as_ref()).await;
+    let body = if question.is_some() { response.to_owned() }
+        else { prepare_cron_message(home_dir, task, response, sender.as_ref()).await };
     Box::pin(crate::conversation_ledger::delivery::record_delivery(home_dir, landing.as_ref(), channel,
-        crate::session_notice::NoticeKind::ScheduledResult, "cron", &task.name, async {
+        if question.is_some() { crate::session_notice::NoticeKind::OwnerQuestion }
+            else { crate::session_notice::NoticeKind::ScheduledResult }, "cron", &task.name, async {
             if channel == "telegram" {
                 crate::product_policy::require_channel(home_dir, channel).map_err(CronDeliveryError::Failed)?;
                 let prefix = format!("⏰ [{}] ", task.name);
@@ -1605,6 +1713,7 @@ async fn deliver_cron_result_webchat(
     task: &CronTaskRow,
     session: &str,
     response: &str,
+    question: Option<&crate::owner_ask::store::Ask>,
 ) -> Result<(), CronDeliveryError> {
     // A v1.81 row has no `notify_origin`; its WebChat target is the origin.
     let stored = crate::recipient_guard::StoredOrigin {
@@ -1613,6 +1722,10 @@ async fn deliver_cron_result_webchat(
     };
     let result = match crate::recipient_guard::admit_scheduled_session(home_dir, &task.agent_id, stored, session).await {
         Err(refusal) => Err(CronDeliveryError::from(refusal)),
+        Ok(()) if question.is_some() => {
+            crate::scheduled_webchat::deliver_owner_question(home_dir, &task.agent_id, session,
+                question.ok_or("question missing")?, response).await.map_err(CronDeliveryError::Failed)
+        }
         Ok(()) => {
             let response = crate::office_docs::process_history_deliverables(
                 response, &home_dir.join("agents").join(&task.agent_id), home_dir,
@@ -1911,6 +2024,7 @@ mod principal_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod owner_ask { include!("cron_owner_ask_tests.rs"); }
 
     #[tokio::test(flavor = "current_thread")]
     async fn real_cron_invoker_refuses_bad_employee_before_model_call() {

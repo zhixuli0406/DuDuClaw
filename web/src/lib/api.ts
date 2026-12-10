@@ -188,6 +188,7 @@ export interface AgentBudget {
 }
 
 export interface AgentModel {
+  stream_reply?: boolean;
   preferred: string;
   fallback: string;
   account_pool: string[];
@@ -333,11 +334,14 @@ export interface AgentDetail extends AgentInfo {
   runtime?: {
     provider?: string;
     fallback?: string;
+    /** Ordered additional services after `fallback`, matching settings JSON. */
+    fallbacks?: string[];
     /** v1.84 (RM-205): the employee's own background-work service. */
     utility_provider?: string;
     timeout_secs?: number | null;
     idle_timeout_secs?: number | null;
     max_turns?: number | null;
+    native_resume?: boolean;
   };
   /** [research] table — returned by agents.inspect so the automation tab's
    *  self-study toggle can prefill the agent's own value (belief loop ×
@@ -1315,6 +1319,7 @@ export type PauseReasonToken =
   | 'no_progress'
   | 'budget_exhausted'
   | 'blocked_needs_decision'
+  | 'model_tier_exceeded'
   | 'infra'
   | 'restart'
   | 'operator_paused'
@@ -3914,7 +3919,16 @@ export type RuntimeProvider =
 /** The `runtime` object accepted by `agents.update`. All fields optional —
  *  the backend only writes fields that are present. An empty `fallback`
  *  string clears the fallback. */
+export interface NativeResumeStatus {
+  enabled: boolean;
+  supported: boolean;
+  unsupported_reason?: string;
+  last_7d?: { turns: number; resumed: number; top_reasons: { reason: string; count: number }[] };
+}
+
 export interface AgentRuntime {
+  /** Admin-only opt-in for sandboxed Codex/Grok employees. Default false. */
+  native_resume?: boolean;
   provider?: RuntimeProvider;
   /** Per-run CLI / per-request OpenAI-compatible API limit for all runtimes including Claude, from 30 seconds to the global ceiling. Null clears it. */
   timeout_secs?: number | null;
@@ -3922,6 +3936,7 @@ export interface AgentRuntime {
   max_turns?: number | null;
   /** A provider name, or '' to clear. Must be a valid provider when non-empty. */
   fallback?: string;
+  fallbacks?: string[];
   /** v1.68 W1 — `[runtime] minimal_context` (精簡啟動內容). Default true. */
   minimal_context?: boolean;
   /** v1.84 (RM-205) — service for background work when the engine has no
@@ -3940,6 +3955,11 @@ export interface AgentUtilityRoute {
 // (`agents.update` only writes the fields it receives; `agents.inspect`
 // returns every section). Every field below is optional so an older gateway
 // that does not return it simply leaves the control empty.
+
+export interface BrainCatalog {
+  runtimes: Array<{ id: string; effort_levels: AgentEffort[] }>;
+  max_fallback_hops: number;
+}
 
 /** `[model] effort`. '' = not set (the runtime's own default). */
 export type AgentEffort = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -3989,7 +4009,7 @@ export interface AgentKvEntry {
 /** v1.68 `agents.update` additions (all optional, partial writes). */
 export interface AgentUpdateParamsV168 {
   budget?: { daily_cap_cents?: number };
-  model?: { effort?: AgentEffort };
+  model?: { stream_reply?: boolean; effort?: AgentEffort; effort_by_runtime?: Record<string, AgentEffort> };
   fork?: { enabled?: boolean };
   team?: AgentTeamSection;
   guardrails?: AgentGuardrailsSection;
@@ -4008,13 +4028,16 @@ export interface AgentDetailV168 {
    *  "." are prefixes). Older gateways omit it; the page then uses
    *  `ADMIN_ONLY_FORM_PATHS_FALLBACK`. */
   admin_only_fields?: string[];
+  native_resume?: NativeResumeStatus;
+  webchat_stream_reply?: boolean;
   heartbeat?: {
     cron?: string;
     cron_timezone?: string;
     max_concurrent_runs?: number;
   };
   budget?: { daily_cap_cents?: number };
-  model?: { effort?: string; utility?: string | null };
+  model?: { stream_reply?: boolean; effort?: string; effort_by_runtime?: Record<string, AgentEffort>; utility?: string | null };
+  settings?: { model?: { stream_reply?: boolean; effort?: AgentEffort; effort_by_runtime?: Record<string, AgentEffort> }; runtime?: AgentRuntime };
   permissions?: { permissions_enforced_since?: string | number | null };
   /** v1.82 (RM-137): the four gated `[permissions]` flags as the MCP gate
    *  applies them (an unwritten `can_create_agents` resolved by role; all
@@ -7609,7 +7632,59 @@ export interface SelfCreatePreview {
   revision: number;
 }
 
+export type OwnerAskRange = '7d' | '30d';
+export interface OwnerAskStats {
+  agent_id: string;
+  asked: number;
+  answered: number;
+  option_answers: number;
+  picked_default: number;
+  timeout_default: number;
+  timeout_paused: number;
+  answer_rate: number | null;
+  default_pick_rate: number | null;
+  timeout_default_rate: number | null;
+  median_answer_ms: number | null;
+  median_answer_samples: number;
+}
+export interface OwnerAskStatsResponse {
+  enabled: boolean;
+  agents: OwnerAskStats[];
+}
+export interface OwnerAskQuestion {
+  id: string;
+  agent_id: string;
+  kind?: 'chat' | 'goal' | 'schedule';
+  ref_id?: string;
+  session_id?: string;
+  question: string;
+  options: string[];
+  default_index: number;
+  /** Gateway UTC epoch milliseconds. */
+  expires_at: number;
+  state: 'waiting' | 'sending' | 'answered_option' | 'answered_text' | 'timeout_default' | 'timeout_paused' | 'cancelled' | 'answered_elsewhere';
+  picked_index: number | null;
+  free_text: boolean;
+  timeout_action?: 'default' | 'pause';
+  answered_surface?: string | null;
+  resolved_at?: number | null;
+}
+export type OwnerAskAnswer = { id: string } & (
+  | { picked_index: number; free_text?: never }
+  | { free_text: string; picked_index?: never }
+);
+
 export const api = {
+  ownerAsks: {
+    get: (id: string) => client.call('owner_asks.get', { id }) as Promise<OwnerAskQuestion>,
+    stats: (range: OwnerAskRange) =>
+      client.call('owner_asks.stats', { range }) as Promise<OwnerAskStatsResponse>,
+    answer: (params: OwnerAskAnswer) =>
+      client.call('owner_asks.answer', params) as Promise<{
+        id: string; session_id?: string; resumed?: boolean; accepted?: boolean;
+        resume_pending?: boolean; message_id?: string | null;
+      }>,
+  },
   confirmPolicy: {
     get: () => client.call('approvals.confirm_policy.get', {}) as Promise<ConfirmPolicySnapshot>,
     set: (params: { expected_hash: string; policy: ConfirmPolicy; acknowledge_risk?: boolean }) =>
@@ -9210,13 +9285,16 @@ export const api = {
           label: string;
           type: 'cloud' | 'local';
           provider?: string;
-          /** Discovery source: live_api / cli_probe / help_parse / pty_probe / fallback. */
+          runtime?: string;
+          reasoning_levels?: string[];
+          /** Discovery source: live_api / cli_catalog / cli_bundled / cli_probe / help_parse / pty_probe / fallback. */
           source?: string;
           /** RFC3339 timestamp of the last probe for this provider. */
           fetched_at?: string;
           file?: string;
           size_bytes?: number;
         }>;
+        brain_catalog?: BrainCatalog;
         default_local: string | null;
         /** RFC3339 timestamp of the whole discovery run. */
         discovered_at?: string;
@@ -9229,11 +9307,14 @@ export const api = {
           label: string;
           type: 'cloud' | 'local';
           provider?: string;
+          runtime?: string;
+          reasoning_levels?: string[];
           source?: string;
           fetched_at?: string;
           file?: string;
           size_bytes?: number;
         }>;
+        brain_catalog?: BrainCatalog;
         default_local: string | null;
         discovered_at?: string;
       }>,

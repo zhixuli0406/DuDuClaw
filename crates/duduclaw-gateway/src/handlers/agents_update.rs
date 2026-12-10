@@ -28,7 +28,7 @@ fn admin_ai_requested_fields(params: &Value) -> Result<Vec<duduclaw_core::admin_
             "preferred" => F::Model, "fallback" => F::FallbackModel,
             "heartbeat_enabled" => F::HeartbeatEnabled, "heartbeat_interval" => F::HeartbeatInterval,
             "heartbeat_cron" => F::HeartbeatCron, "heartbeat_cron_timezone" => F::HeartbeatCronTimezone,
-            "model.effort" => F::Effort,
+            "model.effort_by_runtime" => F::EffortByRuntime, "model.effort" => F::Effort,
             "runtime.timeout_secs" => F::TimeoutSecs, "runtime.max_turns" => F::MaxTurns,
             "runtime.idle_timeout_secs" => F::IdleTimeoutSecs,
             "runtime" | "model" | "prompt" => {
@@ -1348,6 +1348,7 @@ impl MethodHandler {
             // ── v1.68: the file about to be written must load with the
             // registry's typed parser, or the employee would silently drop
             // out of the registry on the next scan. ──
+            super::agents_update_v168::validate_runtime_chain(table)?;
             if parsed_before {
                 super::agents_update_v168::agent_config_check(table)?;
             }

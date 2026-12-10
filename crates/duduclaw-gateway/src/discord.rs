@@ -1680,7 +1680,7 @@ async fn handle_message_create(
             if let Some(outcome) = crate::decision_text::route_verified_text_reply(
                 ctx, &decision_context,
                 &crate::approval::chat_admin::press::PressOrigin {
-                    message_id: Some(ref_mid.into()), private: false,
+                    message_id: Some(ref_mid.into()), private: guild_id.is_empty() && discord_private_mail_chat(http, token, channel_id).await,
                     account: crate::chat_link_intercept::account_label("discord", agent_name), dm: channel_id.into(),
                 },
                 crate::decision_notify::DecisionAccessScope {
@@ -2156,7 +2156,9 @@ async fn handle_message_create(
                 session_id: Some(&session_id),
             })
     });
-    let guarded = group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, user_id, false, thinking.scope(crate::approval::scope_trusted_reply(target, async {
+    let guarded = crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(
+        private_mail_chat.then(|| crate::ccr_runtime::OneToOneAttestation::discord_dm(channel_id, user_id)).flatten(),
+        group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, user_id, false, thinking.scope(crate::approval::scope_trusted_reply(target, async {
         if let Some(agent) = &effective_agent {
             build_guarded_reply_for_agent(
                 clean_content,
@@ -2177,7 +2179,7 @@ async fn handle_message_create(
             )
             .await
         }
-    }))))
+    })))))
     .await;
     // Default routing may have selected a bound or explicitly called employee.
     // Attribute the reply to that actual selection instead of guessing main.
@@ -2915,7 +2917,7 @@ async fn handle_component_interaction(
                 },
                 &crate::approval::chat_admin::press::PressOrigin {
                     message_id: data["message"]["id"].as_str().map(str::to_owned),
-                    private: false,
+                    private: data["guild_id"].is_null() && data["channel"]["type"].as_u64() == Some(1),
                     account: crate::chat_link_intercept::account_label("discord", agent_name),
                     dm: data["channel_id"].as_str().unwrap_or("").into(),
                 },

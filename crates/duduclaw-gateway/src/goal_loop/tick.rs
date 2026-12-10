@@ -23,6 +23,8 @@ impl GoalLoopDriver {
         // pushes an approval to the agent's channel (Observer: notify-only, auto
         // close). Runs before dispatch so a task escalated this tick is notified
         // next tick (avoids double-processing within one tick).
+        self.store.reconcile_owner_asks().await?;
+        crate::owner_ask::timeout::tick(&self.home_dir, now).await?;
         for id in self.store.expire_goal_questions(now).await? {
             self.notified_needs_human.lock().await.remove(&id);
             self.close_needs_human_episode(&id).await;

@@ -47,7 +47,7 @@ fn read_table(path: &Path) -> Result<toml::Table, ()> {
 
 /// Use the owner's plain placeholder for vault tokens, without any lookup.
 /// The shared sanitizer still applies rule-engine and secret masking next.
-fn mask_tokens(text: &str) -> String {
+pub(super) fn mask_tokens(text: &str) -> String {
     duduclaw_core::redaction_text::rewrite_tokens(text, |_, _, _| "〔已遮蔽〕".into())
 }
 
@@ -92,7 +92,7 @@ pub(super) fn answering_agent(sink: &ThinkingSink) -> Result<String, ()> {
 /// Check the entire prospective transcript, not a fixed-size suffix whose
 /// length could be shorter than a configured CONTRACT rule. Never retain a
 /// refused segment: later independent safe explanations can still be shown.
-fn check_prospective(history: &str, current: &str, ctx: &sanitize::SanitizeCtx<'_>)
+pub(super) fn check_prospective(history: &str, current: &str, ctx: &sanitize::SanitizeCtx<'_>)
     -> Result<(), Vec<String>>
 {
     let joined = format!("{history}{current}");

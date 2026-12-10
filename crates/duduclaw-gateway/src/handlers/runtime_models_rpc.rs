@@ -168,7 +168,8 @@ impl MethodHandler {
         cache: &crate::runtime_models::RuntimeModelsCache,
     ) -> WsFrame {
         // Cloud models: deduped across providers, each tagged provider/source/
-        // fetched_at.
+        // fetched_at. Codex sources include cli_catalog and cli_bundled; keep
+        // the source on each row so consumers can label both discovery paths.
         let policy = match crate::product_policy::load(&self.home_dir) {
             Ok(p) => p, Err(e) => return WsFrame::error_response("", &e),
         };
@@ -214,12 +215,29 @@ impl MethodHandler {
             None
         };
 
+        // Dashboard capabilities come from the same effort implementation used at spawn.
+        let runtime_capabilities: Vec<Value> = duduclaw_core::runtime_catalog::all_ids()
+            .filter(|id| policy.require_runtime(id).is_ok())
+            .filter_map(|id| {
+                let runtime = duduclaw_core::types::RuntimeType::parse(id)?;
+                let levels: Vec<&str> = duduclaw_core::effort::Effort::ALL.iter()
+                    .filter(|level| duduclaw_core::effort::Effort::ceiling_for(runtime)
+                        .is_some_and(|ceiling| **level <= ceiling))
+                    .map(|level| level.as_str()).collect();
+                Some(json!({ "id": id, "effort_levels": levels }))
+            }).collect();
+
         WsFrame::ok_response(
             "",
             json!({
                 "models": models,
                 "default_local": default_model,
                 "discovered_at": cache.fetched_at,
+                "brain_catalog": {
+                    "runtimes": runtime_capabilities,
+                    // Same limit enforced by RuntimeSection::validate_fallbacks.
+                    "max_fallback_hops": 3,
+                },
             }),
         )
     }
@@ -349,5 +367,23 @@ mod claude_account_ready_tests {
             ..healthy_oauth()
         };
         assert!(any_usable_claude_oauth(&[unhealthy, healthy_oauth()]));
+    }
+}
+
+#[cfg(test)]
+mod model_source_tests {
+    #[test]
+    fn models_list_preserves_codex_catalog_source() {
+        // build_models_response forwards these merged rows without replacing
+        // their per-provider discovery source.
+        for source in ["cli_catalog", "cli_bundled", "fallback"] {
+            let cache: crate::runtime_models::RuntimeModelsCache = serde_json::from_value(serde_json::json!({
+                "providers": {"codex": {"models": [
+                    {"id": "gpt-new", "label": "New GPT", "provider": "codex"}
+                ], "source": source, "fetched_at": "now"}}, "fetched_at": "now"
+            })).unwrap();
+            let models = crate::runtime_models::merged_models(&cache);
+            assert_eq!(models[0]["source"], source);
+        }
     }
 }

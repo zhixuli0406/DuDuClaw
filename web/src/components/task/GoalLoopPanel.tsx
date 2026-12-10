@@ -27,6 +27,7 @@ const PAUSE_REASONS: readonly PauseReasonToken[] = [
   'no_progress',
   'budget_exhausted',
   'blocked_needs_decision',
+  'model_tier_exceeded',
   'infra',
   'restart',
   'operator_paused',

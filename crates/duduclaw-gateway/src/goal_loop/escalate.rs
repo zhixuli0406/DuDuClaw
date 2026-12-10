@@ -155,6 +155,10 @@ impl GoalLoopDriver {
             if !task.goal_mode || notified.contains(&task.id) {
                 continue;
             }
+            if task.pause_reason.as_deref() == Some("awaiting_reply")
+                && crate::dispatcher::goal_turn_active(&self.home_dir, &task.id).await.unwrap_or(true) {
+                continue;
+            }
             // RM-192 B6: pushed for this same episode by an earlier driver
             // life → do not push again. A read error falls back to the
             // in-memory behaviour (notify once this life).

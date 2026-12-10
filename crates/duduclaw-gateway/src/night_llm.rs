@@ -199,9 +199,13 @@ impl NightLlm for RotatedNightLlm {
         let account_pool = crate::runtime::load_utility_account_pool(
             (!self.agent_id.is_empty()).then_some(agent_dir.as_path()))?;
         let prompt = format!("{system}\n\n{user}");
-        let text = crate::channel_reply::call_claude_cli_lightweight(
+        let permit = crate::model_tier::require(&self.home_dir,
+            (!self.agent_id.is_empty()).then_some(self.agent_id.as_str()), &self.model, crate::model_tier::TierSite::Utility)
+            .map_err(crate::model_tier::TierRefusal::into_error)?;
+        permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+        let text = permit.scope(crate::channel_reply::call_claude_cli_lightweight(
             &prompt, &self.model, &self.home_dir, &account_pool,
-        ).await?;
+        )).await?;
         if text.trim().is_empty() { return Err("night LLM: empty CLI response".into()); }
         let cost = estimate_night_cost_millicents(&prompt, &text);
         debug!(agent = %self.agent_id, model = %self.model, cost_millicents = cost,

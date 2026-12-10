@@ -41,10 +41,12 @@ pub fn scope_owned<F: Future>(
 }
 
 #[derive(Clone)]
-pub struct CapturedScope(Hooks);
+pub struct CapturedScope(Option<Hooks>, Option<crate::model_handoff::Check>);
 
 pub fn capture() -> Option<CapturedScope> {
-    HOOKS.try_with(|hooks| CapturedScope(hooks.clone())).ok()
+    let hooks = HOOKS.try_with(Clone::clone).ok();
+    let tier = crate::model_handoff::capture();
+    if hooks.is_none() && tier.is_none() { None } else { Some(CapturedScope(hooks, tier)) }
 }
 
 pub fn restore<F: Future>(
@@ -54,7 +56,9 @@ pub fn restore<F: Future>(
     let future = Box::pin(future);
     async move {
         match scope {
-            Some(scope) => HOOKS.scope(scope.0, future).await,
+            Some(scope) => crate::model_handoff::restore(scope.1, async move {
+                match scope.0 { Some(hooks) => HOOKS.scope(hooks, future).await, None => future.await }
+            }).await,
             None => future.await,
         }
     }
@@ -67,6 +71,7 @@ pub async fn admit() -> Result<HandoffGuard, String> {
         Some(hooks) => (hooks.admit)().await?,
         None => None,
     };
+    crate::model_handoff::revalidate()?;
     Ok(HandoffGuard {
         admission,
         hooks,

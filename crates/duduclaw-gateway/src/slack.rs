@@ -1527,7 +1527,8 @@ async fn handle_interactive_envelope(
             },
             &crate::approval::chat_admin::press::PressOrigin {
                 message_id: payload["message"]["ts"].as_str().map(str::to_owned),
-                private: false,
+                private: payload["channel"]["id"].as_str().is_some_and(|id|
+                    id.strip_prefix('D').is_some_and(|tail| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_alphanumeric()))),
                 account: crate::chat_link_intercept::account_label("slack", agent_name),
                 dm: payload["channel"]["id"].as_str().unwrap_or("").into(),
             },

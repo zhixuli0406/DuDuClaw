@@ -283,6 +283,13 @@ pub(crate) fn apply_runtime_with_limits(
             }
         }
     }
+    if let Some(value) = rt.get("fallbacks") {
+        let values = value.as_array().ok_or("runtime.fallbacks must be an array of strings")?;
+        let values = values.iter().map(|v| v.as_str().map(|v| toml::Value::String(v.into()))
+            .ok_or("runtime.fallbacks must be an array of strings")).collect::<Result<Vec<_>, _>>()?;
+        section.insert("fallbacks".into(), toml::Value::Array(values));
+        changes.push("runtime.fallbacks updated".into());
+    }
     if let Some(value) = utility_provider {
         match value.as_str().map(str::trim).filter(|v| !v.is_empty()) {
             None => {

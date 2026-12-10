@@ -22,6 +22,7 @@ pub(crate) fn extract_tool_detail(block: &serde_json::Value) -> Option<String> {
 /// dependency. Returns an error when no API key is configured — OAuth-only
 /// setups should delegate via the CLI/PTY path instead.
 pub async fn call_direct_api_delegate(
+    agent_id: &str,
     prompt: &str,
     model: &str,
     system_prompt: &str,
@@ -30,8 +31,10 @@ pub async fn call_direct_api_delegate(
     let api_key = get_api_key(home_dir)
         .await
         .ok_or_else(|| "No API key configured for Direct API delegation".to_string())?;
-    let resp =
-        crate::direct_api::call_direct_api(&api_key, model, system_prompt, prompt, &[]).await?;
+    let permit = crate::model_tier::require(home_dir, Some(agent_id), model, crate::model_tier::TierSite::DirectApi)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+    let resp = permit.scope(crate::direct_api::call_direct_api(&api_key, model, system_prompt, prompt, &[])).await?;
     Ok(resp.text)
 }
 
@@ -123,16 +126,17 @@ pub(super) async fn try_operator_direct_api_tool_loop(
 
     let auth = duduclaw_llm::ApiAuth::new(api_key.to_string());
     // Thinking display: a read-only tap reports each round's thinking blocks
-    // after the fact (summaries, omitted, redacted); the parts the loop
+    // and streams answers through the shared gate; the parts the loop
     // replays — signatures and redacted data included — are untouched.
     let provider = crate::thinking::llm_tap::ReasoningTap::new(
         duduclaw_llm::providers::AnthropicProvider::new(auth),
         "anthropic_api",
         crate::thinking::ThinkingKind::Summary,
-        false,
+        true,
     );
 
     let mut req = build_operator_tool_chat_request(model, system_prompt, user_prompt, tools);
+    crate::prompt_identity::add_owner_ask_to_request(&mut req, home_dir).await;
     // Ask for a thinking summary only when this turn's viewer reads thinking
     // text; the provider attaches it only to a model that thinks anyway.
     // `None` ⇒ the request body is unchanged.

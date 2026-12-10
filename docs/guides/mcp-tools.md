@@ -354,6 +354,14 @@ Kokoro or Piper models. Paid TTS keys are held only by the gateway and are not
 available to this process. Audio is returned as base64, in MP3 or WAV format
 according to the provider.
 
+## Automation rules
+
+`autopilot_list` returns company-wide rule counts (`total`, `enabled`, and
+`disabled`) alongside the rules. By default it lists enabled rules only;
+pass `{"enabled_only": false}` to include disabled rules. The dashboard's
+manager page is scoped to the manager's department, so its visible list can
+differ from this MCP tool's company-wide counts.
+
 ## Per-employee tool list pruning
 
 In an employee's overview, Admins can open **Tool list pruning** to select a mode, inspect unused tools and estimated token savings, or restore the list while pruning is on. The selector uses the existing employee update path. The status and restore RPCs are Admin-only: `agents.tool_pruning_status {agent_id}` and `agents.tool_pruning_restore {agent_id}`. Estimates use each candidate tool's serialized definition length divided by four; they are not tokenizer measurements or measured provider savings.
@@ -1164,10 +1172,39 @@ Per-employee changes use the admin browser RPC `odoo.agent_access_set {agent_id,
 
 History follows `[channels] record_outbound_notices` and outbound re-redaction. An ambiguous destination is not recorded. History failures do not turn a delivered message into a send failure. Only when the loopback connection cannot be established does MCP use the direct sender under the existing tool and recipient gates, consuming any exact-message approval once. A successful direct send still reports success, with a warning that history was not recorded. Authentication refusals, timeouts, lost replies, and unverifiable responses never trigger direct sending or automatic retries. Check the destination before retrying an uncertain send.
 
+### `ask_owner` — pause a turn to ask its owner
+
+`ask_owner` accepts `question` (1–1,000 Unicode characters), `options` (2–4
+strings of 1–60 characters each), a required zero-based `default_option`, and
+optional integer `wait_mins`. The gateway clamps the wait to the configured
+bounds and any goal deadline. Unknown fields, including `approval_id`, are
+refused. The caller cannot supply an employee, owner, session or task selector.
+
+The tool is listed and callable only when the signed gateway route confirms
+that this employee's live turn can ask: an eligible private chat, its own goal
+round, or a schedule. Groups, autopilot and unknown turns cannot ask. Disabling
+`[owner_ask] enabled` hides it; an unavailable or unverifiable route refuses it.
+Its scope is `admin` and effect is `Draft`; these never bypass turn eligibility.
+Protected runs use the host's employee grant and registered conversation turn.
+
+A successful call returns `id`, `paused: true` and `end_round: true` immediately.
+The AI must end the turn; it must not poll or continue working while waiting.
+The tool list becomes empty and further calls in that turn are refused. An
+unreadable pause status also stops tools. Options, answers and timeout defaults
+are data, never authorization, and cannot replace an approval card.
+
 ### `goal_ask` — ask a human during a goal round
 
+**Deprecated since v1.88.0; removal may start in v1.90.0.** The old name stays
+listed and callable under its existing goal-round gates, with the description
+prefix `[deprecated → ask_owner]`. Use `ask_owner` in new integrations.
+Calls with 2–4 options forward to `ask_owner`, selecting the first option as the
+default and rounding `ttl_secs` up to minutes (omitted: 1,440 minutes), then
+applying the gateway's wait bounds. Forwarding also requires live route
+eligibility. Calls with 0–1 options keep the legacy flow described below.
+
 `goal_ask` accepts `question` (1–1,000 Unicode characters), optional `options`
-(up to five strings of 1–60 characters each), and optional positive integer
+(0–1 strings of 1–60 characters each in the legacy flow), and optional positive integer
 `ttl_secs` (default 86,400 seconds, capped at the task's deadline). Unknown
 arguments and malformed values are refused; it has no task or employee selector.
 

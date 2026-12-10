@@ -157,6 +157,7 @@ mod evolution_rpc;
 mod playbook_rpc;
 mod channel_util;
 mod runtime_models_rpc;
+mod model_tiers_rpc;
 mod system_update_config;
 mod delegation_rpc;
 mod org_chart_rpc;
@@ -235,6 +236,7 @@ mod runs_rpc;
 mod runs_live;
 mod chat_sessions_rpc;
 mod chat_threads_rpc;
+mod owner_asks_rpc;
 mod bound_history_rpc;
 mod bound_runs_rpc;
 mod bound_search_rpc;
@@ -650,6 +652,10 @@ impl MethodHandler {
             return frame;
         }
 
+        if method.split('.').next() == Some("owner_asks") {
+            return boxed_frame(|| self.handle_owner_asks(method, params, ctx)).await;
+        }
+
         // Migration review is gateway-owned; plugins cannot replace its gates.
         if method.split('.').take(2).eq(["migration", "confirmations"]) {
             if let Err(error) = acl::require_role(ctx, UserRole::Admin) {
@@ -674,6 +680,11 @@ impl MethodHandler {
         // handler applies the per-method role (self-service or Admin + step-up).
         if isolation_employee_rpc::owns(method) {
             return boxed_frame(|| self.handle_isolation_employee(method, params, ctx)).await;
+        }
+
+        // Tier policy is gateway-owned; unregistered methods never reach extensions.
+        if method.split('.').next() == Some("model_tiers") || method == "me.model_cap" {
+            return boxed_frame(|| self.handle_model_tiers_rpc(method, params, ctx)).await;
         }
 
         // Session administration cannot be replaced by an extension. The

@@ -70,7 +70,8 @@ pub struct ToolCatalogEntry {
 }
 
 /// MCP compatibility tools currently within their deprecation window.
-pub const DEPRECATED_MCP_TOOLS: &[&str] = &[];
+// Deprecated in v1.88.0; keep listed/callable until removal in v1.90.0.
+pub const DEPRECATED_MCP_TOOLS: &[&str] = &["goal_ask"];
 
 /// Is this MCP tool name a deprecated alias? Exact match, never a prefix or
 /// substring test (coding convention 2).
@@ -1219,7 +1220,8 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
         "admin",
         "task",
     ),
-    ("goal_ask", "Ask a human during your own goal round", "admin", "task"),
+    ("ask_owner", "Ask the owner and pause the current turn", "admin", "task"),
+    ("goal_ask", "[deprecated → ask_owner] Ask a human during your own goal round", "admin", "task"),
     ("tasks_complete", "Mark a board task done", "admin", "task"),
     ("tasks_block", "Mark a board task blocked", "admin", "task"),
     ("credential_declare", "Declare a held credential service without its value", "admin", "task"),
@@ -2025,6 +2027,20 @@ mod tests {
         assert_eq!(office.scope, "skill:execute");
         assert_eq!(office.kind, "mcp");
         assert_eq!(office.category, "office");
+    }
+
+    #[test]
+    fn owner_ask_catalog_scope_and_deprecation_match_wire_tools() {
+        let catalog = builtin_tool_catalog();
+        for name in ["ask_owner", "goal_ask"] {
+            let entry = catalog.iter().find(|entry| entry.name == name).unwrap();
+            let tool = crate::mcp_tool_defs::tools().find(|tool| tool.name == name).unwrap();
+            assert_eq!(entry.scope, "admin");
+            assert_eq!(crate::mcp_tool_scope::tool_requires_scope(name), Some(crate::mcp_tool_scope::Scope::Admin));
+            assert_eq!(entry.deprecated, name == "goal_ask");
+            assert_eq!(entry.deprecated, tool.description.starts_with("[deprecated → ask_owner]"));
+            assert!(!REMOVED_MCP_TOOLS.iter().any(|removed| removed.name == name));
+        }
     }
 
     #[test]

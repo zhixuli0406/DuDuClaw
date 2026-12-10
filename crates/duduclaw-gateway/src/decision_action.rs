@@ -50,6 +50,8 @@
 /// subsystem filed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecisionSource {
+    /// An owner question; answers never authorize an action.
+    OwnerAsk,
     /// A goal-loop task parked awaiting a human (`TaskStore`).
     Goal,
     /// A goal-loop kickoff gate — an `ApprovalBroker` row that must clear
@@ -77,6 +79,7 @@ impl DecisionSource {
     /// The short wire token.
     pub fn token(self) -> &'static str {
         match self {
+            Self::OwnerAsk => "ask",
             Self::Goal => "goal",
             Self::Kickoff => "kick",
             Self::Approval => "apv",
@@ -89,6 +92,7 @@ impl DecisionSource {
 
     pub(crate) fn from_token(s: &str) -> Option<Self> {
         match s {
+            "ask" => Some(Self::OwnerAsk),
             "goal" => Some(Self::Goal),
             "kick" => Some(Self::Kickoff),
             "apv" => Some(Self::Approval),
@@ -106,6 +110,7 @@ impl DecisionSource {
     /// "tidied up" to match the wire tokens.
     pub fn namespace(self) -> &'static str {
         match self {
+            Self::OwnerAsk => "owner_ask",
             Self::Goal => "goal_task",
             Self::Kickoff => "goal_kickoff",
             Self::Approval => "approval",
@@ -188,6 +193,7 @@ impl DecisionAct {
     /// routing gates fail closed).
     pub fn valid_for(self, source: DecisionSource) -> bool {
         match source {
+            DecisionSource::OwnerAsk => self == Self::Reply,
             DecisionSource::Goal => {
                 matches!(
                     self,
@@ -342,7 +348,8 @@ fn parse_legacy(data: &str) -> Option<DecisionAction> {
 mod tests {
     use super::*;
 
-    const ALL_SOURCES: [DecisionSource; 7] = [
+    const ALL_SOURCES: [DecisionSource; 8] = [
+        DecisionSource::OwnerAsk,
         DecisionSource::Goal,
         DecisionSource::Kickoff,
         DecisionSource::Approval,

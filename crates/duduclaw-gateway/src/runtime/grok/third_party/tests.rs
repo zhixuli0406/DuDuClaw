@@ -495,6 +495,7 @@ async fn the_explore_lane_is_refused_before_anything_is_written() {
     use crate::runtime::AgentRuntime;
     let (home, dir) = employee(Some(broker_mcp_json().as_str()));
     let ctx = crate::runtime::RuntimeContext {
+        native: None,
         agent_dir: Some(dir.clone()),
         system_prompt: String::new(),
         model: String::new(),
@@ -505,7 +506,7 @@ async fn the_explore_lane_is_refused_before_anything_is_written() {
         conversation_history: Vec::new(),
         capabilities: None,
         account_pool: Vec::new(),
-        effort: None,
+        effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
         allow_cross_family_failover: false,
     };
     let rt = crate::runtime::grok::GrokRuntime::new();

@@ -10,7 +10,7 @@ use super::*;
 /// `os_operator::strip_system_operator_pending_tag` is fail-open (returns the
 /// input unchanged when no tag is present), so this is a no-op on the
 /// overwhelming majority of replies that never went through O-4 at all.
-pub(super) fn strip_operator_pending_marker(raw: &str) -> (String, Option<serde_json::Value>) {
+pub(crate) fn strip_operator_pending_marker(raw: &str) -> (String, Option<serde_json::Value>) {
     let (stripped, marker) = crate::os_operator::strip_system_operator_pending_tag(raw);
     let artifact = marker
         .as_ref()
@@ -88,7 +88,7 @@ pub(super) async fn append_turn_assistant(
         history
     } else { None };
     let text = history.as_deref().unwrap_or(text);
-    let pending = WEBCHAT_TURN_DELIVERY.try_with(|_| ()).is_ok();
+    let pending = WEBCHAT_TURN_DELIVERY.try_with(|_| ()).is_ok() || crate::owner_ask::chat::rpc_turn();
     let result = sessions
         .append_delivery_message_in(sid, "assistant", text, tokens, None, pending, generation)
         .await;

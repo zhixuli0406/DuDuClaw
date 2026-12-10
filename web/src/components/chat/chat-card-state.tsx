@@ -10,7 +10,7 @@ export function cardReadDenied(error: unknown): boolean {
   const code = rpcErrorCode(error);
   if (code) return ['forbidden', 'permission_denied', 'unauthorized', 'login_required'].includes(code);
   // Owner RPCs currently return plain strings; remove this fallback after backend migration.
-  return ['forbidden', 'permission_denied', 'unauthorized', 'permission denied', '沒有權限檢視或決定這張卡。', '請登入後再確認自己的卡片。'].includes(rpcErrorMessage(error) ?? '');
+  return ['forbidden', 'permission_denied', 'unauthorized', 'permission denied', '沒有權限檢視或決定這張卡。', '請登入後再確認自己的卡片。', '無法回答這個問題，請確認身分與對話是否仍有效。'].includes(rpcErrorMessage(error) ?? '');
 }
 
 export function useCardRead<T>(read: () => Promise<T>, interval = 0) {

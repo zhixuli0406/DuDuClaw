@@ -1,6 +1,55 @@
 use super::*;
 
 #[tokio::test]
+async fn error_after_chunks_sends_reset_first() {
+    let (tx, mut rx) = outbound_channel();
+    let mut sink = TurnSink::new(tx, "webchat:member", Some("c".into()), "m").acknowledged();
+    sink.send(Message::Text(r#"{"type":"assistant_chunk","content":"prefix","seq":1,"block":0,"epoch":0}"#.into())).await.unwrap();
+    let failed = tokio::spawn(async move {
+        sink.send(Message::Text(r#"{"type":"error","message":"failed"}"#.into())).await
+    });
+    for kind in ["assistant_chunk", "assistant_stream_reset", "error"] {
+        let frame = rx.recv().await.unwrap();
+        let Message::Text(text) = &frame.message else { panic!("text"); };
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(value["type"], kind);
+        assert_eq!(value["conv"], "c");
+        assert_eq!(value["session_id"], "webchat:member");
+        assert_eq!(value["msg_id"], "m");
+        if kind == "assistant_stream_reset" { assert_eq!(value["reason"], "failed"); }
+        if kind == "error" { frame.ack.unwrap().send(true).unwrap(); }
+        else { assert!(frame.ack.is_none()); }
+    }
+    failed.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn silent_after_chunks_sends_reset() {
+    let (tx, mut rx) = outbound_channel();
+    let mut sink = TurnSink::new(tx, "webchat:member", None, "m").acknowledged();
+    sink.send(Message::Text(r#"{"type":"assistant_chunk","content":"prefix"}"#.into())).await.unwrap();
+    // The deliberate-silence branch calls this without sending a done/error.
+    sink.clone().reset_answer_if_sent().await;
+    sink.reset_answer_if_sent().await;
+    sink.send(Message::Text(r#"{"type":"assistant_chunk","content":"late"}"#.into())).await.unwrap();
+    sink.value(serde_json::json!({"type":"sentinel"})).await;
+    for kind in ["assistant_chunk", "assistant_stream_reset", "sentinel"] {
+        let frame = rx.recv().await.unwrap();
+        assert!(frame.ack.is_none());
+        let Message::Text(text) = frame.message else { panic!("text"); };
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["type"], kind);
+        if kind == "assistant_stream_reset" { assert_eq!(value["reason"], "failed"); }
+    }
+    let (tx, mut rx) = outbound_channel();
+    let sink = TurnSink::new(tx, "webchat:member", None, "empty");
+    sink.reset_answer_if_sent().await;
+    sink.frame(ChatMessage::error_coded("sentinel", "test")).await;
+    let Message::Text(text) = rx.recv().await.unwrap().message else { panic!("text"); };
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["type"], "error");
+}
+
+#[tokio::test]
 async fn sessions_run_concurrently_and_same_session_is_fifo_across_sockets() {
     let registry = Arc::new(Registry::default());
     let first = registry

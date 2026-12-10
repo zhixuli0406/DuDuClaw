@@ -18,6 +18,13 @@ use super::selectors::{self, SelectorInput, SelectorSources};
 /// CLI supplies its adapter before start_gateway. The gateway owns every input;
 /// the adapter must authenticate its original dispatcher and check completeness.
 pub trait DispatcherFactory: Send + Sync {
+    /// Process-free guidance preflight. Default denies; the binary adapter
+    /// reuses the real tools/list policy with gateway-attested turn eligibility.
+    fn owner_ask_visible<'a>(&'a self, _home: &'a Path, _agent: &'a str,
+        _lane: &'a duduclaw_core::ProcessLane, _eligible: bool)
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async { false })
+    }
     fn create(&self, input: DispatcherInput) -> Result<Arc<dyn Dispatcher>, VerificationError>;
     fn verify_producers(&self, _execution: &dyn ExecutionPlanFactory, _worker: &dyn WorkerPlanFactory,
         _connectors: &dyn BoundConnectorExecutor, _selection: &dyn LiveConnectorSelectionPolicy)
@@ -106,6 +113,13 @@ static DISPATCHER: OnceLock<Arc<dyn DispatcherFactory>> = OnceLock::new();
 static OWNER: OnceLock<Arc<BootOwner>> = OnceLock::new();
 static STATUS: OnceLock<BootStatus> = OnceLock::new();
 static CONNECTOR_FACTORY: OnceLock<Arc<dyn ConnectorProviderFactory>> = OnceLock::new();
+
+pub(crate) async fn owner_ask_visible(home: &Path, agent: &str, eligible: bool) -> bool {
+    let Some(factory) = DISPATCHER.get() else { return false; };
+    let lane = if crate::explore_lane::in_explore() { duduclaw_core::ProcessLane::Explore }
+        else { duduclaw_core::ProcessLane::current() };
+    factory.owner_ask_visible(home, agent, &lane, eligible).await
+}
 
 pub fn install_dispatcher_factory(factory: Arc<dyn DispatcherFactory>) -> Result<(), VerificationError> {
     if ATTEMPTED.load(Ordering::Acquire) { return Err(VerificationError::Unavailable); }

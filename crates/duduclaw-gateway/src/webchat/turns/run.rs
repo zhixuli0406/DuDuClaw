@@ -588,14 +588,15 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         return;
     }
     if reply.trim().is_empty() && deliberate_silence {
-        // Kept silent on purpose (failsafe mute, breaker,
-        // access gate): no frame, as before (review L1).
+        // There is no final answer to replace a previously streamed prefix.
+        sink.reset_answer_if_sent().await;
         guarded.refuse_delivery();
         rollback_owned_webchat_archives(&owned_archives).await;
         warn!("WebChat: reply withheld by design — skipping send");
         return;
     }
     if reply.trim().is_empty() {
+        sink.reset_answer_if_sent().await;
         // B10: an explicit frame, so the page and the
         // widget stop waiting for this message (the
         // dashboard keeps its input locked until a
@@ -629,6 +630,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         sid, &ticket.id, &ticket.delivery_cancel).await;
     cards.extend(turn_cards.tasks(&state.ctx.home_dir, sid, Some(&ticket.id), None,
         &ticket.delivery_cancel).await);
+    cards.extend(turn_cards.owner_questions(&state, sid, &ticket.id).await);
     let process_agent = answering_agent.map(|id| state.ctx.home_dir.join("agents").join(id));
     let process_level = crate::thinking::policy::resolve(
         &state.ctx.home_dir, process_agent.as_deref(), sid, is_widget_visitor(&auth_user),
@@ -657,6 +659,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         }
         let send_result = send_terminal(&state, &auth_user, answering_agent, sid, &ticket.delivery_cancel, credential.as_ref(), &mut sink, &guarded, &owned_archives, Message::Text(json.into()), &mut Vec::new()).await;
         if send_result == Err(Undelivered::Notice) {
+            sink.reset_answer_if_sent().await;
             notify_undelivered(&state, &auth_user, answering_agent, sid, credential.as_ref(), &sink.msg_id, &ticket.id,
                 &ticket.delivery_cancel).await;
         }
