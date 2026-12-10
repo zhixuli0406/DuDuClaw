@@ -39,9 +39,10 @@ const READER_INTENT_RETRY: std::time::Duration = std::time::Duration::from_milli
 const READER_INTENT_POLL: std::time::Duration = std::time::Duration::from_micros(200);
 const WRITER_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Near-nonblocking admission: writer contention or unreadable state denies
-/// after at most `READER_INTENT_RETRY`, never waiting on the async executor
-/// for as long as a revocation that needs that executor could take.
+/// Near-nonblocking admission: writer contention denies after at most
+/// `READER_INTENT_RETRY`, never waiting on the async executor for as long as a
+/// revocation that needs that executor could take. (Creating the namespace and
+/// the readiness read still take the EPOCH lock with their own 2 s bound.)
 pub fn transport_lease(home: &Path) -> Result<RegistryLease, Unreadable> {
     let namespace = namespace(home)?;
     let intent = namespace.file(INTENT).map_err(unreadable)?;
