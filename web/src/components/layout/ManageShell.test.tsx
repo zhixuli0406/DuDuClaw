@@ -62,7 +62,7 @@ describe('ManageShell management rail', () => {
       .filter(Boolean);
     expect(links).toEqual([
       en['manage.channels'],
-      en['manage.integrations'],
+      en['manage.tools'],
       en['manage.accounts'],
       en['manage.updates'],
       en['setup.title'],
@@ -71,6 +71,16 @@ describe('ManageShell management rail', () => {
     // The former group labels are gone with the grouping itself.
     expect(screen.queryByText('Operations')).not.toBeInTheDocument();
     expect(screen.queryByText('Billing & licensing')).not.toBeInTheDocument();
+  });
+
+  it.each(['enterprise', 'personal'] as const)('opens company tools in the management rail on %s', edition => {
+    useSystemStore.setState({ status: { edition_profile: edition } as never });
+    renderManage('/manage/tools');
+    const link = screen.getByRole('link', { name: en['manage.tools'] });
+    expect(link).toHaveAttribute('href', '/manage/tools');
+    expect(link).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByText('/manage/tools page')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: en['manage.integrations'] })).not.toBeInTheDocument();
   });
 
   it('unfolds the 進階設定 sub-list, and keeps 進階設定 lit, inside that subtree', () => {
@@ -97,7 +107,7 @@ describe('ManageShell management rail', () => {
     expect(active).toHaveAttribute('aria-current', 'page');
     expect(active.className).toContain('bg-surface-selected');
 
-    const inactive = screen.getByRole('link', { name: en['manage.integrations'] });
+    const inactive = screen.getByRole('link', { name: en['manage.tools'] });
     expect(inactive).not.toHaveAttribute('aria-current', 'page');
     expect(inactive.className).toContain('text-muted-foreground');
   });

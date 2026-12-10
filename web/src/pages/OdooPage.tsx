@@ -43,7 +43,7 @@ const FEATURE_MODULES = ['crm', 'sale', 'inventory', 'accounting', 'project', 'h
 type FeatureKey = (typeof FEATURE_MODULES)[number];
 
 /**
- * OdooPage — Odoo ERP tab of `/manage/integrations` (MDS Settings surface).
+ * OdooPage — Odoo ERP tab of `/manage/tools` (MDS Settings surface).
  * A slim header (description + connection status + Save) over Settings-式 cards:
  * connection credentials, feature modules, sync (polling/webhook) and a
  * per-AI-employee credential override. The test-before-save flow and the

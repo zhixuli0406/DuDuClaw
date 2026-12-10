@@ -179,6 +179,7 @@ describe('CompanyToolsPage', () => {
     await user.click(await screen.findByRole('button', { name: 'Add Notes' }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByRole('button', { name: 'Enable' })).toBeDisabled();
+    expect(within(dialog).getByLabelText('API_KEY')).toHaveAttribute('type', 'password');
     await user.type(within(dialog).getByLabelText('API_KEY'), 'typed-secret');
     await user.click(within(dialog).getByRole('button', { name: 'Enable' }));
     await screen.findByRole('checkbox', { name: 'Sam' });

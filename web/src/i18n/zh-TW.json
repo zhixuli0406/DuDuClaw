@@ -4354,6 +4354,8 @@
   "nav.mobile.label": "主要導覽",
   "manage.channels": "通道",
   "manage.channels.desc": "訊息通道機器人",
+  "manage.tools": "公司工具",
+  "manage.tools.desc": "內建整合與已加入的工具",
   "manage.integrations": "整合",
   "manage.integrations.desc": "工具連線與 Odoo",
   "manage.billing": "帳務",

@@ -4354,6 +4354,8 @@
   "nav.mobile.label": "Primary",
   "manage.channels": "Channels",
   "manage.channels.desc": "Messaging channel bots",
+  "manage.tools": "Company tools",
+  "manage.tools.desc": "Built-in integrations and added tools",
   "manage.integrations": "Integrations",
   "manage.integrations.desc": "Tool connections and Odoo",
   "manage.billing": "Billing",

@@ -317,7 +317,7 @@ export function RedactionSystemsCard({
             onDeleteCustom={(s) => setDeleteTarget({ kind: 'custom', name: s.name, label: s.label })}
             onEgressChange={handleEgressChange}
             onJumpToRules={onJumpToRules}
-            onGoToIntegrations={() => navigate('/manage/integrations?tab=odoo')}
+            onGoToIntegrations={() => navigate('/manage/tools?tab=odoo')}
             onOpenGrants={openGrantDialog}
           />
         ))}

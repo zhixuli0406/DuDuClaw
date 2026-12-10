@@ -4354,6 +4354,8 @@
   "nav.mobile.label": "主ナビ",
   "manage.channels": "チャネル",
   "manage.channels.desc": "メッセージチャネルボット",
+  "manage.tools": "会社のツール",
+  "manage.tools.desc": "組み込み連携と追加したツール",
   "manage.integrations": "連携",
   "manage.integrations.desc": "ツール接続とOdoo",
   "manage.billing": "課金",

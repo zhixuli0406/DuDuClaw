@@ -17,6 +17,7 @@ import {
 } from './nav-model';
 import { filterVisible, isVisible } from '@/lib/nav-visibility';
 import { crumbsFor } from './nav-model';
+import appSource from '../../App.tsx?raw';
 
 describe('machine console visibility', () => {
   it('shows the machine entry only to administrators in both editions', () => {
@@ -824,5 +825,21 @@ describe('model tier management navigation', () => {
     const items = [...personalPrimaryItems, ...personalAdvancedGroup.items,
       ...navGroupsForEdition(true).flatMap(group => group.items), ...manageNav];
     expect(items.some(item => item.to === '/manage/model-tiers')).toBe(false);
+  });
+});
+
+describe('company tools management navigation', () => {
+  it('points to the real canonical route with the 1.88.0 badge in both editions', () => {
+    const entry = manageNav.find(item => item.to === '/manage/tools');
+    expect(entry).toMatchObject({ label: 'manage.tools', desc: 'manage.tools.desc', minRole: 'admin', newIn: '1.88.0' });
+    expect(appSource).toMatch(/<Route path="tools" element=\{<CompanyToolsPage \/>\} \/>/);
+    expect(crumbsFor('/manage/tools').at(-1)?.labelId).toBe('manage.tools');
+    for (const personal of [false, true]) {
+      expect(isVisible(entry!, 'admin', personal)).toBe(true);
+      expect(isVisible(entry!, 'manager', personal)).toBe(false);
+      expect(isVisible(entry!, 'employee', personal)).toBe(false);
+      const items = [...primaryItemsForEdition(personal), ...navGroupsForEdition(personal).flatMap(group => group.items), ...manageNav];
+      expect(items.some(item => item.to === ['', 'manage', 'integrations'].join('/'))).toBe(false);
+    }
   });
 });

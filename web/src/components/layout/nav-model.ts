@@ -637,7 +637,7 @@ export function primaryItemsForEdition(isPersonal: boolean): NavItem[] {
  */
 export const manageNav: NavItem[] = [
   { to: '/manage/channels', icon: Radio, label: 'manage.channels', desc: 'manage.channels.desc', minRole: 'admin' },
-  { to: '/manage/integrations', icon: Plug, label: 'manage.integrations', desc: 'manage.integrations.desc', minRole: 'admin' },
+  { to: '/manage/tools', icon: Plug, label: 'manage.tools', desc: 'manage.tools.desc', minRole: 'admin', newIn: '1.88.0' },
   // 帳戶與登入 — lifted out of the billing page's second tab (2026-08-04, D16 /
   // D18). One-click CLI sign-in was the single most-asked-for thing nobody
   // could find; it now has its own top-level management entry. N-3 (2026-08,

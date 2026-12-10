@@ -19,7 +19,7 @@ export function toolStatusClass(source: CompanyToolSource): string {
 }
 const priority: Record<string, number> = { changed: 0, unsupported: 1, enabled: 2, disabled: 3 };
 const builtinNames = { google: 'Google Workspace', github: 'GitHub', odoo: 'Odoo' };
-const builtinLinks = { google: '/manage/integrations?tab=google', github: '/manage/integrations?tab=mcp', odoo: '/manage/integrations?tab=odoo' };
+const builtinLinks = { google: '/manage/tools?tab=google', github: '/manage/tools?tab=tools', odoo: '/manage/tools?tab=odoo' };
 
 export function ToolList({ data, personal, onSelect, onAdd, onBuiltin, children }: {
   data: CompanyToolsList;

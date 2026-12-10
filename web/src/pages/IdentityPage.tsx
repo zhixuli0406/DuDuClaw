@@ -78,7 +78,7 @@ function Field({
 
 /**
  * IdentityPage — dashboard surface for RFC-21 §1 identity resolution (MDS,
- * embedded as the "identity" tab of `/manage/integrations`). Lets the operator
+ * embedded as the "identity" tab of `/manage/tools`). Lets the operator
  * pick which provider answers "who sent this message?", configure the Notion
  * People DB, and test-resolve an identifier live.
  */
