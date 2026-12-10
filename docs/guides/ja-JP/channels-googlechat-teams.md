@@ -256,4 +256,4 @@ Google ドキュメント／スプレッドシートのプレビューリンク�
 
 ## Drive の PDF・Office 文書を読む
 
-許可されたネイティブ Google 接続を持つ AI 社員は、Linux の隔離文書サービスを利用できる場合、`drive_read` で Drive の PDF・Office 文書から文字を抽出できます。[形式と制限](mcp-tools.md#drive-document-text)を参照してください。Chat ボットの認証情報だけでは Drive を読めず、送信者の接続で添付ファイルを読むには、上記の DM 設定と本人の同意が必要です。
+許可されたネイティブ Google 接続を持つ AI 社員は、Linux の隔離文書サービスまたは macOS の隔離子プロセスを利用できる場合、`drive_read` で Drive の PDF・Office 文書から文字を抽出できます。Windows は非対応です。[形式と制限](mcp-tools.md#drive-document-text)を参照してください。Chat ボットの認証情報だけでは Drive を読めず、送信者の接続で添付ファイルを読むには、上記の DM 設定と本人の同意が必要です。

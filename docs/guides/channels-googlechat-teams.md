@@ -252,4 +252,4 @@ Google Docs/Sheets smart-chip links are included as untrusted message text, with
 
 ## Reading PDF and Office files from Drive
 
-An employee with an authorized native Google connection can use `drive_read` to extract PDF/Office text from Drive on Linux with the isolated document service available. See [formats and limits](mcp-tools.md#drive-document-text). Chat bot credentials alone do not authorize Drive reads, sender-connection attachment reading requires the DM setting and member consent described above.
+An employee with an authorized native Google connection can use `drive_read` to extract PDF/Office text from Drive when the Linux isolated document service or the macOS isolated child is available. Windows is not supported. See [formats and limits](mcp-tools.md#drive-document-text). Chat bot credentials alone do not authorize Drive reads, sender-connection attachment reading requires the DM setting and member consent described above.

@@ -189,4 +189,4 @@ AI 員工使用你的 Google 連線時，寫入需要第二次 Google 同意，�
 
 ## 讀取雲端硬碟的 PDF 與 Office 文件
 
-原生 `drive_read` 在 Linux 隔離文件服務可用時支援 PDF 與 Office 文字擷取。沿用原本的 Google 身分、雲端硬碟權限與員工同意設定，詳見[文件格式與限制](mcp-tools.md#drive-document-text)。這項功能不會自動改用 Google Chat 發話者的本人連線讀附件。
+原生 `drive_read` 在 Linux 隔離文件服務或 macOS 隔離子程式可用時支援 PDF 與 Office 文字擷取。Windows 不支援。macOS 隔離子程式不擷取 .xls 與 .ods。沿用原本的 Google 身分、雲端硬碟權限與員工同意設定，詳見[文件格式與限制](mcp-tools.md#drive-document-text)。這項功能不會自動改用 Google Chat 發話者的本人連線讀附件。

@@ -189,4 +189,4 @@ AI 社員があなた自身の Google 接続を使う場合、書き込みには
 
 ## Drive の PDF・Office 文書を読む
 
-ネイティブ `drive_read` は Linux の隔離文書サービスを利用できる場合、PDF・Office の文字抽出に対応します。Google の利用者、Drive 権限、AI 社員への同意は従来どおりです。[形式と制限](mcp-tools.md#drive-document-text)を参照してください。この機能は Google Chat の送信者本人の接続による添付ファイルの自動読み取りを追加しません。
+ネイティブ `drive_read` は、Linux の隔離文書サービスまたは macOS の隔離子プロセスを利用できる場合、PDF・Office の文字抽出に対応します。Windows は非対応です。macOS の隔離子プロセスは .xls と .ods を抽出しません。Google の利用者、Drive 権限、AI 社員への同意は従来どおりです。[形式と制限](mcp-tools.md#drive-document-text)を参照してください。この機能は Google Chat の送信者本人の接続による添付ファイルの自動読み取りを追加しません。
