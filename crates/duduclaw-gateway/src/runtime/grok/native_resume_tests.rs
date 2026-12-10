@@ -9,7 +9,7 @@ tokio::task_local! {
     pub(super) static AUTH_HOME: PathBuf;
     pub(super) static TIMEOUT_SECS: u64;
 }
-const SESSION: &str = "webchat:native-fixture";
+pub(crate) const SESSION: &str = "webchat:native-fixture";
 
 // No network, model or actual Grok invocation. Reject precreated -s UUIDs
 // just like Grok; record argv and restored bytes before writing a response.
@@ -60,16 +60,16 @@ if mode == 'after-output':
 print('answer', flush=True)
 "#;
 
-pub(super) struct Fixture {
-    pub(super) home: crate::fs_safe::GatewayTestHome,
+pub(crate) struct Fixture {
+    pub(crate) home: crate::fs_safe::GatewayTestHome,
     sessions: crate::session::SessionManager,
-    context: RuntimeContext,
+    pub(crate) context: RuntimeContext,
     runtime: GrokRuntime,
     generation: String,
 }
 
 impl Fixture {
-    pub(super) async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let home = crate::fs_safe::gateway_private_test_home();
         duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
         std::fs::write(home.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
@@ -95,7 +95,9 @@ impl Fixture {
         Self { home, sessions, context, runtime: GrokRuntime { grok_path: bin.to_str().unwrap().into() }, generation }
     }
 
-    async fn prepare(&mut self, message: &str) {
+    pub(crate) fn generation(&self) -> &str { &self.generation }
+
+    pub(crate) async fn prepare(&mut self, message: &str) {
         use crate::runtime::prompt_budget::{PromptLayout, PromptSection};
         let user = self.sessions.append_message_with_id(SESSION, "user", message, 1).await.unwrap();
         let mut layout = PromptLayout::default();
@@ -112,11 +114,11 @@ impl Fixture {
             }, &self.sessions, &crate::channel_reply::history::ThreadMerge::default()).await);
     }
 
-    pub(super) async fn run(&self, message: &str) -> Result<RuntimeResponse, String> {
+    pub(crate) async fn run(&self, message: &str) -> Result<RuntimeResponse, String> {
         AUTH_HOME.scope(self.home.path().join("auth"), self.runtime.execute(message, &self.context)).await
     }
 
-    async fn first(&mut self) {
+    pub(crate) async fn first(&mut self) {
         self.prepare("first").await;
         let response = self.run("first").await.unwrap();
         self.sessions.append_message(SESSION, "assistant", &response.content, 1).await.unwrap();
@@ -132,7 +134,7 @@ impl Fixture {
             .load("grok", "worker", SESSION, &self.generation).unwrap().unwrap()
     }
 
-    pub(super) fn read(&self, call: usize, name: &str) -> String {
+    pub(crate) fn read(&self, call: usize, name: &str) -> String {
         std::fs::read_to_string(self.home.path().join(format!("call-{call}/{name}"))).unwrap()
     }
 
@@ -144,7 +146,7 @@ impl Fixture {
     }
 
     fn mode(&self, mode: &str) { std::fs::write(self.home.path().join("mode"), format!("{mode}\n")).unwrap(); }
-    fn count(&self) -> usize { std::fs::read_to_string(self.home.path().join("count")).unwrap().trim().parse().unwrap() }
+    pub(crate) fn count(&self) -> usize { std::fs::read_to_string(self.home.path().join("count")).unwrap().trim().parse().unwrap() }
     fn assert_clean(&self) {
         assert_eq!(std::fs::read_dir(crate::runtime::codex::owned_home::run_parent(self.home.path())).unwrap().count(), 0);
     }

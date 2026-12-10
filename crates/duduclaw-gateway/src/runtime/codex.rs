@@ -2449,7 +2449,7 @@ pub(crate) mod process_tests;
 
 #[cfg(all(test, unix))]
 #[path = "codex/native_resume_tests.rs"]
-mod native_resume_tests;
+pub(crate) mod native_resume_tests;
 
 impl CodexRuntime {
     /// Execute and return chunks. Codex CLI does not support true streaming,

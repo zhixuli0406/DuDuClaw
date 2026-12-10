@@ -10,3 +10,7 @@ pub(crate) mod store;
 pub use types::{MismatchReason, NativeResumeDaily, NativeResumeStats, ResumeDecision};
 pub use eligibility::NativeTurnRef;
 pub(crate) mod sweep;
+
+#[cfg(test)]
+#[path = "matrix_tests.rs"]
+mod matrix_tests;

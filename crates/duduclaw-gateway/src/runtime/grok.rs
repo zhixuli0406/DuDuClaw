@@ -1707,7 +1707,7 @@ pub(crate) mod third_party;
 pub(crate) mod session_files;
 mod native_resume;
 #[cfg(all(test, unix))]
-mod native_resume_tests;
+pub(crate) mod native_resume_tests;
 #[cfg(all(test, unix))]
 mod hooks_live_tests;
 
