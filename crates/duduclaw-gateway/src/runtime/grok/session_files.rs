@@ -138,6 +138,20 @@ pub(crate) fn sweep(home: &Path, root: &Path) -> Result<usize, String> {
     sweep_locked(&store, root, &running)
 }
 
+/// Drop every ledger row for one encoded cwd after that directory was purged.
+/// Does not touch the filesystem. Rows for other cwds stay.
+pub(crate) fn forget_grok_spawns_for_cwd(home: &Path, encoded_cwd: &str) -> Result<(), String> {
+    component(encoded_cwd)?;
+    let store = NativeSessionStore::open(home)?;
+    let rows = store.grok_spawned_sessions()?;
+    for row in rows {
+        if row.encoded_cwd == encoded_cwd {
+            store.forget_grok_spawn(&row.uuid, &row.encoded_cwd)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct SessionGuard {
     home: PathBuf,
     root: PathBuf,

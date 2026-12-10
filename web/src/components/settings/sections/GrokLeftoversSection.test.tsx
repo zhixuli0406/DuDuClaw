@@ -30,6 +30,7 @@ beforeEach(() => {
         complete: true,
         memory_unverified: true,
         links_refused: false,
+        audit_failed: false,
         echo: params,
       };
     }
@@ -62,5 +63,46 @@ describe('GrokLeftoversSection', () => {
       expect(purge?.[1]).toEqual({ scan_id: 'scan-1', step_up_csrf: TOKEN });
     });
     expect(mockWsClient.call.mock.calls.some((call) => call[0] === 'isolation.connector_step_up')).toBe(true);
+    expect(screen.queryByText(/could not be recorded/)).toBeNull();
+  });
+
+  it('shows a warning when the deletion was not recorded', async () => {
+    mockWsClient.call.mockImplementation(async (method: string) => {
+      if (method === 'system.grok_leftovers.scan') {
+        return {
+          scan_id: 'scan-1',
+          rows: [{ agent_id: 'writer', kind: 'sessions', counts: { directories: 2, files: 3, bytes: 40 } }],
+          total: { directories: 2, files: 3, bytes: 40 },
+          memory_unverified: false,
+          links_refused: false,
+          expires_in_seconds: 300,
+        };
+      }
+      if (method === 'isolation.connector_step_up') {
+        return { verified: true, step_up_csrf: TOKEN };
+      }
+      if (method === 'system.grok_leftovers.purge') {
+        return {
+          deleted: { directories: 2, files: 3, bytes: 40 },
+          complete: true,
+          memory_unverified: false,
+          links_refused: false,
+          audit_failed: true,
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<GrokLeftoversSection />);
+    await user.click(screen.getByRole('button', { name: 'Scan old Grok data' }));
+    await user.click(await screen.findByRole('button', { name: 'Clear old Grok data' }));
+    expect(screen.getByText(/Your own Grok chats are not included/)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Delete old Grok data' }));
+    await user.type(screen.getByLabelText('Current password'), 'pw');
+    await user.type(screen.getByLabelText('Verification code'), '123456');
+    await user.click(screen.getByRole('button', { name: 'Verify and continue' }));
+
+    expect(await screen.findByText(/could not be recorded/)).toBeVisible();
+    expect(screen.getByRole('status')).toHaveTextContent('Removed 2 folders and 3 files (40 bytes).');
   });
 });

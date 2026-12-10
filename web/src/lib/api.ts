@@ -602,6 +602,8 @@ export interface GrokLeftoverPurge {
   complete: boolean;
   memory_unverified: boolean;
   links_refused: boolean;
+  /** Files were deleted, but the activity record could not be written. */
+  audit_failed?: boolean;
 }
 
 /** Product form-factor, orthogonal to the license `edition` string. */

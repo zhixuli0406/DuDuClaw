@@ -46,11 +46,20 @@ impl Counts {
 #[derive(serde::Serialize)]
 struct Row { agent_id: String, kind: &'static str, counts: Counts }
 
+struct DirIdentity {
+    path: String,
+    dev: u64,
+    ino: u64,
+}
+
 struct Target {
     // Pinned at scan time. Purge never reconstructs a target from RPC input.
     parent: SafeDir,
     name: String,
     manifest: Vec<String>,
+    /// Directory identities recorded at scan, relative to the target root.
+    /// `path` is empty for the target directory itself.
+    identities: Vec<DirIdentity>,
     counts: Counts,
 }
 struct Scan {
@@ -67,19 +76,57 @@ struct Ticket {
     session: String,
     epoch: u64,
     created: Instant,
+    /// Test-only expiry. Production freshness is `created + TTL`.
+    #[cfg(test)]
+    force_expired: bool,
     scan: Scan,
+}
+
+fn ticket_live(ticket: &Ticket) -> bool {
+    #[cfg(test)]
+    if ticket.force_expired {
+        return false;
+    }
+    ticket.created.elapsed() < TTL
+}
+
+fn is_purge(method: &str) -> bool {
+    matches!(method, "grok_leftovers.purge" | "system.grok_leftovers.purge")
+}
+
+fn audit_purge_refusal(db: &UserDb, user: &str, reason: &str) {
+    let detail = json!({ "reason": reason }).to_string();
+    let _ = db.log_action(Some(user), "grok_leftovers.purge_refused", None, Some(&detail), None);
 }
 fn tickets() -> &'static Mutex<HashMap<String, Ticket>> {
     static TICKETS: OnceLock<Mutex<HashMap<String, Ticket>>> = OnceLock::new();
     TICKETS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn optional_dir(path: &Path) -> Result<Option<SafeDir>, String> {
+fn optional_dir(path: &Path) -> std::io::Result<Option<SafeDir>> {
     match SafeDir::open_nofollow(path, false) {
         Ok(dir) => Ok(Some(dir)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(FAILED.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
+}
+
+/// A symlink, junction, or permission failure on one Grok root. The caller
+/// skips that root. Other I/O errors still fail the scan.
+fn root_open_refused(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if error.kind() == std::io::ErrorKind::FilesystemLoop {
+            return true;
+        }
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return true;
+        }
+    }
+    false
 }
 
 fn bounded_entries(dir: &SafeDir, remaining: &mut usize) -> Result<Vec<crate::fs_safe::EntryInfo>, String> {
@@ -89,33 +136,86 @@ fn bounded_entries(dir: &SafeDir, remaining: &mut usize) -> Result<Vec<crate::fs
     Ok(entries)
 }
 
-// Metadata only. A link or special file invalidates the whole scan/target.
-// The manifest also detects replacements between scan and confirmation.
-fn inventory(dir: &SafeDir, depth: usize, remaining: &mut usize, manifest: &mut Vec<String>) -> Result<Counts, String> {
-    if depth > 64 { return Err(FAILED.into()); }
-    let metadata = dir.metadata().map_err(|_| FAILED)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        manifest.push(format!("dir:{}:{}", metadata.dev(), metadata.ino()));
+enum Noted { Dir, File }
+
+/// Classify one listing entry. `Other` (including a nameless listing failure)
+/// is unsafe before any per-name metadata call: an empty name makes `modified`
+/// fail closed for the whole scan.
+fn note_entry(dir: &SafeDir, entry: &crate::fs_safe::EntryInfo, manifest: &mut Vec<String>) -> Result<Noted, String> {
+    if entry.kind == EntryKind::Other || entry.name.is_empty() {
+        return Err(UNSAFE.into());
     }
-    #[cfg(not(unix))]
-    manifest.push(format!("dir:{:?}", metadata.created().ok()));
+    let modified = dir.modified(&entry.name).map_err(|_| FAILED)?;
+    match entry.kind {
+        EntryKind::Dir => {
+            manifest.push(format!("{:?}:{}:{}:{:?}", entry.kind, entry.name, entry.size, modified));
+            Ok(Noted::Dir)
+        }
+        EntryKind::File if entry.nlink == 1 => {
+            manifest.push(format!("{:?}:{}:{}:{:?}", entry.kind, entry.name, entry.size, modified));
+            Ok(Noted::File)
+        }
+        _ => Err(UNSAFE.into()),
+    }
+}
+
+fn child_rel(parent: &str, name: &str) -> Result<String, String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return Err(UNSAFE.into());
+    }
+    if parent.is_empty() {
+        return Ok(name.to_string());
+    }
+    if parent.len().saturating_add(1).saturating_add(name.len()) > 4096 {
+        return Err(FAILED.into());
+    }
+    Ok(format!("{parent}/{name}"))
+}
+
+fn record_dir(dir: &SafeDir, rel: &str, manifest: &mut Vec<String>, identities: &mut Vec<DirIdentity>)
+    -> Result<(u64, u64), String> {
+    // Unix: device + inode. Windows: volume serial + file index from the pinned
+    // handle. A platform without that identity fails closed (no timestamp fallback).
+    let (dev, ino) = dir.identity().map_err(|_| FAILED)?;
+    manifest.push(format!("dir:{dev}:{ino}"));
+    identities.push(DirIdentity { path: rel.to_string(), dev, ino });
+    Ok((dev, ino))
+}
+
+/// Same directory as the scan, and on the parent's device. A mount swap fails closed.
+fn accept_dir(expected_dev: u64, expected_ino: u64, actual_dev: u64, actual_ino: u64, parent_dev: Option<u64>)
+    -> Result<(), String> {
+    if actual_dev != expected_dev || actual_ino != expected_ino {
+        return Err(FAILED.into());
+    }
+    if parent_dev.is_some_and(|dev| dev != actual_dev) {
+        return Err(FAILED.into());
+    }
+    Ok(())
+}
+
+// Metadata only. A link or special file invalidates the whole target.
+// The manifest also detects replacements between scan and confirmation.
+// `parent_dev` refuses a directory that sits on another device than its parent.
+fn inventory(dir: &SafeDir, rel: &str, depth: usize, remaining: &mut usize, manifest: &mut Vec<String>,
+    identities: &mut Vec<DirIdentity>, parent_dev: Option<u64>) -> Result<Counts, String> {
+    if depth > 64 { return Err(FAILED.into()); }
+    let (dev, _ino) = record_dir(dir, rel, manifest, identities)?;
+    if parent_dev.is_some_and(|parent| parent != dev) {
+        return Err(UNSAFE.into());
+    }
     let mut result = Counts { directories: 1, ..Counts::default() };
     for entry in bounded_entries(dir, remaining)? {
-        manifest.push(format!("{:?}:{}:{}:{:?}", entry.kind, entry.name, entry.size,
-            dir.modified(&entry.name).map_err(|_| FAILED)?));
-        match entry.kind {
-            EntryKind::Dir => {
+        match note_entry(dir, &entry, manifest)? {
+            Noted::Dir => {
                 let child = dir.child_dir(&entry.name, false).map_err(|_| FAILED)?.ok_or(FAILED)?;
-                result.add(&inventory(&child, depth + 1, remaining, manifest)?);
+                let child_rel = child_rel(rel, &entry.name)?;
+                result.add(&inventory(&child, &child_rel, depth + 1, remaining, manifest, identities, Some(dev))?);
             }
-            EntryKind::File if entry.nlink == 1 => {
+            Noted::File => {
                 result.files += 1;
                 result.bytes = result.bytes.checked_add(entry.size).ok_or(FAILED)?;
             }
-            // Do not open it. The caller drops this whole folder.
-            _ => return Err(UNSAFE.into()),
         }
     }
     manifest.push("end".into());
@@ -147,7 +247,7 @@ fn scan(home: &Path, user_home: &Path, override_home: Option<&str>) -> Result<Sc
         targets: vec![], rows: vec![], total: Counts::default(),
         memory_unverified: false, links_refused: false,
     };
-    let Some(home_dir) = optional_dir(home)? else { return Err(FAILED.into()); };
+    let Some(home_dir) = optional_dir(home).map_err(|_| FAILED)? else { return Err(FAILED.into()); };
     let Some(agents) = skip_unsafe(&mut scan, owned_dir(&home_dir, "agents"))? else { return Ok(scan); };
     let mut remaining = MAX_ENTRIES;
     let mut seen = BTreeSet::new();
@@ -170,7 +270,15 @@ fn scan(home: &Path, user_home: &Path, override_home: Option<&str>) -> Result<Sc
         // Old installations used both the host home and an agent-local home.
         for root in BTreeSet::from([user_home.join(".grok"), configured, cwd.join(".grok")]) {
             if !seen.insert((root.clone(), encoded.clone())) { continue; }
-            let Some(root_dir) = optional_dir(&root)? else { continue; };
+            let root_dir = match optional_dir(&root) {
+                Ok(Some(dir)) => dir,
+                Ok(None) => continue,
+                Err(error) if root_open_refused(&error) => {
+                    scan.links_refused = true;
+                    continue;
+                }
+                Err(_) => return Err(FAILED.into()),
+            };
             // Grok memory-v2 uses a repository identity (shared across clones),
             // not encoded cwd. Until that mapping has verified ownership evidence,
             // report incomplete coverage and never guess a slug/hash to delete.
@@ -183,13 +291,17 @@ fn scan(home: &Path, user_home: &Path, override_home: Option<&str>) -> Result<Sc
             let Some(sessions) = skip_unsafe(&mut scan, owned_dir(&root_dir, "sessions"))? else { continue; };
             let Some(target) = skip_unsafe(&mut scan, owned_dir(&sessions, &encoded))? else { continue; };
             let mut manifest = vec![];
-            match inventory(&target, 0, &mut remaining, &mut manifest) {
+            let mut identities = vec![];
+            let parent_dev = sessions.identity().map_err(|_| FAILED)?.0;
+            match inventory(&target, "", 0, &mut remaining, &mut manifest, &mut identities, Some(parent_dev)) {
                 Err(e) if e == UNSAFE => scan.links_refused = true,
                 Err(e) => return Err(e),
                 Ok(counts) => {
                     scan.total.add(&counts);
                     scan.rows.push(Row { agent_id: agent.name.clone(), kind: "sessions", counts: counts.clone() });
-                    scan.targets.push(Target { parent: sessions, name: encoded.clone(), manifest, counts });
+                    scan.targets.push(Target {
+                        parent: sessions, name: encoded.clone(), manifest, identities, counts,
+                    });
                     if scan.targets.len() > 256 { return Err(FAILED.into()); }
                 }
             }
@@ -205,22 +317,34 @@ fn current_scan(home: &Path) -> Result<Scan, String> {
 
 fn check_target(target: &Target) -> Result<(), String> {
     let dir = target.parent.child_dir(&target.name, false).map_err(|_| FAILED)?.ok_or(FAILED)?;
+    let parent_dev = target.parent.identity().map_err(|_| FAILED)?.0;
     let mut manifest = vec![];
+    let mut identities = vec![];
     let mut remaining = MAX_ENTRIES;
-    let counts = inventory(&dir, 0, &mut remaining, &mut manifest).map_err(|_| FAILED)?;
+    let counts = inventory(&dir, "", 0, &mut remaining, &mut manifest, &mut identities, Some(parent_dev))
+        .map_err(|_| FAILED)?;
     if counts != target.counts || manifest != target.manifest { return Err(FAILED.into()); }
     Ok(())
 }
 
 // Count only successful unlinks, including partial failure. A link or shared
 // file stops this folder; the entry is left in place and is never opened.
-fn remove_target(parent: &SafeDir, name: &str, depth: usize, deleted: &mut Counts, remaining: &mut usize)
-    -> Result<(), String> {
+// Each opened directory must still be the scanned (dev, ino) / (serial, index)
+// and must stay on its parent's device.
+fn remove_target(parent: &SafeDir, name: &str, rel: &str, identities: &[DirIdentity], depth: usize,
+    deleted: &mut Counts, remaining: &mut usize) -> Result<(), String> {
     if depth > 64 { return Err(FAILED.into()); }
+    let parent_dev = parent.identity().map_err(|_| FAILED)?.0;
     let dir = parent.child_dir(name, false).map_err(|_| FAILED)?.ok_or(FAILED)?;
+    let (dev, ino) = dir.identity().map_err(|_| FAILED)?;
+    let expected = identities.iter().find(|item| item.path == rel).ok_or(FAILED)?;
+    accept_dir(expected.dev, expected.ino, dev, ino, Some(parent_dev))?;
     for entry in bounded_entries(&dir, remaining)? {
         match entry.kind {
-            EntryKind::Dir => remove_target(&dir, &entry.name, depth + 1, deleted, remaining)?,
+            EntryKind::Dir => {
+                let child_rel = child_rel(rel, &entry.name)?;
+                remove_target(&dir, &entry.name, &child_rel, identities, depth + 1, deleted, remaining)?;
+            }
             EntryKind::File if entry.nlink == 1 => {
                 // Re-check immediately. unlinkat does not follow, and a link
                 // that appeared after the listing is left in place.
@@ -248,7 +372,14 @@ struct PurgeRequest { scan_id: String, step_up_csrf: [u8; 32] }
 
 impl MethodHandler {
     pub(crate) async fn handle_grok_leftovers(&self, method: &str, params: Value, ctx: &UserContext) -> WsFrame {
-        if dashboard_actor(ctx).is_err() { return WsFrame::error_response("", REFUSED); }
+        if dashboard_actor(ctx).is_err() {
+            if is_purge(method) {
+                if let Some(db) = self.user_db.read().await.clone() {
+                    audit_purge_refusal(&db, &ctx.user_id, "role");
+                }
+            }
+            return WsFrame::error_response("", REFUSED);
+        }
         let Ok(session) = crate::google_personal::session_for(&ctx.user_id) else {
             return WsFrame::error_response("", REFUSED);
         };
@@ -262,9 +393,40 @@ impl MethodHandler {
     }
 }
 
+enum TakeError { Refusal(&'static str), Unavailable }
+
+fn take_ticket(home: &Path, user: &str, session: &str, epoch: u64, scan_id: &str) -> Result<Ticket, TakeError> {
+    let mut cache = tickets().lock().map_err(|_| TakeError::Unavailable)?;
+    let refusal = match cache.get(scan_id) {
+        Some(ticket) if ticket.home == home && ticket.user == user && ticket.session == session && ticket.epoch == epoch => {
+            if ticket_live(ticket) { None } else { Some("expired_ticket") }
+        }
+        _ => Some("invalid_ticket"),
+    };
+    // Drop every expired ticket, including ones this call did not ask for,
+    // so pinned directory handles are released without waiting for the next scan.
+    cache.retain(|_, ticket| ticket_live(ticket));
+    if let Some(reason) = refusal {
+        return Err(TakeError::Refusal(reason));
+    }
+    cache.remove(scan_id).ok_or(TakeError::Refusal("invalid_ticket"))
+}
+
 fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &str, params: Value) -> Result<Value, String> {
-    dashboard_actor(ctx)?;
-    super::system_update_config::require_live_admin_at_commit(home, ctx)?;
+    // Role and live-admin failures on purge are audited here. `handle` returns
+    // before `serve` when the actor check fails, so that path is not audited twice.
+    if let Err(error) = dashboard_actor(ctx) {
+        if is_purge(method) {
+            audit_purge_refusal(db, &ctx.user_id, "role");
+        }
+        return Err(error.into());
+    }
+    if let Err(error) = super::system_update_config::require_live_admin_at_commit(home, ctx) {
+        if is_purge(method) {
+            audit_purge_refusal(db, &ctx.user_id, "role");
+        }
+        return Err(error);
+    }
     match method {
         "grok_leftovers.scan" | "system.grok_leftovers.scan" => {
             if !params.as_object().is_some_and(|p| p.is_empty()) { return Err(FAILED.into()); }
@@ -274,33 +436,54 @@ fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &st
                 "memory_unverified": scan.memory_unverified, "links_refused": scan.links_refused,
                 "expires_in_seconds": 300 });
             let mut cache = tickets().lock().map_err(|_| FAILED)?;
-            cache.retain(|_, ticket| ticket.created.elapsed() < TTL
+            cache.retain(|_, ticket| ticket_live(ticket)
                 && !(ticket.home == home && ticket.user == ctx.user_id && ticket.session == session));
             if cache.len() >= 16 { return Err(FAILED.into()); }
             cache.insert(id, Ticket { home: home.to_owned(), user: ctx.user_id.clone(), session: session.into(),
-                epoch: ctx.credential_epoch, created: Instant::now(), scan });
+                epoch: ctx.credential_epoch, created: Instant::now(),
+                #[cfg(test)]
+                force_expired: false,
+                scan });
             Ok(result)
         }
         "grok_leftovers.purge" | "system.grok_leftovers.purge" => {
             let input: PurgeRequest = serde_json::from_value(params).map_err(|_| FAILED)?;
             let authorize = || -> Result<(), String> {
-                super::system_update_config::require_live_admin_at_commit(home, ctx)?;
+                if let Err(error) = super::system_update_config::require_live_admin_at_commit(home, ctx) {
+                    audit_purge_refusal(db, &ctx.user_id, "role");
+                    return Err(error);
+                }
                 let now = Utc::now().timestamp();
-                let proof = db.migration_confirmation_session(&ctx.user_id, session, ctx.credential_epoch, now)
-                    .map_err(|_| REFUSED)?;
-                authorize_purge(ctx, proof.as_ref(), &input.step_up_csrf, now).map_err(str::to_owned)
+                let proof = match db.migration_confirmation_session(&ctx.user_id, session, ctx.credential_epoch, now) {
+                    Ok(proof) => proof,
+                    Err(_) => {
+                        audit_purge_refusal(db, &ctx.user_id, "step_up");
+                        return Err(REFUSED.into());
+                    }
+                };
+                if let Err(error) = authorize_purge(ctx, proof.as_ref(), &input.step_up_csrf, now) {
+                    audit_purge_refusal(db, &ctx.user_id, "step_up");
+                    return Err(error.into());
+                }
+                Ok(())
             };
             authorize()?;
-            let ticket = {
-                let mut cache = tickets().lock().map_err(|_| FAILED)?;
-                let ticket = cache.get(&input.scan_id).ok_or(FAILED)?;
-                if ticket.home != home || ticket.user != ctx.user_id || ticket.session != session
-                    || ticket.epoch != ctx.credential_epoch || ticket.created.elapsed() >= TTL { return Err(FAILED.into()); }
-                cache.remove(&input.scan_id).ok_or(FAILED)?
+            let ticket = match take_ticket(home, &ctx.user_id, session, ctx.credential_epoch, &input.scan_id) {
+                Ok(ticket) => ticket,
+                Err(TakeError::Refusal(reason)) => {
+                    audit_purge_refusal(db, &ctx.user_id, reason);
+                    return Err(FAILED.into());
+                }
+                Err(TakeError::Unavailable) => return Err(FAILED.into()),
             };
             // Preflight every target before deleting any. A changed tree needs
             // another scan and confirmation; the ticket is single-use.
-            for target in &ticket.scan.targets { check_target(target)?; }
+            for target in &ticket.scan.targets {
+                if let Err(error) = check_target(target) {
+                    audit_purge_refusal(db, &ctx.user_id, "tree_changed");
+                    return Err(error);
+                }
+            }
             db.log_action(Some(&ctx.user_id), "grok_leftovers.purge_requested", None,
                 Some(&serde_json::to_string(&ticket.scan.total).map_err(|_| FAILED)?), None).map_err(|_| FAILED)?;
             let mut deleted = Counts::default();
@@ -308,15 +491,21 @@ fn serve(home: &Path, db: &UserDb, ctx: &UserContext, session: &str, method: &st
             let mut remaining = MAX_ENTRIES;
             for target in &ticket.scan.targets {
                 if authorize().and_then(|_| check_target(target))
-                    .and_then(|_| remove_target(&target.parent, &target.name, 0, &mut deleted, &mut remaining)).is_err() {
+                    .and_then(|_| remove_target(&target.parent, &target.name, "", &target.identities, 0, &mut deleted, &mut remaining))
+                    .and_then(|_| crate::runtime::grok::session_files::forget_grok_spawns_for_cwd(home, &target.name))
+                    .is_err() {
                     failed = true;
                     break;
                 }
             }
-            let result = json!({ "deleted": deleted, "complete": !failed,
-                "memory_unverified": ticket.scan.memory_unverified, "links_refused": ticket.scan.links_refused });
-            db.log_action(Some(&ctx.user_id), "grok_leftovers.purged", None,
-                Some(&result.to_string()), None).map_err(|_| FAILED)?;
+            let mut result = json!({ "deleted": deleted, "complete": !failed,
+                "memory_unverified": ticket.scan.memory_unverified, "links_refused": ticket.scan.links_refused,
+                "audit_failed": false });
+            let audit_failed = db.log_action(Some(&ctx.user_id), "grok_leftovers.purged", None,
+                Some(&result.to_string()), None).is_err();
+            if audit_failed {
+                result["audit_failed"] = json!(true);
+            }
             Ok(result)
         }
         _ => Err(REFUSED.into()),
@@ -367,7 +556,12 @@ fn doctor_message(language: Option<&str>, scan: &Scan, found: bool) -> String {
 pub(super) async fn doctor_check(home: &Path) -> Value {
     let language = crate::prompt_identity::read_default_language(home).await;
     let path = home.to_owned();
-    let result = tokio::task::spawn_blocking(move || current_scan(&path)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        if let Ok(mut cache) = tickets().lock() {
+            cache.retain(|_, ticket| ticket_live(ticket));
+        }
+        current_scan(&path)
+    }).await;
     let (status, message) = match result {
         Ok(Ok(scan)) => {
             let found = scan.total.directories > 0 || scan.total.files > 0;
@@ -406,6 +600,7 @@ mod tests {
         let user_home = root.path().to_path_buf();
         let home = user_home.join(".duduclaw");
         std::fs::create_dir_all(&home).unwrap();
+        duduclaw_core::gateway_instance::acquire(&home).unwrap();
         let db = Arc::new(UserDb::new(&home.join("users.db")).unwrap());
         let user = db.create_user("admin@test.invalid", "Admin", "test-password-123", UserRole::Admin).unwrap();
         let raw = rusqlite::Connection::open(home.join("users.db")).unwrap();
@@ -466,6 +661,14 @@ mod tests {
         json!({ "scan_id": scan_id, "step_up_csrf": CSRF.to_vec() })
     }
 
+    fn refusal_details(fix: &Fix) -> Vec<String> {
+        fix.db.query_audit_log(Some(&fix.admin.user_id), Some("grok_leftovers.purge_refused"), 20)
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| entry.detail)
+            .collect()
+    }
+
     #[tokio::test]
     async fn scan_lists_only_duduclaw_agent_dirs() {
         let fix = fix().await;
@@ -501,6 +704,7 @@ mod tests {
 
         let purged = payload(call(&fix, &fix.admin, "system.grok_leftovers.purge", purge_body(scan["scan_id"].as_str().unwrap())).await);
         assert_eq!(purged["complete"], true);
+        assert_eq!(purged["audit_failed"], false);
         assert_eq!(purged["deleted"]["files"], 1_u64);
         assert!(!session.join("note.txt").exists());
         assert_eq!(std::fs::read_to_string(foreign.join("mine.txt")).unwrap(), "FOREIGN-SECRET");
@@ -541,6 +745,9 @@ mod tests {
         denied(call(&fix, &fix.admin, "system.grok_leftovers.purge", purge_body(&scan_id)).await);
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep");
         assert!(fix.db.query_audit_log(Some(&fix.admin.user_id), Some("grok_leftovers.purge_requested"), 10).unwrap().is_empty());
+        let details = refusal_details(&fix);
+        assert!(details.iter().any(|detail| detail.contains("\"reason\":\"step_up\"")), "{details:?}");
+        assert!(details.iter().any(|detail| detail.contains("\"reason\":\"role\"")), "{details:?}");
     }
 
     #[cfg(unix)]
@@ -595,5 +802,288 @@ mod tests {
         admin_key.member_key_id = Some("member-key".into());
         denied(call(&fix, &admin_key, "system.grok_leftovers.purge", purge_body("no-such-scan")).await);
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep");
+    }
+
+    #[test]
+    fn accept_dir_refuses_a_different_directory_or_device() {
+        accept_dir(1, 2, 1, 2, Some(1)).unwrap();
+        assert!(accept_dir(1, 2, 1, 2, Some(9)).is_err(), "same id on another device");
+        assert!(accept_dir(1, 2, 9, 2, Some(9)).is_err(), "device mismatch");
+        assert!(accept_dir(1, 2, 1, 8, None).is_err(), "inode mismatch");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn nameless_other_entry_is_unsafe_without_metadata() {
+        let root = crate::fs_safe::gateway_test_home();
+        let dir = SafeDir::open_nofollow(root.path(), false).unwrap();
+        let entry = crate::fs_safe::EntryInfo {
+            name: String::new(),
+            kind: EntryKind::Other,
+            size: 0,
+            nlink: 1,
+        };
+        let mut manifest = Vec::new();
+        assert_eq!(note_entry(&dir, &entry, &mut manifest).unwrap_err(), UNSAFE);
+        assert!(manifest.is_empty(), "an unusable entry must not be recorded");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn directory_identity_is_stable_for_the_pinned_handle() {
+        let root = crate::fs_safe::gateway_test_home();
+        let nested = root.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let dir = SafeDir::open_nofollow(&nested, false).unwrap();
+        let first = dir.identity().expect("pinned directory identity");
+        assert_eq!(dir.identity().unwrap(), first);
+        assert_ne!(first.1, 0_u64, "inode or file index must be present");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_grok_root_is_skipped() {
+        use std::os::unix::fs::symlink;
+        let fix = fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let encoded = crate::runtime::grok::session_files::encoded_cwd(&writer).unwrap();
+        let session = writer.join(".grok").join("sessions").join(encoded);
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("note.txt"), "local-body").unwrap();
+        let outside = fix.user_home.join("outside-grok");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "LINK-SECRET").unwrap();
+        symlink(&outside, fix.user_home.join(".grok")).unwrap();
+
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        let text = scan.to_string();
+        assert!(!text.contains("LINK-SECRET"), "{text}");
+        assert_eq!(scan["links_refused"], true);
+        assert!(scan["rows"].as_array().unwrap().iter().any(|row| row["agent_id"] == "writer"));
+        assert_eq!(std::fs::read_to_string(outside.join("secret.txt")).unwrap(), "LINK-SECRET");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_kind_marks_that_folder_unsafe() {
+        use std::os::unix::fs::symlink;
+        let fix = fix().await;
+        let outside = fix.user_home.join("outside-secret.txt");
+        std::fs::write(&outside, "OTHER-SECRET").unwrap();
+        let writer = agent_dir(&fix.home, "writer");
+        let writer_session = session_dir(&fix.user_home, &writer);
+        // A symlink is `EntryKind::Other`, the same class as a socket or fifo.
+        // The encoded session path is too long for a Unix socket name.
+        symlink(&outside, writer_session.join("escape")).unwrap();
+        let editor = agent_dir(&fix.home, "editor");
+        std::fs::write(session_dir(&fix.user_home, &editor).join("note.txt"), "editor-body").unwrap();
+
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        let text = scan.to_string();
+        assert!(!text.contains("OTHER-SECRET"), "{text}");
+        assert!(!text.contains("editor-body"), "{text}");
+        assert_eq!(scan["links_refused"], true);
+        let rows = scan["rows"].as_array().unwrap();
+        assert!(rows.iter().any(|row| row["agent_id"] == "editor"));
+        assert!(rows.iter().all(|row| row["agent_id"] != "writer"));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "OTHER-SECRET");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn junction_grok_root_is_skipped() {
+        struct UnlinkJunction<'a>(&'a std::path::Path);
+        impl Drop for UnlinkJunction<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(self.0);
+            }
+        }
+        let fix = fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let encoded = crate::runtime::grok::session_files::encoded_cwd(&writer).unwrap();
+        let session = writer.join(".grok").join("sessions").join(encoded);
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("note.txt"), "local-body").unwrap();
+        let outside = fix.user_home.join("outside-grok");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "JUNCTION-SECRET").unwrap();
+        let junction = fix.user_home.join(".grok");
+        let output = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction).arg(&outside).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let _unlink = UnlinkJunction(&junction);
+
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        let text = scan.to_string();
+        assert!(!text.contains("JUNCTION-SECRET"), "{text}");
+        assert_eq!(scan["links_refused"], true);
+        assert!(scan["rows"].as_array().unwrap().iter().any(|row| row["agent_id"] == "writer"));
+        assert_eq!(std::fs::read_to_string(outside.join("secret.txt")).unwrap(), "JUNCTION-SECRET");
+    }
+
+    #[tokio::test]
+    async fn purge_refuses_a_tampered_directory_identity() {
+        let fix = fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let note = session_dir(&fix.user_home, &writer).join("note.txt");
+        std::fs::write(&note, "keep").unwrap();
+        let encoded = crate::runtime::grok::session_files::encoded_cwd(&writer).unwrap();
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        let scan_id = scan["scan_id"].as_str().unwrap().to_owned();
+        {
+            let mut cache = tickets().lock().unwrap();
+            let ticket = cache.get_mut(&scan_id).expect("scan ticket");
+            let target = ticket.scan.targets.iter_mut().find(|target| target.name == encoded).expect("writer target");
+            assert!(target.identities[0].path.is_empty(), "the first identity is the target root");
+            target.identities[0].ino ^= 1;
+        }
+        let purged = payload(call(&fix, &fix.admin, "system.grok_leftovers.purge", purge_body(&scan_id)).await);
+        assert_eq!(purged["complete"], false);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep");
+    }
+
+    #[tokio::test]
+    async fn invalid_ticket_is_audited_and_leaves_the_real_ticket() {
+        let fix = fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let note = session_dir(&fix.user_home, &writer).join("note.txt");
+        std::fs::write(&note, "keep").unwrap();
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        let scan_id = scan["scan_id"].as_str().unwrap().to_owned();
+        denied(call(&fix, &fix.admin, "system.grok_leftovers.purge", purge_body("no-such-scan")).await);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep");
+        let details = refusal_details(&fix);
+        assert!(details.iter().any(|detail| detail.contains("\"reason\":\"invalid_ticket\"")), "{details:?}");
+        let purged = payload(call(&fix, &fix.admin, "system.grok_leftovers.purge", purge_body(&scan_id)).await);
+        assert_eq!(purged["complete"], true);
+        assert!(!note.exists());
+    }
+
+    #[tokio::test]
+    async fn tree_change_is_audited_before_deletion() {
+        let fix = fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let session = session_dir(&fix.user_home, &writer);
+        let note = session.join("note.txt");
+        std::fs::write(&note, "keep").unwrap();
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        std::fs::write(session.join("extra.txt"), "later").unwrap();
+        denied(call(&fix, &fix.admin, "system.grok_leftovers.purge", purge_body(scan["scan_id"].as_str().unwrap())).await);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(session.join("extra.txt")).unwrap(), "later");
+        let details = refusal_details(&fix);
+        assert!(details.iter().any(|detail| detail.contains("\"reason\":\"tree_changed\"")), "{details:?}");
+        assert!(fix.db.query_audit_log(Some(&fix.admin.user_id), Some("grok_leftovers.purge_requested"), 10).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn final_audit_failure_still_reports_deleted_counts() {
+        let fix = fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let note = session_dir(&fix.user_home, &writer).join("note.txt");
+        std::fs::write(&note, "gone").unwrap();
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        let raw = rusqlite::Connection::open(fix.home.join("users.db")).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER block_grok_purged BEFORE INSERT ON auth_audit_log
+             WHEN NEW.action = 'grok_leftovers.purged'
+             BEGIN SELECT RAISE(ABORT, 'audit blocked'); END;",
+        ).unwrap();
+        let purged = payload(call(&fix, &fix.admin, "system.grok_leftovers.purge", purge_body(scan["scan_id"].as_str().unwrap())).await);
+        assert_eq!(purged["audit_failed"], true);
+        assert_eq!(purged["complete"], true);
+        assert_eq!(purged["deleted"]["files"], 1_u64);
+        assert!(!note.exists());
+        assert!(fix.db.query_audit_log(Some(&fix.admin.user_id), Some("grok_leftovers.purged"), 10).unwrap().is_empty());
+        assert_eq!(fix.db.query_audit_log(Some(&fix.admin.user_id), Some("grok_leftovers.purge_requested"), 10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_ticket_is_dropped_without_deleting_another_users_ticket() {
+        let fix = fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let note = session_dir(&fix.user_home, &writer).join("note.txt");
+        std::fs::write(&note, "keep").unwrap();
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        let scan_id = scan["scan_id"].as_str().unwrap().to_owned();
+        let other_id = format!("other-{scan_id}");
+        struct DropTicket(String);
+        impl Drop for DropTicket {
+            fn drop(&mut self) {
+                if let Ok(mut cache) = tickets().lock() {
+                    cache.remove(&self.0);
+                }
+            }
+        }
+        let _other = DropTicket(other_id.clone());
+        {
+            let mut cache = tickets().lock().unwrap();
+            cache.get_mut(&scan_id).expect("scan ticket").force_expired = true;
+            cache.insert(other_id.clone(), Ticket {
+                home: fix.home.clone(),
+                user: "someone-else".into(),
+                session: "other-session".into(),
+                epoch: 1,
+                created: std::time::Instant::now(),
+                force_expired: false,
+                scan: Scan {
+                    targets: vec![],
+                    rows: vec![],
+                    total: Counts::default(),
+                    memory_unverified: false,
+                    links_refused: false,
+                },
+            });
+        }
+        denied(call(&fix, &fix.admin, "system.grok_leftovers.purge", purge_body(&scan_id)).await);
+        {
+            let cache = tickets().lock().unwrap();
+            assert!(cache.get(&scan_id).is_none(), "the expired ticket must release its handles");
+            assert!(cache.contains_key(&other_id), "a live ticket for someone else stays");
+        }
+        let details = refusal_details(&fix);
+        assert!(details.iter().any(|detail| detail.contains("\"reason\":\"expired_ticket\"")), "{details:?}");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep");
+    }
+
+    #[tokio::test]
+    async fn doctor_check_drops_expired_tickets() {
+        let fix = fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let note = session_dir(&fix.user_home, &writer).join("note.txt");
+        std::fs::write(&note, "keep").unwrap();
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        let scan_id = scan["scan_id"].as_str().unwrap().to_owned();
+        tickets().lock().unwrap().get_mut(&scan_id).expect("scan ticket").force_expired = true;
+        let report = doctor_check(&fix.home).await;
+        assert_eq!(report["name"], "grok_leftovers");
+        assert!(tickets().lock().unwrap().get(&scan_id).is_none());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep");
+    }
+
+    #[tokio::test]
+    async fn purge_forgets_only_the_removed_cwd_ledger() {
+        let fix = fix().await;
+        let writer = agent_dir(&fix.home, "writer");
+        let editor = agent_dir(&fix.home, "editor");
+        let writer_cwd = crate::runtime::grok::session_files::encoded_cwd(&writer).unwrap();
+        let editor_cwd = crate::runtime::grok::session_files::encoded_cwd(&editor).unwrap();
+        let note = session_dir(&fix.user_home, &writer).join("note.txt");
+        std::fs::write(&note, "gone").unwrap();
+        let writer_id = uuid::Uuid::new_v4().to_string();
+        let editor_id = uuid::Uuid::new_v4().to_string();
+        {
+            let store = crate::native_sessions::store::NativeSessionStore::open(&fix.home).unwrap();
+            store.record_grok_spawn(&writer_id, &writer_cwd).unwrap();
+            store.record_grok_spawn(&editor_id, &editor_cwd).unwrap();
+        }
+        let scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        let purged = payload(call(&fix, &fix.admin, "system.grok_leftovers.purge", purge_body(scan["scan_id"].as_str().unwrap())).await);
+        assert_eq!(purged["complete"], true);
+        assert!(!note.exists());
+        let rows = crate::native_sessions::store::NativeSessionStore::open(&fix.home).unwrap()
+            .grok_spawned_sessions().unwrap();
+        assert!(rows.iter().all(|row| row.encoded_cwd != writer_cwd));
+        assert!(rows.iter().any(|row| row.uuid == editor_id && row.encoded_cwd == editor_cwd));
     }
 }

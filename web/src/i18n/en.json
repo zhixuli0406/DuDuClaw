@@ -5286,6 +5286,7 @@
   "settings.doctor.grokLeftovers.stepUp": "Clear old Grok data",
   "settings.doctor.grokLeftovers.result": "Removed {folders} folders and {files} files ({bytes} bytes).",
   "settings.doctor.grokLeftovers.incomplete": "Cleanup stopped early. Scan again before another attempt. Removed {folders} folders and {files} files so far.",
+  "settings.doctor.grokLeftovers.auditFailed": "The files were deleted, but this action could not be recorded. Check the activity record before scanning again.",
   "settings.doctor.check.local_auto_login_exposure": "Local auto-login exposure",
   "settings.doctor.check.dashboard_permissions": "Dashboard permission checks",
   "settings.doctor.check.employee_engine_model": "Employee model and engine",

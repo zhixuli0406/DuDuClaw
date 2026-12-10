@@ -5286,6 +5286,7 @@
   "settings.doctor.grokLeftovers.stepUp": "清除 Grok 舊紀錄",
   "settings.doctor.grokLeftovers.result": "已刪除 {folders} 個資料夾、{files} 個檔案（{bytes} 位元組）。",
   "settings.doctor.grokLeftovers.incomplete": "清除中途停止。請先重新掃描再試。目前已刪除 {folders} 個資料夾、{files} 個檔案。",
+  "settings.doctor.grokLeftovers.auditFailed": "檔案已刪除，但這次操作沒有寫進操作紀錄。請先查看操作紀錄，再重新掃描。",
   "settings.doctor.check.local_auto_login_exposure": "本機自動登入曝險",
   "settings.doctor.check.dashboard_permissions": "dashboard 權限讀取",
   "settings.doctor.check.employee_engine_model": "員工模型與執行引擎",

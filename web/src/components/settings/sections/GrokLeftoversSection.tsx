@@ -95,12 +95,19 @@ export function GrokLeftoversSection() {
         </div>
       )}
       {result && (
-        <p role="status">
-          {intl.formatMessage(
-            { id: result.complete ? 'settings.doctor.grokLeftovers.result' : 'settings.doctor.grokLeftovers.incomplete' },
-            { folders: result.deleted.directories, files: result.deleted.files, bytes: result.deleted.bytes },
+        <div className="space-y-2">
+          <p role="status">
+            {intl.formatMessage(
+              { id: result.complete ? 'settings.doctor.grokLeftovers.result' : 'settings.doctor.grokLeftovers.incomplete' },
+              { folders: result.deleted.directories, files: result.deleted.files, bytes: result.deleted.bytes },
+            )}
+          </p>
+          {result.audit_failed === true && (
+            <p role="alert" className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm text-foreground">
+              {intl.formatMessage({ id: 'settings.doctor.grokLeftovers.auditFailed' })}
+            </p>
           )}
-        </p>
+        </div>
       )}
       <ConfirmDialog
         open={confirmOpen}

@@ -280,6 +280,14 @@ mod imp {
             std::fs::File::from(self.fd.try_clone()?).metadata()
         }
 
+        /// Device and inode of this pinned directory. The clone is the same
+        /// open handle; the path is not resolved again.
+        pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = self.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        }
+
         /// A duplicate of the pinned descriptor (same open directory), for a
         /// descriptor-relative walk that must not reopen anything by path
         /// (F6 quarantine seal).
@@ -841,8 +849,30 @@ mod imp {
             Ok(dir)
         }
 
-        #[cfg(test)]
+        /// Read-only metadata of the pinned directory handle. Never reopens the
+        /// path, and is available in non-test Windows builds.
         pub(crate) fn metadata(&self) -> io::Result<Metadata> { self.dir.metadata() }
+
+        /// Volume serial and 64-bit file index from the pinned handle
+        /// (`GetFileInformationByHandle`). A missing index refuses the caller;
+        /// creation time is not an identity.
+        pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+            let metadata = self.metadata()?;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_dir() {
+                return Err(refused("reparse point or wrong file type"));
+            }
+            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+            // SAFETY: live directory handle and writable output buffer; read only after success.
+            if unsafe { GetFileInformationByHandle(self.dir.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let info = unsafe { info.assume_init() };
+            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            if index == 0 {
+                return Err(refused("directory identity unavailable"));
+            }
+            Ok((u64::from(info.dwVolumeSerialNumber), index))
+        }
 
         pub(super) fn directory_file(&self) -> &File { &self.dir }
 
@@ -1285,6 +1315,13 @@ mod imp {
         }
 
         pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> { std::fs::metadata(&self.path) }
+
+        /// This platform has no pinned-handle device identity. Callers must
+        /// refuse the operation instead of guessing from a timestamp.
+        pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+            let _ = self.metadata()?;
+            Err(refused("directory identity unavailable"))
+        }
 
         fn meta(&self, name: &str) -> io::Result<Option<std::fs::Metadata>> {
             match std::fs::symlink_metadata(self.path.join(name)) {

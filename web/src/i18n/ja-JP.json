@@ -5286,6 +5286,7 @@
   "settings.doctor.grokLeftovers.stepUp": "古い Grok データを削除",
   "settings.doctor.grokLeftovers.result": "フォルダー {folders} とファイル {files}（{bytes} バイト）を削除しました。",
   "settings.doctor.grokLeftovers.incomplete": "削除が途中で止まりました。もう一度調べてからやり直してください。ここまででフォルダー {folders}、ファイル {files} を削除しました。",
+  "settings.doctor.grokLeftovers.auditFailed": "ファイルは削除しましたが、この操作を記録できませんでした。記録を確認してから、もう一度調べてください。",
   "settings.doctor.check.local_auto_login_exposure": "ローカル自動ログインの露出",
   "settings.doctor.check.dashboard_permissions": "ダッシュボードの権限確認",
   "settings.doctor.check.employee_engine_model": "社員のモデルと実行エンジン",
