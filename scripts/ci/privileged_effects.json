@@ -8113,6 +8113,14 @@
       "rationale": "Test-only /bin/sh fixture prints its physical cwd to verify an admitted AuthorizedCwd keeps the spawn in the opened directory after a symlink swap; not a production spawn path."
     },
     {
+      "symbol": "crates/duduclaw-core/src/company_tools/tests.rs::concurrent_readers_without_a_writer_are_all_admitted",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["thread_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only scoped Rust threads take transport leases concurrently with no writer to verify reader/reader lock collisions never deny admission; no OS process is launched."
+    },
+    {
       "symbol": "crates/duduclaw-core/src/company_tools/tests.rs::waiting_writer_blocks_new_transport_leases_and_revokes_under_traffic",
       "apis": { "terminal_spawn": 2 },
       "effects": ["thread_spawn"],
