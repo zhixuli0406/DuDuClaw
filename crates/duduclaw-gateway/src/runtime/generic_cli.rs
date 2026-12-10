@@ -386,54 +386,98 @@ pub fn parse_jsonl(stdout: &str) -> Option<String> {
 
 /// Message-level producers bind to the originating attempt, including when the
 /// stdout callback runs after a fallback has selected a replacement runtime.
-#[derive(Default)]
 struct JsonlAnswerStream {
     producer: crate::thinking::answer_stream::AnswerProducer,
     next_block: usize,
+    runtime_id: &'static str,
 }
 
 impl JsonlAnswerStream {
+    fn new(runtime_id: &'static str) -> Self {
+        Self {
+            producer: crate::thinking::answer_stream::AnswerProducer::default(),
+            next_block: 0,
+            runtime_id,
+        }
+    }
+
     fn observe(&mut self, line: &str) {
         if self.producer.is_stale() || !crate::thinking::policy().wants_answer_stream() {
             return;
         }
         let Ok(value) = serde_json::from_str::<Value>(line) else { return; };
-        // Terminal result envelopes repeat the final message. They remain the
-        // authoritative buffered answer but must not create a duplicate block.
-        if !complete_answer_message(&value) { return; }
-        let Some(text) = extract_text(&value) else { return; };
+        // Terminal `type: result` lines stay on the buffered parse_jsonl path.
+        let Some(text) = streamable_message_text(self.runtime_id, &value) else { return; };
         self.producer.emit(&text, self.next_block, "generic_cli");
         self.producer.flush();
         self.next_block = self.next_block.saturating_add(1);
     }
 }
 
-// Check nested discriminators too: a message wrapper must never turn tool,
-// reasoning, subagent, or partial-delta content into a complete answer block.
-fn complete_answer_message(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => {
-            for (key, allowed) in [
-                ("role", &["assistant"][..]),
-                ("type", &["assistant", "message", "text", "success"][..]),
-                ("subtype", &["assistant", "success"][..]),
-                ("channel", &["final", "final_answer"][..]),
-                ("phase", &["final", "final_answer"][..]),
-            ] {
-                if map.get(key).is_some_and(|v| !v.as_str().is_some_and(|s| allowed.contains(&s))) {
-                    return false;
-                }
-            }
-            if map.contains_key("delta")
-                || map.get("parent_tool_use_id").is_some_and(|v| !v.is_null()) {
-                return false;
-            }
-            ["message", "part", "choices", "content"].iter().all(|key|
-                map.get(*key).is_none_or(complete_answer_message))
-        }
-        Value::Array(items) => items.iter().all(complete_answer_message),
-        _ => true,
+/// Live answer text for one JSONL line. Positive and runtime-specific.
+///
+/// Shapes are the ones recorded on the catalog entries (verified 2026-09-05):
+/// Kimi `stream-json` is OpenAI-chat JSONL, so only
+/// `{"role":"assistant","content":…}` streams; OpenCode `--format json` is
+/// NDJSON, so only `{"type":"text","part":{"text":…}}` streams. A missing or
+/// unknown discriminator, a root scalar or array, or a bare `{"content":…}`
+/// wrapper is never a live block. `parse_jsonl` still folds the final answer.
+fn streamable_message_text(runtime_id: &str, value: &Value) -> Option<String> {
+    match runtime_id {
+        "kimi" => kimi_stream_text(value),
+        "opencode" => opencode_stream_text(value),
+        _ => None,
     }
+}
+
+fn non_empty_trimmed(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Kimi `stream-json` content is the string on `{"role":"assistant","content":"…"}`.
+/// A block array is a different vendor's envelope and is not streamed.
+fn kimi_content_text(content: &Value) -> Option<String> {
+    match content {
+        Value::String(text) => non_empty_trimmed(text),
+        _ => None,
+    }
+}
+
+fn kimi_stream_text(value: &Value) -> Option<String> {
+    let map = value.as_object()?;
+    if map.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    // The documented message has no second discriminator. `type` / `subtype`
+    // here belong to another vendor's envelope.
+    for key in ["type", "subtype", "channel", "phase"] {
+        if map.contains_key(key) {
+            return None;
+        }
+    }
+    if map.contains_key("delta") || map.get("parent_tool_use_id").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    kimi_content_text(map.get("content")?)
+}
+
+fn opencode_stream_text(value: &Value) -> Option<String> {
+    let map = value.as_object()?;
+    if map.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    if map.get("role").is_some_and(|role| role.as_str() != Some("assistant")) {
+        return None;
+    }
+    if map.contains_key("delta") || map.get("parent_tool_use_id").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let part = map.get("part")?.as_object()?;
+    if part.get("type").is_some_and(|kind| kind.as_str() != Some("text")) {
+        return None;
+    }
+    non_empty_trimmed(part.get("text").and_then(Value::as_str)?)
 }
 
 fn streams_messages(spec: &RuntimeSpec) -> bool {
@@ -750,7 +794,7 @@ impl GenericCliRuntime {
 
         duduclaw_core::ns_guard::guard_command(&mut cmd);
         let timeout_secs = crate::runtime_config::call_timeout_secs(context.agent_dir.as_deref());
-        let mut answer = JsonlAnswerStream::default();
+        let mut answer = JsonlAnswerStream::new(id);
         let mut observe = |line: &str| answer.observe(line);
         let observer: Option<&mut (dyn FnMut(&str) + Send)> =
             streams_messages(self.spec).then_some(&mut observe);
@@ -1180,26 +1224,124 @@ mod tests {
         );
     }
 
+    #[test]
+    fn message_level_schema_is_positive_per_runtime() {
+        let kimi_yes = [
+            r#"{"role":"assistant","content":"kimi 字串"}"#,
+        ];
+        let kimi_no = [
+            r#"{"content":"回顯的系統提示"}"#,
+            r#""bare string""#,
+            r#"["not","a","message"]"#,
+            r#"{"message":{"content":"模糊包裝"}}"#,
+            r#"{"role":"user","content":"使用者"}"#,
+            r#"{"role":"assistant","type":"text","content":"多了別家 discriminator"}"#,
+            r#"{"role":"assistant","content":[{"type":"text","text":"區塊不是字串 content"}]}"#,
+            r#"{"role":"assistant","content":"子代理","parent_tool_use_id":"sub"}"#,
+            r#"{"type":"text","part":{"text":"opencode 形狀"}}"#,
+            r#"{"type":"result","result":"正式答案"}"#,
+            r#"{"role":"assistant","content":"   "}"#,
+        ];
+        let opencode_yes = [
+            r#"{"type":"text","part":{"text":"opencode 文字"}}"#,
+            r#"{"type":"text","part":{"type":"text","text":"有 part.type"}}"#,
+        ];
+        let opencode_no = [
+            r#"{"content":"回顯的系統提示"}"#,
+            r#""bare string""#,
+            r#"[{"type":"text","part":{"text":"array root"}}]"#,
+            r#"{"role":"assistant","content":"kimi 形狀"}"#,
+            r#"{"type":"error","part":{"text":"錯誤"}}"#,
+            r#"{"type":"text","part":{"type":"reasoning","text":"思考"}}"#,
+            r#"{"type":"text","text":"沒有 part"}"#,
+            r#"{"type":"text","part":"不是物件"}"#,
+            r#"{"type":"result","result":"正式答案"}"#,
+        ];
+        for line in kimi_yes {
+            assert!(streamable_message_text("kimi", &serde_json::from_str(line).unwrap()).is_some(), "{line}");
+        }
+        for line in kimi_no {
+            assert!(streamable_message_text("kimi", &serde_json::from_str(line).unwrap()).is_none(), "{line}");
+        }
+        for line in opencode_yes {
+            assert!(streamable_message_text("opencode", &serde_json::from_str(line).unwrap()).is_some(), "{line}");
+        }
+        for line in opencode_no {
+            assert!(streamable_message_text("opencode", &serde_json::from_str(line).unwrap()).is_none(), "{line}");
+        }
+        assert_eq!(
+            streamable_message_text("kimi", &serde_json::json!({"role": "assistant", "content": "kimi 字串"})).as_deref(),
+            Some("kimi 字串"),
+        );
+        assert_eq!(
+            streamable_message_text("opencode", &serde_json::json!({"type": "text", "part": {"text": "opencode 文字"}})).as_deref(),
+            Some("opencode 文字"),
+        );
+        assert!(streamable_message_text("qwen", &serde_json::json!({"role": "assistant", "content": "不該串流"})).is_none());
+    }
+
+    #[tokio::test]
+    async fn prompt_echo_without_discriminator_is_not_streamed() {
+        use crate::channel_reply::ProgressEvent;
+        use crate::thinking::answer_stream::tests::{home, rig};
+        let transcript = concat!(
+            r#"{"content":"回顯的系統提示與歷史"}"#, "\n",
+            r#""bare string""#, "\n",
+            r#"["not","a","message"]"#, "\n",
+            r#"{"message":{"content":"模糊包裝"}}"#, "\n",
+            r#"{"type":"result","result":"正式答案"}"#, "\n",
+        );
+        assert_eq!(parse_jsonl(transcript).as_deref(), Some("正式答案"));
+        for id in ["kimi", "opencode"] {
+            let dir = home();
+            let (sink, got) = rig(dir.path());
+            crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), async {
+                let mut stream = JsonlAnswerStream::new(id);
+                for line in transcript.lines() {
+                    stream.observe(line);
+                }
+            }).await;
+            assert!(
+                got.lock().unwrap().iter().all(|event| !matches!(event, ProgressEvent::AnswerDelta(_))),
+                "{id} streamed a frame with no positive discriminator",
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn jsonl_message_level_blocks() {
         use crate::channel_reply::ProgressEvent;
         use crate::thinking::answer_stream::tests::{home, rig};
-        for id in ["kimi", "opencode"] {
-            let dir = home();
-            let (sink, got) = rig(dir.path());
-            let bin = fake_bin(dir.path(), id, r#"
+        let cases = [
+            ("kimi", r#"
 printf '%s\n' '{"role":"assistant","content":"第一段完整訊息"}'
 # The test releases the child only after observing the first live block.
 while [ ! -f streamed ]; do sleep 0.01; done
-printf '%s\n' 'plain log' '{broken' '{"type":"tool","content":"工具輸出"}'
-printf '%s\n' '{"message":{"role":"user","content":"使用者內容"}}'
-printf '%s\n' '{"type":"assistant","message":{"type":"reasoning","text":"隱藏思考"}}'
-printf '%s\n' '{"delta":{"content":"未完成增量"}}' '{"parent_tool_use_id":"sub","content":"子代理"}'
-printf '%s\n' '{"type":"text","part":{"type":"text","text":"第二段完整訊息"}}'
+printf '%s\n' '{"content":"回顯的系統提示"}' 'plain log' '{broken'
+printf '%s\n' '{"type":"text","part":{"text":"不屬於 Kimi"}}'
+printf '%s\n' '{"role":"user","content":"使用者內容"}'
+printf '%s\n' '{"role":"assistant","content":[{"type":"text","text":"區塊不串流"}]}'
+printf '%s\n' '{"role":"assistant","content":"子代理","parent_tool_use_id":"sub"}'
+printf '%s\n' '{"role":"assistant","content":"第二段完整訊息"}'
 printf '%s\n' '{"type":"result","result":"正式答案"}'
 printf '%s' '{"role":"assistant","content":"無換行的完整訊息"}'
-"#);
+"#),
+            ("opencode", r#"
+printf '%s\n' '{"type":"text","part":{"text":"第一段完整訊息"}}'
+while [ ! -f streamed ]; do sleep 0.01; done
+printf '%s\n' '{"content":"回顯的系統提示"}' '{"role":"assistant","content":"不屬於 OpenCode"}'
+printf '%s\n' '{"type":"error","part":{"text":"錯誤不外送"}}'
+printf '%s\n' '{"type":"text","part":{"type":"reasoning","text":"隱藏思考"}}'
+printf '%s\n' '{"type":"text","part":{"type":"text","text":"第二段完整訊息"}}'
+printf '%s\n' '{"type":"result","result":"正式答案"}'
+printf '%s' '{"type":"text","part":{"text":"無換行的完整訊息"}}'
+"#),
+        ];
+        for (id, script) in cases {
+            let dir = home();
+            let (sink, got) = rig(dir.path());
+            let bin = fake_bin(dir.path(), id, script);
             let runtime = GenericCliRuntime::with_program(spec_for(id).unwrap(), bin.to_string_lossy());
             let context = ctx(dir.path());
             let work = crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), async {
@@ -1216,26 +1358,27 @@ printf '%s' '{"role":"assistant","content":"無換行的完整訊息"}'
                 response.unwrap()
             });
             let response = tokio::time::timeout(Duration::from_secs(5), work).await.unwrap();
-            assert_eq!(response.content, "正式答案");
+            assert_eq!(response.content, "正式答案", "{id}");
             let events = got.lock().unwrap();
             let blocks: Vec<_> = events.iter().filter_map(|event| match event {
                 ProgressEvent::AnswerDelta(delta) => Some((delta.block, delta.epoch, delta.text.as_str())),
                 _ => None,
             }).collect();
-            assert_eq!(blocks, vec![(0, 0, "第一段完整訊息"), (1, 0, "第二段完整訊息"), (2, 0, "無換行的完整訊息")]);
+            assert_eq!(blocks, vec![(0, 0, "第一段完整訊息"), (1, 0, "第二段完整訊息"), (2, 0, "無換行的完整訊息")], "{id}");
         }
 
         // A producer created before fallback cannot append to its successor.
         let dir = home();
         let (sink, got) = rig(dir.path());
         crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), async {
-            let mut old = JsonlAnswerStream::default();
+            let mut old = JsonlAnswerStream::new("kimi");
             crate::thinking::attempt_started("generic_cli_test");
-            old.observe(r#"{"content":"過期訊息"}"#);
-            let mut current = JsonlAnswerStream::default();
-            current.observe(r#"{"content":"新嘗試訊息"}"#);
+            old.observe(r#"{"role":"assistant","content":"過期訊息"}"#);
+            let mut current = JsonlAnswerStream::new("kimi");
+            current.observe(r#"{"content":"回顯不應出現"}"#);
+            current.observe(r#"{"role":"assistant","content":"新嘗試訊息"}"#);
             crate::thinking::attempt_started("generic_cli_test");
-            current.observe(r#"{"content":"不應出現"}"#);
+            current.observe(r#"{"role":"assistant","content":"不應出現"}"#);
         }).await;
         let events = got.lock().unwrap();
         assert!(events.iter().any(|e| matches!(e, ProgressEvent::AnswerDelta(d)

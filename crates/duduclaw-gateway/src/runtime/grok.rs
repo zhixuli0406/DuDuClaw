@@ -207,8 +207,15 @@ impl GrokStream {
 
     fn event(&mut self, line: &str) -> Result<(), &'static str> {
         let value: serde_json::Value = serde_json::from_str(line).map_err(|_| "Malformed Grok streaming JSON")?;
-        let kind = value.get("type").and_then(|v| v.as_str()).ok_or("Missing Grok event type")?;
         if self.ended { return Err("Grok event after end"); }
+        // Positive schema: assistant text is only `type == "text"` with string
+        // `data` (headless/reducer/acp.rs). A prompt echo without `type`, a
+        // root scalar or array, or any other discriminator is not that event.
+        // Drop it and keep reading so a later text event and `end` still apply.
+        // Malformed JSON, a non-string `text.data`, and `error` still fail closed.
+        let Some(kind) = value.as_object().and_then(|map| map.get("type")).and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
         let current = !self.answer.is_stale();
         match kind {
             "text" => {
@@ -1676,6 +1683,36 @@ print(json.dumps(end), flush=True)
             let expected = if terminal_usage { (36, 9, 12) } else { (24, 6, 8) };
             assert_eq!((response.input_tokens, response.output_tokens, response.cache_read_tokens), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn streaming_json_prompt_echo_is_not_streamed() {
+        use crate::channel_reply::ProgressEvent;
+        use crate::thinking::answer_stream::tests::{home, rig};
+        let dir = home();
+        let (sink, got) = rig(dir.path());
+        crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), async {
+            let mut stream = super::GrokStream::new();
+            for line in [
+                r#"{"content":"回顯的系統提示"}"#,
+                r#""bare string""#,
+                r#"[{"type":"text","data":"array root"}]"#,
+                r#"{"data":"missing type"}"#,
+                r#"{"type":"message","data":"wrong discriminator"}"#,
+                r#"{"type":"thought","data":"hidden reasoning"}"#,
+                r#"{"type":"text","content":"must not use content","data":"安全答案"}"#,
+                r#"{"type":"end","sessionId":"expected","stopReason":"end_turn"}"#,
+            ] {
+                stream.observe(line);
+            }
+            stream.finish("expected").unwrap();
+            assert_eq!(stream.content, "安全答案");
+        }).await;
+        let deltas: Vec<_> = got.lock().unwrap().iter().filter_map(|event| match event {
+            ProgressEvent::AnswerDelta(delta) => Some(delta.text.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(deltas, ["安全答案"]);
     }
 
     #[tokio::test]
