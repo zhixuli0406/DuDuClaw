@@ -523,7 +523,7 @@ describe('admin-only fields', () => {
     expect(screen.getByRole('switch', { name: en['agents.v168.guardrails.enabled'] })).toHaveAttribute('data-disabled');
     unmount();
     renderAt('/agents/my-bot/edit?tab=brain');
-    expect(await screen.findByRole('combobox', { name: en['agents.runtime.provider'] })).toBeDisabled();
+    expect(await screen.findByRole('combobox', { name: en['brain.primary'] })).toBeDisabled();
   });
 
   it('keeps the controls enabled for an admin', async () => {

@@ -714,6 +714,7 @@ function EditAgentPageContent() {
     setSavedRuntimeTimeout(savedRuntimeTimeoutRef.current);
     setRuntime({
       provider: (rt?.provider as RuntimeProvider) ?? DEFAULT_RUNTIME.provider,
+      native_resume: (agent.settings?.runtime?.native_resume ?? rt?.native_resume) === true,
       fallback: agent.settings?.runtime?.fallback ?? rt?.fallback ?? DEFAULT_RUNTIME.fallback,
       fallbacks: agent.settings?.runtime?.fallbacks ?? rt?.fallbacks ?? [],
       utility_provider: rt?.utility_provider ?? DEFAULT_RUNTIME.utility_provider,
@@ -1298,7 +1299,7 @@ function EditAgentPageContent() {
     markDirty('runtime.fallbacks');
     setRuntime(prev => ({ ...prev, fallback: chain[0] ?? '', fallbacks: chain.slice(1) }));
   };
-  const brainError = saveError && ['runtime.fallback', 'runtime.fallbacks', 'v.effort', 'v.effort_by_runtime'].some(path => dirtyRef.current.has(path))
+  const brainError = saveError && ['runtime.native_resume', 'runtime.fallback', 'runtime.fallbacks', 'v.effort', 'v.effort_by_runtime'].some(path => dirtyRef.current.has(path))
     ? settingsRefusal(saveError, intl.formatMessage({ id: 'brain.saveError' })) : undefined;
   // Show an old saved runtime for migration without offering it as a new choice.
   const withSavedRemoved = (opts: SelectOption[], saved: string | undefined): SelectOption[] =>
@@ -2079,6 +2080,8 @@ function EditAgentPageContent() {
               updateRuntime('provider', v as RuntimeProvider);
               if (fallbackChain.includes(v)) updateFallbackChain(fallbackChain.filter(p => p !== v));
             }}
+            nativeResume={{ primary: runtime.provider, enabled: runtime.native_resume, readOnly: !isAdmin,
+              fullAccess: caps.computer_use, status: agent.native_resume, onChange: value => updateRuntime('native_resume', value) }}
             fallback={{ primary: runtime.provider, chain: fallbackChain, providers: providerOptions, catalog: brainCatalog,
               readOnly: !isAdmin, onChange: updateFallbackChain, error: brainError }}
             footer={usesCoarseTools && <p className="rounded-md bg-warning/10 px-3 py-2 text-xs text-warning">{t('agents.v168.genericCli.note')}</p>}>

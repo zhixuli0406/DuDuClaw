@@ -193,6 +193,7 @@ export const ADMIN_ONLY_FORM_PATHS_FALLBACK: ReadonlyArray<string> = [
   'v.public_trigger',
   'odoo.',
   'runtime.provider',
+  'runtime.native_resume',
   'runtime.fallback',
   'runtime.fallbacks',
   'runtime.native_resume',
@@ -214,7 +215,7 @@ function matchesAdminPath(path: string, entry: string): boolean {
  *  empty the built-in fallback applies. */
 export function isAdminOnlyPath(path: string, serverList?: ReadonlyArray<string> | null): boolean {
   const list = serverList && serverList.length > 0 ? serverList : ADMIN_ONLY_FORM_PATHS_FALLBACK;
-  return list.some((entry) => matchesAdminPath(path, entry));
+  return path === 'runtime.native_resume' || list.some((entry) => matchesAdminPath(path, entry));
 }
 
 /** The gated `[permissions]` switches the edit page shows. */
@@ -368,6 +369,7 @@ export function buildUpdatePayload(
 
   // [runtime] — provider/fallback, execution timeout and minimal_context.
   const rt: Record<string, unknown> = {};
+  if (has(dirty, 'runtime.native_resume')) rt.native_resume = s.runtime.native_resume;
   if (has(dirty, 'runtime.provider')) rt.provider = s.runtime.provider;
   if (has(dirty, 'runtime.fallback')) rt.fallback = s.runtime.fallback;
   if (has(dirty, 'runtime.fallbacks')) rt.fallbacks = s.runtime.fallbacks;

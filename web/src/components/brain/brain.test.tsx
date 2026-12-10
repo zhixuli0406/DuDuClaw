@@ -35,8 +35,10 @@ it('uses backend model levels and lets a service follow the default without chan
   wrap(<EffortSettings value="medium" overrides={{ codex: 'high', claude: 'max' }} primary="codex" chain={[]} catalog={catalog} models={[{ id: 'gpt-test', label: 'GPT', type: 'cloud', reasoning_levels: ['low'] }]} preferred="gpt-test" onChange={vi.fn()} onOverridesChange={onOverridesChange} />);
   await userEvent.click(screen.getByRole('button', { name: 'Set separately by AI service' }));
   await userEvent.click(screen.getByRole('combobox', { name: 'Codex thinking effort' }));
-  expect(screen.queryByRole('option', { name: 'Medium' })).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole('option', { name: 'Follow default' }));
+  const options = within(await screen.findByRole('listbox'));
+  const followDefault = await options.findByRole('option', { name: 'Follow default' });
+  expect(options.queryByRole('option', { name: 'Medium' })).not.toBeInTheDocument();
+  await userEvent.click(followDefault);
   expect(onOverridesChange).toHaveBeenCalledWith({ claude: 'max' });
 });
 
