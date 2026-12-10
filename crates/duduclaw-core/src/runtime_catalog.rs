@@ -341,6 +341,14 @@ pub struct AuthSpec {
     pub login_hint: Option<LocaleText>,
 }
 
+/// Answer streaming supported by the generic print-mode adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerStreamMode {
+    None,
+    /// Each complete JSONL assistant message is one answer block.
+    MessageLevel,
+}
+
 /// One runtime's complete description.
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeSpec {
@@ -363,6 +371,7 @@ pub struct RuntimeSpec {
     pub binary_aliases: &'static [&'static str],
     pub install: InstallChannel,
     pub headless: HeadlessSpec,
+    pub answer_stream: AnswerStreamMode,
     pub auth: AuthSpec,
     /// Native MCP server support (the CLI can be handed a `duduclaw` MCP
     /// server definition and will call its tools).
@@ -427,6 +436,7 @@ pub const CATALOG: &[RuntimeSpec] = &[
     // ── Claude Code ──────────────────────────────────────────────────────
     RuntimeSpec {
         id: "claude",
+        answer_stream: AnswerStreamMode::None,
         vendor: "anthropic",
         display_name: "Claude Code",
         binary: "claude",
@@ -489,6 +499,7 @@ pub const CATALOG: &[RuntimeSpec] = &[
     // ── OpenAI Codex ─────────────────────────────────────────────────────
     RuntimeSpec {
         id: "codex",
+        answer_stream: AnswerStreamMode::None,
         vendor: "openai",
         display_name: "OpenAI Codex CLI",
         binary: "codex",
@@ -551,6 +562,7 @@ pub const CATALOG: &[RuntimeSpec] = &[
     // ── xAI Grok Build ───────────────────────────────────────────────────
     RuntimeSpec {
         id: "grok",
+        answer_stream: AnswerStreamMode::None,
         vendor: "xai",
         display_name: "Grok Build",
         binary: "grok",
@@ -621,6 +633,7 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     in-CLI `/auth` dialog is explicitly unsupported headless.
     RuntimeSpec {
         id: "qwen",
+        answer_stream: AnswerStreamMode::None,
         vendor: "qwen",
         display_name: "Qwen Code",
         binary: "qwen",
@@ -690,6 +703,7 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     product, whose `--print` flag does not exist here.
     RuntimeSpec {
         id: "kimi",
+        answer_stream: AnswerStreamMode::MessageLevel,
         vendor: "moonshot",
         display_name: "Kimi Code",
         binary: "kimi",
@@ -749,6 +763,7 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     REMOVED with no deprecation period — do not reach for it.
     RuntimeSpec {
         id: "copilot",
+        answer_stream: AnswerStreamMode::None,
         vendor: "copilot",
         display_name: "GitHub Copilot CLI",
         binary: "copilot",
@@ -820,6 +835,7 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     `None` and the runtime reports that rather than pretending.
     RuntimeSpec {
         id: "kiro",
+        answer_stream: AnswerStreamMode::None,
         vendor: "kiro",
         display_name: "Kiro CLI",
         binary: "kiro-cli",
@@ -887,6 +903,7 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //   * `--model <id>` (space-separated).
     RuntimeSpec {
         id: "cursor",
+        answer_stream: AnswerStreamMode::None,
         vendor: "cursor",
         display_name: "Cursor CLI",
         binary: "cursor-agent",
@@ -956,6 +973,7 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     directory's project settings are silently ignored.
     RuntimeSpec {
         id: "vibe",
+        answer_stream: AnswerStreamMode::None,
         vendor: "mistral",
         display_name: "Mistral Vibe",
         binary: "vibe",
@@ -1023,6 +1041,7 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     aliases and are deliberately not used.)
     RuntimeSpec {
         id: "opencode",
+        answer_stream: AnswerStreamMode::MessageLevel,
         vendor: "opencode",
         display_name: "OpenCode",
         binary: "opencode",
@@ -1075,6 +1094,7 @@ pub const CATALOG: &[RuntimeSpec] = &[
     // ── OpenAI-compatible HTTP (no CLI) ──────────────────────────────────
     RuntimeSpec {
         id: "openai_compat",
+        answer_stream: AnswerStreamMode::None,
         vendor: "compat",
         display_name: "OpenAI-compatible endpoint",
         // Not a CLI: `runtime/openai_compat.rs` speaks HTTP. The binary name
