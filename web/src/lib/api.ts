@@ -9264,6 +9264,11 @@ export const api = {
           provider?: string;
           runtime?: string;
           reasoning_levels?: string[];
+          vendor?: string;
+          has_account?: boolean;
+          account_count?: number;
+          tier?: { id: string; label: string } | null;
+          within_cap?: boolean;
           /** Discovery source: live_api / cli_catalog / cli_bundled / cli_probe / help_parse / pty_probe / fallback. */
           source?: string;
           /** RFC3339 timestamp of the last probe for this provider. */
@@ -9286,6 +9291,11 @@ export const api = {
           provider?: string;
           runtime?: string;
           reasoning_levels?: string[];
+          vendor?: string;
+          has_account?: boolean;
+          account_count?: number;
+          tier?: { id: string; label: string } | null;
+          within_cap?: boolean;
           source?: string;
           fetched_at?: string;
           file?: string;

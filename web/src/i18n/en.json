@@ -13720,5 +13720,15 @@
   "brain.resume.instructionsChanged": "Instructions updated",
   "brain.resume.permissionsChanged": "Permissions changed",
   "brain.resume.settingsChanged": "Service settings changed",
-  "brain.resume.modelChanged": "Model changed"
+  "brain.resume.modelChanged": "Model changed",
+  "model.select.showAll": "Show all",
+  "model.select.currentWithoutAccount": "{model} — Current setting (no available account)",
+  "model.select.noAccounts": "No models with added accounts. Show all models or add an AI account.",
+  "model.select.addAccount": "Add an account",
+  "models.source.accountApi": "Live account catalog",
+  "models.source.cliHelp": "CLI model list",
+  "models.source.priceTable": "Price table",
+  "models.source.fallback": "Built-in list",
+  "models.source.cliProbe": "CLI model list",
+  "model.select.noAccountsMember": "No models with added accounts. Show all models or ask an administrator to add an AI account."
 }

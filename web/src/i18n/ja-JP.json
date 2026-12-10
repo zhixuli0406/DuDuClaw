@@ -13720,5 +13720,15 @@
   "brain.resume.instructionsChanged": "指示の更新",
   "brain.resume.permissionsChanged": "権限の変更",
   "brain.resume.settingsChanged": "サービス設定の変更",
-  "brain.resume.modelChanged": "モデルの変更"
+  "brain.resume.modelChanged": "モデルの変更",
+  "model.select.showAll": "すべて表示",
+  "model.select.currentWithoutAccount": "{model}｜現在の設定（利用可能なアカウントなし）",
+  "model.select.noAccounts": "追加済みアカウントのモデルがありません。「すべて表示」に切り替えるか、AI アカウントを追加してください。",
+  "model.select.addAccount": "アカウントを追加",
+  "models.source.accountApi": "アカウントの最新一覧",
+  "models.source.cliHelp": "CLI モデル一覧",
+  "models.source.priceTable": "料金表",
+  "models.source.fallback": "組み込み一覧",
+  "models.source.cliProbe": "CLI モデル一覧",
+  "model.select.noAccountsMember": "追加済みアカウントのモデルがありません。「すべて表示」に切り替えるか、管理者にアカウントの追加を依頼してください。"
 }

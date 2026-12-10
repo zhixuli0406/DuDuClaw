@@ -13720,5 +13720,15 @@
   "brain.resume.instructionsChanged": "指示有更新",
   "brain.resume.permissionsChanged": "權限有變動",
   "brain.resume.settingsChanged": "服務設定有變動",
-  "brain.resume.modelChanged": "模型已切換"
+  "brain.resume.modelChanged": "模型已切換",
+  "model.select.showAll": "顯示全部",
+  "model.select.currentWithoutAccount": "{model}｜目前設定（沒有可用帳號）",
+  "model.select.noAccounts": "沒有已加入帳號的模型，可以切換「顯示全部」或到 AI 帳號頁加入帳號。",
+  "model.select.addAccount": "加入帳號",
+  "models.source.accountApi": "帳號即時清單",
+  "models.source.cliHelp": "CLI 模型清單",
+  "models.source.priceTable": "價目表",
+  "models.source.fallback": "內建清單",
+  "models.source.cliProbe": "CLI 模型清單",
+  "model.select.noAccountsMember": "沒有已加入帳號的模型，可以切換「顯示全部」或請通知管理員加入帳號。"
 }

@@ -43,3 +43,13 @@ api_key = "secret://env/OFFICE_AI_KEY"
 The model probe and OpenAI-compatible runtime use the same endpoint policy. Every request checks all DNS answers and pins its connection to checked addresses while preserving TLS hostname verification. Redirects and environment proxies are disabled. Model lists, completions and streamed responses are limited to 2 MiB each. Keys are sent only to the validated origin. Changing `base_url` through `accounts.update` requires a newly supplied `key`; audit records contain only old and new hostnames.
 
 The runtime selects an available managed account matching the employee's `preferred_provider` first, including `compat`, and attributes usage and cost to that account. Configured pools with exhausted budgets or unavailable credentials cannot bypass their restrictions through an environment key. Custom endpoint keys are excluded from callers that only support official endpoints. Set the employee's runtime to `openai_compat`, provider to `compat`, and model to the service's model ID. Protected execution workers retain their existing endpoint support; custom endpoint credentials are not handed to those workers.
+
+## Model pickers
+
+Model pickers in employee forms, templates and personal AI settings show cloud models with an available account by default. Local models remain visible within the applicable tier cap. Select **Show all** to include models without an available account; the browser remembers this preference separately for each signed-in viewer. If browser storage is unavailable, the toggle still works for the current picker.
+
+A saved model within the tier cap but without an available account stays at the top as **Current setting (no available account)**. Opening the picker never clears that setting. When no models have an account, use Show all or ask an administrator to add an AI account. Administrators can follow the account-page link.
+
+Tier caps are authorization limits. Both the default view and **Show all** exclude models with `within_cap: false`, including saved models; the toggle only lifts the account filter. Entries may carry `tier` (`{id, label}` or `null`) and `within_cap` alongside the account fields.
+
+The catalogue merges engine discovery with current accounts' model results. Each cloud row carries `vendor`, `has_account`, `account_count`, `source` and `fetched_at`; account identifiers are never included. Codex and Grok count host CLI logins, inherited environment credentials and managed API accounts enabled for CLI use. An API account without CLI use does not make a Codex or Grok model available. The latest model discovery supplies the source label.
