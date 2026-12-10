@@ -7,7 +7,7 @@ use crate::session_notice::PreparedPrompt;
 
 tokio::task_local! { pub(super) static AUTH_HOME: PathBuf; }
 const ID: &str = "98d58135-4de4-46a5-863d-3bfcc4ca72b4";
-const SESSION: &str = "webchat:native-fixture";
+pub(crate) const SESSION: &str = "webchat:native-fixture";
 
 const FAKE: &str = r#"#!/bin/sh
 if [ "$1" = '--version' ]; then printf 'codex-cli 0.175.0\n'; exit 0; fi
@@ -45,16 +45,16 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"a
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":5}}'
 "#;
 
-struct Fixture {
-    home: crate::fs_safe::GatewayTestHome,
+pub(crate) struct Fixture {
+    pub(crate) home: crate::fs_safe::GatewayTestHome,
     sessions: crate::session::SessionManager,
-    context: RuntimeContext,
+    pub(crate) context: RuntimeContext,
     runtime: CodexRuntime,
     generation: String,
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let home = crate::fs_safe::gateway_test_home();
         duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
         std::fs::write(home.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
@@ -77,7 +77,9 @@ impl Fixture {
         Self { home, sessions, context, runtime: CodexRuntime { codex_path: bin.to_str().unwrap().into() }, generation }
     }
 
-    async fn prepare(&mut self, message: &str) {
+    pub(crate) fn generation(&self) -> &str { &self.generation }
+
+    pub(crate) async fn prepare(&mut self, message: &str) {
         use crate::runtime::prompt_budget::{PromptLayout, PromptSection};
         let user = self.sessions.append_message_with_id(SESSION, "user", message, 1).await.unwrap();
         let mut layout = PromptLayout::default();
@@ -94,12 +96,12 @@ impl Fixture {
             }, &self.sessions, &crate::channel_reply::history::ThreadMerge::default()).await);
     }
 
-    async fn run(&self, message: &str) -> Result<RuntimeResponse, String> {
+    pub(crate) async fn run(&self, message: &str) -> Result<RuntimeResponse, String> {
         AUTH_HOME.scope(self.home.path().join("auth"), MCP_CONFIG_TEST_PATHS.scope(vec![],
             self.runtime.execute(message, &self.context))).await
     }
 
-    async fn first(&mut self) {
+    pub(crate) async fn first(&mut self) {
         self.prepare("first").await;
         let response = self.run("first").await.unwrap();
         self.sessions.append_message(SESSION, "assistant", &response.content, 1).await.unwrap();
@@ -115,12 +117,12 @@ impl Fixture {
             .load("codex", "worker", SESSION, &self.generation).unwrap().unwrap()
     }
 
-    fn read(&self, call: usize, name: &str) -> String {
+    pub(crate) fn read(&self, call: usize, name: &str) -> String {
         std::fs::read_to_string(self.home.path().join(format!("call-{call}/{name}"))).unwrap()
     }
 
     fn mode(&self, mode: &str) { std::fs::write(self.home.path().join("mode"), format!("{mode}\n")).unwrap(); }
-    fn count(&self) -> usize { std::fs::read_to_string(self.home.path().join("count")).unwrap().trim().parse().unwrap() }
+    pub(crate) fn count(&self) -> usize { std::fs::read_to_string(self.home.path().join("count")).unwrap().trim().parse().unwrap() }
     fn assert_clean(&self) {
         assert_eq!(std::fs::read_dir(owned_home::run_parent(self.home.path())).unwrap().count(), 0);
     }
