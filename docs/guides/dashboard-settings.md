@@ -1452,3 +1452,19 @@ On database and Odoo rows, **Use values provided by the user for queries** is of
 Step 3 of the data-source wizard checks schema column names after a successful connection test. If it finds names covered by `field_names_tw`, an unchecked opt-in appears. Saving with it checked adds that profile to the current profile selection; protection applies to all sources, including numeric fields, after the active settings reload. Returning to connection details clears the old test and selection. Neither detection nor a successful connection test enables protection by itself. The profile and connection are saved separately; if a later connection save fails, check redaction settings before retrying.
 
 The Admin-only **Keys** card lists AI employees, plus **Company-wide** when organization scope is selected. **Rotate** explains the change, then uses the existing password-and-authenticator confirmation. `redaction.keys.rotate` receives the canonical `agent:<name>` or `organization` subject and session-bound `step_up_csrf`. Without an enrolled authenticator the action is disabled and links to account settings. A refused or uncertain rotation is not reported as success. The current backend has no key-inventory/date RPC: the UI explicitly marks creation and last-rotation dates as unavailable instead of inventing dates. Existing conversations remain restorable after rotation.
+
+## AI owner questions
+
+Admins in both editions can open **Settings → Advanced → AI questions**. The form edits `[owner_ask]` using the shared configuration commit path (`config.raw.get` / `config.raw.set`) and the loaded `base_hash`. A concurrent edit is rejected; reload before retrying. Existing secrets, other sections and unedited owner-question keys are preserved. An unreadable config or missing hash disables saving. Unusual TOML layouts unsupported by this narrow form remain editable in the raw configuration editor.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Let AI employees ask questions |
+| `default_wait_mins` | `30` | Default waiting time in minutes |
+| `min_wait_mins` | `5` | Shortest waiting time |
+| `max_wait_mins` | `1440` | Longest waiting time |
+| `timeout_action` | `"default"` | `"default"` continues with the suggested option; `"pause"` waits for a human decision |
+
+Use positive whole minutes with minimum ≤ default ≤ maximum. Invalid timeout actions resolve to pause. Switching from pause to default requires acknowledging that unanswered work will continue with the suggested option. This never replaces an approval: actions requiring approval still wait for approval. An employee may tighten the global timeout action to pause; it cannot loosen a global pause.
+
+Question cards in web chat and the operator console show options, the default marker, a polite countdown and a free-text answer field. Only an authenticated authorized read enables answering, and each answer is checked again by the gateway. The browser waits for the gateway's actual timeout outcome before showing that the default was taken or the work paused.

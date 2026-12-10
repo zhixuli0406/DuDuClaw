@@ -7651,6 +7651,24 @@ export interface OwnerAskStatsResponse {
   enabled: boolean;
   agents: OwnerAskStats[];
 }
+export interface OwnerAskQuestion {
+  id: string;
+  agent_id: string;
+  kind?: 'chat' | 'goal' | 'schedule';
+  ref_id?: string;
+  session_id?: string;
+  question: string;
+  options: string[];
+  default_index: number;
+  /** Gateway UTC epoch milliseconds. */
+  expires_at: number;
+  state: 'waiting' | 'sending' | 'answered_option' | 'answered_text' | 'timeout_default' | 'timeout_paused' | 'cancelled' | 'answered_elsewhere';
+  picked_index: number | null;
+  free_text: boolean;
+  timeout_action?: 'default' | 'pause';
+  answered_surface?: string | null;
+  resolved_at?: number | null;
+}
 export type OwnerAskAnswer = { id: string } & (
   | { picked_index: number; free_text?: never }
   | { free_text: string; picked_index?: never }
@@ -7658,6 +7676,7 @@ export type OwnerAskAnswer = { id: string } & (
 
 export const api = {
   ownerAsks: {
+    get: (id: string) => client.call('owner_asks.get', { id }) as Promise<OwnerAskQuestion>,
     stats: (range: OwnerAskRange) =>
       client.call('owner_asks.stats', { range }) as Promise<OwnerAskStatsResponse>,
     answer: (params: OwnerAskAnswer) =>
