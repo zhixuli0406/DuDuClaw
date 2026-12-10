@@ -197,6 +197,7 @@ mod mcp_manifest;
 mod mcp_import;
 mod mcp_rpc;
 mod company_tools_rpc;
+mod tools_third_party_rows;
 mod me_tools_rpc;
 mod mcp_oauth;
 mod mcp_ecosystem_rpc;

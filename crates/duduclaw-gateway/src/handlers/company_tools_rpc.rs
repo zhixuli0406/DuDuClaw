@@ -163,7 +163,7 @@ impl MethodHandler {
     }
 }
 
-fn current_fingerprint(home: &Path, agent: &str, server: &str, kind: SourceKind) -> Result<String, String> {
+pub(super) fn current_fingerprint(home: &Path, agent: &str, server: &str, kind: SourceKind) -> Result<String, String> {
     if kind == SourceKind::External {
         let dir = home.join("agents").join(agent);
         let raw = duduclaw_core::agent_toml::read_effective_text(&dir).map_err(registry_error)?;

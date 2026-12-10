@@ -53,6 +53,10 @@ impl MethodHandler {
             "ping" => WsFrame::ok_response("", json!({ "pong": true })),
             "hello-ok" => self.handle_hello_ok(params),
             "tools.catalog" => self.handle_tools_catalog(params),
+            "tools.third_party_rows" => {
+                require_admin!();
+                boxed_frame(|| self.handle_tools_third_party_rows(params, ctx)).await
+            }
             "tools.builtin_catalog" => {
                 // Non-sensitive static catalog for the capability editor picker;
                 // any authenticated user (same tier as `agents.list`) may read it.

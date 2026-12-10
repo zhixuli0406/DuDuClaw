@@ -39,6 +39,9 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
         return Some(super::model_tiers_rpc::minimum_role(method).unwrap_or(UserRole::Admin));
     }
     if method == "accounts.refresh_models" { return Some(UserRole::Admin); }
+    if method.split('.').take(2).eq(["tools", "third_party_rows"]) {
+        return Some(UserRole::Admin);
+    }
     if method.split('.').take(2).eq(["me", "tools"]) {
         return Some(if super::me_tools_rpc::METHODS.contains(&method) { UserRole::Employee } else { UserRole::Admin });
     }
