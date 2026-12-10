@@ -140,6 +140,21 @@ const REBIND_MESSAGE: Record<NonNullable<LicenseSyncResult['sync']['state']>, st
   unresolved: 'license.sync.rebind.unresolved',
 };
 
+const BINDING_FORMAT_LABEL: Record<string, string> = {
+  macos_uuid_v2: 'license.binding.format.new',
+  legacy_hash: 'license.binding.format.legacy',
+  unbound: 'license.binding.format.unbound',
+  other: 'license.binding.format.other',
+};
+
+/** Closed label set. An unexpected format never echoes the raw fingerprint. */
+function bindingFormatLabelId(format: string | null | undefined): string | null {
+  if (!format) return null;
+  return Object.hasOwn(BINDING_FORMAT_LABEL, format)
+    ? BINDING_FORMAT_LABEL[format]
+    : BINDING_FORMAT_LABEL.other;
+}
+
 const SYNC_OUTCOME_TEXT: Record<SyncOutcome, string> = {
   updated: 'text-success',
   unchanged: 'text-success',
@@ -252,6 +267,7 @@ export function LicensePage() {
 
   const expiryClassification = classifyExpiry(snapshot?.days_until_expiry);
   const seatLimit = snapshot ? seatLimitLabel(snapshot) : null;
+  const bindingFormatLabel = isAdmin ? bindingFormatLabelId(snapshot?.binding_format) : null;
 
   return (
     <div className="mx-auto w-full max-w-4xl space-y-6">
@@ -463,6 +479,28 @@ export function LicensePage() {
             {snapshot.fingerprint_strength === 'instance' && (
               <SettingsRow label={intl.formatMessage({ id: 'license.fingerprint' })}>
                 <span className="text-sm">{intl.formatMessage({ id: 'license.identity.instance' })}</span>
+              </SettingsRow>
+            )}
+            {bindingFormatLabel && (
+              <SettingsRow label={intl.formatMessage({ id: 'license.binding.format' })}>
+                <div className="text-sm" data-testid="license-binding-format">
+                  <p>{intl.formatMessage({ id: bindingFormatLabel })}</p>
+                  {snapshot.binding_migration === 'pending_auto' && (
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {intl.formatMessage({ id: 'license.binding.pendingAuto' })}
+                    </p>
+                  )}
+                  {snapshot.binding_migration === 'needs_approval' && (
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {intl.formatMessage({ id: 'license.binding.needsApproval' })}
+                    </p>
+                  )}
+                  {snapshot.binding_migration === 'migrated' && (
+                    <p className="mt-1 text-xs text-success">
+                      {intl.formatMessage({ id: 'license.binding.migrated' })}
+                    </p>
+                  )}
+                </div>
               </SettingsRow>
             )}
           </SettingsCard>

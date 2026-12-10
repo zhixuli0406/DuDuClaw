@@ -203,6 +203,53 @@ describe('LicensePage refresh and seats', () => {
     ).toBeInTheDocument();
   });
 
+  it('shows the binding format, and says a legacy binding will convert on the next sync', async () => {
+    mockGateway({
+      ...licensed,
+      binding_format: 'legacy_hash',
+      binding_migration: 'pending_auto',
+    });
+    renderWithProviders(<LicensePage />);
+    const row = await screen.findByTestId('license-binding-format');
+    expect(row).toHaveTextContent('Legacy');
+    expect(row).toHaveTextContent('will convert to the new style the next time it syncs');
+  });
+
+  it('shows the one-time migration note in green copy and a new-style label', async () => {
+    mockGateway({
+      ...licensed,
+      binding_format: 'macos_uuid_v2',
+      binding_migration: 'migrated',
+    });
+    renderWithProviders(<LicensePage />);
+    const row = await screen.findByTestId('license-binding-format');
+    expect(row).toHaveTextContent('New-style');
+    expect(row).toHaveTextContent('now uses the new machine identity');
+  });
+
+  it('labels an unrecognized format as Other and never prints the fingerprint', async () => {
+    const fingerprint = 'macos-uuid-v2:5b43082f0123456789abcdef67c9abcd';
+    mockGateway({ ...licensed, binding_format: fingerprint as never });
+    renderWithProviders(<LicensePage />);
+    const row = await screen.findByTestId('license-binding-format');
+    expect(row).toHaveTextContent('Other');
+    expect(row).not.toHaveTextContent(fingerprint);
+    expect(screen.queryByText(fingerprint)).not.toBeInTheDocument();
+  });
+
+  it('hides the format row from a non-admin even if the payload includes it', async () => {
+    useAuthStore.setState({ user: { id: 'u', role: 'manager' } as never, bindings: [] });
+    mockGateway({
+      ...licensed,
+      binding_format: 'legacy_hash',
+      binding_migration: 'pending_auto',
+    });
+    renderWithProviders(<LicensePage />);
+    await screen.findByText('Customer ID');
+    expect(screen.queryByTestId('license-binding-format')).not.toBeInTheDocument();
+    expect(screen.queryByText('Legacy')).not.toBeInTheDocument();
+  });
+
   it.each(['manager', 'operator', 'viewer'])('%s refresh only re-reads the status, never syncs', async (role) => {
     const user = userEvent.setup();
     useAuthStore.setState({ user: { id: 'u', role } as never, bindings: [] });

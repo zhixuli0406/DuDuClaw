@@ -15,6 +15,31 @@ const REASON_MESSAGES: Record<string, string> = {
   invalid_license: 'license.validation.invalidLicense',
 };
 
+const BINDING_PROBLEMS = new Set(['machine_mismatch', 'weak_binding', 'grace_period_expired']);
+
+/**
+ * Extra line under the red warning. A pending rebind means the gateway already
+ * sent the request. `needs_approval` with no rebind state is the closed-set
+ * stand-in for automatic binding updates being off (or a binding that cannot
+ * convert). Unknown server text is never interpolated.
+ */
+function validationFollowUp(snapshot: LicenseSnapshot): string | null {
+  const warning = snapshot.validation_warning;
+  if (!warning) return null;
+  const state = snapshot.rebind_state;
+  if (state === 'pending' || state === 'pending_manufacturer') {
+    return 'license.validation.rebindSent';
+  }
+  if (
+    state == null
+    && snapshot.binding_migration === 'needs_approval'
+    && BINDING_PROBLEMS.has(warning)
+  ) {
+    return 'license.validation.autoRebindOff';
+  }
+  return null;
+}
+
 /** Only show fixed, translated reasons; never render server error text or identifiers. */
 export function LicenseValidationWarning({ snapshot }: { snapshot: LicenseSnapshot | null }) {
   const intl = useIntl();
@@ -25,11 +50,13 @@ export function LicenseValidationWarning({ snapshot }: { snapshot: LicenseSnapsh
   const reason = Object.hasOwn(REASON_MESSAGES, snapshot.validation_warning)
     ? REASON_MESSAGES[snapshot.validation_warning]
     : 'license.validation.invalidLicense';
+  const followUp = validationFollowUp(snapshot);
   return (
     <div role="alert" className="flex items-start gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
       <div>
         <p className="font-medium">{intl.formatMessage({ id: reason })}</p>
+        {followUp && <p className="mt-1">{intl.formatMessage({ id: followUp })}</p>}
         <p className="mt-1">{intl.formatMessage({ id: 'license.validation.help' })}</p>
       </div>
     </div>
