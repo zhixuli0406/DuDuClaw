@@ -1,0 +1,140 @@
+import type { ActionRule, ActionVerdict, ToolEffect } from '@/lib/api';
+import { ACTION_VERDICTS, TOOL_EFFECTS } from './actionRules';
+import { entryMatches, isProtectedEntry } from './toolPermissionModel';
+
+export type RuleReason = 'rule_tool_exact' | 'rule_tool_wildcard' | 'rule_effect' | 'malformed' | 'none';
+export interface Resolution {
+  /** null means this layer has no verdict, before the server default. */
+  decision: ActionVerdict | null;
+  locked: boolean;
+  reason: RuleReason;
+}
+
+function token(value: unknown): string {
+  return typeof value === 'string' ? value.trim().replace(/[A-Z]/g, (c) => c.toLowerCase()) : '';
+}
+
+function normalizeTool(tool: string): string {
+  const t = tool.trim();
+  const dot = t.indexOf('.');
+  return !t.startsWith('mcp__') && dot > 0 && dot < t.length - 1
+    ? `mcp__${t.slice(0, dot)}__${t.slice(dot + 1)}` : t;
+}
+
+function parseRule(raw: unknown): ActionRule | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const r = raw as Record<string, unknown>;
+  if (Object.keys(r).some((k) => !['tool', 'effect', 'verdict'].includes(k))) return;
+  const verdict = token(r.verdict) as ActionVerdict;
+  if (!ACTION_VERDICTS.includes(verdict)) return;
+  if ('tool' in r && !('effect' in r) && typeof r.tool === 'string' && r.tool.trim()) {
+    return { tool: normalizeTool(r.tool), verdict };
+  }
+  const effect = token(r.effect) as ToolEffect;
+  if ('effect' in r && !('tool' in r) && TOOL_EFFECTS.includes(effect)) return { effect, verdict };
+}
+
+const rank = (v: ActionVerdict | null) => v === null ? -1 : ACTION_VERDICTS.indexOf(v);
+
+/** Mirrors ActionRules::resolve, including malformed input and tool-over-effect precedence.
+ * locked identifies a winning rule the table cannot remove (not the use-OFF action).
+ * A malformed side-effect floor has its own reason, since it cannot be edited here.
+ */
+export function resolve(tool: string, effect: ToolEffect, raw: unknown): Resolution {
+  const parsed = Array.isArray(raw) ? raw.map(parseRule) : [];
+  const malformed = !Array.isArray(raw) || parsed.some((r) => !r);
+  const rules = parsed.filter((r): r is ActionRule => !!r);
+  const tools = rules.filter((r) => r.tool !== undefined && entryMatches(r.tool, tool));
+  const hits = tools.length ? tools : rules.filter((r) => r.effect === effect);
+  let decision: ActionVerdict | null = null;
+  for (const r of hits) if (rank(r.verdict) > rank(decision)) decision = r.verdict;
+  if (malformed && effect !== 'read' && effect !== 'draft' && rank(decision) < rank('ask')) {
+    return { decision: 'ask', locked: true, reason: 'malformed' };
+  }
+  const winners = hits.filter((r) => r.verdict === decision);
+  const reason: RuleReason = !winners.length ? 'none' : !tools.length ? 'rule_effect'
+    : winners.some((r) => isProtectedEntry(r.tool!)) ? 'rule_tool_wildcard' : 'rule_tool_exact';
+  return { decision, locked: reason === 'rule_effect' || reason === 'rule_tool_wildcard', reason };
+}
+
+export type CompanyBlock = 'company_disabled' | 'company_unreadable' | 'fingerprint';
+export interface ThirdPartyTool {
+  /** Full identity: mcp__<server>__<tool>. */
+  tool: string;
+  effect: ToolEffect;
+  defaultPolicy: 'legacy' | 'allow' | 'ask_all';
+  companyBlock?: CompanyBlock;
+}
+export interface ThirdPartyRowState {
+  decision: ActionVerdict;
+  allowed: boolean;
+  approval: boolean;
+  reason: RuleReason | CompanyBlock | 'default_ask';
+  editableUse: boolean;
+  editableAsk: boolean;
+}
+export interface RuleChange {
+  rules: readonly unknown[];
+  locked: boolean;
+}
+
+function effective(row: ThirdPartyTool, rules: unknown): ActionVerdict {
+  return row.companyBlock ? 'block' : resolve(row.tool, row.effect, rules).decision
+    ?? (row.defaultPolicy === 'ask_all' ? 'ask' : 'allow');
+}
+
+/** Only exact tool entries are added/deleted. Thus all other tool identities,
+ * including tools absent from a stale snapshot, retain their verdicts.
+ * The target may be relaxed only by deleting its exact rule or overriding default_ask.
+ */
+export function setPermission(
+  row: ThirdPartyTool,
+  rules: readonly unknown[],
+  field: 'use' | 'ask',
+  checked: boolean,
+): RuleChange {
+  const refuse = (): RuleChange => ({ rules, locked: true });
+  if (row.companyBlock || rules.some((r) => !parseRule(r))) return refuse();
+  // Qualifiers, globs and server-only references must never be write targets.
+  if (!/^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_.-]+$/.test(row.tool)) return refuse();
+  const before = effective(row, rules);
+  const current = field === 'use' ? before !== 'block' : before === 'ask';
+  if (current === checked) return { rules, locked: false };
+  const resolution = resolve(row.tool, row.effect, rules);
+  const exact = (raw: unknown, verdict: ActionVerdict) => {
+    const r = parseRule(raw)!;
+    return r.verdict === verdict && r.tool !== undefined && !isProtectedEntry(r.tool)
+      && entryMatches(r.tool, row.tool);
+  };
+  let next: readonly unknown[];
+  if (field === 'use') {
+    next = checked ? rules.filter((r) => !exact(r, 'block'))
+      : [...rules, { tool: row.tool, verdict: 'block' }];
+  } else if (checked) {
+    if (before === 'block') return refuse();
+    next = [...rules, { tool: row.tool, verdict: 'ask' }];
+  } else if (row.defaultPolicy === 'ask_all' && resolution.decision === null) {
+    next = [...rules, { tool: row.tool, verdict: 'allow' }];
+  } else {
+    next = rules.filter((r) => !exact(r, 'ask'));
+  }
+  const after = effective(row, next);
+  const effectDecision = resolve(row.tool, row.effect, rules.filter((r) => parseRule(r)?.effect !== undefined)).decision;
+  if (rank(after) < rank(before) && rank(effectDecision) > rank(after)) return refuse();
+  const desiredMatches = field === 'use' ? (checked ? after !== 'block' : after === 'block')
+    : after === (checked ? 'ask' : 'allow');
+  if (!desiredMatches) return refuse();
+  return { rules: next, locked: false };
+}
+
+export function rowState(row: ThirdPartyTool, rules: readonly unknown[]): ThirdPartyRowState {
+  const result = resolve(row.tool, row.effect, rules);
+  const decision = effective(row, rules);
+  return {
+    decision, allowed: decision !== 'block', approval: decision === 'ask',
+    reason: row.companyBlock ?? (result.decision === null && row.defaultPolicy === 'ask_all'
+      ? 'default_ask' : result.reason),
+    editableUse: !setPermission(row, rules, 'use', decision === 'block').locked,
+    editableAsk: decision !== 'block' && !setPermission(row, rules, 'ask', decision !== 'ask').locked,
+  };
+}

@@ -1,0 +1,601 @@
+[
+  {
+    "name": "empty",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [],
+    "decision": null,
+    "locked": false,
+    "reason": "none"
+  },
+  {
+    "name": "effect_read",
+    "tool": "mcp__crm__put",
+    "effect": "read",
+    "rules": [
+      {
+        "effect": "read",
+        "verdict": "ask"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "rule_effect"
+  },
+  {
+    "name": "effect_draft",
+    "tool": "mcp__crm__put",
+    "effect": "draft",
+    "rules": [
+      {
+        "effect": "draft",
+        "verdict": "ask"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "rule_effect"
+  },
+  {
+    "name": "effect_send",
+    "tool": "mcp__crm__put",
+    "effect": "send",
+    "rules": [
+      {
+        "effect": "send",
+        "verdict": "ask"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "rule_effect"
+  },
+  {
+    "name": "effect_publish",
+    "tool": "mcp__crm__put",
+    "effect": "publish",
+    "rules": [
+      {
+        "effect": "publish",
+        "verdict": "ask"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "rule_effect"
+  },
+  {
+    "name": "effect_purchase",
+    "tool": "mcp__crm__put",
+    "effect": "purchase",
+    "rules": [
+      {
+        "effect": "purchase",
+        "verdict": "ask"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "rule_effect"
+  },
+  {
+    "name": "effect_delete",
+    "tool": "mcp__crm__put",
+    "effect": "delete",
+    "rules": [
+      {
+        "effect": "delete",
+        "verdict": "ask"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "rule_effect"
+  },
+  {
+    "name": "effect_modify",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "effect": "modify",
+        "verdict": "ask"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "rule_effect"
+  },
+  {
+    "name": "effect_admin",
+    "tool": "mcp__crm__put",
+    "effect": "admin",
+    "rules": [
+      {
+        "effect": "admin",
+        "verdict": "ask"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "rule_effect"
+  },
+  {
+    "name": "tool_beats_effect_block",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "effect": "modify",
+        "verdict": "block"
+      },
+      {
+        "tool": "crm.put",
+        "verdict": "allow"
+      }
+    ],
+    "decision": "allow",
+    "locked": false,
+    "reason": "rule_tool_exact"
+  },
+  {
+    "name": "strictest_effect",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "effect": "modify",
+        "verdict": "ask"
+      },
+      {
+        "effect": "modify",
+        "verdict": "block"
+      }
+    ],
+    "decision": "block",
+    "locked": true,
+    "reason": "rule_effect"
+  },
+  {
+    "name": "wildcard_beats_exact_11",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "crm.put",
+        "verdict": "allow"
+      },
+      {
+        "tool": "mcp__crm__*",
+        "verdict": "block"
+      }
+    ],
+    "decision": "block",
+    "locked": true,
+    "reason": "rule_tool_wildcard"
+  },
+  {
+    "name": "wildcard_beats_exact_12",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "mcp__crm__*",
+        "verdict": "block"
+      },
+      {
+        "tool": "crm.put",
+        "verdict": "allow"
+      }
+    ],
+    "decision": "block",
+    "locked": true,
+    "reason": "rule_tool_wildcard"
+  },
+  {
+    "name": "exact_stricter_than_wildcard",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "crm.*",
+        "verdict": "allow"
+      },
+      {
+        "tool": "crm.put",
+        "verdict": "ask"
+      }
+    ],
+    "decision": "ask",
+    "locked": false,
+    "reason": "rule_tool_exact"
+  },
+  {
+    "name": "equal_wildcard_locks",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "crm.put",
+        "verdict": "ask"
+      },
+      {
+        "tool": "crm.*",
+        "verdict": "ask"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "rule_tool_wildcard"
+  },
+  {
+    "name": "global",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "*",
+        "verdict": "block"
+      }
+    ],
+    "decision": "block",
+    "locked": true,
+    "reason": "rule_tool_wildcard"
+  },
+  {
+    "name": "server",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "mcp__crm",
+        "verdict": "block"
+      }
+    ],
+    "decision": "block",
+    "locked": true,
+    "reason": "rule_tool_wildcard"
+  },
+  {
+    "name": "prefix",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "mcp__crm__pu*",
+        "verdict": "block"
+      }
+    ],
+    "decision": "block",
+    "locked": true,
+    "reason": "rule_tool_wildcard"
+  },
+  {
+    "name": "dotted",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "crm.put",
+        "verdict": "block"
+      }
+    ],
+    "decision": "block",
+    "locked": false,
+    "reason": "rule_tool_exact"
+  },
+  {
+    "name": "trim",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": " crm.put ",
+        "verdict": "block"
+      }
+    ],
+    "decision": "block",
+    "locked": false,
+    "reason": "rule_tool_exact"
+  },
+  {
+    "name": "qualified_suffix",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "mcp__crm__put(x)",
+        "verdict": "block"
+      }
+    ],
+    "decision": "block",
+    "locked": true,
+    "reason": "rule_tool_wildcard"
+  },
+  {
+    "name": "other_server",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "mcp__other__put",
+        "verdict": "block"
+      }
+    ],
+    "decision": null,
+    "locked": false,
+    "reason": "none"
+  },
+  {
+    "name": "bare_belongs_to_duduclaw",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "put",
+        "verdict": "block"
+      }
+    ],
+    "decision": null,
+    "locked": false,
+    "reason": "none"
+  },
+  {
+    "name": "unanchored",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "mcp__crm__ut",
+        "verdict": "block"
+      }
+    ],
+    "decision": null,
+    "locked": false,
+    "reason": "none"
+  },
+  {
+    "name": "middle_star",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "mcp__crm__p*t",
+        "verdict": "block"
+      }
+    ],
+    "decision": null,
+    "locked": false,
+    "reason": "none"
+  },
+  {
+    "name": "multiple_stars",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "mcp__crm__p**",
+        "verdict": "block"
+      }
+    ],
+    "decision": null,
+    "locked": false,
+    "reason": "none"
+  },
+  {
+    "name": "empty_tool",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "mcp__crm__",
+        "verdict": "block"
+      }
+    ],
+    "decision": null,
+    "locked": false,
+    "reason": "none"
+  },
+  {
+    "name": "builtin_qualified",
+    "tool": "mail_send",
+    "effect": "send",
+    "rules": [
+      {
+        "tool": "mcp__duduclaw__mail_send",
+        "verdict": "block"
+      }
+    ],
+    "decision": "block",
+    "locked": false,
+    "reason": "rule_tool_exact"
+  },
+  {
+    "name": "case_insensitive_tokens",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "effect": " MODIFY ",
+        "verdict": " ASK "
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "rule_effect"
+  },
+  {
+    "name": "non_array",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": null,
+    "decision": "ask",
+    "locked": true,
+    "reason": "malformed"
+  },
+  {
+    "name": "bad_verdict",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "effect": "modify",
+        "verdict": "maybe"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "malformed"
+  },
+  {
+    "name": "bad_effect",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "effect": "editing",
+        "verdict": "block"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "malformed"
+  },
+  {
+    "name": "both_targets",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "effect": "modify",
+        "tool": "crm.put",
+        "verdict": "block"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "malformed"
+  },
+  {
+    "name": "unknown_key",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "crm.put",
+        "verdict": "allow",
+        "note": 1
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "malformed"
+  },
+  {
+    "name": "empty_target",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": " ",
+        "verdict": "block"
+      }
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "malformed"
+  },
+  {
+    "name": "junk",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      42
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "malformed"
+  },
+  {
+    "name": "allow_plus_junk",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "crm.put",
+        "verdict": "allow"
+      },
+      42
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "malformed"
+  },
+  {
+    "name": "block_survives_malformed",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "tool": "crm.put",
+        "verdict": "block"
+      },
+      42
+    ],
+    "decision": "block",
+    "locked": false,
+    "reason": "rule_tool_exact"
+  },
+  {
+    "name": "effect_ask_survives_malformed",
+    "tool": "mcp__crm__put",
+    "effect": "modify",
+    "rules": [
+      {
+        "effect": "modify",
+        "verdict": "ask"
+      },
+      42
+    ],
+    "decision": "ask",
+    "locked": true,
+    "reason": "rule_effect"
+  },
+  {
+    "name": "read_no_malformed_floor",
+    "tool": "mcp__crm__put",
+    "effect": "read",
+    "rules": [
+      42
+    ],
+    "decision": null,
+    "locked": false,
+    "reason": "none"
+  },
+  {
+    "name": "draft_no_malformed_floor",
+    "tool": "mcp__crm__put",
+    "effect": "draft",
+    "rules": [
+      42
+    ],
+    "decision": null,
+    "locked": false,
+    "reason": "none"
+  },
+  {
+    "name": "read_valid_allow_with_junk",
+    "tool": "mcp__crm__put",
+    "effect": "read",
+    "rules": [
+      {
+        "tool": "crm.put",
+        "verdict": "allow"
+      },
+      42
+    ],
+    "decision": "allow",
+    "locked": false,
+    "reason": "rule_tool_exact"
+  }
+]
