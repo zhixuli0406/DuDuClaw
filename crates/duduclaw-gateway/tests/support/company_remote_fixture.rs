@@ -22,6 +22,8 @@ pub fn register_remote_rows(home: &Path) {
         authority, fingerprint, store, AuthMode, DefaultPolicy, Origin, SourceKind, ToolSource,
     };
     use duduclaw_gateway::remote_mcp::{bridge_def, store as remote};
+    // Fingerprints are keyed by the identity key, like register_config.
+    duduclaw_core::ensure_identity_key(home).unwrap();
     let exe = duduclaw_core::resolve_duduclaw_bin();
     let mut approved = Vec::new();
     for row in remote::load_all(home).unwrap() {
