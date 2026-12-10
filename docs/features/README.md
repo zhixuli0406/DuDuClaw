@@ -82,6 +82,9 @@ This directory contains detailed introductions to DuDuClaw's standout features. 
 | 78 | [Action claim check](78-action-claim-check.md) | Chat replies that say an email was sent, an event or task was created, or a sheet or doc was written are checked against the same conversation's tool records; staff-only notice by default, `[action_claims] mode = "shadow"` to only record |
 
 | 79 | [Administrator AI Settings](79-admin-ai-settings.md) | Bulk everyday settings with confirmation by the proposing administrator in the dashboard |
+| 82 | [Company tools](82-company-tools.md) | One list of built-in integrations and third-party tools: enable for the company, assign to AI employees, company or per-member accounts, Tool accounts in My connections, third-party rows in the permission table; replaces Integrations and the marketplace (v1.88.0) |
+| 83 | [Native conversation resume](83-native-session-resume.md) | Codex and Grok employees continue their own CLI session and send only the new turn; admin-only, sandboxed employees only, encrypted records, resend reasons, deletion, old Grok data cleanup (v1.88.0) |
+| 84 | [AI asks you when it is unsure](84-owner-ask.md) | `ask_owner` question cards with 2–4 options and a default, timeout handling, admin settings, home page statistics, `goal_ask` deprecation (v1.88.0) |
 ---
 
 ## Companion Articles
