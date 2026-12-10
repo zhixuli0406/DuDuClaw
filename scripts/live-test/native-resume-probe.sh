@@ -10,7 +10,9 @@
 #
 # Optional: CODEX_PROBE_BIN / GROK_PROBE_BIN (absolute binaries).
 # The probe never copies host credentials or config. HOME, CODEX_HOME,
-# GROK_HOME and DUDUCLAW_HOME all point inside the probe directory.
+# GROK_HOME and DUDUCLAW_HOME all point inside the probe directory, and Codex
+# is forced to file credential storage (no OS keychain), as the gateway does.
+# The CLI arguments mirror the gateway's (runtime/codex.rs, runtime/grok.rs).
 #
 # What `run` reports (stdout, one line per step; prompts, answers, tokens and
 # session ids are never printed):
@@ -19,10 +21,10 @@
 #   turn2: ok|fail            second turn resumed that session
 #   cache: up|flat|unknown    cached input tokens on turn 2 vs turn 1
 #   missing-session: exact|different|fail
-#                             whether resuming a random id prints the exact
-#                             diagnostic the gateway matches (see
-#                             runtime/codex/native_resume.rs and
-#                             runtime/grok/native_resume.rs)
+#                             whether resuming a random id produces the exact
+#                             diagnostic the gateway accepts (same rules as
+#                             runtime/codex/native_resume.rs missing_session and
+#                             runtime/grok/native_resume.rs missing_session)
 set -euo pipefail
 umask 077
 
@@ -36,9 +38,14 @@ case "$mode" in
   run) [[ $# == 3 && ( "$cli" == codex || "$cli" == grok ) ]] || usage ;;
   *) usage ;;
 esac
+for real in "$HOME/.duduclaw" "$HOME/.codex" "$HOME/.grok"; do
+  case "$probe_root/" in "$real"/*) echo "probe directory must not be under $real" >&2; exit 2 ;; esac
+done
+command -v uuidgen > /dev/null || { echo 'uuidgen is required' >&2; exit 2; }
 
 codex_bin=$(command -v "${CODEX_PROBE_BIN:-codex}" || true)
 grok_bin=$(command -v "${GROK_PROBE_BIN:-grok}" || true)
+codex_file_store=(-c 'cli_auth_credentials_store="file"')
 
 if [[ "$mode" == init ]]; then
   mkdir -m 700 -- "$probe_root"
@@ -47,7 +54,9 @@ if [[ "$mode" == init ]]; then
   printf '%s\n' 'native-resume-probe-v1' > "$probe_root/.probe-root"
   envline="env -i PATH=$(printf %q "$PATH") HOME=$(printf %q "$probe_root/os-home") CODEX_HOME=$(printf %q "$probe_root/os-home/.codex") GROK_HOME=$(printf %q "$probe_root/os-home/.grok") DUDUCLAW_HOME=$(printf %q "$probe_root/os-home/.duduclaw")"
   echo 'Log in inside the isolated environment (only the CLIs you will probe):'
-  if [[ -n "$codex_bin" ]]; then printf '  %s %q login --with-api-key   # paste a TEST key on stdin\n' "$envline" "$codex_bin"; fi
+  if [[ -n "$codex_bin" ]]; then
+    printf '  %s %q -c %q login --with-api-key   # paste a TEST key on stdin\n' "$envline" "$codex_bin" 'cli_auth_credentials_store="file"'
+  fi
   if [[ -n "$grok_bin" ]]; then printf '  %s %q login\n' "$envline" "$grok_bin"; fi
   printf 'Then run:\n  bash %q run %q codex|grok\n' "$0" "$probe_root"
   exit 0
@@ -60,28 +69,59 @@ run_isolated() {
     GROK_HOME="$probe_root/os-home/.grok" DUDUCLAW_HOME="$probe_root/os-home/.duduclaw" "$@"
 }
 cached_tokens() { grep -Eo '"(cached_input_tokens|cache_read_input_tokens)" *: *[0-9]+' "$1" | grep -Eo '[0-9]+$' | tail -1; }
-out1="$probe_root/turn1.jsonl"; out2="$probe_root/turn2.jsonl"; miss="$probe_root/missing.txt"
+out1="$probe_root/turn1.jsonl"; out2="$probe_root/turn2.jsonl"
+miss_out="$probe_root/missing.stdout"; miss_err="$probe_root/missing.stderr"
 p1='Remember the word heron. Reply with only: ok'
 p2='Which word did I ask you to remember? Reply with one word.'
+bogus=$(uuidgen | tr 'A-Z' 'a-z')
+
+# Codex: non-zero exit, no output started, and ANY stderr line (trimmed,
+# minus "Error: ") equal to one of the accepted spellings.
+codex_missing() {
+  local code=$1 line
+  [[ "$code" != 0 && ! -s "$miss_out" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+    line=${line#Error: }
+    case "$line" in
+      "No saved session found with ID $bogus. Run \`codex exec\` without \`resume\` to start a new session."|\
+      "No saved session found with ID $bogus"|"Session $bogus not found") return 0 ;;
+    esac
+  done < "$miss_err"
+  return 1
+}
+# Grok: non-zero exit, empty stdout, and the WHOLE trimmed stderr (minus
+# "Error: ") equal to one of the accepted spellings.
+grok_missing() {
+  local code=$1 text
+  [[ "$code" != 0 && ! -s "$miss_out" ]] || return 1
+  text=$(cat "$miss_err"); text="${text#"${text%%[![:space:]]*}"}"; text="${text%"${text##*[![:space:]]}"}"
+  text=${text#Error: }
+  [[ "$text" == "Session $bogus not found" || "$text" == "No session found with ID $bogus" \
+     || "$text" == "Session not found: $bogus" ]]
+}
 
 if [[ "$cli" == codex ]]; then
   [[ -n "$codex_bin" ]] || { echo 'codex binary not found' >&2; exit 2; }
-  if run_isolated "$codex_bin" exec --json --skip-git-repo-check "$p1" > "$out1" 2>/dev/null; then echo 'turn1: ok'; else echo 'turn1: fail'; exit 1; fi
+  codex_exec=("$codex_bin" exec --json --skip-git-repo-check --ignore-user-config "${codex_file_store[@]}")
+  if printf '%s' "$p1" | run_isolated "${codex_exec[@]}" - > "$out1" 2>/dev/null; then echo 'turn1: ok'; else echo 'turn1: fail'; exit 1; fi
   sid=$(grep -Eo '"thread_id" *: *"[^"]+"' "$out1" | head -1 | sed -E 's/.*"([^"]+)"$/\1/' || true)
   if [[ -n "$sid" ]]; then echo 'session-id: found'; else echo 'session-id: missing'; exit 1; fi
-  if run_isolated "$codex_bin" exec --json --skip-git-repo-check resume "$sid" "$p2" > "$out2" 2>/dev/null; then echo 'turn2: ok'; else echo 'turn2: fail'; fi
-  bogus=$(uuidgen | tr 'A-Z' 'a-z')
-  run_isolated "$codex_bin" exec --skip-git-repo-check resume "$bogus" "$p2" > /dev/null 2> "$miss" || true
-  expected="No saved session found with ID $bogus. Run \`codex exec\` without \`resume\` to start a new session."
+  if printf '%s' "$p2" | run_isolated "${codex_exec[@]}" resume "$sid" - > "$out2" 2>/dev/null; then echo 'turn2: ok'; else echo 'turn2: fail'; fi
+  code=0
+  printf '%s' "$p2" | run_isolated "${codex_exec[@]}" resume "$bogus" - > "$miss_out" 2> "$miss_err" || code=$?
+  if codex_missing "$code"; then result=exact; else result=different; fi
 else
   [[ -n "$grok_bin" ]] || { echo 'grok binary not found' >&2; exit 2; }
   sid=$(uuidgen | tr 'A-Z' 'a-z')
-  if run_isolated "$grok_bin" -p "$p1" -s "$sid" --no-memory --output-format json > "$out1" 2>/dev/null; then echo 'turn1: ok'; else echo 'turn1: fail'; exit 1; fi
+  grok_args=(--no-memory --no-subagents --output-format streaming-json)
+  if run_isolated "$grok_bin" -s "$sid" "${grok_args[@]}" -p "$p1" > "$out1" 2>/dev/null; then echo 'turn1: ok'; else echo 'turn1: fail'; exit 1; fi
   echo 'session-id: found'
-  if run_isolated "$grok_bin" -p "$p2" -r "$sid" --no-memory --output-format json > "$out2" 2>/dev/null; then echo 'turn2: ok'; else echo 'turn2: fail'; fi
-  bogus=$(uuidgen | tr 'A-Z' 'a-z')
-  run_isolated "$grok_bin" -p "$p2" -r "$bogus" --no-memory > /dev/null 2> "$miss" || true
-  expected="No session found with ID $bogus"
+  if run_isolated "$grok_bin" -r "$sid" "${grok_args[@]}" -p "$p2" > "$out2" 2>/dev/null; then echo 'turn2: ok'; else echo 'turn2: fail'; fi
+  code=0
+  # The gateway's plain (non-streaming) invocation, stdout captured.
+  run_isolated "$grok_bin" -r "$bogus" --no-memory --no-subagents -p "$p2" > "$miss_out" 2> "$miss_err" || code=$?
+  if grok_missing "$code"; then result=exact; else result=different; fi
 fi
 
 c1=$(cached_tokens "$out1" || true); c2=$(cached_tokens "$out2" || true)
@@ -90,7 +130,6 @@ if [[ -n "$c1" && -n "$c2" ]]; then
 else
   echo 'cache: unknown'
 fi
-if grep -qxF "$expected" "$miss"; then echo 'missing-session: exact'
-elif [[ -s "$miss" ]]; then echo 'missing-session: different'
-else echo 'missing-session: fail'; fi
+if [[ "$result" == different && ! -s "$miss_err" && ! -s "$miss_out" ]]; then result=fail; fi
+echo "missing-session: $result"
 # Raw outputs stay private under the probe directory for manual inspection.
