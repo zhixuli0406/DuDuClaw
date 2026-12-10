@@ -135,7 +135,13 @@ impl FingerprintCandidate {
     /// Synthetic evidence for tests only. Never enable test-support in production.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(fingerprint: impl Into<String>, strength: FingerprintStrength) -> Self {
-        Self { fingerprint: fingerprint.into(), strength, source: CandidateSource::LegacyAbsent }
+        Self::for_test_observed(fingerprint, strength, CandidateSource::LegacyAbsent)
+    }
+
+    /// Synthetic evidence with an explicit source. Tests only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test_observed(fingerprint: impl Into<String>, strength: FingerprintStrength, source: CandidateSource) -> Self {
+        Self { fingerprint: fingerprint.into(), strength, source }
     }
 }
 
