@@ -161,3 +161,14 @@ async fn accounts_table_shape_is_rejected() {
         assert!(r.load_from_config_table_using(home.path(), &config, || panic!("must not detect")).await.is_err());
     }
 }
+
+#[tokio::test]
+async fn unset_account_budget_is_unlimited_and_explicit_budget_is_preserved() {
+    let r = fixture().await;
+    r.backfill_month(Ok(HashMap::from([(account_log_id("unlimited"), 999_999)]))).await;
+    let status = r.status().await;
+    let unlimited = status.iter().find(|a| a.id == "unlimited").unwrap();
+    assert_eq!(unlimited.monthly_budget_cents, u64::MAX);
+    assert!(unlimited.is_available);
+    assert_eq!(status.iter().find(|a| a.id == "limited@example.test").unwrap().monthly_budget_cents, 100);
+}

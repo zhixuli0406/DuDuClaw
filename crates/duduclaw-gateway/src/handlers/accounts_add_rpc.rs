@@ -14,6 +14,15 @@ fn account_table_for_edit(path: &Path) -> Result<(toml::Table, String), String> 
     Ok((table, super::config_commit::content_hash(&text)))
 }
 
+/// TOML stores signed integers; reject overflow rather than wrapping a cap.
+fn account_budget_param(value: Option<&Value>) -> Result<Option<u64>, &'static str> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().filter(|n| *n <= i64::MAX as u64).map(Some)
+            .ok_or("'monthly_budget_cents' must be a non-negative integer or null"),
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CredentialWriteGuard {
     home: PathBuf,
@@ -204,7 +213,7 @@ impl MethodHandler {
             return WsFrame::error_response("", &e);
         }
         let key = match params.get("key").and_then(|v| v.as_str()) {
-            Some(k) if !k.is_empty() => k,
+            Some(k) if !k.trim().is_empty() => k,
             _ => return WsFrame::error_response("", "Missing 'key' parameter"),
         };
         let probe_models = match params.get("probe_models") {
@@ -214,10 +223,12 @@ impl MethodHandler {
                 None => return WsFrame::error_response("", "'probe_models' must be a boolean"),
             },
         };
-        let budget_cents = params
-            .get("monthly_budget_cents")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(5000);
+        let budget_value = params.get("monthly_budget_cents")
+            .filter(|v| !v.as_str().is_some_and(|s| s.trim().is_empty()));
+        let budget_cents = match account_budget_param(budget_value) {
+            Ok(value) => value.unwrap_or(u64::MAX),
+            Err(error) => return WsFrame::error_response("", error),
+        };
         let priority = params.get("priority").and_then(|v| v.as_u64()).unwrap_or(1);
 
         let config_path = self.home_dir.join("config.toml");
@@ -526,12 +537,18 @@ impl MethodHandler {
             account.insert("priority".into(), toml::Value::Integer(v as i64));
             changes.push(format!("priority = {v}"));
         }
-        if let Some(v) = params.get("monthly_budget_cents").and_then(|v| v.as_u64()) {
-            account.insert(
-                "monthly_budget_cents".into(),
-                toml::Value::Integer(v as i64),
-            );
-            changes.push(format!("monthly_budget_cents = {v}"));
+        if let Some(value) = params.get("monthly_budget_cents") {
+            match account_budget_param(Some(value)) {
+                Ok(Some(cents)) => {
+                    account.insert("monthly_budget_cents".into(), toml::Value::Integer(cents as i64));
+                    changes.push(format!("monthly_budget_cents = {cents}"));
+                }
+                Ok(None) => {
+                    account.remove("monthly_budget_cents");
+                    changes.push("monthly_budget_cents = unlimited".into());
+                }
+                Err(error) => return WsFrame::error_response("", error),
+            }
         }
         for key in &["profile", "email", "subscription", "label"] {
             if let Some(v) = params.get(*key).and_then(|v| v.as_str()) {

@@ -14105,11 +14105,11 @@
   "accounts.group.readOnly": "Signed in on this computer; read-only",
   "accounts.group.envHint": "Configured by the host environment; read-only",
   "accounts.group.unreadable": "Unavailable",
-  "accounts.group.usageUnavailable": "Per-account usage is not available yet",
   "accounts.group.ledgerError": "Spending records or budget settings cannot be read. Metered accounts are paused; subscriptions remain available.",
   "accounts.group.loadError": "Could not load the account list. Please retry. Your accounts have not changed.",
   "accounts.group.resumeLedger": "Resumes automatically when spending records and budgets are available",
-  "accounts.group.month": "This month ({month}; host budget time zone)",
+  "accounts.group.month": "This month ({month}; {timezone})",
+  "accounts.group.hostTimezone": "host time zone",
   "accounts.group.hostMonth": "host calendar month",
   "accounts.group.empty": "No AI accounts yet",
   "accounts.group.footer": "Vendors without accounts are hidden. Choose Add Account to connect another vendor or self-hosted service.",
@@ -14149,6 +14149,5 @@
   "accounts.probe.source.cli_probe": "CLI probe",
   "accounts.probe.source.fallback": "Built-in fallback list",
   "accounts.group.description": "AI accounts grouped by vendor. Budgets apply to metered accounts; subscriptions track usage only.",
-  "accounts.vendorBudget.accountClearUnsupported": "This server does not yet support clearing an account budget. Keep the amount or enter a new limit.",
   "accounts.vendorBudget.addUnlimitedPending": "This server still sets a US$50 budget when left blank. Enter an amount to use a different limit."
 }

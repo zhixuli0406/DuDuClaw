@@ -106,10 +106,12 @@ pub(crate) fn build_account_entry(
     account.insert("id".into(), toml::Value::String(id.into()));
     account.insert("type".into(), toml::Value::String(auth_type.into()));
     account.insert("provider".into(), toml::Value::String(provider.into()));
-    account.insert(
-        "monthly_budget_cents".into(),
-        toml::Value::Integer(budget_cents as i64),
-    );
+    if budget_cents != u64::MAX {
+        account.insert(
+            "monthly_budget_cents".into(),
+            toml::Value::Integer(budget_cents as i64),
+        );
+    }
     account.insert("priority".into(), toml::Value::Integer(priority as i64));
 
     let key_field = if auth_type == "oauth" {

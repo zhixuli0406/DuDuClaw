@@ -3479,3 +3479,94 @@ mod month {
         assert!(telemetry.metered_spend_by_account(&december()).await.is_err());
     }
 }
+
+/// Account token totals use the same half-open calendar window as money caps.
+/// Missing attribution stays unattributed; never infer it from the vendor.
+pub(crate) async fn account_tokens_for_month(home: &Path, month: duduclaw_agent::account_rotator::BudgetMonth)
+    -> Result<std::collections::BTreeMap<String, u64>, String> {
+    let path = home.join("cost_telemetry.db");
+    tokio::task::spawn_blocking(move || {
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(std::collections::BTreeMap::new()),
+            Err(e) => return Err(format!("inspect account token ledger: {e}")),
+            Ok(_) => {}
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| format!("open account token ledger: {e}"))?;
+        let mut stmt = conn.prepare("SELECT account_id,
+            SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens),
+            MIN(input_tokens), MIN(output_tokens), MIN(cache_read_tokens), MIN(cache_creation_tokens)
+            FROM token_usage WHERE account_id IS NOT NULL
+            AND julianday(created_at) >= julianday(?1) AND julianday(created_at) < julianday(?2)
+            GROUP BY account_id").map_err(|e| format!("read account tokens: {e}"))?;
+        let rows = stmt.query_map(params![month.start.to_rfc3339(), month.end.to_rfc3339()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?,
+                (2..=5).map(|i| row.get::<_, i64>(i)).collect::<rusqlite::Result<Vec<_>>>()?))
+        }).map_err(|e| format!("read account tokens: {e}"))?;
+        let mut tokens = std::collections::BTreeMap::new();
+        for row in rows {
+            let (id, count, minima) = row.map_err(|e| format!("read account tokens: {e}"))?;
+            if count < 0 || minima.iter().any(|n| *n < 0) { return Err("invalid negative account tokens".into()); }
+            tokens.insert(id, count as u64);
+        }
+        Ok(tokens)
+    }).await.map_err(|_| "account token reader failed".to_string())?
+}
+
+#[cfg(test)]
+mod account_token_tests {
+    use super::*;
+    use duduclaw_agent::account_rotator::{account_log_id, BudgetMonth};
+
+    fn december() -> BudgetMonth {
+        BudgetMonth::at("2026-12-10T00:00:00Z".parse().unwrap(), Some(chrono_tz::Asia::Taipei))
+    }
+
+    #[tokio::test]
+    async fn account_tokens_use_timezone_bounds_and_all_token_categories() {
+        let home = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&home.path().join("cost_telemetry.db")).unwrap();
+        let id = account_log_id("managed");
+        {
+            let conn = telemetry.conn.lock().await;
+            for (account, time) in [
+                (Some(id.as_str()), "2026-11-30T15:59:59Z"),
+                (Some(id.as_str()), "2026-11-30T16:00:00Z"),
+                (Some(id.as_str()), "2026-12-31T15:59:59Z"),
+                (Some(id.as_str()), "2026-12-31T16:00:00Z"),
+                (Some("cli:codex"), "2026-12-10T00:00:00Z"),
+                (Some("env:openai"), "2026-12-10T00:00:00Z"),
+                (None, "2026-12-10T00:00:00Z"),
+            ] {
+                conn.execute("INSERT INTO token_usage (agent_id, request_type, account_id, created_at,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)
+                    VALUES ('worker', 'chat', ?1, ?2, 10, 20, 3, 4)", params![account, time]).unwrap();
+            }
+        }
+        let tokens = account_tokens_for_month(home.path(), december()).await.unwrap();
+        assert_eq!(tokens.len(), 3);
+        assert_eq!(tokens[&id], 74);
+        assert_eq!(tokens["cli:codex"], 37);
+        assert_eq!(tokens["env:openai"], 37);
+    }
+
+    #[tokio::test]
+    async fn account_tokens_missing_ledger_is_empty_but_corruption_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(account_tokens_for_month(home.path(), december()).await.unwrap().is_empty());
+        let path = home.path().join("cost_telemetry.db");
+        assert!(!path.exists(), "read must not create a ledger");
+        std::fs::write(path, "corrupt").unwrap();
+        assert!(account_tokens_for_month(home.path(), december()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn account_tokens_reject_negative_values_instead_of_reporting_zero() {
+        let home = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&home.path().join("cost_telemetry.db")).unwrap();
+        telemetry.conn.lock().await.execute("INSERT INTO token_usage
+            (agent_id, request_type, account_id, created_at, input_tokens, output_tokens)
+            VALUES ('worker', 'chat', 'cli:codex', '2026-12-10T00:00:00Z', -1, 100)", []).unwrap();
+        assert!(account_tokens_for_month(home.path(), december()).await.is_err());
+    }
+}

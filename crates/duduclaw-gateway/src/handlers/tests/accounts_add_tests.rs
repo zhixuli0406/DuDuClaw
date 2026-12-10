@@ -1050,3 +1050,79 @@ async fn account_endpoint_save_and_update_share_policy() {
     assert_eq!(row["base_url"].as_str(), Some("http://127.0.0.1:8081/v1"));
     assert_eq!(duduclaw_agent::account_rotator::resolve_api_key(home.path(), row).await, "replacement");
 }
+
+#[tokio::test]
+async fn account_add_unset_budget_is_unlimited_and_preserves_stored_budgets() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, "[[accounts]]\nid = 'existing'\nprovider = 'openai'\napi_key = 'fixture'\nmonthly_budget_cents = 5000\n").unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    for (id, budget) in [("absent", None), ("null", Some(json!(null))), ("empty", Some(json!(""))),
+        ("zero", Some(json!(0))), ("limited", Some(json!(1234)))] {
+        let mut params = json!({"id":id, "provider":"openai", "key":"fixture", "probe_models":false});
+        if let Some(value) = budget { params["monthly_budget_cents"] = value; }
+        assert!(matches!(handler.handle_accounts_add(params).await, WsFrame::Response { ok: true, .. }));
+    }
+    let table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    let accounts = table["accounts"].as_array().unwrap();
+    assert_eq!(accounts[0]["monthly_budget_cents"].as_integer(), Some(5000));
+    for row in &accounts[1..4] { assert!(row.get("monthly_budget_cents").is_none()); }
+    assert_eq!(accounts[4]["monthly_budget_cents"].as_integer(), Some(0));
+    assert_eq!(accounts[5]["monthly_budget_cents"].as_integer(), Some(1234));
+    let before = std::fs::read_to_string(&path).unwrap();
+    for value in [json!(-1), json!(1.5), json!("5000"), json!(u64::MAX)] {
+        assert!(matches!(handler.handle_accounts_add(json!({"id":"bad", "provider":"openai", "key":"fixture",
+            "monthly_budget_cents":value})).await, WsFrame::Response { ok: false, .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn account_budget_clear_is_admin_only_and_uses_config_commit() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, "# preserve comment\n[[accounts]]\nid = 'key'\nprovider = 'openai'\napi_key = 'fixture'\nmonthly_budget_cents = 5000\n[[accounts]]\nid = 'other'\napi_key = 'fixture'\nmonthly_budget_cents = 42\n").unwrap();
+    let db = UserDb::new(&home.path().join("users.db")).unwrap();
+    let user = db.create_user("clear-admin@test.invalid", "Admin", "isolated-test-password", UserRole::Admin).unwrap();
+    let admin = UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other, member_key_id: None, credential_epoch: 0,
+        user_id: user.id.clone(), email: user.email, role: UserRole::Admin,
+        agent_access: Default::default(), must_change_password: false, team_access: Default::default(), acl_generation: 0,
+    };
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    assert_eq!(super::super::dashboard_scope::minimum_role("accounts.update"), Some(UserRole::Admin));
+    let update = |budget| json!({"account_id":"key", "monthly_budget_cents":budget});
+    let before = std::fs::read_to_string(&path).unwrap();
+    for value in [json!(-1), json!(1.5), json!(""), json!("100"), json!(u64::MAX)] {
+        assert!(matches!(handler.handle("accounts.update", update(value), &admin).await, WsFrame::Response { ok: false, .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+    assert!(matches!(handler.handle("accounts.update", json!({"account_id":"key", "label":"Kept"}), &admin).await,
+        WsFrame::Response { ok: true, .. }));
+    let table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(table["accounts"][0]["monthly_budget_cents"].as_integer(), Some(5000));
+    assert!(matches!(handler.handle("accounts.update", update(json!(null)), &admin).await, WsFrame::Response { ok: true, .. }));
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let table: toml::Table = raw.parse().unwrap();
+    assert!(raw.contains("# preserve comment"));
+    assert!(table["accounts"][0].get("monthly_budget_cents").is_none());
+    assert_eq!(table["accounts"][1]["monthly_budget_cents"].as_integer(), Some(42));
+    assert!(matches!(handler.handle("accounts.update", update(json!(0)), &admin).await, WsFrame::Response { ok: true, .. }));
+    let before = std::fs::read_to_string(&path).unwrap();
+    db.update_user(&admin.user_id, None, Some(UserRole::Manager), None).unwrap();
+    assert!(matches!(handler.handle("accounts.update", update(json!(null)), &admin).await, WsFrame::Response { ok: false, .. }));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn compat_without_key_is_refused_even_with_private_network_consent() {
+    let home = tempfile::tempdir().unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    for key in [None, Some(""), Some("   ")] {
+        let mut params = json!({"id":"local", "provider":"compat", "label":"Local AI",
+            "base_url":"http://127.0.0.1:8080/v1", "allow_private_network":true});
+        if let Some(key) = key { params["key"] = json!(key); }
+        assert!(matches!(handler.handle_accounts_add(params).await, WsFrame::Response { ok: false, .. }));
+        assert!(!home.path().join("config.toml").exists());
+    }
+}

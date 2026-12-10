@@ -84,7 +84,8 @@ export function AccountRow({ account, vendorBudgetReached, vendorHasBudget, ledg
       </div>
       <div className="text-sm sm:text-right">
         <p className="text-xs text-muted-foreground">{t(metered ? 'accounts.group.monthlySpend' : 'accounts.group.subscriptionUsage')}</p>
-        <p className="mt-1 tabular-nums">{metered ? ledgerUnavailable || spent == null ? t('accounts.group.unreadable') : `${money(spent)} / ${hasBudget ? money(account.monthly_budget_cents) : t('accounts.group.unlimited')}` : account.tokens_this_month == null ? t('accounts.group.usageUnavailable') : `${intl.formatNumber(account.tokens_this_month)} token`}</p>
+        <p className="mt-1 tabular-nums">{metered ? ledgerUnavailable || spent == null ? t('accounts.group.unreadable') : `${money(spent)} / ${hasBudget ? money(account.monthly_budget_cents) : t('accounts.group.unlimited')}` : ledgerUnavailable || account.tokens_this_month == null ? t('accounts.group.unreadable') : `${intl.formatNumber(account.tokens_this_month)} token`}</p>
+        {metered && <p className="mt-1 text-xs text-muted-foreground">{ledgerUnavailable || account.tokens_this_month == null ? t('accounts.group.unreadable') : `${intl.formatNumber(account.tokens_this_month)} token`}</p>}
         {metered && hasBudget && !ledgerUnavailable && <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted"><div className={accountReached ? 'h-full bg-destructive' : 'h-full bg-brand'} style={{ width: `${account.monthly_budget_cents > 0 ? Math.min(100, spent / account.monthly_budget_cents * 100) : 100}%` }} /></div>}
       </div>
       <div className="flex flex-wrap gap-2">

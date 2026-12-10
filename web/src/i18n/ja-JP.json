@@ -14105,11 +14105,11 @@
   "accounts.group.readOnly": "このコンピューターでログイン済み（読み取り専用）",
   "accounts.group.envHint": "ホストの環境設定によるアカウント（読み取り専用）",
   "accounts.group.unreadable": "読み取れません",
-  "accounts.group.usageUnavailable": "アカウント別使用量はまだ取得できません",
   "accounts.group.ledgerError": "支出記録または予算設定を読み取れません。従量課金アカウントは一時停止中ですが、サブスクリプションは引き続き利用できます。",
   "accounts.group.loadError": "アカウント一覧を読み込めませんでした。再試行してください。アカウントは変更されていません。",
   "accounts.group.resumeLedger": "支出記録と予算を読み取れるようになると自動的に再開します",
-  "accounts.group.month": "今月（{month}、ホストの予算タイムゾーン）",
+  "accounts.group.month": "今月（{month}・{timezone}）",
+  "accounts.group.hostTimezone": "ホストのタイムゾーン",
   "accounts.group.hostMonth": "ホストの暦月",
   "accounts.group.empty": "AI アカウントはまだありません",
   "accounts.group.footer": "アカウントのないサービスは表示されません。別のサービスやセルフホストサービスを追加するには「アカウントを追加」を選択してください。",
@@ -14149,6 +14149,5 @@
   "accounts.probe.source.cli_probe": "CLI 検出",
   "accounts.probe.source.fallback": "内蔵の代替一覧",
   "accounts.group.description": "AI アカウントをサービス別に表示します。従量課金アカウントは予算で管理し、サブスクリプションは使用量のみを記録します。",
-  "accounts.vendorBudget.accountClearUnsupported": "このサーバーはアカウント予算の解除にまだ対応していません。現在の金額を維持するか、新しい上限を入力してください。",
   "accounts.vendorBudget.addUnlimitedPending": "このサーバーでは空欄の場合、まだ50米ドルの予算が設定されます。別の上限にするには金額を入力してください。"
 }

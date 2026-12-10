@@ -119,8 +119,8 @@ impl MethodHandler {
     pub(crate) async fn handle_budget_summary(&self) -> WsFrame {
         let rotator = self.cached_rotator().await;
         let accounts = rotator.status().await;
-        let vendors = match crate::vendor_budget::summary(&self.home_dir, &accounts).await {
-            Ok(vendors) => vendors,
+        let summary = match crate::vendor_budget::summary(&self.home_dir, &accounts).await {
+            Ok(summary) => summary,
             Err(_) => return WsFrame::error_response("", "廠商預算或帳本無法讀取，請通知管理員。"),
         };
         let total_budget: u64 = accounts.iter()
@@ -139,11 +139,29 @@ impl MethodHandler {
         // latent gap for free and lets `provider` reach the accounts table.
         let mut accounts_json: Vec<Value> = accounts.iter().map(account_status_to_json).collect();
         self.attach_account_models(&mut accounts_json).await;
+        for account in &mut accounts_json {
+            if let Some(id) = account.get("id").and_then(Value::as_str) {
+                // Managed attribution is hashed; host attribution uses the
+                // explicit cli:/env: ids attached by attach_account_models.
+                let ledger_id = if account.get("read_only").and_then(Value::as_bool) == Some(true) {
+                    id.to_owned()
+                } else { duduclaw_agent::account_rotator::account_log_id(id) };
+                account["tokens_this_month"] = summary.tokens_by_account.get(&ledger_id).copied().unwrap_or(0).into();
+                account["month_key"] = summary.month_key.clone().into();
+            }
+        }
+        // The page can discover an installed CLI before its model cache exists.
+        let host_tokens: std::collections::BTreeMap<_, _> = summary.tokens_by_account.iter()
+            .filter(|(id, _)| id.split_once(':').is_some_and(|(kind, _)| matches!(kind, "cli" | "env")))
+            .map(|(id, tokens)| (id.clone(), *tokens)).collect();
 
         WsFrame::ok_response(
             "",
             json!({
-                "vendors": vendors,
+                "vendors": summary.vendors,
+                "budget_timezone": summary.budget_timezone,
+                "month_key": summary.month_key,
+                "host_tokens_this_month": host_tokens,
                 "total_budget_cents": total_budget,
                 "total_spent_cents": total_spent,
                 "accounts": accounts_json,
@@ -263,6 +281,46 @@ impl MethodHandler {
 #[cfg(test)]
 mod vendor_budget_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn budget_summary_returns_account_tokens_timezone_and_zero_usage() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials = false\n[account_budget]\ntimezone = 'Asia/Taipei'\n[[accounts]]\nid = 'key'\nprovider = 'openai'\napi_key = 'fixture'\n[[accounts]]\nid = 'unused'\nprovider = 'openai'\napi_key = 'fixture'\n[[accounts]]\nid = 'subscription'\ntype = 'oauth'\nprovider = 'openai'\n").unwrap();
+        std::fs::write(home.path().join("account_models.json"), json!({"accounts": {
+            "cli:codex": {"vendor":"openai", "source":"cli_catalog", "fetched_at":"2026-12-10T00:00:00Z", "models":[]},
+            "env:openai": {"vendor":"openai", "source":"account_api", "fetched_at":"2026-12-10T00:00:00Z", "models":[]}
+        }}).to_string()).unwrap();
+        let _telemetry = crate::cost_telemetry::CostTelemetry::new(&home.path().join("cost_telemetry.db")).unwrap();
+        let conn = rusqlite::Connection::open(home.path().join("cost_telemetry.db")).unwrap();
+        for (id, billing, tokens) in [
+            (duduclaw_agent::account_rotator::account_log_id("key"), "metered", 123),
+            (duduclaw_agent::account_rotator::account_log_id("subscription"), "subscription", 456),
+            ("cli:codex".into(), "subscription", 789), ("env:openai".into(), "metered", 42),
+        ] {
+            conn.execute("INSERT INTO token_usage (agent_id, request_type, account_id, billing, vendor, input_tokens, created_at)
+                VALUES ('worker', 'chat', ?1, ?2, 'openai', ?3, ?4)",
+                rusqlite::params![id, billing, tokens, chrono::Utc::now().to_rfc3339()]).unwrap();
+        }
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let WsFrame::Response { ok: true, payload: Some(payload), .. } = handler.handle_budget_summary().await
+            else { panic!("summary should succeed"); };
+        assert_eq!(payload["budget_timezone"], "Asia/Taipei");
+        assert_eq!(payload["host_tokens_this_month"]["cli:codex"], 789);
+        assert_eq!(payload["host_tokens_this_month"]["env:openai"], 42);
+        assert_eq!(payload["host_tokens_this_month"].as_object().unwrap().len(), 2);
+        let month = duduclaw_agent::account_rotator::BudgetMonth::at(chrono::Utc::now(), Some(chrono_tz::Asia::Taipei));
+        assert_eq!(payload["month_key"], month.month_key);
+        let rows = payload["accounts"].as_array().unwrap();
+        for (id, expected) in [("key", 123), ("subscription", 456), ("unused", 0), ("cli:codex", 789), ("env:openai", 42)] {
+            let row = rows.iter().find(|r| r["id"] == id).unwrap();
+            assert_eq!(row["tokens_this_month"], expected, "{id}");
+            assert_eq!(row["month_key"], month.month_key);
+        }
+        drop(conn);
+        drop(_telemetry);
+        std::fs::write(home.path().join("cost_telemetry.db"), "corrupt").unwrap();
+        assert!(matches!(handler.handle_budget_summary().await, WsFrame::Response { ok: false, .. }));
+    }
 
     #[tokio::test]
     async fn vendor_budget_set_is_admin_only_and_preserves_accounts() {

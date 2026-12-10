@@ -45,9 +45,11 @@ export function AccountsPage() {
   const fetchBudget = useCallback(async () => {
     setLoading(true);
     let accounts: AccountInfo[] = [];
+    let hostTokens: Record<string, number> | null = null;
     try {
       const result = await api.accounts.budgetSummary();
       setBudget(result);
+      hostTokens = result.host_tokens_this_month ?? null;
       accounts = (result.accounts ?? []).map(account => ({ ...account }));
       setLoadError(false); setLedgerUnavailable(false);
     } catch (e) {
@@ -68,6 +70,7 @@ export function AccountsPage() {
         } else if (credential.installed || credential.present) accounts.push({
           id, vendor: vendorForRuntime(credential.runtime), read_only: true, auth_method: 'oauth',
           is_healthy: credential.present, is_available: credential.present, label: '', email: '', subscription: '',
+          tokens_this_month: hostTokens ? hostTokens[id] ?? 0 : undefined,
           priority: 0, spent_this_month: 0, monthly_budget_cents: 0, total_requests: 0, expires_at: null, days_until_expiry: null,
         });
       }
@@ -187,7 +190,7 @@ export function AccountsPage() {
       {(budget || rows.length > 0) && <div className="grid gap-4 rounded-xl border border-surface-border bg-card p-5 md:grid-cols-3">
         <div><p className="text-sm text-muted-foreground">{intl.formatMessage({ id: 'accounts.group.monthlySpend' })}</p>
           <p className="mt-2 text-2xl font-semibold tabular-nums">{loadError ? intl.formatMessage({ id: 'accounts.group.unreadable' }) : money(budget?.vendors?.reduce((total, vendor) => total + vendor.spent_cents, 0) ?? budget?.total_spent_cents ?? 0)}</p>
-          <p className="mt-1 text-xs text-muted-foreground">{intl.formatMessage({ id: 'accounts.group.month' }, { month: rows.find(a => a.month_key)?.month_key ?? intl.formatMessage({ id: 'accounts.group.hostMonth' }) })}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{intl.formatMessage({ id: 'accounts.group.month' }, { month: budget?.month_key ?? rows.find(a => a.month_key)?.month_key ?? intl.formatMessage({ id: 'accounts.group.hostMonth' }), timezone: budget?.budget_timezone ?? intl.formatMessage({ id: 'accounts.group.hostTimezone' }) })}</p>
         </div>
         <div><p className="text-sm text-muted-foreground">{intl.formatMessage({ id: 'accounts.group.vendorUsage' })}</p>
           {loadError ? <p>{intl.formatMessage({ id: 'accounts.group.unreadable' })}</p> : groups.map(g => <p key={g.vendor} className="mt-2 text-xs">{vendorName(g.vendor, intl)} · {g.summary ? money(g.summary.spent_cents) : intl.formatMessage({ id: 'accounts.group.unreadable' })} / {g.summary?.budget_cents == null ? intl.formatMessage({ id: 'accounts.group.unlimited' }) : money(g.summary.budget_cents)}</p>)}

@@ -56,7 +56,6 @@ export function EditAccountDialog({
 
   const handleSubmit = async () => {
     if (account.provider === 'compat' && (!label.trim() || !baseUrl.trim())) { setError(intl.formatMessage({ id: 'accounts.endpoint.required' })); return; }
-    if (account.auth_method !== 'oauth' && !budget.trim() && Number.isSafeInteger(account.monthly_budget_cents)) { setError(intl.formatMessage({ id: 'accounts.vendorBudget.accountClearUnsupported' })); return; }
     if (!Number.isSafeInteger(Math.round(Number(budget) * 100)) || Number(budget) < 0) { setError(intl.formatMessage({ id: 'accounts.vendorBudget.invalid' })); return; }
     setSaving(true);
     setError(null);
@@ -74,7 +73,7 @@ export function EditAccountDialog({
         // Send the list whenever the gateway reported one (so clearing sends
         // `[]`); an older gateway without `tags` only gets typed tags.
         ...(account.tags !== undefined || tags.length > 0 ? { tags } : {}),
-        ...(account.auth_method !== 'oauth' && budget.trim() ? { monthly_budget_cents: Math.round(Number(budget) * 100) } : {}),
+        ...(account.auth_method !== 'oauth' ? { monthly_budget_cents: budget.trim() ? Math.round(Number(budget) * 100) : null } : {}),
         probe_models: probeModels,
       });
       onSaved();

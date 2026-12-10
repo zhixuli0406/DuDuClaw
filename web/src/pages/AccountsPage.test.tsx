@@ -350,7 +350,7 @@ describe('AccountsPage vendor groups (035-P8)', () => {
   });
   function mockAccounts(accounts: ReturnType<typeof account>[], vendors: Record<string, unknown>[] = []) {
     mockWsClient.call.mockImplementation((method: string) => {
-      if (method === 'accounts.budget_summary') return Promise.resolve({ accounts, vendors, total_spent_cents: 1234, total_budget_cents: 10000 });
+      if (method === 'accounts.budget_summary') return Promise.resolve({ accounts, vendors, total_spent_cents: 1234, total_budget_cents: 10000, budget_timezone: "Asia/Taipei", month_key: "2026-12" });
       if (method === 'accounts.list') return Promise.resolve({ accounts });
       if (method === 'accounts.cli_credentials') return Promise.resolve({ credentials: [] });
       return Promise.resolve({});
@@ -443,6 +443,9 @@ describe('AccountsPage vendor groups (035-P8)', () => {
     expect(submit).toBeDisabled();
     await user.type(within(dialog).getByRole('textbox', { name: 'Service URL' }), 'https://local.example/v1');
     expect(submit).toBeEnabled();
+    await user.click(submit);
+    expect(within(dialog).getByText('Please enter an API Key')).toBeInTheDocument();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('accounts.add', expect.anything());
     await user.type(within(dialog).getByPlaceholderText('API key'), 'fixture-key');
     await user.click(within(dialog).getByRole('checkbox', { name: /Do not fetch models automatically/ }));
     await user.click(submit);
@@ -542,9 +545,42 @@ describe('AccountsPage vendor groups (035-P8)', () => {
     expect(within(unlimited).getByText(/No budget set/)).toBeInTheDocument();
     expect(within(unlimited).queryByText(/184467/)).not.toBeInTheDocument();
     const sub = screen.getByRole('article', { name: 'subscription' });
-    expect(within(sub).getByText('Per-account usage is not available yet')).toBeInTheDocument();
+    expect(within(sub).getByText('Unavailable')).toBeInTheDocument();
+    expect(screen.queryByText('Per-account usage is not available yet')).not.toBeInTheDocument();
     expect(within(sub).queryByText(/US\$/)).not.toBeInTheDocument();
   });
+  it('displays the configured budget timezone and per-account tokens including zero', async () => {
+    mockAccounts([account('paid', 'openai', { tokens_this_month: 321 }), account('subscription', 'openai', { auth_method: 'oauth', tokens_this_month: 0 })]);
+    renderWithProviders(<AccountsPage />);
+    const paid = await screen.findByRole('article', { name: 'paid' });
+    expect(within(paid).getByText('321 token')).toBeInTheDocument();
+    expect(within(screen.getByRole('article', { name: 'subscription' })).getByText('0 token')).toBeInTheDocument();
+    expect(screen.getByText('This month (2026-12; Asia/Taipei)')).toBeInTheDocument();
+  });
+
+  it('shows CLI usage even before its model cache has been populated', async () => {
+    mockWsClient.call.mockImplementation((method: string) => {
+      if (method === 'accounts.budget_summary') return Promise.resolve({ accounts: [], vendors: [], host_tokens_this_month: { 'cli:codex': 789 } });
+      if (method === 'accounts.cli_credentials') return Promise.resolve({ credentials: [{ runtime: 'codex', installed: true, present: true }] });
+      return Promise.resolve({});
+    });
+    renderWithProviders(<AccountsPage />);
+    const cli = await screen.findByRole('article', { name: 'cli:codex' });
+    expect(within(cli).getByText('789 token')).toBeInTheDocument();
+  });
+
+  it('clears an existing account budget with explicit null', async () => {
+    const user = userEvent.setup();
+    mockAccounts([account('limited')]);
+    renderWithProviders(<AccountsPage />);
+    const row = await screen.findByRole('article', { name: 'limited' });
+    await user.click(within(row).getByRole('button', { name: 'Edit Account' }));
+    const dialog = screen.getByRole('dialog');
+    await user.clear(within(dialog).getByRole('spinbutton', { name: 'Monthly Budget (USD)' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    expect(mockWsClient.call).toHaveBeenCalledWith('accounts.update', expect.objectContaining({ account_id: 'limited', monthly_budget_cents: null }));
+  });
+
   it('shows an empty state and can refresh all models without an account ID', async () => {
     const user = userEvent.setup();
     mockAccounts([]);

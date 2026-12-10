@@ -102,20 +102,33 @@ pub(crate) async fn gate_runtime(runtime: RuntimeType, context: &RuntimeContext)
     gate(&context.home_dir, vendor, duduclaw_core::provider_env::resolve_env_key(vendor).is_some()).await
 }
 
-pub(crate) async fn summary(home: &Path, accounts: &[duduclaw_agent::account_rotator::AccountStatus]) -> Result<serde_json::Value, String> {
+pub(crate) struct AccountBudgetSummary {
+    pub vendors: serde_json::Value,
+    pub tokens_by_account: BTreeMap<String, u64>,
+    pub budget_timezone: String,
+    pub month_key: String,
+}
+
+pub(crate) async fn summary(home: &Path, accounts: &[duduclaw_agent::account_rotator::AccountStatus]) -> Result<AccountBudgetSummary, String> {
     let config = settings(home)?;
     let caps = configured_caps(&config).map_err(|_| REFUSAL.to_owned())?;
     let timezone = configured_timezone(&config).map_err(|_| REFUSAL.to_owned())?;
-    let mut spend = read_spend(home, BudgetMonth::at(chrono::Utc::now(), timezone)).await?;
+    let month = BudgetMonth::at(chrono::Utc::now(), timezone);
+    let tokens_by_account = crate::cost_telemetry::account_tokens_for_month(home, month.clone()).await?;
+    let mut spend = read_spend(home, month.clone()).await?;
     for vendor in caps.keys() { spend.entry(vendor.clone()).or_default(); }
     for account in accounts { spend.entry(vendor_id(&account.provider).into()).or_default(); }
-    Ok(serde_json::Value::Array(spend.into_iter().map(|(vendor, spend)| {
+    let vendors = serde_json::Value::Array(spend.into_iter().map(|(vendor, spend)| {
         let mut row = serde_json::json!({"vendor": vendor, "spent_cents": spend.spent_cents,
             "metered_accounts": accounts.iter().filter(|a| vendor_id(&a.provider) == vendor && a.auth_method == "apikey").count(),
             "subscription_tokens": spend.subscription_tokens});
         if let Some(cap) = caps.get(&vendor) { row["budget_cents"] = (*cap).into(); }
         row
-    }).collect()))
+    }).collect());
+    Ok(AccountBudgetSummary { vendors, tokens_by_account, month_key: month.month_key,
+        budget_timezone: timezone.map(|tz| tz.to_string())
+            .unwrap_or_else(|| format!("UTC{}", chrono::Local::now().offset())),
+    })
 }
 
 #[cfg(test)]

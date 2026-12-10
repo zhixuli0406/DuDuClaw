@@ -563,6 +563,9 @@ export interface AccountInfo {
 }
 
 export interface BudgetSummary {
+  host_tokens_this_month?: Record<string, number>;
+  budget_timezone?: string;
+  month_key?: string;
   vendors?: VendorBudgetSummary[];
   total_budget_cents: number;
   total_spent_cents: number;
@@ -8719,7 +8722,7 @@ export const api = {
       email?: string;
       subscription?: string;
       label?: string;
-      monthly_budget_cents?: number;
+      monthly_budget_cents?: number | null;
     }) =>
       client.call('accounts.update', params) as Promise<{ success: boolean; changes: string[] }>,
     remove: (accountId: string) =>

@@ -14105,11 +14105,11 @@
   "accounts.group.readOnly": "在這台電腦上登入的帳號，只能查看",
   "accounts.group.envHint": "由主機環境設定，只能查看",
   "accounts.group.unreadable": "無法讀取",
-  "accounts.group.usageUnavailable": "尚無逐帳號用量資料",
   "accounts.group.ledgerError": "花費紀錄或預算設定無法讀取，按量計費帳號目前暫停使用；訂閱帳號照常。",
   "accounts.group.loadError": "帳號清單讀取失敗，請稍後重試。帳號本身沒有變動。",
   "accounts.group.resumeLedger": "花費紀錄與預算恢復後自動重新啟用",
-  "accounts.group.month": "本月（{month} 起算；依主機預算時區）",
+  "accounts.group.month": "本月（{month}；{timezone}）",
+  "accounts.group.hostTimezone": "主機時區",
   "accounts.group.hostMonth": "主機日曆月",
   "accounts.group.empty": "還沒有任何 AI 帳號",
   "accounts.group.footer": "沒有帳號的廠商不會列出。要加入其他廠商或自架服務，按「新增帳號」。",
@@ -14149,6 +14149,5 @@
   "accounts.probe.source.cli_probe": "CLI 探測",
   "accounts.probe.source.fallback": "內建備用清單",
   "accounts.group.description": "依廠商整理所有 AI 帳號。按量計費的帳號照預算控管，訂閱帳號只記用量。",
-  "accounts.vendorBudget.accountClearUnsupported": "目前伺服器尚未支援清除帳號預算，請保留金額或輸入新的上限。",
   "accounts.vendorBudget.addUnlimitedPending": "目前伺服器在留空時仍會設定 US$50 預算；要使用其他上限，請輸入金額。"
 }
