@@ -44,9 +44,16 @@ probe_base=$(basename -- "$probe_root")
 [[ "$probe_base" != . && "$probe_base" != .. ]] || usage
 probe_parent=$(cd -- "$(dirname -- "$probe_root")" 2>/dev/null && pwd -P) || { echo 'the probe directory parent must exist' >&2; exit 2; }
 probe_real=$(printf '%s/%s/' "$probe_parent" "$probe_base" | tr 'A-Z' 'a-z')
-for real in "$HOME/.duduclaw" "$HOME/.codex" "$HOME/.grok"; do
+if [[ -e "$probe_root" ]]; then
+  # An existing DIR may itself be a symlink; resolve it too.
+  probe_real=$( (cd -- "$probe_root" 2>/dev/null && pwd -P) | tr 'A-Z' 'a-z')/
+  [[ "$probe_real" != / ]] || { echo 'cannot resolve the probe directory' >&2; exit 2; }
+fi
+home_real=$(cd -- "$HOME" 2>/dev/null && pwd -P) || { echo 'cannot resolve HOME' >&2; exit 2; }
+for name in .duduclaw .codex .grok; do
+  real="$home_real/$name"
   resolved=$real
-  if [[ -d "$real" ]]; then resolved=$(cd -- "$real" && pwd -P); fi
+  if [[ -d "$real" ]]; then resolved=$(cd -- "$real" 2>/dev/null && pwd -P) || { echo "cannot resolve $real" >&2; exit 2; }; fi
   resolved=$(printf '%s/' "$resolved" | tr 'A-Z' 'a-z')
   case "$probe_real" in "$resolved"*) echo "probe directory must not be under $real" >&2; exit 2 ;; esac
 done
@@ -142,9 +149,11 @@ else
   # The gateway checks whichever output mode it ran: plain, or streaming-json
   # when answer streaming is on. Probe both, stdout and stderr captured.
   code=0
+  miss_out="$probe_root/missing-plain.stdout"; miss_err="$probe_root/missing-plain.stderr"
   run_isolated "$grok_bin" -r "$bogus" --no-memory --no-subagents -p "$p2" > "$miss_out" 2> "$miss_err" || code=$?
   results+=("missing-session-plain: $(verdict grok_missing "$code")")
   code=0
+  miss_out="$probe_root/missing-streaming.stdout"; miss_err="$probe_root/missing-streaming.stderr"
   run_isolated "$grok_bin" -r "$bogus" "${grok_args[@]}" -p "$p2" > "$miss_out" 2> "$miss_err" || code=$?
   results+=("missing-session-streaming: $(verdict grok_missing "$code")")
 fi
