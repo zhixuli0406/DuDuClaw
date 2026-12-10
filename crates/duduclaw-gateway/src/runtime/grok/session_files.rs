@@ -138,18 +138,33 @@ pub(crate) fn sweep(home: &Path, root: &Path) -> Result<usize, String> {
     sweep_locked(&store, root, &running)
 }
 
-/// Drop every ledger row for one encoded cwd after that directory was purged.
-/// Does not touch the filesystem. Rows for other cwds stay.
-pub(crate) fn forget_grok_spawns_for_cwd(home: &Path, encoded_cwd: &str) -> Result<(), String> {
+/// Forget ledger rows only for session directories this purge actually removed.
+/// Does not touch the filesystem. An active UUID keeps its row. A UUID whose
+/// directory was not in `removed` stays too: absence cannot prove another root
+/// was cleaned (same rule as the sweep above).
+pub(crate) fn forget_removed_grok_spawns(home: &Path, encoded_cwd: &str, removed: &[String]) -> Result<(), String> {
     component(encoded_cwd)?;
+    let running = active().lock().map_err(|_| "Grok session registry unavailable")?;
     let store = NativeSessionStore::open(home)?;
-    let rows = store.grok_spawned_sessions()?;
-    for row in rows {
-        if row.encoded_cwd == encoded_cwd {
-            store.forget_grok_spawn(&row.uuid, &row.encoded_cwd)?;
+    for name in removed {
+        if validate_uuid(name).is_err() || running.contains(name) {
+            continue;
         }
+        store.forget_grok_spawn(name, encoded_cwd)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_mark_active(id: &str) {
+    active().lock().expect("Grok session registry").insert(id.to_owned());
+}
+
+#[cfg(test)]
+pub(crate) fn test_unmark_active(id: &str) {
+    if let Ok(mut running) = active().lock() {
+        running.remove(id);
+    }
 }
 
 pub(super) struct SessionGuard {
