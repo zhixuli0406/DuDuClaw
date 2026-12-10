@@ -220,7 +220,10 @@ async fn codex_seal_runs_on_timeout_and_cancel() {
         let call = native_resume::Call::new(turn.clone(), &codex_home, Some(ID.into())).unwrap();
         let path = root.path().to_owned();
         let bin = fixture.runtime.codex_path.clone();
-        let future = async move {
+        // The CLI spawn requires an admitted model-call scope (RM-217).
+        let permit = crate::model_tier::require(fixture.home.path(), Some("worker"), &fixture.context.model,
+            crate::model_tier::TierSite::Primary).unwrap();
+        let future = permit.scope(async move {
             // Keep both guards inside the dropped future, in destruction order.
             let _root = root;
             let call = call;
@@ -230,7 +233,7 @@ async fn codex_seal_runs_on_timeout_and_cancel() {
                 &mut cmd, std::time::Duration::from_millis(if cancel { 5000 } else { 1000 }), Some(b"new turn"), None,
             )).await.unwrap();
             assert!(output.status.is_none());
-        };
+        });
         if cancel {
             assert!(tokio::time::timeout(std::time::Duration::from_secs(1), future).await.is_err());
         } else { future.await; }

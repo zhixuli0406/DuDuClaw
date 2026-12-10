@@ -220,7 +220,7 @@ jobs:
         env:
           # Cap parallel rustc/linker jobs to bound peak memory on the runner.
           CARGO_BUILD_JOBS: 2
-        run: cargo nextest run --locked --no-fail-fast -p duduclaw-gateway --no-default-features -E 'not (test(three_page_pilot_) or test(security_race_tests) or test(resume_tests) or test(f1b_e2e_tests) or test(f5a_e2e_tests))' ${{ matrix.os != 'ubuntu-latest' && format('--partition hash:{0}/{1}', matrix.shard, matrix.shards) || '' }}
+        run: cargo nextest run --locked --no-fail-fast -p duduclaw-gateway --no-default-features -E 'not (test(three_page_pilot_) or test(security_race_tests) or test(/^workflow::resume_tests::/) or test(f1b_e2e_tests) or test(f5a_e2e_tests))' ${{ matrix.os != 'ubuntu-latest' && format('--partition hash:{0}/{1}', matrix.shard, matrix.shards) || '' }}
       - name: Summarize nextest gateway
         if: ${{ always() && needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
         shell: bash
@@ -450,7 +450,7 @@ jobs:
       - name: Test gateway
         id: nextest_gateway
         if: ${{ needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
-        run: cargo nextest run --archive-file nextest-macos-gateway.tar.zst --workspace-remap . --extract-to "$GITHUB_WORKSPACE" --extract-overwrite --no-fail-fast --partition hash:${{ matrix.shard }}/${{ matrix.shards }} -E 'not (test(three_page_pilot_) or test(security_race_tests) or test(resume_tests) or test(f1b_e2e_tests) or test(f5a_e2e_tests))'
+        run: cargo nextest run --archive-file nextest-macos-gateway.tar.zst --workspace-remap . --extract-to "$GITHUB_WORKSPACE" --extract-overwrite --no-fail-fast --partition hash:${{ matrix.shard }}/${{ matrix.shards }} -E 'not (test(three_page_pilot_) or test(security_race_tests) or test(/^workflow::resume_tests::/) or test(f1b_e2e_tests) or test(f5a_e2e_tests))'
       - name: Summarize nextest gateway
         if: ${{ always() && needs.settle.outputs.rust_mode != 'skip' && needs.settle.outputs.rust_mode != 'check' }}
         shell: bash
