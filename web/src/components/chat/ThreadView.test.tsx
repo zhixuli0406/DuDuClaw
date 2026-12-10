@@ -74,6 +74,7 @@ describe('ThreadView continue dialog', () => {
     const request = vi.spyOn(useConversationsStore.getState(), 'continueOnWeb').mockResolvedValue(false);
     renderWithProviders(<ContinueConversationDialog open onOpenChange={vi.fn()} />);
     expect(screen.getByRole('radio', { name: /Key points/ })).toBeChecked();
+    expect(screen.getByRole('radio', { name: /Full transcript/ })).not.toBeChecked();
     await user.click(screen.getByRole('button', { name: 'Start' }));
     expect(request).toHaveBeenCalledExactlyOnceWith('summary');
     expect(screen.getByRole('alert')).toHaveTextContent('The summary could not be generated');

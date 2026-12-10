@@ -314,8 +314,8 @@ async fn summary_runtime(f: &Fixture, output: Result<String, String>) -> (
 }
 
 #[test]
-fn continue_default_carry_is_summary() {
-    assert_eq!(ContinueCarry::parse(&json!({})).unwrap(), ContinueCarry::Summary);
+fn continue_default_carry_is_transcript() {
+    assert_eq!(ContinueCarry::parse(&json!({})).unwrap(), ContinueCarry::Transcript);
     for value in ["verbatim", "transcript"] {
         assert_eq!(ContinueCarry::parse(&json!({"carry":value})).unwrap(), ContinueCarry::Transcript);
     }
