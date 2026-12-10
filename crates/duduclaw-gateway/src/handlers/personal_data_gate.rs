@@ -98,6 +98,7 @@ const AUDIT_FAILED_WRITE: &str = "無法寫入稽核紀錄，已拒絕變更。"
 /// private data is read (or, for the few writes, changed).
 pub(super) fn agent_scoped(method: &str) -> Option<DataCategory> {
     Some(match method {
+        "tools.third_party_rows" => DataCategory::Config,
         "memory.search" | "memory.browse" | "memory.key_facts" | "memory.decay_overview"
         | "memory.history" | "memory.at" | "memory.get_at" | "memory.graph"
         | "memory.invalidate_origin" | "memory.forget"

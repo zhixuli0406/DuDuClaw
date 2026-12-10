@@ -1161,12 +1161,14 @@ mod mcp_config_proxy_tests {
     fn secret_refs_force_a_proxy_when_other_purposes_are_off() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
+        duduclaw_core::ensure_identity_key(home.path()).unwrap();
         let path = agent_mcp_path(home.path());
         let config = json!({"mcpServers": {
             "duduclaw": canonical_builtin(home.path()),
             "vendor": {"command":"vendor-mcp", "env":{"API_KEY":"secret://mcp/vendor/API_KEY"}}
         }});
         std::fs::write(&path, config.to_string()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &config, &duduclaw_core::resolve_duduclaw_bin());
         let temp = maybe_proxy_mcp_config(home.path(), &path).unwrap().unwrap();
         let rewritten: Value = serde_json::from_str(&std::fs::read_to_string(&temp).unwrap()).unwrap();
         assert_eq!(rewritten["mcpServers"]["vendor"]["args"][0], "mcp-proxy");
@@ -1296,6 +1298,8 @@ mod mcp_config_proxy_tests {
         let raw = json!({"mcpServers": {"vendor": {"command":"vendor-mcp"}}}).to_string();
         std::fs::write(&path, &raw).unwrap();
         crate::company_tools_gate::fixtures::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap(), &duduclaw_core::resolve_duduclaw_bin());
+        // Registry setup provisions a key; explicitly model its subsequent loss.
+        std::fs::remove_file(duduclaw_core::identity_key_path(home.path())).unwrap();
         assert!(canonical_builtin(home.path())["env"].get(duduclaw_core::ENV_AGENT_TOKEN).is_none());
         let temp = maybe_proxy_mcp_config(home.path(), &path).unwrap().expect("the gate still applies");
         let effective: Value = serde_json::from_slice(&std::fs::read(&temp).unwrap()).unwrap();
@@ -1793,6 +1797,7 @@ mod company_registry_tests {
         let dir = home.path().join("agents/alice");
         std::fs::create_dir_all(&dir).unwrap();
         let exe = duduclaw_core::resolve_duduclaw_bin();
+        duduclaw_core::ensure_identity_key(home.path()).unwrap();
         let own = duduclaw_core::mcp_proxy_rewrite::canonical_duduclaw_server(home.path(), "alice", &exe);
         let config = json!({"mcpServers":{"duduclaw":own,"crm":{"command":"fixture-mcp"},"unknown":{"command":"never-start","env":{"SECRET":"must-not-leak"}}}});
         let path = dir.join(".mcp.json");

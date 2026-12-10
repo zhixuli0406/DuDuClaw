@@ -6555,6 +6555,11 @@ mod redaction_proxy_cli_args_tests {
         dir
     }
 
+    fn register_mcp(home: &std::path::Path, dir: &std::path::Path) {
+        let config = serde_json::from_slice(&std::fs::read(dir.join(".mcp.json")).unwrap()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home, "agnes", &config, &duduclaw_core::resolve_duduclaw_bin());
+    }
+
     fn enable_redaction(home: &std::path::Path) {
         std::fs::write(
             home.join("config.toml"),
@@ -6598,6 +6603,7 @@ mod redaction_proxy_cli_args_tests {
         for (global, employee) in [("shadow", "off"), ("ask", "off"), ("block", "off"), ("off", "ask")] {
             std::fs::write(tmp.path().join("config.toml"), format!("[security]\negress_guard='{global}'\n")).unwrap();
             std::fs::write(dir.join("agent.toml"), format!("[capabilities]\negress_guard='{employee}'\n")).unwrap();
+            register_mcp(tmp.path(), &dir);
             let (args, _guard) = mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap().expect("egress needs response tainting");
             assert_eq!(args.len(), 3);
             assert_eq!(args[0], "--mcp-config");
@@ -6619,6 +6625,7 @@ mod redaction_proxy_cli_args_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = agent_dir_with_mcp_json(tmp.path());
         std::fs::write(tmp.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
+        register_mcp(tmp.path(), &dir);
         assert!(
             mcp_proxy_cli_args(tmp.path(), Some(&dir))
                 .unwrap()
@@ -6719,6 +6726,7 @@ mod redaction_proxy_cli_args_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = agent_dir_with_mcp_json(tmp.path());
         enable_redaction(tmp.path());
+        register_mcp(tmp.path(), &dir);
 
         let (args, guard) = mcp_proxy_cli_args(tmp.path(), Some(&dir))
             .unwrap()

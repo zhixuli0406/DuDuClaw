@@ -929,6 +929,13 @@ fn commit_rendered_inner_authorized(path:&Path,expected_hash:&str,render:impl Fn
         };
         if let Some(fence) = pre_fenced { fence.verify_path(path)?; }
         let write = || {
+            // All publication adapters, including Google source and observed
+            // writes, must guard the exact final artifact under the config lock.
+            if path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
+                let home = path.parent().ok_or("config.toml has no parent")?;
+                duduclaw_core::company_tools::authority::guard_config_write(home, &current, &new_content)
+                    .map_err(|e| e.to_string())?;
+            }
             let _standing_lease = crate::approval::standing_send::lifecycle::file_change(path, &current, &new_content)?;
             if pre_fenced.is_none() { fence_isolation_policy_path(path).map_err(|e| e.to_string())?; }
             #[cfg(test)]
@@ -2562,6 +2569,10 @@ mod company_registry_guard_tests {
             let before = "[company_tools]\nregistry_initialized=true\n";
             std::fs::write(&path, before).unwrap();
             assert!(commit_text_locked(&path, &content_hash(before), replacement).is_err());
+            let mut observed = false;
+            assert!(commit_text_observed(&path, &content_hash(before), replacement,
+                &mut |_| { observed = true; Ok(()) }).is_err());
+            assert!(!observed, "a rejected marker must not reach the publication observer");
             assert!(replace_owner_only(&path, replacement).is_err());
             assert!(commit_boot_config(home.path(), |_, _| Ok(((), Some(replacement.into()))), |_| Ok(())).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), before);

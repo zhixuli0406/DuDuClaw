@@ -492,9 +492,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         std::fs::create_dir_all(home.join(STORE_DIR)).unwrap();
+        // Provision encryption while the store is healthy, then corrupt only the store.
+        let record = record(home, "a1", "x", "t");
         std::fs::write(store_path(home), "{not json").unwrap();
         assert!(load_all(home).is_err());
-        assert!(upsert(home, record(home, "a1", "x", "t")).is_err());
+        assert!(upsert(home, record).is_err());
     }
 
     #[test]

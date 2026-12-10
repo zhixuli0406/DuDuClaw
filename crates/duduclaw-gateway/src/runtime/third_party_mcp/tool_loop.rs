@@ -205,6 +205,7 @@ mod tests {
         assert!(servers_for_tool_loop("trader", home.path(), &dir, &[]).await.unwrap().is_empty(),
             "an unapproved source edit must not inherit the old catalog entry");
         // The company catalog pins the approved source, including env refs.
+        // Literal credentials and secret references have different approved identities.
         let config = serde_json::from_str(&raw).unwrap();
         crate::company_tools_gate::fixtures::register_config(home.path(), "trader", &config,
             &duduclaw_core::resolve_duduclaw_bin());

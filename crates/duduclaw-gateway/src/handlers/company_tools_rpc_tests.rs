@@ -71,6 +71,8 @@ fn set_auth_mode_to_company_requires_acknowledgement() {
 #[test]
 fn shared_auth_acknowledgement_audit_failure_denies_change() {
     let home = fixture(SourceKind::Remote, AuthMode::Member);
+    save_company_definition(home.path(), AuthMode::Member);
+    std::fs::rename(home.path().join("security_audit.jsonl"), home.path().join("security_audit.saved.jsonl")).unwrap();
     std::fs::create_dir(home.path().join("security_audit.jsonl")).unwrap();
     assert!(call(home.path(), "company_tools.set_auth_mode",
         json!({"server":"crm","auth_mode":"company","acknowledge_shared_risk":true})).is_err());

@@ -485,6 +485,9 @@ mod tests {
         secrets.url = url;
         record.secret_enc = super::super::super::store::seal(home.path(), &secrets).unwrap();
         super::super::super::store::upsert(home.path(), record).unwrap();
+        // Endpoint changes require a fresh approval before exercising HTTP failure.
+        let config = serde_json::from_slice(&std::fs::read(home.path().join("agents/a1/.mcp.json")).unwrap()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "a1", &config, &duduclaw_core::resolve_duduclaw_bin());
         bridge.forward(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string()).await;
         let reply = receiver.recv().await.unwrap();
         let frame: Value = serde_json::from_str(&reply).unwrap();

@@ -118,6 +118,13 @@ fn transport_error(error: reqwest::Error) -> ProbeError {
     ProbeError::new(if error.is_timeout() { "timeout" } else { "transport" })
 }
 
+fn valid_model_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 200
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._:/".contains(&c))
+        && id.split(['/', ':']).all(|part| !part.is_empty() && !matches!(part, "." | ".."))
+}
+
 pub(super) fn parse(vendor: &str, bytes: &[u8], key: &str) -> Result<Vec<AccountModel>, ProbeError> {
     if bytes.len() > MAX_BYTES { return Err(ProbeError::new("size")); }
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| ProbeError::new("json"))?;
@@ -128,8 +135,9 @@ pub(super) fn parse(vendor: &str, bytes: &[u8], key: &str) -> Result<Vec<Account
     for row in rows {
         let Some(raw_id) = row.get(if vendor == "gemini" { "name" } else { "id" }).and_then(|v| v.as_str()) else { continue; };
         let id = if vendor == "gemini" { raw_id.strip_prefix("models/").unwrap_or(raw_id) } else { raw_id };
-        // Reuse the catalog's conservative model-id grammar, including its length limit.
-        if !crate::runtime_models::looks_like_model_id(id) || (!key.is_empty() && id.contains(key)) { continue; }
+        // Structured API ids are not prose scraped from a CLI menu. Providers
+        // may use aliases without digits or qualified repository/deployment ids.
+        if !valid_model_id(id) || (!key.is_empty() && id.contains(key)) { continue; }
         let label = row.get(if vendor == "gemini" { "displayName" } else if vendor == "anthropic" { "display_name" } else { "name" })
             .and_then(|v| v.as_str()).filter(|v| !v.is_empty()).unwrap_or(id);
         // Even an upstream echo of the credential must never enter a cache.
@@ -250,6 +258,18 @@ mod tests {
             assert!(url.username().is_empty());
         }
         for vendor in ["compat", "openai.evil.com", "http://127.0.0.1", "azure"] { assert!(endpoint(vendor).is_none()); }
+    }
+
+    #[test]
+    fn structured_model_ids_accept_aliases_and_qualified_names_without_accepting_urls() {
+        for id in ["local-model", "default", "org/model-name:latest", "deployment_name", "o3"] {
+            let body = serde_json::json!({"data":[{"id":id}]}).to_string();
+            assert_eq!(parse("compat", body.as_bytes(), "fixture-secret").unwrap()[0].id, id);
+        }
+        for id in ["https://attacker.test/model", "../model", "org//model", "model name", "model\n", ""] {
+            let body = serde_json::json!({"data":[{"id":id}]}).to_string();
+            assert!(parse("compat", body.as_bytes(), "fixture-secret").is_err(), "{id:?}");
+        }
     }
 
     #[test]

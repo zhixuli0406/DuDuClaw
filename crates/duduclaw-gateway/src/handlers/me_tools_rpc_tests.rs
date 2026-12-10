@@ -281,13 +281,20 @@ async fn disconnect_during_exchange_cannot_resurrect_credential() {
 
 #[tokio::test]
 async fn credential_epoch_change_rejects_pending_connection() {
-    let s = stub().await; let f = fixture(&s).await;
+    let s = stub().await; let mut f = fixture(&s).await;
+    // Password changes retain legacy epoch zero; establish a revocable session
+    // through the real credential lifecycle before starting the connection.
+    f.db.mfa_operator_reset("alice@test.invalid").unwrap();
+    f.alice = f.db.live_user_context(&f.alice.user_id).unwrap().unwrap();
+    f.alice.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+    assert!(f.alice.credential_epoch > 0);
     let begun = start(&f).await;
     let nonce = begun["state"].as_str().unwrap();
     flow::receive(f.home.path(),nonce,"old-session-code",Some(&s.base)).unwrap();
     f.db.apply_user_update(&f.alice.user_id,&duduclaw_auth::UserUpdate {
         password:Some("changed-fixture-password"),..Default::default()
     }).unwrap();
+    assert!(f.db.get_user(&f.alice.user_id).unwrap().unwrap().credential_epoch > f.alice.credential_epoch);
     refused(rpc(&f,&f.alice,"me.tools.connect_finish",json!({"server":"crm","state":nonce})).await);
     assert!(member_store::get(f.home.path(),&f.alice.user_id,"crm").unwrap().is_none());
     assert!(!s.requests.lock().unwrap().iter().any(|(p,_)| p == "/token"));
