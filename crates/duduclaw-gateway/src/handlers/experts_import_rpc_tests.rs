@@ -298,3 +298,31 @@ exit 0"#);
     assert!(calls.contains(&format!("--confirm-profile\n{digest}\n")));
     assert!(!pack.exists(), "successful handler installs clean up their draft");
 }
+
+#[tokio::test]
+async fn confirmed_pack_result_preserves_success_and_cleanup_steps() {
+    for (status, exit_code) in [("created", 0), ("rolled_back", 1), ("cleanup_pending", 1)] {
+        let fx = fixture().await;
+        let digest = "d".repeat(64);
+        let body = format!(r#"
+preview=0; next=0; for a in "$@"; do
+  if [ "$next" = 1 ]; then out="$a"; next=0; fi
+  [ "$a" = "--report-json" ] && next=1
+  [ "$a" = "--dry-run" ] && preview=1
+done
+if [ "$preview" = 1 ]; then
+  printf '%s' '{{"details":{{"profile_confirmation":"{digest}"}}}}' > "$out"
+  exit 0
+fi
+printf '%s' '{{"details":{{"steps":[{{"agent":"member","status":"{status}"}}]}},"error":{{"code":"import.io"}}}}' > "$out"
+exit {exit_code}"#);
+        let bin = fake_bin(fx.home.path(), &body);
+        let args = vec!["install".into(), fx.staged.as_os_str().to_os_string()];
+        let result = fx.handler.confirmed_pack_result(&bin, &args, 30).await;
+        assert_eq!(result["success"], exit_code == 0);
+        assert_eq!(result["report"]["details"]["steps"][0]["status"], status);
+        if exit_code != 0 { assert_eq!(result["error_code"], "import.io"); }
+        assert!(!std::fs::read_dir(crate::expert_admin::upload_dir(fx.home.path())).unwrap()
+            .flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("result-")));
+    }
+}

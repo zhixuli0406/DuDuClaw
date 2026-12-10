@@ -32,6 +32,8 @@ import { AttachUnderSelect } from './AttachUnderSelect';
 import { ThinkingOrbIndicator } from '@/components/chat/ThinkingOrbIndicator';
 import { GenerationProgress } from './GenerationProgress';
 import { DraftPreview } from './DraftPreview';
+import { TeamCreationResult } from '@/components/shared/TeamCreationResult';
+import type { ExpertInstallResult } from '@/lib/api';
 import { InstallResult } from './InstallResult';
 
 /** Channels a generated pack may suggest (mirrors the gateway allowlist). */
@@ -93,6 +95,7 @@ export function GenerateExpertDialog({
   const [job, setJob] = useState<ExpertGenerationJob | null>(null);
   const [roundsLeft, setRoundsLeft] = useState(0);
   const [feedback, setFeedback] = useState('');
+  const [creationResult, setCreationResult] = useState<ExpertInstallResult | null>(null);
   const [placement, setPlacement] = useState<ExpertInstallPlacement | null>(null);
   /** The admin confirmed reading the pages written with web search. */
   const [reviewedWeb, setReviewedWeb] = useState(false);
@@ -122,6 +125,7 @@ export function GenerateExpertDialog({
     setJob(null);
     setFeedback('');
     setPlacement(null);
+    setCreationResult(null);
     setReviewedWeb(false);
     setAttachUnder('');
   };
@@ -254,6 +258,12 @@ export function GenerateExpertDialog({
     try {
       const res = await api.experts.installDraft(draftId, attachUnder || undefined, reviewedWeb);
       onInstalled();
+      setCreationResult(res);
+      if (res.report?.details?.steps?.length || !res.success) {
+        setPlacement(res.placement ?? null);
+        setStep('installed');
+        return;
+      }
       if (
         res.placement &&
         (!res.placement.complete || res.placement.agents.some((a) => a.renamed))
@@ -391,9 +401,11 @@ export function GenerateExpertDialog({
           </div>
         )}
 
-        {step === 'installed' && placement && (
-          <InstallResult placement={placement} preview={preview} />
-        )}
+        {step === 'installed' && <>
+          {creationResult && <TeamCreationResult result={{ success: creationResult.success, steps: creationResult.report?.details?.steps }} />}
+          {creationResult && !creationResult.success && !creationResult.report?.details?.steps?.length && <p role="alert">{t('teamCreation.reason.unknown')}</p>}
+          {placement && <InstallResult placement={placement} preview={preview} />}
+        </>}
 
         {step === 'preview' && preview && (
           <div className="space-y-4">
