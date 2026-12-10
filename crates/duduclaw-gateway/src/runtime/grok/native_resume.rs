@@ -60,26 +60,6 @@ pub(super) fn prepare_home(_root: &Path, _source: &Path, _api_key: &str)
     Err("native resume is not supported on this platform".into())
 }
 
-#[cfg(unix)]
-pub(super) fn prepare_home_for_account(root: &Path, source: &Path, api_key: &str, managed: bool)
-    -> Result<(PathBuf, Option<String>), String> {
-    if !managed { return prepare_home(root, source, api_key); }
-    if api_key.is_empty() { return Err("no_usable_account: managed Grok key unavailable".into()); }
-    let home = root.join("grok-home");
-    owned_home::ensure_private_dir(&home)?;
-    let dir = SafeDir::open_nofollow(&home, false).map_err(|e| e.to_string())?;
-    if dir.read_bytes_checked("auth.json", 1024 * 1024, true).map_err(|e| e.to_string())?.is_some() {
-        return Err("managed Grok home already contains credentials".into());
-    }
-    Ok((home, Some(hex::encode(digest(api_key)))))
-}
-
-#[cfg(not(unix))]
-pub(super) fn prepare_home_for_account(root: &Path, source: &Path, api_key: &str, _managed: bool)
-    -> Result<(PathBuf, Option<String>), String> {
-    prepare_home(root, source, api_key)
-}
-
 fn transient_env(key: &str) -> bool {
     matches!(key, "DUDUCLAW_DELEGATION_CONTEXT" | "DUDUCLAW_DELEGATION_AUDIT_TOKEN"
         | "DUDUCLAW_DISPATCH_RUN_ID" | "DUDUCLAW_TURN_ID" | "DUDUCLAW_EGRESS_TURN_ID"

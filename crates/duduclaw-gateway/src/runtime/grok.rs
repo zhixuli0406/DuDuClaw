@@ -356,6 +356,11 @@ impl GrokRuntime {
         context: &RuntimeContext,
         account: Option<duduclaw_agent::account_rotator::AccountEnv>,
     ) -> Result<RuntimeResponse, String> {
+        // Defense in depth for direct callers: never copy a managed credential
+        // into Grok's home or the environment shared by normal/PTY spawns.
+        if account.is_some() {
+            return Err(super::cli_accounts::GROK_MANAGED_UNSUPPORTED.into());
+        }
         let tier_permit = crate::model_tier::require(&context.home_dir,
             crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &context.model,
             crate::model_tier::TierSite::Primary).map_err(crate::model_tier::TierRefusal::into_error)?;
@@ -578,13 +583,9 @@ impl GrokRuntime {
             home_env.push((k.to_string(), v.to_string()));
         }
 
-        // Auth: forward `XAI_API_KEY` when set (verified var — NOT GROK_API_KEY).
+        // Host auth only: forward `XAI_API_KEY` when set (NOT GROK_API_KEY).
         // Interactive `grok login` sessions are honoured by the CLI itself.
-        let api_key = match &account {
-            Some(account) => account.raw_key.clone().filter(|key| !key.is_empty())
-                .ok_or("no_usable_account: managed Grok key unavailable")?,
-            None => std::env::var("XAI_API_KEY").unwrap_or_default(),
-        };
+        let api_key = std::env::var("XAI_API_KEY").unwrap_or_default();
 
         // Working directory (also the root Grok walks for AGENTS.md / project config).
         //
@@ -642,7 +643,7 @@ impl GrokRuntime {
         for attempt in 0..2 {
         let call_dir = super::codex::owned_home::OwnedCallDir::create(
             &context.home_dir, super::codex::owned_home::GROK_PREFIX)?;
-        let (grok_home, account) = native_resume::prepare_home_for_account(call_dir.path(), &host_grok_home, &api_key, account.is_some())?;
+        let (grok_home, account) = native_resume::prepare_home(call_dir.path(), &host_grok_home, &api_key)?;
         // The user-level profile has priority over project profiles. Pin our
         // exact generated definitions in this private home, never import host ones.
         let profile = Self::sandbox_profiles(&context.home_dir)?;
@@ -1123,8 +1124,8 @@ impl GrokRuntime {
             env,
             work_root.map(std::path::Path::to_path_buf),
             remaining,
-            // The retry receives only the same allowlist and selected key
-            // as the primary spawn, never ambient vendor credentials.
+            // The retry receives only the same allowlist and host key
+            // as the primary spawn, never managed credentials or other vendor keys.
             clear_env,
             Some(_run_identity.spawn_binding()),
         ))

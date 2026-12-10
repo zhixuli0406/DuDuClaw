@@ -3,6 +3,9 @@ use super::{RuntimeContext, RuntimeResponse};
 use duduclaw_agent::account_rotator::{AccountEnv, AccountRotator, AuthFailureKind};
 use std::{future::Future, sync::Mutex};
 
+pub(super) const GROK_MANAGED_UNSUPPORTED: &str =
+    "no_usable_account: managed accounts are not supported for Grok yet";
+
 #[derive(Clone, Copy)]
 pub(super) enum Rejection { Auth, RateLimit, Billing }
 
@@ -67,7 +70,14 @@ where F: FnMut(Option<AccountEnv>) -> Fut, Fut: Future<Output = Result<RuntimeRe
     // Bound retries even if configuration is being changed concurrently.
     let attempts = rotator.status().await.len().saturating_add(1);
     for _ in 0..attempts {
-        let account = rotator.select_cli_account(vendor, &context.account_pool, &tried).await?;
+        let selected = rotator.select_cli_account(vendor, &context.account_pool, &tried).await;
+        // Grok 1.0.106 has no verified credential channel isolated from tools,
+        // MCP sidecars and hooks. Only an explicitly unmanaged pool may reach
+        // either spawn path; exhausted/unhealthy pools must not use host auth.
+        if runtime == "grok" && !matches!(&selected, Ok(None)) {
+            return Err(GROK_MANAGED_UNSUPPORTED.into());
+        }
+        let account = selected?;
         if account.is_none() && !rotator.allows_host_credentials() {
             return Err("no_usable_account: host credential inheritance is disabled".into());
         }
