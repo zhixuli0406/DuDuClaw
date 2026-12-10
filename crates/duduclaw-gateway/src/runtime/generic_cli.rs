@@ -34,7 +34,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tracing::{info, warn};
 
-use duduclaw_core::runtime_catalog::{OutputFormat, PROMPT_PLACEHOLDER, RuntimeSpec};
+use duduclaw_core::runtime_catalog::{AnswerStreamMode, OutputFormat, PROMPT_PLACEHOLDER, RuntimeSpec};
 
 use super::{AgentRuntime, RuntimeContext, RuntimeResponse};
 
@@ -384,6 +384,63 @@ pub fn parse_jsonl(stdout: &str) -> Option<String> {
     terminal.or(last_assistant)
 }
 
+/// Message-level producers bind to the originating attempt, including when the
+/// stdout callback runs after a fallback has selected a replacement runtime.
+#[derive(Default)]
+struct JsonlAnswerStream {
+    producer: crate::thinking::answer_stream::AnswerProducer,
+    next_block: usize,
+}
+
+impl JsonlAnswerStream {
+    fn observe(&mut self, line: &str) {
+        if self.producer.is_stale() || !crate::thinking::policy().wants_answer_stream() {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else { return; };
+        // Terminal result envelopes repeat the final message. They remain the
+        // authoritative buffered answer but must not create a duplicate block.
+        if !complete_answer_message(&value) { return; }
+        let Some(text) = extract_text(&value) else { return; };
+        self.producer.emit(&text, self.next_block, "generic_cli");
+        self.producer.flush();
+        self.next_block = self.next_block.saturating_add(1);
+    }
+}
+
+// Check nested discriminators too: a message wrapper must never turn tool,
+// reasoning, subagent, or partial-delta content into a complete answer block.
+fn complete_answer_message(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            for (key, allowed) in [
+                ("role", &["assistant"][..]),
+                ("type", &["assistant", "message", "text", "success"][..]),
+                ("subtype", &["assistant", "success"][..]),
+                ("channel", &["final", "final_answer"][..]),
+                ("phase", &["final", "final_answer"][..]),
+            ] {
+                if map.get(key).is_some_and(|v| !v.as_str().is_some_and(|s| allowed.contains(&s))) {
+                    return false;
+                }
+            }
+            if map.contains_key("delta")
+                || map.get("parent_tool_use_id").is_some_and(|v| !v.is_null()) {
+                return false;
+            }
+            ["message", "part", "choices", "content"].iter().all(|key|
+                map.get(*key).is_none_or(complete_answer_message))
+        }
+        Value::Array(items) => items.iter().all(complete_answer_message),
+        _ => true,
+    }
+}
+
+fn streams_messages(spec: &RuntimeSpec) -> bool {
+    spec.headless.output == OutputFormat::Jsonl
+        && spec.answer_stream == AnswerStreamMode::MessageLevel
+}
+
 /// Extract the answer from a headless run's stdout per the spec's format.
 pub fn parse_output(stdout: &str, format: OutputFormat) -> Option<String> {
     match format {
@@ -693,10 +750,14 @@ impl GenericCliRuntime {
 
         duduclaw_core::ns_guard::guard_command(&mut cmd);
         let timeout_secs = crate::runtime_config::call_timeout_secs(context.agent_dir.as_deref());
+        let mut answer = JsonlAnswerStream::default();
+        let mut observe = |line: &str| answer.observe(line);
+        let observer: Option<&mut (dyn FnMut(&str) + Send)> =
+            streams_messages(self.spec).then_some(&mut observe);
         let output = duduclaw_core::execution_gate::with_runtime(
             duduclaw_core::execution_gate::RuntimeKind::Registered(duduclaw_core::execution_gate::Text::new(id.to_string()).map_err(|_| GenericCliError::Spawn { runtime: id, error: "Invalid registered runtime id".into() })?),
-            crate::process_group::output_for_model_bound(
-            &mut cmd, stdin_prompt.then_some(payload.as_bytes()), Duration::from_secs(timeout_secs), Some(_run_identity.spawn_binding()),
+            crate::process_group::output_for_model_bound_lines(
+            &mut cmd, stdin_prompt.then_some(payload.as_bytes()), Duration::from_secs(timeout_secs), Some(_run_identity.spawn_binding()), observer,
         )).await.map_err(|e| match e {
             crate::process_group::OutputError::Timeout => GenericCliError::Timeout {
                 runtime: id, secs: timeout_secs,
@@ -1119,6 +1180,111 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jsonl_message_level_blocks() {
+        use crate::channel_reply::ProgressEvent;
+        use crate::thinking::answer_stream::tests::{home, rig};
+        for id in ["kimi", "opencode"] {
+            let dir = home();
+            let (sink, got) = rig(dir.path());
+            let bin = fake_bin(dir.path(), id, r#"
+printf '%s\n' '{"role":"assistant","content":"第一段完整訊息"}'
+# The test releases the child only after observing the first live block.
+while [ ! -f streamed ]; do sleep 0.01; done
+printf '%s\n' 'plain log' '{broken' '{"type":"tool","content":"工具輸出"}'
+printf '%s\n' '{"message":{"role":"user","content":"使用者內容"}}'
+printf '%s\n' '{"type":"assistant","message":{"type":"reasoning","text":"隱藏思考"}}'
+printf '%s\n' '{"delta":{"content":"未完成增量"}}' '{"parent_tool_use_id":"sub","content":"子代理"}'
+printf '%s\n' '{"type":"text","part":{"type":"text","text":"第二段完整訊息"}}'
+printf '%s\n' '{"type":"result","result":"正式答案"}'
+printf '%s' '{"role":"assistant","content":"無換行的完整訊息"}'
+"#);
+            let runtime = GenericCliRuntime::with_program(spec_for(id).unwrap(), bin.to_string_lossy());
+            let context = ctx(dir.path());
+            let work = crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), async {
+                let monitor = async {
+                    loop {
+                        if got.lock().unwrap().iter().any(|e| matches!(e, ProgressEvent::AnswerDelta(_))) {
+                            std::fs::write(dir.path().join("streamed"), "ok").unwrap();
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                let (response, _) = tokio::join!(runtime.run("hi", &context), monitor);
+                response.unwrap()
+            });
+            let response = tokio::time::timeout(Duration::from_secs(5), work).await.unwrap();
+            assert_eq!(response.content, "正式答案");
+            let events = got.lock().unwrap();
+            let blocks: Vec<_> = events.iter().filter_map(|event| match event {
+                ProgressEvent::AnswerDelta(delta) => Some((delta.block, delta.epoch, delta.text.as_str())),
+                _ => None,
+            }).collect();
+            assert_eq!(blocks, vec![(0, 0, "第一段完整訊息"), (1, 0, "第二段完整訊息"), (2, 0, "無換行的完整訊息")]);
+        }
+
+        // A producer created before fallback cannot append to its successor.
+        let dir = home();
+        let (sink, got) = rig(dir.path());
+        crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)), async {
+            let mut old = JsonlAnswerStream::default();
+            crate::thinking::attempt_started("generic_cli_test");
+            old.observe(r#"{"content":"過期訊息"}"#);
+            let mut current = JsonlAnswerStream::default();
+            current.observe(r#"{"content":"新嘗試訊息"}"#);
+            crate::thinking::attempt_started("generic_cli_test");
+            current.observe(r#"{"content":"不應出現"}"#);
+        }).await;
+        let events = got.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(e, ProgressEvent::AnswerDelta(d)
+            if d.epoch == 1 && d.text == "新嘗試訊息")));
+        assert_eq!(events.iter().filter(|e| matches!(e, ProgressEvent::AnswerDelta(_))).count(), 1);
+        assert!(events.iter().any(|e| matches!(e, ProgressEvent::AnswerReset { reason: "fallback" })));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_cap_still_enforced() {
+        // Both an unterminated oversized line and many individually bounded
+        // lines must fail closed, while the writer still reaches EOF.
+        for body in [
+            "/bin/dd if=/dev/zero bs=1048576 count=2 2>/dev/null",
+            "i=0; while [ \"$i\" -lt 9 ]; do /bin/dd if=/dev/zero bs=524288 count=1 2>/dev/null; printf '\\n'; /bin/dd if=/dev/zero bs=524288 count=1 2>/dev/null; printf '\\n'; i=$((i+1)); done",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = fake_bin(dir.path(), "kimi", &format!("{body}\nprintf drained > finished"));
+            let runtime = GenericCliRuntime::with_program(spec_for("kimi").unwrap(), bin.to_string_lossy());
+            let error = runtime.run("hi", &ctx(dir.path())).await.unwrap_err();
+            assert!(matches!(error, GenericCliError::Spawn { ref error, .. }
+                if error.contains("retention limit")), "{error:?}");
+            assert_eq!(std::fs::read(dir.path().join("finished")).unwrap(), b"drained");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_format_not_streamed() {
+        use crate::channel_reply::ProgressEvent;
+        use crate::thinking::answer_stream::tests::{home, rig};
+        // Even an accidental MessageLevel capability cannot enable text/JSON.
+        for id in ["copilot", "qwen"] {
+            let dir = home();
+            let (sink, got) = rig(dir.path());
+            let mut spec = *spec_for(id).unwrap();
+            spec.answer_stream = AnswerStreamMode::MessageLevel;
+            assert!(!streams_messages(&spec));
+            let bin = fake_bin(dir.path(), id, r#"printf '%s\n' '{"content":"完整回覆"}'"#);
+            let runtime = GenericCliRuntime::with_program(spec_for(id).unwrap(), bin.to_string_lossy());
+            let response = crate::thinking::scope_turn(Some(std::sync::Arc::new(sink)),
+                runtime.run("hi", &ctx(dir.path()))).await.unwrap();
+            assert!(response.content.contains("完整回覆"));
+            assert!(!got.lock().unwrap().iter().any(|e|
+                matches!(e, ProgressEvent::AnswerDelta(_) | ProgressEvent::AnswerReset { .. })));
+        }
+    }
+
     // ── fake-binary integration ─────────────────────────────────────────
 
     #[cfg(unix)]
@@ -1407,6 +1573,7 @@ mod tests {
         // `opencode run` takes the prompt as an argument in the catalog; use a
         // synthetic stdin spec to prove the stdin branch works end to end.
         static STDIN_SPEC: RuntimeSpec = RuntimeSpec {
+            answer_stream: AnswerStreamMode::None,
             id: "opencode",
             vendor: "opencode",
             display_name: "stdin fixture",

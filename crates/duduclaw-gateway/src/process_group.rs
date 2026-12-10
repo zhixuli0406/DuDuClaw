@@ -170,6 +170,45 @@ pub(crate) async fn drain_bounded<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// Retain a bounded transcript and use offsets into it instead of an unbounded
+/// `read_line` buffer. On either overflow, stop observing but drain through EOF.
+pub(crate) async fn drain_stdout_lines<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    retained: &mut Vec<u8>,
+    observer: &mut (dyn FnMut(&str) + Send),
+) -> std::io::Result<bool> {
+    use tokio::io::AsyncReadExt;
+    const MAX_LINE_BYTES: usize = 1024 * 1024;
+    let mut buffer = [0u8; 8192];
+    let mut line_start = 0;
+    let mut truncated = false;
+    loop {
+        let count = reader.read(&mut buffer).await?;
+        if count == 0 {
+            if !truncated && line_start < retained.len() {
+                let line = String::from_utf8_lossy(&retained[line_start..]);
+                observer(&duduclaw_core::run_credential::redact(&line));
+            }
+            return Ok(truncated);
+        }
+        let start = retained.len();
+        let keep = count.min(MAX_STDOUT_BYTES.saturating_sub(start));
+        retained.extend_from_slice(&buffer[..keep]);
+        if truncated { continue; }
+        for index in start..retained.len() {
+            if retained[index] == b'\n' {
+                let line = String::from_utf8_lossy(&retained[line_start..index]);
+                observer(&duduclaw_core::run_credential::redact(&line));
+                line_start = index + 1;
+            } else if index - line_start >= MAX_LINE_BYTES {
+                truncated = true;
+                break;
+            }
+        }
+        truncated |= keep < count;
+    }
+}
+
 /// Collect a CLI while keeping ownership of its leader. The deadline includes
 /// writing stdin and draining both pipes, so a stalled reader cannot outlive it.
 /// Version probes use this path: it does not take an autonomy lease.
@@ -178,7 +217,7 @@ pub async fn output(
     input: Option<&[u8]>,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, OutputError> {
-    collect_output(cmd, input, timeout, false, None).await
+    collect_output(cmd, input, timeout, false, None, None).await
 }
 
 /// Model spawn. One admission lease is held across `spawn` and released before
@@ -196,7 +235,17 @@ pub async fn output_for_model_bound(
     cmd: &mut tokio::process::Command, input: Option<&[u8]>, timeout: std::time::Duration,
     binding: Option<duduclaw_core::run_credential::SpawnBinding>,
 ) -> Result<std::process::Output, OutputError> {
-    let mut output = collect_output(cmd, input, timeout, true, binding).await?;
+    output_for_model_bound_lines(cmd, input, timeout, binding, None).await
+}
+
+/// Observe complete, bounded JSONL lines while preserving model spawn ownership,
+/// credential redaction, deadlines, and the existing total stdout retention cap.
+pub(crate) async fn output_for_model_bound_lines(
+    cmd: &mut tokio::process::Command, input: Option<&[u8]>, timeout: std::time::Duration,
+    binding: Option<duduclaw_core::run_credential::SpawnBinding>,
+    observer: Option<&mut (dyn FnMut(&str) + Send)>,
+) -> Result<std::process::Output, OutputError> {
+    let mut output = collect_output(cmd, input, timeout, true, binding, observer).await?;
     output.stdout = duduclaw_core::run_credential::redact(&String::from_utf8_lossy(&output.stdout)).into_owned().into_bytes();
     output.stderr = duduclaw_core::run_credential::redact(&String::from_utf8_lossy(&output.stderr)).into_owned().into_bytes();
     Ok(output)
@@ -208,6 +257,7 @@ async fn collect_output(
     timeout: std::time::Duration,
     admit: bool,
     binding: Option<duduclaw_core::run_credential::SpawnBinding>,
+    observer: Option<&mut (dyn FnMut(&str) + Send)>,
 ) -> Result<std::process::Output, OutputError> {
     use tokio::io::AsyncWriteExt;
     use std::process::Stdio;
@@ -249,7 +299,13 @@ async fn collect_output(
                 drop(stdin.take());
                 Ok::<(), std::io::Error>(())
             },
-            drain_bounded(&mut stdout, &mut out, MAX_STDOUT_BYTES, false),
+            async {
+                if let Some(observer) = observer {
+                    drain_stdout_lines(&mut stdout, &mut out, observer).await
+                } else {
+                    drain_bounded(&mut stdout, &mut out, MAX_STDOUT_BYTES, false).await
+                }
+            },
             drain_bounded(&mut stderr, &mut err, MAX_STDERR_BYTES, true),
             async {
                 let status = managed.child().wait().await?;
@@ -266,7 +322,7 @@ async fn collect_output(
                 // A partial JSON/text reply must never be accepted as a complete
                 // utility answer, even if the subprocess reported exit zero.
                 return Err(OutputError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData, "CLI stdout exceeded the 8 MiB retention limit",
+                    std::io::ErrorKind::InvalidData, "CLI stdout exceeded the 8 MiB retention limit or 1 MiB JSONL line limit",
                 )));
             }
             Ok(std::process::Output { status, stdout: out, stderr: err })
