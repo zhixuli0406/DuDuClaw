@@ -208,6 +208,8 @@ duduclaw-core/autostart.rs::plutil#1|process|Process launch/wait candidate; reta
 duduclaw-core/autostart.rs::status#1|process|Process launch/wait candidate; retained for sink review|280a9f4ce7c1a66e|transport:output=1
 duduclaw-core/autostart/update_restart.rs::run#1|process|Process launch/wait candidate; retained for sink review|ec6a51d5b379b10b|transport:output=1
 duduclaw-core/base_url_policy.rs::request_for_checked#1|model-transport|Model/HTTP transport candidate; retained for sink review|bd603680f556faa3|transport:request=1
+duduclaw-core/company_tools/authority.rs::namespace#1|model-transport|Company-tool authorization publication: initializes the protected authority epoch tombstone under its lock|63ddc4bd0beb8335|publication:write_all=1
+duduclaw-core/company_tools/authority.rs::state#1|model-transport|Company-tool authorization publication: persists generation, migration readiness and audit acknowledgement used by transport_lease admission|22ec3d6a00c4ba36|publication:persist=2,publication:write_all=1
 duduclaw-core/data_migrations.rs::run_pending#1|process|Process launch/wait candidate; retained for sink review|6493fa5f9a77c710|publication:remove_file=1,publication:write=1,transport:output=1
 duduclaw-core/execution_blocking.rs::output#1|process|Process launch/wait candidate; retained for sink review|437ba1023a2dd53a|transport:output=1
 duduclaw-core/execution_blocking.rs::spawn#1|process|Process launch/wait candidate; retained for sink review|1dc0864fcc5e53f7|transport:spawn=1
@@ -790,7 +792,11 @@ duduclaw-gateway/os_ops.rs::wifi_status#1|process|Process launch/wait candidate;
 duduclaw-gateway/os_update.rs::fetch_payload_inner#1|model-transport|Model/HTTP transport candidate; retained for sink review|27a351a188921fbb|publication:create=1,transport:send=1,transport:status=2
 duduclaw-gateway/os_update.rs::fetch_small#1|model-transport|Model/HTTP transport candidate; retained for sink review|85fd2f8a22927521|transport:send=1,transport:status=4
 duduclaw-gateway/os_update.rs::free_bytes#1|process|Process launch/wait candidate; retained for sink review|7d05c767ef124d6f|transport:output=1
+duduclaw-gateway/owner_ask/channel.rs::deliver#1|model-transport|External channel delivery wrapper through owner_ask/channel.rs::send; validates candidate surfaces and records delivery|10ce08677111a0e3|transport:execute=1,transport:send=1
+duduclaw-gateway/owner_ask/channel.rs::send#1|model-transport|External channel delivery sink through googlechat/channel_sender; revalidates surface and channel policy before sending and records receipts|f1c4bbf965d90548|transport:execute=2
+duduclaw-gateway/owner_ask/resume.rs::run#1|model-transport|External channel continuation delivery through owner_ask/channel.rs::send; reenters guarded reply dispatch and revalidates reply before delivery|3e75c924b29d519e|transport:send=1
 duduclaw-gateway/owner_ask/route.rs::handle#1|model-transport|Model/HTTP transport candidate; retained for sink review|c703e9c46a70cfd7|transport:execute=1
+duduclaw-gateway/owner_ask/timeout.rs::process#1|model-transport|External channel timeout notice delivery through owner_ask/channel.rs::send; checks live source and withholds continuation until delivery succeeds|c114c36e77b7e165|transport:send=1
 duduclaw-gateway/person_key_route.rs::handle#1|model-transport|Model/HTTP transport candidate; retained for sink review|0f9583f85e446cb2|transport:execute=1
 duduclaw-gateway/person_key_route.rs::router#1|model-transport|Model/HTTP transport candidate; retained for sink review|894687a3ee261afb|transport:post=1
 duduclaw-gateway/personal_avatar_reads.rs::audit_avatar_read#1|model-transport|Model/owner configuration publication or authorization|bcb743283a6ce2bf|transport:execute=1
