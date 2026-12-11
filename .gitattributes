@@ -18,3 +18,5 @@
 /crates/duduclaw-import/src/*.sql text eol=lf
 # Served with include_str!; its inline <script> is pinned by a CSP sha256 hash.
 /crates/duduclaw-gateway/src/migration_setup.html text eol=lf
+# SHA-256 pinned fingerprint migration vectors shared with the control plane; keep LF on every checkout.
+/tests/fixtures/fingerprint_migration_v1.json -text
