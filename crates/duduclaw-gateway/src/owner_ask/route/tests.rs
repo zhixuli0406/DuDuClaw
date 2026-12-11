@@ -17,7 +17,7 @@ impl Backend for TestBackend {
 }
 
 struct Fixture {
-    _home: tempfile::TempDir,
+    _home: crate::fs_safe::GatewayTestHome,
     state: Arc<RouteState>,
     backend: Arc<TestBackend>,
     agent: String,
@@ -27,7 +27,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let home = tempfile::tempdir().unwrap();
+        // Durable-route tests open sessions.db through the secure existing-store opener,
+        // which on Windows needs a protected home boundary.
+        let home = crate::fs_safe::gateway_test_home();
         let agent = format!("owner-ask-{}", uuid::Uuid::new_v4().simple());
         let dir = home.path().join("agents").join(&agent);
         std::fs::create_dir_all(&dir).unwrap();

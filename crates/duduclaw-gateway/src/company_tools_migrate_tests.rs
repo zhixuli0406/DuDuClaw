@@ -145,6 +145,10 @@ fn migration_cwd_ownership_matrix_preserves_rejected_configs() {
         let home = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let cwd = if target == "outside" { outside.path().to_path_buf() } else { home.path().join(target) };
+        // On Windows `secure-db` is the private database directory. Production
+        // creates it protected; a plain pre-created directory is (correctly)
+        // never promoted, so create it the way the secure opener does.
+        if target == "secure-db" { crate::fs_safe::sqlite::ensure_private_directory_for_tests(home.path()); }
         std::fs::create_dir_all(&cwd).unwrap();
         let allowed = target == "agents/alice" || (cfg!(unix) && matches!(target, "agents/alice/work" | "outside"));
         assert_migrated_cwd(home.path(), &cwd, allowed);
