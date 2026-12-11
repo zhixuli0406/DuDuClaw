@@ -328,7 +328,7 @@ duduclaw service uninstall
 
 `install` / `uninstall` 會註冊（或移除）**使用者層級**的開機自動啟動項目，不需要 sudo
 權限，也不會影響正在執行中的 gateway；異動要到下次登入才會生效。同一個註冊也能從
-儀表板切換（設定 → 一般 → 開機自動啟動），onboarding 精靈的最後一步同樣提供這個選項。
+儀表板切換（設定 → 一般設定 → 開機自動啟動），onboarding 精靈的最後一步同樣提供這個選項。
 
 ### macOS（launchd）
 
