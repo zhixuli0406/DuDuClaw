@@ -2,7 +2,7 @@
 
 An AI employee answers the visitors in your Odoo website Live Chat, and audience rules decide which employee talks to which visitor. A VIP customer can get the VIP concierge, a visitor asking about returns the returns specialist, everyone else the front desk. When a person from your team steps into the chat, the AI goes quiet.
 
-Default off. Settings: **Manage → Integrations → Odoo → Website live chat**.
+Default off. Settings: **Manage → Company tools → Odoo → Website live chat**.
 
 ---
 

@@ -28,7 +28,7 @@ https://<your-url>/mcp
 
 claude.ai runs OAuth discovery automatically (RFC 9728 → RFC 8414 → dynamic registration) and
 takes you to DuDuClaw's authorization page. Paste in an **internal MCP API key** (a key created
-on **Manage → Integrations → MCP API keys** with "External client" off, not disabled and not
+on **Manage → Company tools → Keys** with "External client" off, not disabled and not
 expired; since v1.82 these keys are no longer in `config.toml`) and click "Agree to connect"
 (同意連線) to finish.
 
@@ -122,7 +122,7 @@ token is stored on disk only as a SHA-256 hash (`~/.duduclaw/mcp_oauth_issued.js
 
 The original internal MCP key must remain valid. Authorization-code exchange, refresh, and each access-token check revalidate it. Removing or expiring the key, changing its metadata (including scopes), or failing to read its configuration invalidates the grant. A refresh then returns `invalid_grant` and removes the entire token family, including its access tokens. Consent cannot grant scopes beyond the internal key; refresh can only retain or reduce the token's scopes. Reusing an already rotated refresh token also invalidates its family.
 
-In **Manage → Integrations → MCP API keys**, Admin accounts can view active OAuth grants, application names, scopes, authorization times and last use, and revoke a grant. These operations use the Admin-only `mcp_oauth_grants.list` and `mcp_oauth_grants.revoke` RPCs. The list never returns credentials or their hashes. Revocation prevents subsequent requests; it does not cancel a tool call already running.
+In **Manage → Company tools → Keys**, Admin accounts can view active OAuth grants, application names, scopes, authorization times and last use, and revoke a grant. These operations use the Admin-only `mcp_oauth_grants.list` and `mcp_oauth_grants.revoke` RPCs. The list never returns credentials or their hashes. Revocation prevents subsequent requests; it does not cancel a tool call already running.
 
 Clients can `POST /oauth/revoke` over HTTPS with an `application/x-www-form-urlencoded` body containing `client_id` and `token`, plus optional `token_type_hint`. The server supports public clients only (`none`, the same policy as the token endpoint) and checks the token's client binding. Both access and refresh tokens revoke the whole family. Unknown tokens and tokens belonging to another client return HTTP 200 without changing another client's grant; a missing client ID or token is rejected. The hint may be ignored. Discovery advertises `revocation_endpoint` and `revocation_endpoint_auth_methods_supported`. See [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009).
 

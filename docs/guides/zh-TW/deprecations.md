@@ -1,5 +1,6 @@
 # 棄用與移除
 
+<a id="owner-question-mcp-tool"></a>
 ## 詢問主人的 MCP 工具
 
 | 棄用名稱 | 替代名稱 | 開始棄用 | 預計移除 |

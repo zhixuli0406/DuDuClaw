@@ -58,7 +58,7 @@ credentials). One-time setup:
 
 ## Connect from the dashboard
 
-1. Go to **Manage → Integrations → Tool servers** (`/manage/integrations`).
+1. Go to **Manage → Company tools → Tools** (`/manage/tools`).
 2. Scroll to **Services that need authorization** and find the **Notion** card.
 3. Click **Configure** on the card. Paste the OAuth client ID and secret — the
    dialog also shows the exact callback URL to register, which must match what

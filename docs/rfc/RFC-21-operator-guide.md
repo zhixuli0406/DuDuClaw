@@ -249,7 +249,7 @@ allowed_actions = [
 Empty `allowed_actions` ⇒ no action restriction (defer to Odoo ACL).
 Empty `allowed_models` ⇒ no model restriction.
 
-The dashboard groups rules by table. **Query and read** writes both `read` and `search`; a legacy single verb is marked partial and normalized on save. Selecting a sensitive table such as `hr.employee` requires confirmation and automatically adds the per-employee `unblock_models` exception. Removing its last use removes the exception. `ir.model`, `ir.model.fields` and `ir.attachment` remain read-only. Unknown legacy action entries remain read-only and are preserved until explicitly removed. See [Dashboard employee permissions](../guides/dashboard-settings.md#integrations--odoo--employee-permissions).
+The dashboard groups rules by table. **Query and read** writes both `read` and `search`; a legacy single verb is marked partial and normalized on save. Selecting a sensitive table such as `hr.employee` requires confirmation and automatically adds the per-employee `unblock_models` exception. Removing its last use removes the exception. `ir.model`, `ir.model.fields` and `ir.attachment` remain read-only. Unknown legacy action entries remain read-only and are preserved until explicitly removed. See [Dashboard employee permissions](../guides/dashboard-settings.md#company-tools--odoo--employee-permissions).
 
 ### Mint per-agent API keys with the right scopes
 

@@ -26,7 +26,7 @@ https://<你的網址>/mcp
 ```
 
 claude.ai 會自動走 OAuth 探索（RFC 9728 → RFC 8414 → 動態註冊），把你導到
-DuDuClaw 的授權頁。頁面上貼一把**內部 MCP API key**（在「管理 → 整合 → MCP API 金鑰」
+DuDuClaw 的授權頁。頁面上貼一把**內部 MCP API key**（在「管理 → 公司工具 → 金鑰」
 建立、未勾選「外部用戶端」、未停用也未到期的金鑰；v1.82 起這些金鑰已不在 `config.toml`）
 按「同意連線」即完成。
 
@@ -91,7 +91,7 @@ OAuth 簽發的存取權杖**永遠是「外部客戶端」等級**，與對外�
 
 授權時使用的內部 MCP 金鑰必須持續有效。交換授權碼、刷新權杖及每次驗證 access token 都會重查該金鑰。金鑰被移除、過期、設定變更（包含 scopes），或設定無法讀取時，授權失效；刷新回傳 `invalid_grant`，並清除該次授權的整個權杖家族，包含 access token。同意授權不能超出內部金鑰權限；刷新只能維持或縮小原有 scopes。重複使用已輪替的 refresh token 也會使整個家族失效。
 
-管理員可在「管理 → 整合 → MCP API 金鑰」查看有效 OAuth 授權的應用程式名稱、權限、授權時間及最後使用時間，並撤銷指定授權。對應的 `mcp_oauth_grants.list`、`mcp_oauth_grants.revoke` RPC 僅限 Admin。清單不回傳憑證或其雜湊。撤銷會阻止後續請求，不會取消已在執行中的工具呼叫。
+管理員可在「管理 → 公司工具 → 金鑰」查看有效 OAuth 授權的應用程式名稱、權限、授權時間及最後使用時間，並撤銷指定授權。對應的 `mcp_oauth_grants.list`、`mcp_oauth_grants.revoke` RPC 僅限 Admin。清單不回傳憑證或其雜湊。撤銷會阻止後續請求，不會取消已在執行中的工具呼叫。
 
 客戶端可透過 HTTPS 呼叫 `POST /oauth/revoke`，以 `application/x-www-form-urlencoded` 傳入 `client_id`、`token` 及選填的 `token_type_hint`。僅支援 public client（驗證方式 `none`，與 token endpoint 相同），並核對權杖所屬客戶端。撤銷 access token 或 refresh token 都會撤銷整個家族。不認識的權杖或其他客戶端的權杖回傳 HTTP 200，不會更動他人的授權；未提供 client ID 或 token 則拒絕。伺服器可忽略 hint。探索文件會公布 `revocation_endpoint` 與 `revocation_endpoint_auth_methods_supported`。規格見 [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)。
 

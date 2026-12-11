@@ -71,7 +71,9 @@ These apply whether or not resume is on:
 Earlier versions left employee sessions and workspace memory in Grok's folders. DuDuClaw does not delete them automatically. An administrator can open **Settings → Advanced → Health Diagnostics** and use **Old Grok data**:
 
 1. Select **Scan old Grok data**. The scan shows counts and sizes per employee, never file contents.
-2. Select **Clear old Grok data** and confirm with your password and verification code.
+2. Select **Clear old Grok data** and confirm. An administrator with no second sign-in factor enters only the current password. An administrator with an authenticator app enters the password and an authenticator code. Administrators whose only second factor is an email code or a passkey cannot clear old Grok data in this version.
+
+The password-only confirmation shares the dashboard's step-up attempt limit: 5 attempts per account every 15 minutes, successful attempts included, counted separately from sign-in. A wrong password, too many attempts and a temporary failure all show the same message.
 
 Only folders that match DuDuClaw employees are deleted. Your own Grok chats are not included. Folders containing links or shared files, and workspace memory that cannot be matched to an employee, are left in place and the result says so.
 

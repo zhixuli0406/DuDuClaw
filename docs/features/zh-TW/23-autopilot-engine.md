@@ -39,7 +39,7 @@ MCP bridge         ─┘                                   1. 事件相符？  
 
 ## 事件型別
 
-規則可以訂閱十三種 `AutopilotEvent`。每種都攜帶一個 payload，會被攤平成一個欄位映射供條件比對：
+規則可以訂閱十四種 `AutopilotEvent`。每種都攜帶一個 payload，會被攤平成一個欄位映射供條件比對：
 
 | 事件 | `event_name` | 觸發時機 | 關鍵欄位 |
 |------|--------------|----------|----------|
@@ -56,8 +56,17 @@ MCP bridge         ─┘                                   1. 事件相符？  
 | **Tick** | `tick` | 常駐感知來源（`[[tick.sources]]`，v1.68.0 起可在系統設定 → 進階設定 → 自動化引擎 →「常駐感知」編輯）產生一筆觀測 | `source`、`ts`、擷取欄位及其 `prev_` / `delta_` / `pct_` 衍生欄位 |
 | **SecurityEvent** | `security_event` | warning 或 critical 等級的稽核事件，或安全態勢改變（只接受閘道內部產生的事件，見「只限閘道內部的事件」） | `severity`、`event_type`、`agent_id`、`source` |
 | **OdooEvent** | `odoo_event` | Odoo 輪詢或 `POST /webhook/odoo` 回報 ERP 變更 | `event_type`、`model`、`record_id`、`record`（其頂層純量欄位也會攤平） |
+| **DriveFileEvent** | `drive_file` | 監看中的公司雲端硬碟資料夾有檔案新增、修改或刪除（v1.88.0，見下方「雲端硬碟資料夾監看」） | `watch_id`、`file_id`、`name`、`mime_type`、`kind`（created / modified / removed）、`modified_time`、`web_link` |
 
-規則會宣告它關心哪個 `trigger_event`，因此 `channel_message` 規則不會看到 `task_created`。`autopilot.create` 接受 `cron_tick` 以外的十二個名稱；`autopilot.update` 只在規則原本就是 `cron_tick` 時接受它，讓這種已存規則能照常儲存；把其他規則改成 `cron_tick` 會和建立時一樣被拒絕。要定時執行的工作請交給排程器（「例行工作」頁，或帶 `schedule` 的 `tasks_create`）。這十三個名稱仍都是 `sequence` 規則合法的 `first` / `then` 事件。引擎另有一個內部事件 `cep_trigger`，由序列比對器發出以觸發已比對成功的規則，不能當 `trigger_event` 使用。
+規則會宣告它關心哪個 `trigger_event`，因此 `channel_message` 規則不會看到 `task_created`。`autopilot.create` 接受 `cron_tick` 以外的十三個名稱；`autopilot.update` 只在規則原本就是 `cron_tick` 時接受它，讓這種已存規則能照常儲存；把其他規則改成 `cron_tick` 會和建立時一樣被拒絕。要定時執行的工作請交給排程器（「例行工作」頁，或帶 `schedule` 的 `tasks_create`）。除了 `drive_file`，其他名稱仍都是 `sequence` 規則合法的 `first` / `then` 事件。引擎另有一個內部事件 `cep_trigger`，由序列比對器發出以觸發已比對成功的規則，不能當 `trigger_event` 使用。
+
+### 雲端硬碟資料夾監看（v1.88.0）
+
+管理員到「設定 → 進階設定 → 自動化」的「監看的雲端硬碟資料夾」卡片，貼上資料夾連結或 ID 新增監看。監看使用公司 Google 連線，只看資料夾裡直接放的檔案，不含子資料夾；服務帳號只能存取自己的雲端硬碟或共用給它的資料夾。最多 20 筆監看，只有管理員能新增、恢復或移除。
+
+`drive_file` 規則要指定剛好一筆監看（`watch_id` 用 `eq`）、至少一種事件（`kind` 用 `in`：`created`、`modified`、`removed`），可再加一個檔案類型前綴（`mime_type` 用 `starts_with`，例如 `image/`）。部門規則與事件序列不能用 `drive_file`。檔名等雲端硬碟資訊一律當成不可信的資料。
+
+每筆監看多久檢查一次由 `config.toml [autopilot] drive_poll_secs` 決定：預設 60 秒，小於 30 會當成 30。儀表板沒有這個欄位。每一輪都會重新讀取，改了不必重啟；設定檔讀不到，或值不是非負整數時，雲端硬碟監看會停止輪詢，直到修正為止。暫時性錯誤會重試，連續第五次錯誤起每次等待加倍，最長 30 分鐘。失去存取權、公司 Google 連線換了、目標不再是資料夾，或檔案紀錄已滿（10,000 個檔案）時，監看會暫停，卡片會顯示原因。只有持有閘道鎖的那個閘道會輪詢。
 
 ---
 
@@ -292,7 +301,7 @@ autopilot.history ── 執行記錄
 
 在「設定 → 進階設定 → 自動化」建立與編輯規則。v1.67.1 之前，這個表單送出的動作用 `agent_id`、`prompt_template`，伺服器要的是 `target_agent`、`prompt`；它還提供不存在的 `schedule` 觸發事件，寫入的 `from_status`／`idle_minutes`／`cron` 也不是欄位／運算子／值的條件格式。伺服器每次都拒絕儲存，所以從儀表板建不出任何規則。v1.67.1 起：
 
-- 觸發事件清單就是 `autopilot.create` 接受的十二個事件，包括 `tick`（監控來源有新資料時）與 `odoo_event`（Odoo 資料變動時）。已存規則的觸發事件若不在清單裡（例如 `cron_tick`），會照原值顯示並保留。
+- 觸發事件清單就是 `autopilot.create` 接受的十三個事件，包括 `tick`（監控來源有新資料時）、`odoo_event`（Odoo 資料變動時）與 `drive_file`（v1.88.0，選擇監看的資料夾、事件種類，可加檔案類型前綴）。已存規則的觸發事件若不在清單裡（例如 `cron_tick`），會照原值顯示並保留。
 - 條件是一列一列的「欄位／比較方式／比較值」，用「全部符合才執行」（`all`）或「任一符合就執行」（`any`）串起來。每種觸發事件會建議欄位名稱，也可以自己輸入。`tick` 與 `odoo_event` 的欄位名稱來自你的監控來源或 Odoo 紀錄，表單會提示這一點。`gt` / `gte` / `lt` / `lte` 的比較值必須是數字；`in` / `not_in` 用逗號分隔多個值。一列都沒有時，表單存成 `{ "all": [] }`，每次事件都會執行。
 - 步驟最多五個，可選 `delegate`、`notify`、`run_skill`、`wait`，必填欄位見上方表格。`notify` 可選 telegram、line、discord、slack、whatsapp、feishu、googlechat、teams、wecom、dingtalk。
 - 每條規則都有編輯按鈕，編輯時只送出有改動的欄位。表單無法攤成清單的條件、事件序列規則、以及上述四種步驟以外的動作會顯示為鎖定，原樣保留。表單不管的動作欄位（`screen`、`context_ticks`、`require_approval` 等）也原樣保留；新規則無法在表單加上它們，請改用 `autopilot.create` / `autopilot.update`。

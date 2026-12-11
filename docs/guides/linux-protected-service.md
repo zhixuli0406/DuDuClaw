@@ -89,7 +89,7 @@ Run `sudo duduclaw service readiness --protected-linux` (the `ops` alias is equi
 
 ## Claude answer streaming and signed policy upgrades
 
-For installations using spawnd employee isolation, the v1.88.0 Claude main-run protocol requires `--output-format stream-json` and `--include-partial-messages`. The stdout path supports incremental delivery: spawnd's lifecycle worker pumps a bounded, nonblocking pipe relay while the child is running, and the gateway consumes that stream with a line reader. The relay transfers bytes, not JSON records; it does not wait for child exit. Partial answer events use the gateway's normal answer-stream filtering and viewer/settings checks. Enabling partial events in the root policy does not grant a viewer access to them or request thinking summaries.
+For installations using spawnd employee isolation (not yet available as a complete installation: fresh installation, signed activation and the composite-readiness adapter remain incomplete, and readiness refuses `MissingComposite`), the v1.88.0 Claude main-run protocol requires `--output-format stream-json` and `--include-partial-messages`. The stdout path supports incremental delivery: spawnd's lifecycle worker pumps a bounded, nonblocking pipe relay while the child is running, and the gateway consumes that stream with a line reader. The relay transfers bytes, not JSON records; it does not wait for child exit. Partial answer events use the gateway's normal answer-stream filtering and viewer/settings checks. Enabling partial events in the root policy does not grant a viewer access to them or request thinking summaries.
 
 The signed Claude runtime's `fixed_args` must match `gateway_plan::claude_arguments(model)` exactly, including order and the empty string after `--tools`:
 
