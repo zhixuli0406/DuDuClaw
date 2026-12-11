@@ -91,6 +91,8 @@ mod tests {
         assert_eq!(response["filter"], "enabled_only");
         assert_eq!(response["rules"].as_array().unwrap().len(), 2);
 
+        // Windows refuses to delete autopilot.db while this store still has it open.
+        drop(store);
         tokio::fs::remove_dir_all(home).await.unwrap();
     }
 }

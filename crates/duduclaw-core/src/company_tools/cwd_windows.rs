@@ -1,6 +1,8 @@
 use super::*;
 use std::{fs::File, os::windows::{ffi::OsStringExt, io::AsRawHandle}};
-use crate::private_sqlite::windows::{identity, local_home, pin_directories};
+// `pin_directories_against_rename`, not `pin_directories`: attribute-only
+// handles do not take part in NTFS sharing checks and would not stop a rename.
+use crate::private_sqlite::windows::{identity, local_home, pin_directories_against_rename as pin_directories};
 use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
 
 #[derive(Debug)]

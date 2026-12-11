@@ -87,12 +87,26 @@ pub(crate) fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
 /// Pin every existing component before inspecting the next one. A missing
 /// component is distinguished from a reparse point or any validation failure.
 pub(crate) fn pin_directories(path: &Path) -> io::Result<Option<Vec<File>>> {
+    pin_directories_with(path, FILE_READ_ATTRIBUTES | READ_CONTROL)
+}
+
+/// Like `pin_directories`, but every handle also holds FILE_LIST_DIRECTORY.
+/// NTFS does not record or check share access for an open that asks only for
+/// attribute or security access, so the missing FILE_SHARE_DELETE in
+/// `pin_directories` does not stop another opener from renaming or deleting
+/// the directory. Holding a data access right makes the deny-delete share
+/// mode bind until the handles are dropped.
+pub(crate) fn pin_directories_against_rename(path: &Path) -> io::Result<Option<Vec<File>>> {
+    pin_directories_with(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL)
+}
+
+fn pin_directories_with(path: &Path, access: u32) -> io::Result<Option<Vec<File>>> {
     let mut current = PathBuf::new();
     let mut directories = Vec::new();
     for component in path.components() {
         current.push(component.as_os_str());
         if matches!(component, Component::Prefix(_)) { continue; }
-        let file = match OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+        let file = match OpenOptions::new().access_mode(access)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(&current) {
             Ok(file) => file,
