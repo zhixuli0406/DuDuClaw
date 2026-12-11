@@ -61,6 +61,7 @@ struct Bridge {
     home: PathBuf,
     agent_id: String,
     agent_token: String,
+    run_credential: Option<super::member_credential::BridgeCredential>,
     server: String,
     session: Mutex<Session>,
     clients: Mutex<ClientCache>,
@@ -68,9 +69,6 @@ struct Bridge {
     schemas: Mutex<std::collections::HashMap<String, Value>>,
     effect_annotations: Mutex<std::collections::HashMap<String, Value>>,
     legacy_stream: Mutex<Option<legacy_sse::LegacyStream>>,
-    /// Last `Authorization` value used, so a 401 refresh can tell whether
-    /// another process already renewed the token.
-    last_auth: Mutex<Option<UpstreamAuth>>,
     out: mpsc::UnboundedSender<String>,
     /// Effect classes / `action_rules` / explore lane for this server's
     /// tools (2026-10-08, [`crate::third_party_tools`]).
@@ -128,16 +126,30 @@ impl Bridge {
         let _ = self.out.send(line);
     }
 
-    async fn auth(&self, force: bool) -> Result<UpstreamAuth, AuthError> {
-        let seen = if force {
-            self.last_auth.lock().await.as_ref().and_then(|a| a.authorization.clone())
-        } else {
-            None
-        };
+    async fn auth(&self) -> Result<UpstreamAuth, AuthError> {
         self.verify_identity().map_err(AuthError::Transient)?;
-        let a = upstream_auth_for_bridge(&self.home, &self.agent_id, &self.server, &self.agent_token, force, seen.as_deref()).await?;
-        *self.last_auth.lock().await = Some(a.clone());
-        Ok(a)
+        upstream_auth_for_bridge(&self.home, &self.agent_id, &self.server, &self.agent_token,
+            self.run_credential.as_ref(), false, None).await
+    }
+
+    async fn refresh_auth(&self, rejected: &UpstreamAuth) -> Result<UpstreamAuth, AuthError> {
+        self.verify_identity().map_err(AuthError::Transient)?;
+        // Correlate a 401 with this request's rejected token, never whichever
+        // concurrent request happened to fetch a token most recently.
+        upstream_auth_for_bridge(&self.home, &self.agent_id, &self.server,
+            &self.agent_token, self.run_credential.as_ref(), true, rejected.authorization.as_deref()).await
+    }
+
+    async fn post_with_refresh(&self, body: &str, permit: Option<&crate::third_party_tools::DispatchPermit>)
+        -> Result<reqwest::Response, String>
+    {
+        let _lease = self.gate.transport_lease()?;
+        let auth = self.auth().await.map_err(|e| e.to_string())?;
+        let response = self.post(&auth, body, permit).await?;
+        if response.status().as_u16() != 401 { return Ok(response); }
+        drop(response);
+        let auth = self.refresh_auth(&auth).await.map_err(|e| e.to_string())?;
+        self.post(&auth, body, permit).await
     }
 
     async fn client_for(&self, url: &Url) -> Result<reqwest::Client, String> {
@@ -159,6 +171,7 @@ impl Bridge {
     }
 
     async fn post(&self, auth: &UpstreamAuth, body: &str, permit: Option<&crate::third_party_tools::DispatchPermit>) -> Result<reqwest::Response, String> {
+        let _registry_lease = self.gate.transport_lease()?;
         let target = {
             let session = self.session.lock().await;
             match (&session.legacy_endpoint, &session.legacy_source) {
@@ -216,6 +229,8 @@ impl Bridge {
                 return;
             }
         };
+        // Run proofs are local IPC capabilities, never remote MCP data.
+        duduclaw_core::run_credential::redact_value(&mut frame);
         if !frame.is_object() {
             self.emit(crate::third_party_tools::refusal_frame(&Value::Null,
                 "Batch or malformed requests cannot pass the egress gate."));
@@ -339,19 +354,9 @@ impl Bridge {
         list_id: Option<&Value>,
         permit: Option<&crate::third_party_tools::DispatchPermit>,
     ) -> Result<(), String> {
-        let mut auth = self.auth(false).await.map_err(|e| e.to_string())?;
-        let mut resp = self.post(&auth, body, permit).await?;
-        if resp.status().as_u16() == 401 {
-            auth = self.auth(true).await.map_err(|e| e.to_string())?;
-            resp = self.post(&auth, body, permit).await?;
-            if resp.status().as_u16() == 401 {
-                return Err(format!(
-                    "remote MCP server '{}' still refuses the credential after a refresh (HTTP 401); \
-                     an administrator must connect it again in the dashboard",
-                    self.server
-                ));
-            }
-        }
+        let registry_lease = self.gate.transport_lease()?;
+        let resp = self.post_with_refresh(body, permit).await?;
+        drop(registry_lease);
         let status = resp.status();
         if status.as_u16() == 404 {
             let had_session = self.session.lock().await.session_id.take().is_some();
@@ -548,12 +553,14 @@ impl Bridge {
     /// Open `GET <url>` with `Accept: text/event-stream`, the session
     /// headers and (optionally) `Last-Event-ID`; one forced refresh on 401.
     async fn open_get_stream(&self, last_event_id: Option<&str>) -> Result<reqwest::Response, GetStreamError> {
-        let mut forced = false;
+        let mut rejected: Option<UpstreamAuth> = None;
         let resp = loop {
-            let auth = self
-                .auth(forced)
-                .await
-                .map_err(|_| GetStreamError::Fatal("credential unavailable"))?;
+            let _registry_lease = self.gate.transport_lease()
+                .map_err(|_| GetStreamError::Fatal("company registry refused transport"))?;
+            let auth = match &rejected {
+                Some(auth) => self.refresh_auth(auth).await,
+                None => self.auth().await,
+            }.map_err(|_| GetStreamError::Fatal("credential unavailable"))?;
             let client = self
                 .client_for(&auth.url)
                 .await
@@ -576,8 +583,8 @@ impl Bridge {
             }
             self.verify_identity().map_err(|_| GetStreamError::Fatal("identity rejected"))?;
             let resp = req.send().await.map_err(|_| GetStreamError::Transient)?;
-            if resp.status().as_u16() == 401 && !forced {
-                forced = true;
+            if resp.status().as_u16() == 401 && rejected.is_none() {
+                rejected = Some(auth);
                 continue;
             }
             break resp;
@@ -601,9 +608,10 @@ impl Bridge {
     }
 
     async fn close_session(&self) {
+        let Ok(_registry_lease) = self.gate.transport_lease() else { return };
         let sid = self.session.lock().await.session_id.clone();
         let Some(sid) = sid else { return };
-        let Ok(auth) = self.auth(false).await else { return };
+        let Ok(auth) = self.auth().await else { return };
         let Ok(client) = self.client_for(&auth.url).await else { return };
         let req = super::connect::apply_upstream_headers(
             client.delete(auth.url.clone()).header("Mcp-Session-Id", sid),
@@ -768,7 +776,7 @@ pub(crate) fn event_data(event: &[u8]) -> Option<String> {
 /// `agent_token` must be the host-signed token for `agent_id`; the CLI obtains
 /// it only after checking the ambient identity against --agent. Library callers
 /// must supply the same credential. Every use rechecks the current signing key.
-pub async fn run_bridge<R, W>(home: &Path, agent_id: &str, server: &str, agent_token: &str, input: R, mut output: W) -> i32
+pub async fn run_bridge<R, W>(home: &Path, agent_id: &str, server: &str, agent_token: &str, mut input: R, mut output: W) -> i32
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -782,6 +790,31 @@ where
         tracing::error!(error = %e, "mcp-remote-bridge: invalid arguments");
         return 2;
     }
+    let company_gate = crate::third_party_tools::ThirdPartyGate::new(home, agent_id, server, "bridge");
+    let bridge_exe = duduclaw_core::resolve_duduclaw_bin();
+    let bridge_args = vec!["mcp-remote-bridge".into(), "--agent".into(), agent_id.into(), "--server".into(), server.into()];
+    if !company_gate.registered_for_spawn()
+        || !company_gate.matches_upstream(&bridge_exe.to_string_lossy(), &bridge_args, &json!({}))
+    {
+        tracing::warn!(agent = agent_id, server, "mcp-remote-bridge: company registry refused startup");
+        return 2;
+    }
+    let run_credential = if std::env::var(crate::run_identity::bridge::BOOTSTRAP_ENV).as_deref() == Ok("1") {
+        // This header is consumed before any MCP input. Only the gateway has
+        // the write end of this child's stdin when the capability is delivered.
+        let Some(cap) = super::member_credential::BridgeCredential::from_bootstrap(&mut input).await else { return 2; };
+        Some(cap)
+    } else {
+        use duduclaw_core::company_tools::{CompanyTools, AuthMode};
+        let source = CompanyTools::load(home).and_then(|registry| registry.source(server));
+        match source {
+            Ok(Some(source)) if source.auth_mode == AuthMode::Member => {
+                return super::bridge_relay::relay(agent_id, server, input, output).await;
+            },
+            Ok(Some(_)) => None,
+            _ => return 2,
+        }
+    };
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
@@ -797,6 +830,7 @@ where
         home: home.to_path_buf(),
         agent_id: agent_id.to_string(),
         agent_token: agent_token.to_string(),
+        run_credential,
         server: server.to_string(),
         session: Mutex::new(Session { session_id: None, protocol_version: None, discovery: None, requires_restart: false, downstream_capabilities: json!({}), legacy_endpoint: None, legacy_source: None }),
         clients: Mutex::new(ClientCache { client: None }),
@@ -804,13 +838,9 @@ where
         schemas: Mutex::new(std::collections::HashMap::new()),
         effect_annotations: Mutex::new(std::collections::HashMap::new()),
         legacy_stream: Mutex::new(None),
-        last_auth: Mutex::new(None),
         out: tx,
-        gate: crate::third_party_tools::ThirdPartyGate::new(home, agent_id, server, "bridge"),
-        server_stream: super::store::get(home, agent_id, server)
-            .ok()
-            .flatten()
-            .is_some_and(|r| r.server_stream),
+        gate: company_gate,
+        server_stream: super::connect::server_stream(home, agent_id, server).unwrap_or(false),
     });
     let mut stream_task: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -901,7 +931,7 @@ mod tests {
         let token = signed_token(dir.path());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let bridge = Bridge {
-            home: dir.path().to_path_buf(), agent_id: "a1".into(), agent_token: token,
+            home: dir.path().to_path_buf(), agent_id: "a1".into(), agent_token: token, run_credential: None,
             server: "remote".into(),
             session: Mutex::new(Session { session_id: None, protocol_version: None, discovery: None, requires_restart: false, downstream_capabilities: json!({}), legacy_endpoint: None, legacy_source: None }),
             clients: Mutex::new(ClientCache { client: None }),
@@ -909,7 +939,7 @@ mod tests {
             schemas: Mutex::new(std::collections::HashMap::new()),
             effect_annotations: Mutex::new(std::collections::HashMap::new()),
             legacy_stream: Mutex::new(None),
-            last_auth: Mutex::new(None), out: tx,
+            out: tx,
             gate: crate::third_party_tools::ThirdPartyGate::new(dir.path(), "a1", "remote", "bridge"),
             server_stream: false,
         };
@@ -920,14 +950,28 @@ mod tests {
         assert_eq!(response["id"], 1);
         assert_eq!(response["error"]["message"], "MCP remote bridge identity rejected");
         assert!(bridge.clients.lock().await.client.is_none());
-        assert!(bridge.auth(false).await.is_err());
+        assert!(bridge.auth().await.is_err());
         assert!(!super::super::store::store_path(dir.path()).exists());
+    }
+
+    fn registered_disconnected(home: &Path) {
+        let agent = home.join("agents/a1");
+        std::fs::create_dir_all(&agent).unwrap();
+        let def = crate::remote_mcp::bridge_def::installed_def(home, "a1", "remote").unwrap();
+        let config = json!({"mcpServers":{"remote":def}});
+        std::fs::write(agent.join(".mcp.json"), config.to_string()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home, "a1", &config, &duduclaw_core::resolve_duduclaw_bin());
+        crate::remote_mcp::store::update(home, "a1", "remote", |record| {
+            record.status = crate::remote_mcp::store::ConnStatus::NotConnected;
+            Ok(true)
+        }).unwrap();
     }
 
     #[tokio::test]
     async fn oversized_stdio_without_newline_returns_error_and_stops() {
         use tokio::io::AsyncReadExt;
         let dir = tempfile::tempdir().unwrap();
+        registered_disconnected(dir.path());
         // Infinite source: neither a delimiter nor EOF can end the read.
         let input = tokio::io::BufReader::new(tokio::io::repeat(b'x'));
         let (mut reader, writer) = tokio::io::duplex(1024);
@@ -969,6 +1013,7 @@ mod tests {
     #[tokio::test]
     async fn third_party_bridge_reserved_request_ids_receive_explicit_errors() {
         let dir = tempfile::tempdir().unwrap();
+        registered_disconnected(dir.path());
         let mut input = String::new();
         for method in ["initialize", "tools/list", "ping", "tools/call"] {
             input.push_str(&json!({"jsonrpc":"2.0","id":format!("duduclaw-egress:{method}"),"method":method,"params":{}}).to_string());
@@ -993,6 +1038,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_that_is_not_connected_answers_every_request_with_an_error() {
         let dir = tempfile::tempdir().unwrap();
+        registered_disconnected(dir.path());
         let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
         let (client, server) = tokio::io::duplex(64 * 1024);
         let code = run_bridge(dir.path(), "a1", "remote", &signed_token(dir.path()), &input[..], server).await;

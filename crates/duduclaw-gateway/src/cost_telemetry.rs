@@ -35,6 +35,73 @@ pub fn mark_usage_estimated() {
     let _ = USAGE_ESTIMATED.try_with(|f| f.store(true, std::sync::atomic::Ordering::Relaxed));
 }
 
+/// Credential attribution for one charged call. Managed ids are irreversible
+/// digests because configured ids can contain email addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountAttribution {
+    pub account_id: Option<String>,
+    pub runtime: Option<String>,
+    pub vendor: Option<String>,
+    pub billing: String,
+}
+
+impl Default for AccountAttribution {
+    fn default() -> Self {
+        Self { account_id: None, runtime: None, vendor: None, billing: "unknown".into() }
+    }
+}
+
+impl AccountAttribution {
+    pub fn managed(id: &str, vendor: &str, method: &duduclaw_agent::account_rotator::AuthMethod, runtime: &str) -> Self {
+        Self {
+            account_id: Some(duduclaw_agent::account_rotator::account_log_id(id)),
+            runtime: Some(runtime.into()), vendor: Some(vendor.into()),
+            billing: if *method == duduclaw_agent::account_rotator::AuthMethod::ApiKey { "metered" } else { "subscription" }.into(),
+        }
+    }
+
+    pub fn host(runtime: &str, vendor: &str, metered: bool) -> Self {
+        Self {
+            account_id: Some(if metered { format!("env:{vendor}") } else { format!("cli:{runtime}") }),
+            runtime: Some(runtime.into()), vendor: Some(vendor.into()),
+            billing: if metered { "metered" } else { "subscription" }.into(),
+        }
+    }
+}
+
+tokio::task_local! {
+    pub static USAGE_ACCOUNT: std::sync::Mutex<AccountAttribution>;
+}
+
+pub fn usage_account() -> AccountAttribution {
+    USAGE_ACCOUNT.try_with(|a| a.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_else(|_| AccountAttribution { billing: "unknown".into(), ..Default::default() })
+}
+
+pub fn set_usage_account(account: AccountAttribution) {
+    let _ = USAGE_ACCOUNT.try_with(|a| *a.lock().unwrap_or_else(|e| e.into_inner()) = account);
+}
+
+/// A prior failed leg's credential must never be attached to a fallback.
+pub fn answering_account(runtime: &str) -> AccountAttribution {
+    let account = usage_account();
+    if account.runtime.as_deref() == Some(runtime) { return account; }
+    let vendor = match runtime {
+        "claude" => "anthropic", "codex" => "openai", "grok" => "xai",
+        "qwen" => "qwen", "kimi" => "moonshot", "vibe" => "mistral",
+        "copilot" | "cursor" | "kiro" | "opencode" => runtime,
+        _ => return AccountAttribution { runtime: Some(runtime.into()), ..Default::default() },
+    };
+    // No matching runtime attribution was recorded; use the legacy host identity.
+    let metered = matches!(runtime, "codex" | "grok")
+        && duduclaw_core::provider_env::resolve_env_key(vendor).is_some();
+    AccountAttribution::host(runtime, vendor, metered)
+}
+
+pub async fn with_usage_account<F: std::future::Future>(account: AccountAttribution, future: F) -> F::Output {
+    USAGE_ACCOUNT.scope(std::sync::Mutex::new(account), future).await
+}
+
 /// Raw token usage extracted from Claude CLI `stream-json` result events.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
@@ -293,6 +360,10 @@ pub struct CostRecord {
     /// WP5: comma-joined compression stage names that ran (empty when
     /// `compressed` is false).
     pub compression_stages: String,
+    pub account_id: Option<String>,
+    pub runtime: Option<String>,
+    pub vendor: Option<String>,
+    pub billing: String,
 }
 
 /// Aggregated cost summary for a time window.
@@ -457,7 +528,60 @@ pub struct CostTelemetry {
         std::sync::Mutex<std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>>,
 }
 
+/// Read-only account spend aggregation. Stored costs are already US cents.
+fn month_spend(conn: &Connection, month: &duduclaw_agent::account_rotator::BudgetMonth)
+    -> Result<std::collections::HashMap<String, u64>, String> {
+    let mut statement = conn.prepare("SELECT account_id, SUM(cost_millicents), MIN(cost_millicents)
+        FROM token_usage WHERE billing = 'metered' AND account_id IS NOT NULL
+        AND julianday(created_at) >= julianday(?1) AND julianday(created_at) < julianday(?2)
+        GROUP BY account_id").map_err(|e| format!("read account spend: {e}"))?;
+    let rows = statement.query_map(params![month.start.to_rfc3339(), month.end.to_rfc3339()], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+    }).map_err(|e| format!("read account spend: {e}"))?;
+    let mut spend = std::collections::HashMap::new();
+    for row in rows {
+        let (id, cents, minimum) = row.map_err(|e| format!("read account spend: {e}"))?;
+        if minimum < 0 { return Err("invalid negative account spend".into()); }
+        spend.insert(id, u64::try_from(cents).map_err(|_| "invalid account spend".to_string())?);
+    }
+    Ok(spend)
+}
+
+/// Wire every production rotator, including standalone discovery, to its own
+/// home's existing ledger. Never create an empty database to hide a read error.
+pub(crate) async fn seed_account_spend(rotator: &duduclaw_agent::account_rotator::AccountRotator, home: &Path) {
+    let vendor_home = home.to_path_buf();
+    rotator.set_vendor_spend_reader(std::sync::Arc::new(move |month| {
+        let home = vendor_home.clone();
+        Box::pin(async move { crate::vendor_budget::read_spend(&home, month).await })
+    })).await;
+    let path = home.join("cost_telemetry.db");
+    rotator.set_spend_reader(std::sync::Arc::new(move |month| {
+        let path = path.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                // A fresh home has no spend yet. Inspect the entry itself so a
+                // dangling symlink or metadata error still fails closed.
+                match std::fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(std::collections::HashMap::new()),
+                    Err(e) => return Err(format!("inspect account spend ledger: {e}")),
+                    Ok(_) => {}
+                }
+                let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                    .map_err(|e| format!("open account spend ledger: {e}"))?;
+                month_spend(&conn, &month)
+            }).await.map_err(|_| "account spend reader failed".to_string())?
+        })
+    })).await;
+}
+
 impl CostTelemetry {
+    pub async fn metered_spend_by_account(&self, month: &duduclaw_agent::account_rotator::BudgetMonth)
+        -> Result<std::collections::HashMap<String, u64>, String> {
+        month_spend(&*self.conn.lock().await, month)
+    }
+
     /// Open (or create) the telemetry database and initialize the schema.
     pub fn new(db_path: &Path) -> Result<Self, String> {
         let conn = Connection::open(db_path).map_err(|e| format!("open telemetry db: {e}"))?;
@@ -617,6 +741,8 @@ impl CostTelemetry {
             }
         }
 
+        Self::token_usage_account_v188(conn)?;
+
         // Ephemeral-agent parent attribution (2026-07): `eph-<uuid>` scaffolds
         // record their parent here at scaffold time (see
         // `crate::ephemeral::scaffold` → [`record_ephemeral_parent`]). Raw
@@ -635,6 +761,31 @@ impl CostTelemetry {
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ephemeral_parent ON ephemeral_parents(parent_id)", [])
             .map_err(|e| format!("ephemeral parent index: {e}"))?;
         Ok(())
+    }
+
+    /// M88-C1: additive and repeatable on both new and existing ledgers.
+    fn token_usage_account_v188(conn: &Connection) -> Result<(), String> {
+        for stmt in [
+            "ALTER TABLE token_usage ADD COLUMN account_id TEXT",
+            "ALTER TABLE token_usage ADD COLUMN runtime TEXT",
+            "ALTER TABLE token_usage ADD COLUMN vendor TEXT",
+            "ALTER TABLE token_usage ADD COLUMN billing TEXT NOT NULL DEFAULT 'unknown'",
+        ] {
+            if let Err(e) = conn.execute(stmt, []) {
+                if !e.to_string().contains("duplicate column name") {
+                    return Err(format!("token_usage_account_v188: {e}"));
+                }
+            }
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_token_usage_account_time ON token_usage(account_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_token_usage_vendor_time ON token_usage(vendor, created_at);")
+            .map_err(|e| format!("token_usage_account_v188 indexes: {e}"))
+    }
+
+    pub async fn record_account(&self, account: AccountAttribution, agent_id: &str,
+        request_type: RequestType, model: &str, usage: &TokenUsage) {
+        set_usage_account(account.clone());
+        with_usage_account(account, self.record(agent_id, request_type, model, usage)).await;
     }
 
     /// Record a single API call's token usage (no user/channel attribution).
@@ -713,6 +864,7 @@ impl CostTelemetry {
             .try_with(Clone::clone).ok();
         let episode_id = episode_id.or(goal_round.as_ref().map(|g| g.episode_id.as_str()));
         let round = goal_round.as_ref().and_then(|g| g.round);
+        let account = usage_account();
         let efficiency = usage.cache_efficiency();
         let conn = self.conn.lock().await;
         conn.execute(
@@ -720,12 +872,12 @@ impl CostTelemetry {
              (agent_id, request_type, model, input_tokens, cache_read_tokens,
               cache_creation_tokens, output_tokens, cache_efficiency, cost_millicents,
               cache_hit_rate, cache_savings_millicents, created_at,
-              compressed, compression_stages, episode_id, round, usage_estimated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?8, 0, ?10, 0, '', ?11, ?12, ?13)",
+              compressed, compression_stages, episode_id, round, usage_estimated, account_id, runtime, vendor, billing)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?8, 0, ?10, 0, '', ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![agent_id, request_type.as_str(), model, usage.input_tokens,
                 usage.cache_read_tokens, usage.cache_creation_tokens, usage.output_tokens,
                 efficiency, cost_cents, chrono::Utc::now().to_rfc3339(), episode_id,
-                round, usage_estimated as i64],
+                round, usage_estimated as i64, account.account_id, account.runtime, account.vendor, account.billing],
         ).map_err(|e| format!("record priced media usage: {e}"))?;
         Ok(())
     }
@@ -834,6 +986,7 @@ impl CostTelemetry {
         episode_id: Option<&str>,
         usage_estimated: bool,
     ) {
+        let account = usage_account();
         let now = chrono::Utc::now().to_rfc3339();
         // A1-3 ledger: a goal-loop dispatch carries its task id / round in a
         // task-local. An explicit `episode_id` (team role) wins; the goal
@@ -845,7 +998,7 @@ impl CostTelemetry {
         let episode_id = episode_id.or(goal_round.as_ref().map(|g| g.episode_id.as_str()));
         let round: Option<i64> = goal_round.as_ref().and_then(|g| g.round);
         let efficiency = usage.cache_efficiency();
-        let cost = cost_for(model, usage);
+        let cost = if account.billing == "subscription" { 0 } else { cost_for(model, usage) };
         let cache_hit_rate = usage.cache_efficiency();
         let cache_savings = usage.cache_savings_millicents();
 
@@ -872,8 +1025,8 @@ impl CostTelemetry {
              (agent_id, request_type, model, input_tokens, cache_read_tokens,
               cache_creation_tokens, output_tokens, cache_efficiency, cost_millicents,
               cache_hit_rate, cache_savings_millicents, created_at, user_id, channel,
-              compressed, compression_stages, role, episode_id, round, usage_estimated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+              compressed, compression_stages, role, episode_id, round, usage_estimated, account_id, runtime, vendor, billing)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 agent_id,
                 request_type.as_str(),
@@ -895,6 +1048,7 @@ impl CostTelemetry {
                 episode_id,
                 round,
                 usage_estimated as i64,
+                account.account_id, account.runtime, account.vendor, account.billing,
             ],
         );
         drop(conn);
@@ -1349,7 +1503,7 @@ impl CostTelemetry {
                 "SELECT agent_id, request_type, model, input_tokens, cache_read_tokens,
                         cache_creation_tokens, output_tokens, cache_efficiency,
                         cost_millicents, cache_hit_rate, cache_savings_millicents, created_at,
-                        compressed, compression_stages
+                        compressed, compression_stages, account_id, runtime, vendor, billing
                  FROM token_usage
                  ORDER BY id DESC
                  LIMIT ?1",
@@ -1373,6 +1527,8 @@ impl CostTelemetry {
                     created_at: row.get(11)?,
                     compressed: row.get::<_, i64>(12)? != 0,
                     compression_stages: row.get(13)?,
+                    account_id: row.get(14)?, runtime: row.get(15)?,
+                    vendor: row.get(16)?, billing: row.get(17)?,
                 })
             })
             .map_err(|e| format!("recent_records query: {e}"))?;
@@ -1401,7 +1557,7 @@ impl CostTelemetry {
             "SELECT agent_id, request_type, model, input_tokens, cache_read_tokens,
                     cache_creation_tokens, output_tokens, cache_efficiency,
                     cost_millicents, cache_hit_rate, cache_savings_millicents, created_at,
-                    compressed, compression_stages
+                    compressed, compression_stages, account_id, runtime, vendor, billing
              FROM token_usage
              WHERE agent_id IN ({placeholders})
              ORDER BY id DESC
@@ -1430,6 +1586,8 @@ impl CostTelemetry {
                     created_at: row.get(11)?,
                     compressed: row.get::<_, i64>(12)? != 0,
                     compression_stages: row.get(13)?,
+                    account_id: row.get(14)?, runtime: row.get(15)?,
+                    vendor: row.get(16)?, billing: row.get(17)?,
                 })
             })
             .map_err(|e| format!("recent_records_for_agents query: {e}"))?;
@@ -1599,15 +1757,17 @@ impl CostTelemetry {
         .map_err(|e| format!("dispatch_vs_direct_totals: {e}"))
     }
 
-    /// Clean up records older than `days` days.
+    /// Clean up old records, retaining at least 32 days of metered spend so
+    /// a 31-day calendar month (including timezone offsets) survives backfill.
     pub async fn cleanup_old_records(&self, days: u64) -> Result<u64, String> {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
         let conn = self.conn.lock().await;
 
         let deleted = conn
             .execute(
-                "DELETE FROM token_usage WHERE created_at < ?1",
-                params![cutoff],
+                "DELETE FROM token_usage WHERE created_at < ?1
+                 AND (billing != 'metered' OR julianday(created_at) < julianday(?2))",
+                params![cutoff, (chrono::Utc::now() - chrono::Duration::days(32)).to_rfc3339()],
             )
             .map_err(|e| format!("cleanup: {e}"))?;
 
@@ -1931,6 +2091,97 @@ pub fn check_price_cliff(system_prompt: &str, user_prompt: &str) -> Option<u64> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_adds_account_columns_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        // An actual pre-M88-C1 row must survive ALTER, retaining its row id.
+        conn.execute_batch("CREATE TABLE token_usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL,
+            request_type TEXT NOT NULL, model TEXT NOT NULL DEFAULT '',
+            input_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_efficiency REAL NOT NULL DEFAULT 0, cost_millicents INTEGER NOT NULL DEFAULT 0,
+            cache_hit_rate REAL NOT NULL DEFAULT 0, cache_savings_millicents INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL);
+            INSERT INTO token_usage (agent_id, request_type, created_at) VALUES ('legacy', 'chat', '2026-12-09');").unwrap();
+        CostTelemetry::init_schema(&conn).unwrap();
+        CostTelemetry::init_schema(&conn).unwrap();
+        let row: (i64, Option<String>, Option<String>, Option<String>, String) = conn.query_row(
+            "SELECT id, account_id, runtime, vendor, billing FROM token_usage", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
+        assert_eq!(row, (1, None, None, None, "unknown".into()));
+        let indexes: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+            AND name IN ('idx_token_usage_account_time', 'idx_token_usage_vendor_time')", [], |r| r.get(0)).unwrap();
+        assert_eq!(indexes, 2);
+    }
+
+    #[tokio::test]
+    async fn claude_spawn_records_account_and_billing() {
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost.db")).unwrap();
+        let account = AccountAttribution::managed("alice@example.test", "anthropic",
+            &duduclaw_agent::account_rotator::AuthMethod::ApiKey, "claude");
+        let usage = TokenUsage { input_tokens: 1_000_000, ..Default::default() };
+        // The selected credential survives the same task-local → detached write
+        // boundary used by runtime_dispatch.
+        let telemetry = std::sync::Arc::new(telemetry);
+        let writer = telemetry.clone();
+        let selected = account.clone();
+        tokio::spawn(with_usage_account(selected, async move {
+            writer.record("worker", RequestType::Chat, "claude-sonnet-4-6", &usage).await;
+        })).await.unwrap();
+        let row: (String, String, String, String, u64) = telemetry.conn.lock().await.query_row(
+            "SELECT account_id, runtime, vendor, billing, cost_millicents FROM token_usage", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
+        assert_eq!(row.0, account.account_id.unwrap());
+        assert!(!row.0.contains("alice"));
+        assert_eq!((row.1.as_str(), row.2.as_str(), row.3.as_str()), ("claude", "anthropic", "metered"));
+        assert!(row.4 > 0);
+    }
+
+    #[tokio::test]
+    async fn subscription_marked_subscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost.db")).unwrap();
+        telemetry.record_account(AccountAttribution::managed("seat", "anthropic",
+            &duduclaw_agent::account_rotator::AuthMethod::OAuth, "claude"),
+            "worker", RequestType::Chat, "claude-sonnet-4-6",
+            &TokenUsage { input_tokens: 1_000_000, ..Default::default() }).await;
+        let row: (String, u64, u64) = telemetry.conn.lock().await.query_row(
+            "SELECT billing, cost_millicents, input_tokens FROM token_usage", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(row, ("subscription".into(), 0, 1_000_000));
+    }
+
+    #[tokio::test]
+    async fn fallback_records_answering_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost.db")).unwrap();
+        with_usage_account(AccountAttribution::managed("failed-primary", "anthropic",
+            &duduclaw_agent::account_rotator::AuthMethod::ApiKey, "claude"), async {
+            let account = answering_account("vibe");
+            telemetry.record_account(account, "worker", RequestType::Chat, "model", &TokenUsage::default()).await;
+        }).await;
+        let row: (String, String, String) = telemetry.conn.lock().await.query_row(
+            "SELECT account_id, runtime, vendor FROM token_usage", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(row, ("cli:vibe".into(), "vibe".into(), "mistral".into()));
+    }
+
+    #[tokio::test]
+    async fn legacy_rows_with_null_account_remain_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost.db")).unwrap();
+        telemetry.record("legacy", RequestType::Chat, "model", &TokenUsage::default()).await;
+        let rows = telemetry.recent_records_for_agents(&["legacy".into()], 1).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].account_id, None);
+        assert_eq!(rows[0].billing, "unknown");
+        let account: Option<String> = telemetry.conn.lock().await.query_row(
+            "SELECT account_id FROM token_usage", [], |r| r.get(0)).unwrap();
+        assert_eq!(account, None);
+    }
 
     #[tokio::test]
     async fn recent_records_for_agents_scopes_and_limits() {
@@ -3101,5 +3352,221 @@ mod tests {
                 .len(),
             2
         );
+    }
+}
+
+#[cfg(test)]
+mod month {
+    use super::*;
+    use duduclaw_agent::account_rotator::{account_log_id, AccountRotator, BudgetMonth, RotationStrategy};
+
+    fn december() -> BudgetMonth {
+        BudgetMonth::at("2026-12-10T00:00:00Z".parse().unwrap(), Some(chrono_tz::Asia::Taipei))
+    }
+
+    #[tokio::test]
+    async fn metered_spend_by_account_uses_calendar_bounds_and_cents() {
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost_telemetry.db")).unwrap();
+        let id = account_log_id("alice@example.test");
+        {
+            let conn = telemetry.conn.lock().await;
+            for (time, billing, account, cents) in [
+                ("2026-11-30T15:59:59+00:00", "metered", Some(id.as_str()), 900),
+                ("2026-11-30T16:00:00+00:00", "metered", Some(id.as_str()), 120),
+                ("2026-12-20T00:00:00Z", "metered", Some(id.as_str()), 25),
+                ("2026-12-31T15:59:59+00:00", "metered", Some(id.as_str()), 7),
+                ("2026-12-31T16:00:00+00:00", "metered", Some(id.as_str()), 800),
+                ("2026-12-20T00:00:00Z", "subscription", Some(id.as_str()), 999),
+                ("2026-12-20T00:00:00Z", "unknown", Some(id.as_str()), 999),
+                ("2026-12-20T00:00:00Z", "metered", None, 999),
+            ] {
+                conn.execute("INSERT INTO token_usage (agent_id, request_type, created_at, account_id, billing, cost_millicents)
+                    VALUES ('worker', 'chat', ?1, ?2, ?3, ?4)", params![time, account, billing, cents]).unwrap();
+            }
+        }
+        let spend = telemetry.metered_spend_by_account(&december()).await.unwrap();
+        assert_eq!(spend.len(), 1);
+        assert_eq!(spend[&id], 152, "historical column contains cents, never divide by 1000");
+        assert_eq!(spend[&id], month_spend(&*telemetry.conn.lock().await, &december()).unwrap()[&id]);
+    }
+
+    async fn configured_rotator(home: &Path) -> AccountRotator {
+        let r = AccountRotator::new(RotationStrategy::Priority, 120);
+        let config: toml::Table = r#"
+            [account_loading]
+            inherit_host_credentials = false
+            [[accounts]]
+            id = "alice@example.test"
+            provider = "openai"
+            api_key = "test-key"
+            monthly_budget_cents = 100
+        "#.parse().unwrap();
+        r.load_from_config_table(home, &config).await.unwrap();
+        seed_account_spend(&r, home).await;
+        r
+    }
+
+    #[tokio::test]
+    async fn backfill_sets_spent_from_ledger_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost_telemetry.db")).unwrap();
+        telemetry.conn.lock().await.execute("INSERT INTO token_usage
+            (agent_id, request_type, created_at, account_id, billing, cost_millicents)
+            VALUES ('worker', 'chat', ?1, ?2, 'metered', 123)",
+            params![chrono::Utc::now().to_rfc3339(), account_log_id("alice@example.test")]).unwrap();
+        let first = configured_rotator(dir.path()).await;
+        assert_eq!(first.status().await[0].spent_this_month, 123);
+        assert!(first.select_for_provider("openai").await.is_none());
+        drop(first);
+        let restarted = configured_rotator(dir.path()).await;
+        assert_eq!(restarted.status().await[0].spent_this_month, 123);
+        assert!(restarted.budget_refused("openai").await);
+    }
+
+    #[tokio::test]
+    async fn missing_ledger_is_zero_spend_without_creating_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = configured_rotator(dir.path()).await;
+        assert_eq!(r.status().await[0].spent_this_month, 0);
+        assert!(r.status().await[0].is_available);
+        assert!(r.status().await[0].budget_detail.is_none());
+        assert!(r.select_for_provider("openai").await.is_some());
+        assert!(!dir.path().join("cost_telemetry.db").exists(), "reader must not manufacture an empty ledger");
+    }
+
+    #[tokio::test]
+    async fn ledger_unreadable_makes_metered_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cost_telemetry.db"), b"corrupt ledger").unwrap();
+        let r = configured_rotator(dir.path()).await;
+        assert!(!r.status().await[0].is_available);
+        assert!(r.status().await[0].budget_detail.is_some());
+        std::fs::remove_file(dir.path().join("cost_telemetry.db")).unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost_telemetry.db")).unwrap();
+        r.refresh_month().await;
+        assert!(r.status().await[0].is_available);
+        telemetry.conn.lock().await.execute_batch("DROP TABLE token_usage;").unwrap();
+        let reloaded = configured_rotator(dir.path()).await;
+        assert!(!reloaded.status().await[0].is_available);
+    }
+
+    #[tokio::test]
+    async fn cleanup_retains_full_calendar_month_spend() {
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost_telemetry.db")).unwrap();
+        {
+            let conn = telemetry.conn.lock().await;
+            for (billing, days) in [("metered", 31), ("metered", 33), ("unknown", 31)] {
+                conn.execute("INSERT INTO token_usage (agent_id, request_type, created_at, billing, cost_millicents)
+                    VALUES ('worker', 'chat', ?1, ?2, 10)",
+                    params![(chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339(), billing]).unwrap();
+            }
+        }
+        assert_eq!(telemetry.cleanup_old_records(30).await.unwrap(), 2);
+        let remaining: i64 = telemetry.conn.lock().await.query_row(
+            "SELECT COUNT(*) FROM token_usage WHERE billing = 'metered'", [], |row| row.get(0)).unwrap();
+        assert_eq!(remaining, 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_spend_does_not_become_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&dir.path().join("cost_telemetry.db")).unwrap();
+        telemetry.conn.lock().await.execute("INSERT INTO token_usage
+            (agent_id, request_type, created_at, account_id, billing, cost_millicents)
+            VALUES ('worker', 'chat', ?1, 'id', 'metered', -1)", params![december().start.to_rfc3339()]).unwrap();
+        assert!(telemetry.metered_spend_by_account(&december()).await.is_err());
+    }
+}
+
+/// Account token totals use the same half-open calendar window as money caps.
+/// Missing attribution stays unattributed; never infer it from the vendor.
+pub(crate) async fn account_tokens_for_month(home: &Path, month: duduclaw_agent::account_rotator::BudgetMonth)
+    -> Result<std::collections::BTreeMap<String, u64>, String> {
+    let path = home.join("cost_telemetry.db");
+    tokio::task::spawn_blocking(move || {
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(std::collections::BTreeMap::new()),
+            Err(e) => return Err(format!("inspect account token ledger: {e}")),
+            Ok(_) => {}
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| format!("open account token ledger: {e}"))?;
+        let mut stmt = conn.prepare("SELECT account_id,
+            SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens),
+            MIN(input_tokens), MIN(output_tokens), MIN(cache_read_tokens), MIN(cache_creation_tokens)
+            FROM token_usage WHERE account_id IS NOT NULL
+            AND julianday(created_at) >= julianday(?1) AND julianday(created_at) < julianday(?2)
+            GROUP BY account_id").map_err(|e| format!("read account tokens: {e}"))?;
+        let rows = stmt.query_map(params![month.start.to_rfc3339(), month.end.to_rfc3339()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?,
+                (2..=5).map(|i| row.get::<_, i64>(i)).collect::<rusqlite::Result<Vec<_>>>()?))
+        }).map_err(|e| format!("read account tokens: {e}"))?;
+        let mut tokens = std::collections::BTreeMap::new();
+        for row in rows {
+            let (id, count, minima) = row.map_err(|e| format!("read account tokens: {e}"))?;
+            if count < 0 || minima.iter().any(|n| *n < 0) { return Err("invalid negative account tokens".into()); }
+            tokens.insert(id, count as u64);
+        }
+        Ok(tokens)
+    }).await.map_err(|_| "account token reader failed".to_string())?
+}
+
+#[cfg(test)]
+mod account_token_tests {
+    use super::*;
+    use duduclaw_agent::account_rotator::{account_log_id, BudgetMonth};
+
+    fn december() -> BudgetMonth {
+        BudgetMonth::at("2026-12-10T00:00:00Z".parse().unwrap(), Some(chrono_tz::Asia::Taipei))
+    }
+
+    #[tokio::test]
+    async fn account_tokens_use_timezone_bounds_and_all_token_categories() {
+        let home = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&home.path().join("cost_telemetry.db")).unwrap();
+        let id = account_log_id("managed");
+        {
+            let conn = telemetry.conn.lock().await;
+            for (account, time) in [
+                (Some(id.as_str()), "2026-11-30T15:59:59Z"),
+                (Some(id.as_str()), "2026-11-30T16:00:00Z"),
+                (Some(id.as_str()), "2026-12-31T15:59:59Z"),
+                (Some(id.as_str()), "2026-12-31T16:00:00Z"),
+                (Some("cli:codex"), "2026-12-10T00:00:00Z"),
+                (Some("env:openai"), "2026-12-10T00:00:00Z"),
+                (None, "2026-12-10T00:00:00Z"),
+            ] {
+                conn.execute("INSERT INTO token_usage (agent_id, request_type, account_id, created_at,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)
+                    VALUES ('worker', 'chat', ?1, ?2, 10, 20, 3, 4)", params![account, time]).unwrap();
+            }
+        }
+        let tokens = account_tokens_for_month(home.path(), december()).await.unwrap();
+        assert_eq!(tokens.len(), 3);
+        assert_eq!(tokens[&id], 74);
+        assert_eq!(tokens["cli:codex"], 37);
+        assert_eq!(tokens["env:openai"], 37);
+    }
+
+    #[tokio::test]
+    async fn account_tokens_missing_ledger_is_empty_but_corruption_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(account_tokens_for_month(home.path(), december()).await.unwrap().is_empty());
+        let path = home.path().join("cost_telemetry.db");
+        assert!(!path.exists(), "read must not create a ledger");
+        std::fs::write(path, "corrupt").unwrap();
+        assert!(account_tokens_for_month(home.path(), december()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn account_tokens_reject_negative_values_instead_of_reporting_zero() {
+        let home = tempfile::tempdir().unwrap();
+        let telemetry = CostTelemetry::new(&home.path().join("cost_telemetry.db")).unwrap();
+        telemetry.conn.lock().await.execute("INSERT INTO token_usage
+            (agent_id, request_type, account_id, created_at, input_tokens, output_tokens)
+            VALUES ('worker', 'chat', 'cli:codex', '2026-12-10T00:00:00Z', -1, 100)", []).unwrap();
+        assert!(account_tokens_for_month(home.path(), december()).await.is_err());
     }
 }

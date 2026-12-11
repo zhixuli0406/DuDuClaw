@@ -13,13 +13,20 @@ import { MobileBottomNav } from './MobileBottomNav';
 function Location() {
   return <output data-testid="location">{useLocation().pathname}</output>;
 }
-afterEach(() => vi.restoreAllMocks());
+const originalStartNew = useConversationsStore.getState().startNew;
+afterEach(() => {
+  vi.restoreAllMocks();
+  // Zustand merges copy actions into new state objects; restoring a spy on an
+  // old object does not restore the action in the current store.
+  useConversationsStore.setState({ startNew: originalStartNew });
+});
 
 describe('mobile new conversation', () => {
   it.each(['admin', 'manager', 'employee'] as const)('hides task navigation and resets chat for %s', role => {
     useAuthStore.setState({ user: { id: 'u1', role } as never });
     useSystemStore.setState({ status: { edition_profile: 'enterprise', employee_tasks: true } as never });
-    const startNew = vi.spyOn(useConversationsStore.getState(), 'startNew').mockImplementation(() => {});
+    const startNew = vi.fn();
+    useConversationsStore.setState({ startNew });
     const { container } = renderWithProviders(<><MobileBottomNav /><Location /></>);
     expect(container.querySelector('a[href="/tasks"], a[href="/goals"], a[href="/assign"]')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'New chat' }));

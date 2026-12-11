@@ -229,6 +229,9 @@ fn child(home: std::path::PathBuf) {
         assert_eq!(std::fs::read_to_string(home.join("count")).unwrap(), "10");
         assert!(argv(&home, 9).windows(2).any(|w| w == ["--thinking-display", "summarized"]));
         assert!(!argv(&home, 10).iter().any(|a| a == "--thinking-display"));
+        for attempt in [9, 10] {
+            assert!(argv(&home, attempt).iter().any(|a| a == "--include-partial-messages"));
+        }
         let (sink, _) = sink_at(SinkLevel::Summary, &home);
         assert_eq!(crate::thinking::scope_turn(Some(sink), spawn(&home)).await.unwrap(), "完成");
         assert!(!argv(&home, 11).iter().any(|a| a == "--thinking-display"));
@@ -237,8 +240,49 @@ fn child(home: std::path::PathBuf) {
         let (sink, _) = sink_at(SinkLevel::Summary, &home);
         assert!(crate::thinking::scope_turn(Some(sink), spawn(&home)).await.is_err());
         assert_eq!(std::fs::read_to_string(home.join("count")).unwrap(), "12");
-
+        answer_stream_fixture_checks(&home).await;
     });
+}
+
+async fn answer_stream_fixture_checks(home: &Path) {
+    use crate::thinking::claude_stream::tests::{answer_blocks, answer_sink_at, ANSWER_TOOL_FIXTURE};
+    std::fs::remove_file(home.join("reject-mode")).unwrap();
+    std::fs::write(home.join("stream.jsonl"), ANSWER_TOOL_FIXTURE.join("\n") + "\n").unwrap();
+    let (sink, got) = answer_sink_at(home);
+    let answer = crate::thinking::scope_turn(Some(sink), spawn(home)).await.unwrap();
+    assert_eq!(answer, "兩份報表一致。", "the final answer must not duplicate deltas or pre-tool text");
+    assert_eq!(answer_blocks(&got.lock().unwrap()), [
+        (0, 0, "先查報表".into()), (1, 0, "兩份報表一致。".into()),
+    ]);
+    let args = argv(home, 13);
+    assert!(args.iter().any(|arg| arg == "--include-partial-messages"));
+    assert!(!args.iter().any(|arg| arg == "--thinking-display"));
+
+    // A CLI without partial-message support returns only complete messages.
+    std::fs::write(home.join("plain.jsonl"), ANSWER_TOOL_FIXTURE.iter()
+        .filter(|line| !crate::thinking::claude_stream::is_stream_event(&serde_json::from_str(line).unwrap()))
+        .copied().collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    std::fs::write(home.join("reject-mode"), "partial").unwrap();
+    let (sink, got) = answer_sink_at(home);
+    crate::thinking::scope_turn(Some(sink), async {
+        assert_eq!(spawn(home).await.unwrap(), "兩份報表一致。");
+        assert!(answer_blocks(&got.lock().unwrap()).is_empty());
+        // Observe the retry epoch through the gate after the compatibility call.
+        crate::thinking::emit_answer_delta("重試後", 0, "fixture");
+        crate::thinking::flush_answer_block();
+    }).await;
+    assert_eq!(answer_blocks(&got.lock().unwrap()), [(0, 1, "重試後".into())]);
+    assert!(argv(home, 14).iter().any(|a| a == "--include-partial-messages"));
+    assert!(!argv(home, 15).iter().any(|a| a == "--include-partial-messages"));
+
+    // JSON output or a different rejected flag forbids a local retry; even an
+    // exact rejection is bounded when the CLI repeats it without the option.
+    for (mode, expected) in [("partial-json", 16), ("partial-other", 17), ("partial-always", 19)] {
+        std::fs::write(home.join("reject-mode"), mode).unwrap();
+        let (sink, _) = answer_sink_at(home);
+        assert!(crate::thinking::scope_turn(Some(sink), spawn(home)).await.is_err());
+        assert_eq!(std::fs::read_to_string(home.join("count")).unwrap(), expected.to_string());
+    }
 }
 
 #[test]
@@ -263,6 +307,13 @@ fn l1_stub_claude_thinking_flows_by_policy() {
          for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{h}/argv-'\"$n\"\n\
          if [ -f '{h}/reject-mode' ]; then\n\
            mode=$(/bin/cat '{h}/reject-mode')\n\
+           if [ \"$mode\" = partial-json ]; then printf '%s\\n' '{{\"type\":\"system\"}}'; printf \"error: unknown option '--include-partial-messages'\\n\" >&2; exit 1; fi\n\
+           if [ \"$mode\" = partial-other ]; then printf \"error: unknown option '--model'\\ntry --include-partial-messages\\n\" >&2; exit 1; fi\n\
+           if [ \"$mode\" = partial-always ]; then printf \"error: unknown option '--include-partial-messages'\\n\" >&2; exit 1; fi\n\
+           if [ \"$mode\" = partial ]; then\n\
+             for a in \"$@\"; do if [ \"$a\" = --include-partial-messages ]; then printf \"error: unknown option '--include-partial-messages'\\n\" >&2; exit 1; fi; done\n\
+             /bin/cat '{h}/plain.jsonl'; exit 0\n\
+           fi\n\
            if [ \"$mode\" = other ]; then printf \"error: unknown option '--model'\\ntry --thinking-display\\n\" >&2; exit 1; fi\n\
            if [ \"$mode\" = json ]; then printf '%s\\n' '{{\"type\":\"system\"}}'; printf \"error: unknown option '--thinking-display'\\n\" >&2; exit 1; fi\n\
            for a in \"$@\"; do\n\
@@ -313,7 +364,7 @@ fn l1_stub_claude_thinking_flows_by_policy() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(std::fs::read_to_string(home.join("count")).unwrap(), "12");
+    assert_eq!(std::fs::read_to_string(home.join("count")).unwrap(), "19");
     }
 }
 

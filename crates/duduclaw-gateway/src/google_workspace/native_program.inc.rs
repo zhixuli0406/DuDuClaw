@@ -36,6 +36,13 @@ impl NativeStep<'_> {
         self
     }
 
+    pub(super) fn is_drive_document_download(&self) -> bool {
+        let ParsedNativeArguments::DriveRead { file } = self.template.parsed() else { return false; };
+        self.method == reqwest::Method::GET && self.body.is_none() && self.if_match.is_none()
+            && self.url == format!("{DRIVE_BASE}/{}", encode_path_component(&extract_drive_file_id(file)))
+            && self.query == vec![("alt".to_owned(), "media".to_owned()), ("supportsAllDrives".to_owned(), "true".to_owned())]
+    }
+
     pub(super) fn template(&self) -> &NativeCallTemplate {
         self.template
     }
@@ -59,6 +66,15 @@ pub(super) trait LocalIo: LocalRender + Send {
     async fn text(&mut self, step: NativeStep<'_>) -> Result<String, GoogleApiError>;
     async fn confirm(&mut self, template: &NativeCallTemplate, snapshot: &Value, recipients: &[String]) -> Result<(), GoogleApiError> {
         template.confirmation().map_err(confirmation_error)?.confirm(template.tool(), snapshot, recipients).await.map_err(confirmation_error)
+    }
+    // Legacy adapters deliberately refuse binary downloads by default.
+    fn supports_drive_documents(&self) -> bool { false }
+    async fn bytes(&mut self, _step: NativeStep<'_>) -> Result<Vec<u8>, GoogleApiError> {
+        Err(self.refuse())
+    }
+    async fn extract_document(&mut self, bytes: Vec<u8>, format: duduclaw_parse_worker::worker::ContentFormat)
+        -> Result<String, duduclaw_parse_worker::worker::ParseError> {
+        drive_document::extract(bytes, format).await
     }
     fn checkpoint(&mut self) -> Result<(), GoogleApiError>;
     fn reject_derived(&mut self, candidate: &str) -> Result<(), GoogleApiError>;
@@ -832,7 +848,7 @@ pub(super) async fn drive_read<I: LocalIo>(
         reqwest::Method::GET,
         &format!("{DRIVE_BASE}/{}", encode_path_component(&id)),
         &[
-            ("fields", "id,name,mimeType".to_string()),
+            ("fields", "id,name,mimeType,size".to_string()),
             ("supportsAllDrives", "true".to_string()),
         ],
         None,
@@ -842,7 +858,63 @@ pub(super) async fn drive_read<I: LocalIo>(
     let mime = str_field(&meta, "mimeType");
     io.reject_derived(&mime)?;
 
-    // Google-native → export; text-ish blob → download; else refuse politely.
+    // Binary content must never pass through lossy UTF-8 or an in-process parser.
+    if let Some(format) = drive_document::format(&mime) {
+        use drive_document::{message, Notice};
+        use crate::trigger_route::texts::Lang;
+        let mut result = DriveReadResult {
+            id, name, mime_type: mime, exported_as: None, content: String::new(),
+            truncated: false, note: None,
+        };
+        let refusal = if !drive_document::size_allowed(&meta) {
+            Some(Notice::Oversize)
+        } else if !io.supports_drive_documents() {
+            Some(Notice::Legacy)
+        } else { None };
+        if let Some(notice) = refusal {
+            result.note = Some(message(notice, Lang::En).into());
+            return Ok(result);
+        }
+        io.checkpoint()?;
+        if let Ok(context) = template.confirmation() { context.current().map_err(confirmation_error)?; }
+        let bytes = io.bytes(NativeStep {
+            template, method: reqwest::Method::GET,
+            url: format!("{DRIVE_BASE}/{}", encode_path_component(&result.id)),
+            query: vec![("alt".into(), "media".into()), ("supportsAllDrives".into(), "true".into())],
+            body: None, if_match: None,
+        }).await;
+        io.checkpoint()?;
+        let bytes = match bytes {
+            Ok(bytes) if bytes.len() <= drive_document::MAX_BYTES => bytes,
+            Ok(_) => {
+                result.note = Some(message(Notice::Oversize, Lang::En).into());
+                return Ok(result);
+            },
+            Err(error) => return Err(error),
+        };
+        let parsed = io.extract_document(bytes, format).await;
+        io.checkpoint()?;
+        match parsed {
+            Ok(raw) => {
+                // Scan the full extraction, including text beyond the displayed prefix.
+                // Credential owners still scrub the final tool result; normal tool-result
+                // redaction remains in the existing model-bound pipeline.
+                io.reject_derived(&raw)?;
+                if !write_response_safe(&json!({"name":result.name, "content":raw})) {
+                    return Err(GoogleApiError::Forbidden(message(Notice::Screened, Lang::En).into()));
+                }
+                let raw = io.sanitize(&duduclaw_security::one_time_credential::strip_one_time_credentials(&raw).text);
+                (result.content, result.truncated) = truncate_text(&raw, drive_document::MAX_CHARS);
+                let notice = if result.content.trim().is_empty() { Notice::Empty }
+                    else if result.truncated { Notice::Truncated } else { Notice::Untrusted };
+                result.note = Some(message(notice, Lang::En).into());
+            },
+            Err(_) => result.note = Some(message(Notice::Unavailable, Lang::En).into()),
+        }
+        return Ok(result);
+    }
+
+    // Google-native exports and text downloads keep their existing behavior.
     let (url, query, exported_as) = match export_mime_for(&mime) {
         Some(export_mime) => (
             format!("{DRIVE_BASE}/{}/export", encode_path_component(&id)),
@@ -851,25 +923,16 @@ pub(super) async fn drive_read<I: LocalIo>(
         ),
         None if is_text_like_mime(&mime) => (
             format!("{DRIVE_BASE}/{}", encode_path_component(&id)),
-            vec![
-                ("alt", "media".to_string()),
-                ("supportsAllDrives", "true".to_string()),
-            ],
+            vec![("alt", "media".to_string()), ("supportsAllDrives", "true".to_string())],
             None,
         ),
         None => {
+            let notice = if mime.split('/').next() == Some("image") {
+                drive_document::Notice::Image
+            } else { drive_document::Notice::Unavailable };
             return Ok(DriveReadResult {
-                id,
-                name,
-                mime_type: mime.clone(),
-                exported_as: None,
-                content: String::new(),
-                truncated: false,
-                note: Some(format!(
-                    "This file type ({mime}) is not text — DuDuClaw does not download binary \
-                     content. Open it via web_view_link, or ask for a Google Docs/Sheets/Slides \
-                     file instead."
-                )),
+                id, name, mime_type: mime, exported_as: None, content: String::new(), truncated: false,
+                note: Some(drive_document::message(notice, crate::trigger_route::texts::Lang::En).into()),
             });
         }
     };
@@ -1731,7 +1794,12 @@ pub(super) fn render<I: LocalRender>(value: Outcome, io: &mut I) -> Value {
         Outcome::TasksLists(r) => render_json(&r, io),
         Outcome::TasksList(r) => render_json(&r, io),
         Outcome::DriveSearch(r) => render_json(&r, io),
-        Outcome::DriveRead(r) => render_json(&r, io),
+        Outcome::DriveRead(r) => {
+            if !write_response_safe(&json!(&r)) {
+                return tool_error(drive_document::message(drive_document::Notice::Screened, crate::trigger_route::texts::Lang::En));
+            }
+            render_json(&r, io)
+        },
         Outcome::DocsRead(r) => render_json(&r, io),
         Outcome::SlidesRead(r) => render_json(&r, io),
         // Last line of defence for every backend: no id, no "created".
@@ -2042,4 +2110,9 @@ pub(super) async fn submit_foreign_fixture_step<I: LocalIo>(
         None,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/google_workspace/native_drive_document_tests.inc.rs"));
 }

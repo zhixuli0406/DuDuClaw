@@ -715,6 +715,13 @@ async fn verified_identity_reaches_proxy_spawn() {
     let key = duduclaw_core::ensure_identity_key(tmp.path()).unwrap();
     set_claim("alice", &duduclaw_core::mint_identity_token(&key, "alice"));
     let nonexistent = tmp.path().join("nonexistent-upstream");
+    let agent = tmp.path().join("agents/alice");
+    fs::create_dir_all(&agent).unwrap();
+    let config = serde_json::json!({"mcpServers":{"test":{
+        "command":nonexistent,"args":[],"env":{},"cwd":agent.canonicalize().unwrap()
+    }}});
+    fs::write(agent.join(".mcp.json"), config.to_string()).unwrap();
+    crate::third_party_mcp_tests::register_config(tmp.path(), "alice", &config);
     let result = crate::mcp_proxy::run_mcp_proxy_scoped_with_startup_input(
         tmp.path(), "test", nonexistent.to_str().unwrap(), &[], false,
         std::io::empty(), crate::mcp_proxy::STARTUP_REQUEST_TIMEOUT,

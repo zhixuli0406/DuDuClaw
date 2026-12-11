@@ -58,7 +58,8 @@ impl WsFrame {
             id: id.to_owned(),
             ok: false,
             payload: None,
-            error: Some(serde_json::Value::String(error.to_owned())),
+            error: Some(crate::model_tier::save::SaveRefusal::decode(error)
+                .map(|refusal| refusal.payload()).unwrap_or_else(|| serde_json::Value::String(error.to_owned()))),
         }
     }
 

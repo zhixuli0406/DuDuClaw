@@ -343,7 +343,8 @@ pub(crate) fn drive_read_path_allowed(url: &reqwest::Url) -> bool {
     let Some(parts) = drive_segments(url.path()) else { return false; };
     let parts: Vec<_> = parts.iter().map(String::as_str).collect();
     match parts.as_slice() {
-        ["drive", "v3", "files"] | ["drive", "v3", "about"] => true,
+        ["drive", "v3", "files"] | ["drive", "v3", "about"]
+        | ["drive", "v3", "changes"] | ["drive", "v3", "changes", "startPageToken"] => true,
         ["drive", "v3", "files", id] | ["drive", "v3", "files", id, "export"] => {
             !id.is_empty() && id.len() <= 256
                 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
@@ -420,7 +421,8 @@ mod tests {
         for host in ["www.googleapis.com", "WWW.GOOGLEAPIS.COM", "content.googleapis.com", "googleapis.com"] {
             for path in ["/drive/v3/files?pageSize=1", "/drive/v3/files/a-B_1?fields=id,name,mimeType",
                 "/drive/v3/files/a-B_1?alt=media", "/drive/v3/files/a-B_1/export?mimeType=text%2Fplain",
-                "/drive/v3/about?fields=user"] {
+                "/drive/v3/about?fields=user", "/drive/v3/changes?pageToken=opaque",
+                "/drive/v3/changes/startPageToken?supportsAllDrives=true"] {
                 let url = format!("https://{host}{path}");
                 assert!(drive_method_allowed(&reqwest::Method::GET, &url.parse().unwrap()), "{url}");
                 assert!(drive_request_url(&reqwest::Method::GET, &url).is_some(), "{url}");
@@ -497,6 +499,8 @@ mod tests {
             "/drive/v3/files/x/export/extra".into(), "/drive/v3/files/x/export/".into(),
             "/drive/v3/files/x/permissions".into(), "/drive/v3/files/trash".into(),
             "/drive/v3/files/x.y".into(), "/drive/v3/files/中文".into(), "/drive/v3/drives".into(),
+            "/drive/v3/changes/watch".into(), "/drive/v3/changes/startPageToken/extra".into(),
+            "/drive/v3/changes/".into(), "/drive/v3/changesx".into(),
             "/upload/drive/v3/files".into(), format!("/drive/v3/files/{}", "x".repeat(257))] {
             let url: reqwest::Url = format!("https://www.googleapis.com{path}").parse().unwrap();
             assert!(!drive_read_path_allowed(&url), "{path}");

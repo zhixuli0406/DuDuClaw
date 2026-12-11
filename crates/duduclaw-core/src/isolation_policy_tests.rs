@@ -91,10 +91,8 @@ fn isolation_policy_preset_and_bootstrap_writers_fence_before_publication() {
     let (home, db) = fixture();
     crate::preset::install_system_operator_preset(home.path(), false).unwrap();
     assert_eq!(epoch(&db), 2);
-    crate::preset::unbind(home.path(), "alice", "operator", "test").unwrap();
-    assert_eq!(epoch(&db), 3);
     crate::config::write_minimal_config(home.path(), "127.0.0.1", 18889).unwrap();
-    assert_eq!(epoch(&db), 4);
+    assert_eq!(epoch(&db), 3);
     db.execute("DELETE FROM auth_meta WHERE key=?1", [POLICY_EPOCH_KEY]).unwrap();
     let before = std::fs::read(home.path().join("config.toml")).unwrap();
     assert!(crate::config::write_minimal_config(home.path(), "127.0.0.1", 19000).is_err());

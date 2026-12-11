@@ -599,3 +599,7 @@ Gateway**，會重新打開 picker。選擇遠端 gateway 會釋放本機的 sid
 | Cloudflare | `https://duduclaw.yourdomain.com` | 正式環境 |
 | Docker | `docker compose up -d` | 伺服器部署 |
 | Service | `duduclaw service install` | 開機自動啟動 |
+
+## 自架與其他相容服務
+
+在管理員帳號頁加入自架推論服務。服務網址、內網確認與金鑰設定請見[自架與其他相容服務](../../features/zh-TW/81-ai-accounts-and-model-tiers.md#自架與其他相容服務)。

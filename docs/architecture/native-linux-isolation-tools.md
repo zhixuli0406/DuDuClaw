@@ -380,6 +380,7 @@ The matrix is checked for unique tool names, complete policy inventory, and exac
 | `tasks_claim` | Resource → AuthorizedToolCall → original live employee handler |
 | `tasks_renew` | Resource → AuthorizedToolCall → original live employee handler |
 | `goal_ask` | Resource → AuthorizedToolCall → original live employee handler; requires the own Employee grant and the run's record Task grant (H8 selector) |
+| `ask_owner` | Resource → AuthorizedToolCall → original live employee handler; requires the own Employee grant only (chat and schedule turns carry no Task grant; the signed live-turn route resolves the source turn and refuses groups and unknown turns). Replaces the deprecated `goal_ask` |
 | `tasks_complete` | Resource → AuthorizedToolCall → original live employee handler |
 | `responsibility_get` | Resource → EmployeeScope original handler / finite owner + responsibility IDs |
 | `responsibility_followup` | Resource → AuthorizedToolCall → original live employee handler |

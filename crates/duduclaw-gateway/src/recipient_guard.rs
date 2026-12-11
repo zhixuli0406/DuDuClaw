@@ -158,6 +158,15 @@ fn scheduled_decision(home: &Path, agent: &str, targets: &[String], source: Opti
     Ok(policy.evaluate(targets, source, &owners))
 }
 
+/// Owner questions may only use destinations already admitted by policy.
+/// A refused hint is skipped; this read-only path never requests a grant.
+pub(crate) fn admit_owner_question(home: &Path, agent: &str, recipient: &str, source: Option<&str>) -> Result<(), String> {
+    match scheduled_decision(home, agent, &[recipient.into()], source)? {
+        Decision::Allow | Decision::WouldAsk => Ok(()),
+        Decision::Ask => Err("owner question recipient refused".into()),
+    }
+}
+
 /// Re-read policy at fire time. Legacy scheduled jobs have no source chat.
 /// A fresh approval covers this exact occurrence, destination and message only.
 pub(crate) async fn admit_scheduled(
@@ -534,11 +543,11 @@ mod restricted_owner_tests {
         assert_eq!(before, ["line:admin", "line:old-owner"]);
         assert_eq!(scheduled_decision(h, "sales", &["line:old-owner".into()], None).unwrap(), Decision::Allow);
         duduclaw_core::preset::install_system_operator_preset(h, false).unwrap();
-        duduclaw_core::preset::bind(h, "sales", &h.join("agents/sales"), "system-operator", "test", "test").unwrap();
+        crate::model_tier::save::bindings::fixture_bind(h, "sales", &h.join("agents/sales"), "system-operator", "test", "test").unwrap();
         assert_eq!(owners(h, "sales").unwrap(), ["line:admin"]);
         assert_eq!(scheduled_decision(h, "sales", &["line:old-owner".into()], None).unwrap(), Decision::Ask);
         assert_eq!(scheduled_decision(h, "sales", &["line:admin".into()], None).unwrap(), Decision::Allow);
-        duduclaw_core::preset::unbind(h, "sales", "test", "test").unwrap();
+        crate::model_tier::save::bindings::fixture_unbind(h, "sales", "test", "test").unwrap();
         assert_eq!(owners(h, "sales").unwrap(), before);
     }
 }

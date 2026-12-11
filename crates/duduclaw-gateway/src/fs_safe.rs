@@ -280,6 +280,14 @@ mod imp {
             std::fs::File::from(self.fd.try_clone()?).metadata()
         }
 
+        /// Device and inode of this pinned directory. The clone is the same
+        /// open handle; the path is not resolved again.
+        pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = self.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        }
+
         /// A duplicate of the pinned descriptor (same open directory), for a
         /// descriptor-relative walk that must not reopen anything by path
         /// (F6 quarantine seal).
@@ -547,6 +555,16 @@ mod imp {
         pub(crate) fn remove_file(&self, name: &str) -> io::Result<()> {
             check_name(name)?;
             unlinkat(Some(self.fd.as_raw_fd()), name, UnlinkatFlags::NoRemoveDir).map_err(to_io)
+        }
+
+        /// Remove an empty child directory without resolving its path.
+        pub(crate) fn remove_dir(&self, name: &str) -> io::Result<()> {
+            check_name(name)?;
+            unlinkat(Some(self.fd.as_raw_fd()), name, UnlinkatFlags::RemoveDir).map_err(to_io)
+        }
+
+        pub(crate) fn remove_empty_dir(&self, name: &str) -> io::Result<()> {
+            self.remove_dir(name)
         }
 
         /// Move entry `name` of this directory (whatever it is; a symlink is
@@ -831,8 +849,30 @@ mod imp {
             Ok(dir)
         }
 
-        #[cfg(test)]
+        /// Read-only metadata of the pinned directory handle. Never reopens the
+        /// path, and is available in non-test Windows builds.
         pub(crate) fn metadata(&self) -> io::Result<Metadata> { self.dir.metadata() }
+
+        /// Volume serial and 64-bit file index from the pinned handle
+        /// (`GetFileInformationByHandle`). A missing index refuses the caller;
+        /// creation time is not an identity.
+        pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+            let metadata = self.metadata()?;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_dir() {
+                return Err(refused("reparse point or wrong file type"));
+            }
+            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+            // SAFETY: live directory handle and writable output buffer; read only after success.
+            if unsafe { GetFileInformationByHandle(self.dir.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let info = unsafe { info.assume_init() };
+            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            if index == 0 {
+                return Err(refused("directory identity unavailable"));
+            }
+            Ok((u64::from(info.dwVolumeSerialNumber), index))
+        }
 
         pub(super) fn directory_file(&self) -> &File { &self.dir }
 
@@ -1001,6 +1041,10 @@ mod imp {
         }
 
         fn rename(&self, file: &File, name: &str) -> io::Result<()> {
+            self.rename_with_replace(file, name, true)
+        }
+
+        fn rename_with_replace(&self, file: &File, name: &str, replace: bool) -> io::Result<()> {
             check_name(name)?;
             real_file(&self.dir, true, false)?;
             let wide: Vec<u16> = name.encode_utf16().collect();
@@ -1012,7 +1056,7 @@ mod imp {
             // SAFETY: aligned, zeroed buffer large enough for the header and name;
             // the source and target parent handles stay live for the synchronous call.
             unsafe {
-                (*rename).Anonymous.ReplaceIfExists = 1;
+                (*rename).Anonymous.ReplaceIfExists = u8::from(replace);
                 (*rename).RootDirectory = self.dir.as_raw_handle();
                 (*rename).FileNameLength = name_bytes;
                 let target = storage.as_mut_ptr().cast::<u8>()
@@ -1067,6 +1111,24 @@ mod imp {
             let file = self.relative(name, FILE_READ_ATTRIBUTES | DELETE, FILE_OPEN, FILE_NON_DIRECTORY_FILE)?;
             real_file(&file, false, false)?;
             delete(&file)
+        }
+
+        /// Handle-relative, no-replace move for files and directories.
+        pub(crate) fn rename_noreplace(&self, name: &str, target: &SafeDir, target_name: &str) -> io::Result<()> {
+            let file = self.relative(name, FILE_READ_ATTRIBUTES | DELETE, FILE_OPEN, 0)?;
+            let meta = file.metadata()?;
+            real_file(&file, meta.is_dir(), !meta.is_dir())?;
+            target.rename_with_replace(&file, target_name, false)
+        }
+
+        pub(crate) fn remove_dir(&self, name: &str) -> io::Result<()> {
+            let file = self.relative(name, FILE_READ_ATTRIBUTES | DELETE, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+            real_file(&file, true, false)?;
+            delete(&file)
+        }
+
+        pub(crate) fn remove_empty_dir(&self, name: &str) -> io::Result<()> {
+            self.remove_dir(name)
         }
 
         /// Modification time of entry `name` itself (never followed).
@@ -1254,6 +1316,13 @@ mod imp {
 
         pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> { std::fs::metadata(&self.path) }
 
+        /// This platform has no pinned-handle device identity. Callers must
+        /// refuse the operation instead of guessing from a timestamp.
+        pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+            let _ = self.metadata()?;
+            Err(refused("directory identity unavailable"))
+        }
+
         fn meta(&self, name: &str) -> io::Result<Option<std::fs::Metadata>> {
             match std::fs::symlink_metadata(self.path.join(name)) {
                 Ok(m) => Ok(Some(m)),
@@ -1420,6 +1489,18 @@ mod imp {
             std::fs::remove_file(self.path.join(name))
         }
 
+        pub(crate) fn rename_noreplace(&self, _: &str, _: &SafeDir, _: &str) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "safe no-replace rename unavailable"))
+        }
+
+        pub(crate) fn remove_dir(&self, _: &str) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "safe directory removal unavailable"))
+        }
+
+        pub(crate) fn remove_empty_dir(&self, name: &str) -> io::Result<()> {
+            self.remove_dir(name)
+        }
+
         /// Modification time of entry `name` itself (`symlink_metadata`).
         pub(crate) fn modified(&self, name: &str) -> io::Result<Option<std::time::SystemTime>> {
             check_name(name)?;
@@ -1499,6 +1580,38 @@ pub(crate) use imp::SafeDir;
 mod windows_tests;
 
 impl SafeDir {
+    /// Create a private child at birth; never repair permissions on an existing
+    /// unsafe directory. Windows uses the same protected DACL as secure-db.
+    pub(crate) fn private_child_dir(&self, name: &str, create: bool) -> io::Result<Option<Self>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Some(dir) = self.child_dir(name, create)? else { return Ok(None); };
+            let meta = dir.metadata()?;
+            if meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+                return Err(refused("private directory permissions required"));
+            }
+            Ok(Some(dir))
+        }
+        #[cfg(windows)]
+        {
+            use duduclaw_core::windows_sqlite_security::*;
+            let user = token_information(windows_sys::Win32::Security::TokenUser)?;
+            let dir = if create {
+                let security = descriptor(&user, true)?;
+                self.child_dir_secure(name, &security.descriptor)?
+            } else {
+                let Some(dir) = self.child_dir(name, false)? else { return Ok(None); };
+                dir
+            };
+            validate_entry(dir.directory_file(), true)?;
+            validate_security(dir.directory_file(), &user, true)?;
+            Ok(Some(dir))
+        }
+        #[cfg(not(any(unix, windows)))]
+        { let _ = (name, create); Err(refused("private directories unavailable")) }
+    }
+
     /// Walk `components` from this directory, never following a symlink.
     /// `create` makes missing directories (0700). `Ok(None)` when a component
     /// is absent and `create` is false.

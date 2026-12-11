@@ -406,6 +406,10 @@ Codex 不讀 `.mcp.json`，所以 Codex spawn 用登記 duduclaw 的同一種方
 - 第三方伺服器自己的環境變數（它的憑證）放進 `<home>/tmp/mcp-proxy-env/`（0700 目錄）裡這次 spawn 專用、只有擁有者能讀的檔案，由 `DUDUCLAW_MCP_PROXY_ENV_FILE` 指向，不放進 `argv`，也不寫進 `.codex/config.toml`；gateway 啟動時會刪掉超過 15 分鐘的舊檔。所以只靠 `.codex/config.toml` 手動跑 `codex` 時，這些伺服器啟動時不會帶它們宣告的環境變數。`.codex/config.toml` 從建立那一刻起就是只有擁有者能讀（先寫暫存檔再改名），已存在的檔案也會重設成這個權限。`DUDUCLAW_MCP_API_KEY` 照上表處理（0.157 以上走 `env_vars`）。
 - Codex 會清空 MCP 子行程的環境，所以唯讀通道以 `env.DUDUCLAW_LANE` 傳給每個第三方伺服器。
 
+### Grok 認證限制
+
+Grok 暫不支援以 `cli_use` 使用受管 xAI API 帳號，因為尚未驗證能將公司金鑰與工具、MCP 及 hook 子行程隔離。員工帳號池內有這類帳號時，一般執行與 PTY 重試都不啟動，回報 `managed accounts are not supported for Grok yet`；帳號超出預算或暫時不可用也不退回主機登入。池內沒有這類帳號時，既有主機登入與主機 `XAI_API_KEY` 行為不變，仍遵守主機憑證繼承設定。Codex 的受管 OpenAI 帳號功能保留。
+
 ### Grok 與工具迴圈：員工的其他 MCP 伺服器（2026-10-20）
 
 其他自己登記 MCP 伺服器的 runtime 也有同樣的缺口，Grok 上的情況比少一台伺服器更糟。現在它們都和 Codex 走同一套管制改寫：stdio 伺服器經過 `duduclaw mcp-proxy`，遠端橋接照原樣，直接的 `url`／`type` 項目會被移除並記稽核，用 DuDuClaw 名稱的項目取代不了 gateway 自己的伺服器，名稱含英數字、`_`、`-` 以外字元（或超過 64 字）的項目不登記。

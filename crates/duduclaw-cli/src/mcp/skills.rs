@@ -378,6 +378,10 @@ pub(crate) async fn handle_skill_hub_install(
         }
     }
 
+    if let Err(reason) = check_hub_install_delegation(home_dir, default_agent, scope).await {
+        return mcp_error(&reason);
+    }
+
     // ── Phase 1: fetch + security scan (fail-closed) ────────────────────────
     // High-risk / unknown hub / absent content DENY here and never reach the
     // approval queue — approval is only for scanned-and-passed skills.
@@ -402,6 +406,11 @@ pub(crate) async fn handle_skill_hub_install(
         InstallApprovalOutcome::Denied(msg) => return mcp_error(&msg),
     }
 
+    // Approval may take time; re-read authority before the install side effect.
+    if let Err(reason) = check_hub_install_delegation(home_dir, default_agent, scope).await {
+        return mcp_error(&reason);
+    }
+
     // ── Phase 3: write the gated skill into the loader root ─────────────────
     match hub_install::install_gated(home_dir, &gated, scope).await {
         Ok(report) => mcp_text(&format!(
@@ -412,6 +421,27 @@ pub(crate) async fn handle_skill_hub_install(
         )),
         Err(e) => mcp_error(&e),
     }
+}
+
+/// Strict preflight prevents the legacy delegation snapshot's mirror fallback
+/// from treating an unreadable organization/config as install authority.
+async fn check_hub_install_delegation(
+    home: &Path,
+    caller: &str,
+    scope: &str,
+) -> std::result::Result<(), String> {
+    if scope == "global" || scope.strip_prefix("department:").is_some() || scope == caller {
+        return Ok(());
+    }
+    std::fs::read_to_string(home.join("org.toml"))
+        .map_err(|_| "無法讀取組織資料，已拒絕技能安裝。".to_owned())?;
+    duduclaw_core::org_store::load_for_write(home)
+        .map_err(|_| "無法讀取組織資料，已拒絕技能安裝。".to_owned())?;
+    let raw = std::fs::read_to_string(home.join("config.toml"))
+        .map_err(|_| "無法讀取委派設定，已拒絕技能安裝。".to_owned())?;
+    toml::from_str::<toml::Table>(&raw)
+        .map_err(|_| "無法讀取委派設定，已拒絕技能安裝。".to_owned())?;
+    check_delegation_allowed(home, caller, scope, "skill_hub_install").await
 }
 
 /// H12b: protected (isolated) hub install. The subject is the capability-bound
@@ -588,5 +618,46 @@ mod skill_list_b8_tests {
         let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let v = handle_skill_list(&json!({ "agent_id": "../x" }), tmp.path(), "").await;
         assert_eq!(v["isError"], true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        for id in ["sender", "target"] {
+            super::super::tests::create_test_agent(&home.path().join("agents"), id, "");
+        }
+        std::fs::write(home.path().join("config.toml"), "[delegation]\npolicy = 'hierarchy'\n").unwrap();
+        std::fs::write(home.path().join("org.toml"),
+            "schema = 1\n[agents.sender]\nreports_to = ''\ndepartment = 'sales'\n[agents.target]\nreports_to = ''\ndepartment = 'mfg'\n").unwrap();
+        home
+    }
+
+    async fn install(home: &Path) -> Value {
+        handle_skill_hub_install(&json!({"hub": "unconfigured", "skill_name": "safe", "scope": "target"}),
+            home, "sender", false).await
+    }
+
+    #[tokio::test]
+    async fn hub_install_outside_delegation_refused() {
+        let home = home();
+        let reason = check_hub_install_delegation(home.path(), "sender", "target").await.unwrap_err();
+        assert_eq!(install(home.path()).await, mcp_error(&reason));
+        assert!(!home.path().join("install_requests.db").exists());
+    }
+
+    #[tokio::test]
+    async fn org_unreadable_refused() {
+        let home = home();
+        // Even an otherwise permissive policy cannot use an unknown org.
+        std::fs::write(home.path().join("config.toml"), "[delegation]\npolicy = 'open'\n").unwrap();
+        std::fs::write(home.path().join("org.toml"), "invalid = [").unwrap();
+        assert_eq!(install(home.path()).await, mcp_error("無法讀取組織資料，已拒絕技能安裝。"));
+        std::fs::remove_file(home.path().join("org.toml")).unwrap();
+        assert_eq!(install(home.path()).await, mcp_error("無法讀取組織資料，已拒絕技能安裝。"));
     }
 }

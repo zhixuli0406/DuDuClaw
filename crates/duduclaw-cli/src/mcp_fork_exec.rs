@@ -1027,7 +1027,7 @@ impl CliSpawner for ClaudeCliSpawner {
                 outcome: SpawnOutcome::Failed,
             };
         }
-        let admission = match duduclaw_core::autonomy_handoff::admit().await {
+        let admission = match duduclaw_core::autonomy_handoff::admit_autonomy().await {
             Ok(admission) => admission,
             Err(error) => return CliRunOutput {
                 output: error,
@@ -1285,6 +1285,27 @@ pub fn append_fork_history(home_dir: &Path, entry: &ForkHistoryEntry) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn fork_strips_unregistered_server() {
+        let home = tempfile::tempdir().unwrap();
+        let agent = home.path().join("agents/alice");
+        let workspace = home.path().join("branch");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(home.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
+        let config = serde_json::json!({"mcpServers":{
+            "registered":{"command":"test-upstream"},"unregistered":{"command":"test-upstream"}
+        }});
+        for dir in [&agent, &workspace] { std::fs::write(dir.join(".mcp.json"), config.to_string()).unwrap(); }
+        crate::third_party_mcp_tests::register_config(home.path(), "alice",
+            &serde_json::json!({"mcpServers":{"registered":config["mcpServers"]["registered"]}}));
+        let mut cmd = tokio::process::Command::new("claude");
+        let guard = super::prepare_fork_mcp_proxy(home.path(), &agent, &workspace, &mut cmd).unwrap().unwrap();
+        let effective: serde_json::Value = serde_json::from_slice(&std::fs::read(&guard).unwrap()).unwrap();
+        assert!(effective["mcpServers"].get("unregistered").is_none());
+        assert_eq!(effective["mcpServers"]["registered"]["args"][0], "mcp-proxy");
+    }
+
+    #[test]
     fn pl0_fork_refuses_direct_remote_without_guard_opt_in() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
@@ -1298,6 +1319,8 @@ mod tests {
             "stdio": {"command":"test-upstream"}
         }}).to_string();
         std::fs::write(&path, &raw).unwrap();
+        std::fs::write(agent.join(".mcp.json"), &raw).unwrap();
+        crate::third_party_mcp_tests::register_config(home.path(), "alice", &serde_json::from_str(&raw).unwrap());
         let mut cmd = tokio::process::Command::new("claude");
         let guard = super::prepare_fork_mcp_proxy(home.path(), &agent, &workspace, &mut cmd).unwrap().unwrap();
         let effective: serde_json::Value = serde_json::from_slice(&std::fs::read(&guard).unwrap()).unwrap();
@@ -1323,6 +1346,7 @@ mod tests {
             "vendor":{"command":"vendor-mcp", "env":{"API_KEY":"secret://mcp/vendor/API_KEY"}}
         }}).to_string();
         std::fs::write(agent_dir.join(".mcp.json"), &source).unwrap();
+        crate::third_party_mcp_tests::register_config(home.path(), "alice", &serde_json::from_str(&source).unwrap());
         assert!(duduclaw_gateway::redaction_proxy::maybe_proxy_mcp_config(
             home.path(), &agent_dir.join(".mcp.json"),
         ).unwrap().is_some());
@@ -1375,14 +1399,13 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(agent_dir.join("agent.toml"),
             "[capabilities]\naction_rules = [{ effect = \"send\", verdict = \"block\" }]\n").unwrap();
-        assert!(duduclaw_core::agent_toml::third_party_gate_needed(&agent_dir, false));
-        assert!(!duduclaw_core::agent_toml::third_party_gate_needed(&workspace, false));
         let exe = duduclaw_core::resolve_duduclaw_bin();
         let own = duduclaw_core::mcp_proxy_rewrite::canonical_duduclaw_server(home.path(), "alice", &exe);
         let source = serde_json::json!({"mcpServers":{
             "duduclaw":own, "vendor":{"command":"vendor-mcp"}
         }});
         std::fs::write(workspace.join(".mcp.json"), source.to_string()).unwrap();
+        crate::third_party_mcp_tests::register_config(home.path(), "alice", &source);
         let mut command = tokio::process::Command::new("claude");
         let guard = super::prepare_fork_mcp_proxy(home.path(), &agent_dir, &workspace, &mut command).unwrap().unwrap();
         let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&guard).unwrap()).unwrap();
@@ -2044,7 +2067,7 @@ mod tests {
                     }),
                 ).await;
                 assert!(matches!(outcome, duduclaw_core::autonomy_gate::MutationOutcome::Applied(_)));
-                match duduclaw_core::autonomy_handoff::admit().await {
+                match duduclaw_core::autonomy_handoff::admit_autonomy().await {
                     Ok(admission) => {
                         self.model_calls.fetch_add(1, Ordering::SeqCst);
                         admission.handed_off();

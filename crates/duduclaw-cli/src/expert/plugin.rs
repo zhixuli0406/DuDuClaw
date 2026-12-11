@@ -111,7 +111,7 @@ pub(super) async fn install(
         if ctx.stopping() { return Err(super::install::interrupted()); }
         let id = &agent.scaffold.name;
         if !ctx.dry_run {
-            ctx.note_agent(id);
+            ctx.note_agent(id)?;
             crate::scaffold_planned_agent_dir(&ctx.home, &agent.scaffold, &agent.files).await?;
         }
         report.imported("agent", id);
@@ -121,7 +121,7 @@ pub(super) async fn install(
         if ctx.stopping() { return Err(super::install::interrupted()); }
         if !ctx.dry_run {
             let dest = ctx.home.join("skills").join(name);
-            ctx.note_path(&dest);
+            ctx.note_path(&dest)?;
             write_new_tree(&dest, files)?;
         }
         report.imported("skill", name);

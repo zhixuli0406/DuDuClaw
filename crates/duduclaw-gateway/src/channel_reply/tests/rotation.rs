@@ -17,6 +17,9 @@ mod rotation_tests {
             id: id.to_string(),
             auth_method: AuthMethod::OAuth,
             provider: "anthropic".to_string(),
+            base_url: None,
+            allow_private_network: false,
+            cli_use: false,
             priority,
             monthly_budget_cents: 0,
             tags: vec![],
@@ -31,6 +34,7 @@ mod rotation_tests {
             is_healthy: true,
             consecutive_errors: 0,
             spent_this_month: 0,
+            vendor_budget_blocked: false,
             cooldown_until: None,
             last_used: None,
             total_requests: 0,
@@ -41,6 +45,44 @@ mod rotation_tests {
             auth_dead_strikes: 0,
             next_probe_at: None,
             probe_failures: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn account_rotation_advances_stream_epoch_and_resets_once() {
+        use crate::thinking::answer_stream::tests::{home, rig};
+        for sent in [false, true] {
+            let home = home();
+            let (sink, events) = rig(home.path());
+            let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+            for (id, priority) in [("first", 1), ("second", 2), ("third", 3)] {
+                rotator.push_account_for_test(fake_oauth_account(id, priority)).await;
+            }
+            let calls = AtomicUsize::new(0);
+            let result = crate::thinking::scope_turn(Some(Arc::new(sink)),
+                rotate_cli_spawn(&rotator, &[], |_, _| {
+                    let index = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        crate::thinking::emit_answer_delta(
+                            if index == 2 { "第三帳號。 " } else if sent { "舊帳號。 " } else { "<thi" },
+                            0, "fixture",
+                        );
+                        if index < 2 { Err("rate limit exceeded".into()) }
+                        else { Ok("正式答案".into()) }
+                    }
+                }, 1),
+            ).await.unwrap();
+            assert_eq!(result, "正式答案");
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            let events = events.lock().unwrap();
+            if sent {
+                assert_eq!(events.len(), 2);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 0 && d.text == "舊帳號。 "));
+                assert!(matches!(&events[1], ProgressEvent::AnswerReset { reason: "fallback" }));
+            } else {
+                assert_eq!(events.len(), 1);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 2 && d.text == "第三帳號。 "));
+            }
         }
     }
 

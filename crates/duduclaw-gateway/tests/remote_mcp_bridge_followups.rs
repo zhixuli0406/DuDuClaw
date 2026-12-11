@@ -16,7 +16,11 @@ use tokio::io::AsyncReadExt;
 
 use duduclaw_gateway::remote_mcp::{bridge, connect, store};
 
+#[path = "support/company_remote_fixture.rs"]
+mod company_remote_fixture;
+
 fn signed_token(home: &std::path::Path) -> String {
+    company_remote_fixture::register_remote_rows(home);
     let key = duduclaw_core::ensure_identity_key(home).unwrap();
     duduclaw_core::mint_identity_token(&key, "a1")
 }

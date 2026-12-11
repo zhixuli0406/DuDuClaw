@@ -72,7 +72,7 @@ it.each(['own_channel', 'full_channel'] as const)('renders %s full text with no 
   expect(screen.getByText('My DM')).toBeInTheDocument();
   expect(screen.getByText(/This conversation is from WhatsApp/)).toBeInTheDocument();
   expect(screen.getByText(/Only showing content since/)).toBeInTheDocument();
-  expect(screen.getByRole('button', { name: 'Continue on the web' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: 'Start a new conversation with context' })).toBeEnabled();
   expect(screen.queryByText(/AI detection is not installed/)).not.toBeInTheDocument();
   expect(container.querySelector('textarea,input')).toBeNull();
 });
@@ -80,7 +80,7 @@ it.each(['own_channel', 'full_channel'] as const)('renders %s full text with no 
 it('hides continuation for full-channel readers without server permission', () => {
   useConversationsStore.setState({ readOnlyView: { ...data, privacy_mode: 'full_channel', continue_available: false } });
   renderWithProviders(<ReadOnlyHistoryView />);
-  expect(screen.queryByRole('button', { name: 'Continue on the web' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Start a new conversation with context' })).not.toBeInTheDocument();
 });
 
 it('announces continuation progress and failure while retaining the transcript', () => {
@@ -97,6 +97,9 @@ it('starts continuation only through the explicit button', () => {
   useConversationsStore.setState({ continuing: false, continueError: false,
     readOnlyView: { ...data, privacy_mode: 'own_channel', continue_available: true } });
   renderWithProviders(<ReadOnlyHistoryView />);
-  fireEvent.click(screen.getByRole('button', { name: 'Continue on the web' }));
-  expect(continueOnWeb).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole('button', { name: 'Start a new conversation with context' }));
+  expect(continueOnWeb).not.toHaveBeenCalled();
+  expect(screen.getByRole('dialog')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+  expect(continueOnWeb).toHaveBeenCalledWith('summary');
 });

@@ -356,6 +356,10 @@ impl MethodHandler {
         }
         let agent_toml = toml::to_string_pretty(&agent_config).unwrap_or_default();
 
+        if let Err(error) = crate::model_tier::save::check_create(&self.home_dir, name, avatar_member, &agent_toml) {
+            return WsFrame::error_response("", &error.encode());
+        }
+
         // Built inside the (invisible) staging directory; the directory
         // rename below is the single commit point.
         if let Err(e) = tokio::fs::write(stage_dir.join("agent.toml"), &agent_toml).await {
@@ -418,6 +422,12 @@ impl MethodHandler {
         let mut published = false;
         let result = prepare.and_then(|()| {
             let publish = |users: Option<&rusqlite::Connection>| {
+                let final_toml = crate::model_tier::save::staged_text(&stage_dir.join("agent.toml"), &agent_toml)
+                    .map_err(|error| error.encode())?;
+                match users {
+                    Some(conn) => crate::model_tier::save::check_create_in(&self.home_dir, conn, name, avatar_member, &final_toml),
+                    None => crate::model_tier::save::check_create(&self.home_dir, name, None, &final_toml),
+                }.map_err(|error| error.encode())?;
                 let result = match users {
                     Some(conn) => staged.publish_in_users_transaction(&org, org_entry, conn),
                     None => staged.publish(&org, org_entry),
@@ -571,6 +581,9 @@ pub(crate) mod soul_write_seam {
 /// The refusal of a create whose publish failed after the old main was
 /// demoted; says so when putting the old main back failed too.
 pub(crate) fn create_failed_text(error: &str, restore_error: Option<&str>) -> String {
+    if restore_error.is_none() && crate::model_tier::save::SaveRefusal::decode(error).is_some() {
+        return error.to_owned();
+    }
     match restore_error {
         None => format!("AI 員工沒有建立：{error}"),
         Some(re) => format!(

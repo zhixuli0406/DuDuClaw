@@ -40,6 +40,7 @@ static WEBCHAT_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
 pub enum CardKind {
     Approval,
     Task,
+    OwnerAsk,
 }
 
 /// Reference metadata only. Readers must fetch content through an authorized RPC.
@@ -110,9 +111,29 @@ pub enum ChatMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         msg_id: Option<String>,
     },
-    /// Server → Client: assistant response chunk (streaming).
+    /// Server → Client: temporary answer text. `assistant_done` replaces it
+    /// with the authoritative answer; an error or stream reset discards it.
+    /// Optional metadata keeps content-only clients wire-compatible.
     #[serde(rename = "assistant_chunk")]
-    AssistantChunk { content: String },
+    AssistantChunk {
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conv: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
+    },
+    /// Discard streamed text, including when failure or deliberate silence
+    /// means no `assistant_done` follows. Never a persisted conversation row.
+    #[serde(rename = "assistant_stream_reset")]
+    AssistantStreamReset {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conv: Option<String>,
+        reason: String,
+    },
     /// Server → Client: interim progress while a long task runs (tool
     /// activity / TODO task board). Purely informational; superseded by
     /// `assistant_done`.
@@ -1123,6 +1144,7 @@ async fn handle_chat_socket(socket: WebSocket, state: Arc<WebChatState>, peer_ip
 
     let (out_tx, mut out_rx) = turns::outbound_channel();
     let subscription = state.subscriptions.register(&auth_user, out_tx.clone());
+    let (_thread_bus, mut thread_rx) = crate::member_thread::live::subscribe(&state.ctx.home_dir, &auth_user);
     let writer_state = state.clone();
     let writer_credential = credential.clone();
     let mut writer = tokio::spawn(async move {
@@ -1165,6 +1187,17 @@ async fn handle_chat_socket(socket: WebSocket, state: Arc<WebChatState>, peer_ip
             // reflects the new name/icon/model immediately. `Lagged` still
             // refreshes (we only need "something changed", not each event);
             // `Closed` is unreachable (static sender) but harmless to ignore.
+            update = thread_rx.recv() => {
+                let Ok(update) = update else { continue; };
+                if matches!(credential.as_ref(), Some(ChatCredential::Member(_))) { continue; }
+                if state.chat_credential_validity(credential.as_ref(), true).await
+                    != crate::handlers::live_context::SocketValidity::Valid { continue; }
+                let Ok(Some(user)) = state.user_db.live_user_context(&auth_user) else { continue; };
+                if !crate::member_thread::live::visible(&state.ctx.home_dir, &state.ctx.session_manager, &user, &update).await
+                    || state.authorize_resume_target(&auth_user, &update.agent_id).await.is_err() { continue; }
+                let frame = serde_json::json!({"type":"thread.updated", "thread_id":update.thread_id});
+                if sink.send(Message::Text(frame.to_string().into())).await.is_err() { break; }
+            }
             cfg_ev = cfg_rx.recv() => {
                 use tokio::sync::broadcast::error::RecvError;
                 if !matches!(cfg_ev, Err(RecvError::Closed)) {
@@ -1475,6 +1508,13 @@ async fn handle_chat_socket(socket: WebSocket, state: Arc<WebChatState>, peer_ip
                                     };
                                     match stored {
                                         Ok(Some(stored_agent)) => {
+                                            if let Err(error) = crate::member_thread::live::authorize_anchor(
+                                                &state.ctx.home_dir, &state.ctx.session_manager, &auth_user,
+                                                &stored_agent, &want, matches!(credential.as_ref(), Some(ChatCredential::Member(_))),
+                                            ).await {
+                                                sink.frame(ChatMessage::error(error)).await;
+                                                continue;
+                                            }
                                             if let Err(frame) = state.authorize_resume_target(&auth_user, &stored_agent).await {
                                                 if subscribe_only {
                                                     let _ = sink.send(subscription_unavailable(&want, conv_nonce.as_deref())).await;
@@ -1647,7 +1687,9 @@ async fn handle_chat_socket(socket: WebSocket, state: Arc<WebChatState>, peer_ip
                                     }
                                 }
                                 let resume_acl = is_resume && effective_agent.is_some();
-                                let routed = if crate::chat_commands::is_command(&content) {
+                                let routed = if let Some(routed) = thread_route(sid, effective_agent.as_deref()) {
+                                    routed
+                                } else if crate::chat_commands::is_command(&content) {
                                     route::WebRoute { agent: effective_agent.clone(), switched: false, called: false }
                                 } else {
                                     match route::decide_webchat_route(
@@ -1973,7 +2015,7 @@ fn sanitize_conv_nonce(raw: Option<&str>) -> Option<String> {
 /// absent nonce keeps the byte-compatible single-bucket id (backward compatible
 /// with clients that don't send one). The channel prefix (everything before the
 /// first `:`) stays `webchat` so the access gate still classifies it.
-fn compose_session_id(base: &str, agent: Option<&str>, conv_nonce: Option<&str>) -> String {
+pub(crate) fn compose_session_id(base: &str, agent: Option<&str>, conv_nonce: Option<&str>) -> String {
     let mut composed = base.to_string();
     if let Some(a) = agent {
         composed = format!("{composed}#agent:{a}");
@@ -1982,6 +2024,19 @@ fn compose_session_id(base: &str, agent: Option<&str>, conv_nonce: Option<&str>)
         composed = format!("{composed}#conv:{c}");
     }
     composed
+}
+
+/// Recognize the reserved base-session slot, with an anchored delimiter.
+pub(crate) fn is_thread_anchor(session: &str) -> bool {
+    let mut parts = session.splitn(4, ':');
+    matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("webchat"), Some("webchat"), Some(_), Some(slot)) if slot.strip_prefix("thread-").is_some())
+}
+
+fn thread_route(session: &str, agent: Option<&str>) -> Option<route::WebRoute> {
+    is_thread_anchor(session).then(|| route::WebRoute {
+        agent: agent.map(str::to_owned), switched: false, called: false,
+    })
 }
 
 /// A fresh dashboard conversation, owned by the same identity as socket sessions.
@@ -2183,7 +2238,33 @@ fn turn_admission_error(code: &str, session_id: &str, conv: Option<&str>, msg_id
 
 #[cfg(test)]
 mod tests {
+    mod thread {
+        use super::*;
+        include!("webchat/thread_tests.rs");
+    }
     use super::*;
+
+    #[test]
+    fn chunk_wire_shape_backward_compatible() {
+        let legacy = serde_json::json!({"type":"assistant_chunk", "content":"你好"});
+        let parsed: ChatMessage = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+        let current = ChatMessage::AssistantChunk {
+            content: "你好".into(), conv: Some("c".into()), seq: Some(12),
+            block: Some(0), epoch: Some(0),
+        };
+        let value = serde_json::to_value(current).unwrap();
+        assert_eq!(value, serde_json::json!({
+            "type":"assistant_chunk", "content":"你好", "conv":"c", "seq":12,
+            "block":0, "epoch":0,
+        }));
+        let parsed: ChatMessage = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+        let reset = ChatMessage::AssistantStreamReset { conv: Some("c".into()), reason: "failed".into() };
+        assert_eq!(serde_json::to_value(reset).unwrap(), serde_json::json!({
+            "type":"assistant_stream_reset", "conv":"c", "reason":"failed",
+        }));
+    }
     use duduclaw_auth::{AccessLevel, JwtConfig, UserDb, UserRole, UserStatus};
 
     #[test]

@@ -57,6 +57,8 @@
 //! know which of the three `DeepLinkKind::Approval` callers (kickoff/approval
 //! broker/install) is asking. `/manage/channels`, `/manage/billing` and
 //! `/manage/logs` (`LogsPage`) are existing `ManageShell` routes.
+//! The license page is `/app/system/license` (`LicenseShell`);
+//! `/manage/license` only redirects there.
 
 use std::path::Path;
 
@@ -89,6 +91,9 @@ pub enum DeepLinkKind {
     /// `id` is unused (no per-rule focus support in that tab today), mirroring
     /// [`DeepLinkKind::Channels`]/[`DeepLinkKind::Billing`].
     Autopilot,
+    /// The license page — `/app/system/license` (`LicenseShell`). `id` is unused.
+    /// `/manage/license` only redirects to that route.
+    License,
 }
 
 /// The `config.toml` sections whose `public_url` names the dashboard's
@@ -432,6 +437,7 @@ fn with_route(base: String, kind: DeepLinkKind, id: &str) -> Option<String> {
         DeepLinkKind::Billing => "/manage/billing".to_string(),
         DeepLinkKind::System => "/manage/logs".to_string(),
         DeepLinkKind::Autopilot => "/manage/system?tab=autopilot".to_string(),
+        DeepLinkKind::License => "/app/system/license".to_string(),
     };
     Some(format!("{base}{path}"))
 }
@@ -700,6 +706,16 @@ mod tests {
         assert_eq!(
             public_deep_link(dir.path(), DeepLinkKind::System, ""),
             Some("https://ai.example.com/manage/logs".to_string())
+        );
+    }
+
+    #[test]
+    fn deep_link_license_lands_on_the_license_page() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), PUBLIC);
+        assert_eq!(
+            public_deep_link(dir.path(), DeepLinkKind::License, ""),
+            Some("https://ai.example.com/app/system/license".to_string())
         );
     }
 

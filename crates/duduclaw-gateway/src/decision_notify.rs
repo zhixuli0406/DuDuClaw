@@ -60,13 +60,13 @@ use crate::notify_governance::NotifyLevel;
 ///   notice).
 pub fn notify_level(source: DecisionSource) -> NotifyLevel {
     match source {
-        DecisionSource::Goal | DecisionSource::Approval | DecisionSource::Install => {
+        DecisionSource::OwnerAsk | DecisionSource::Goal | DecisionSource::Approval | DecisionSource::Install => {
             NotifyLevel::Act
         }
         DecisionSource::Kickoff | DecisionSource::Autopilot => NotifyLevel::Confirm,
-        // RM-155: someone has to walk to the Mac — worth knowing, not worth
-        // waking anyone for. Deferred through quiet hours.
-        DecisionSource::FolderAccess => NotifyLevel::Confirm,
+        // RM-155 / RM235-P7: worth knowing, not worth waking anyone for.
+        // Deferred through quiet hours.
+        DecisionSource::FolderAccess | DecisionSource::LicenseNotice => NotifyLevel::Confirm,
         // A digest is a report: nothing waits on it.
         DecisionSource::Digest => NotifyLevel::Fyi,
     }
@@ -78,6 +78,7 @@ pub fn notify_level(source: DecisionSource) -> NotifyLevel {
 /// than for "decisions" as an undifferentiated lump.
 pub fn notify_type(source: DecisionSource) -> &'static str {
     match source {
+        DecisionSource::OwnerAsk => "owner.question",
         DecisionSource::Goal => "decision.goal",
         DecisionSource::Kickoff => "decision.kickoff",
         DecisionSource::Approval => "decision.approval",
@@ -85,6 +86,9 @@ pub fn notify_type(source: DecisionSource) -> &'static str {
         DecisionSource::Autopilot => "decision.autopilot",
         DecisionSource::Digest => "digest.feedback",
         DecisionSource::FolderAccess => "system.macos_folder_access",
+        // Not `decision.*`: this source accepts no button, so it stays out of
+        // the decision-namespace stats subset.
+        DecisionSource::LicenseNotice => "license.notice",
     }
 }
 
@@ -834,6 +838,7 @@ async fn dispatch_inner(
     action: &DecisionAction,
 ) -> Result<String, String> {
     match action.source {
+        DecisionSource::OwnerAsk => Err(crate::owner_ask::chat::REFUSED.into()),
         DecisionSource::Goal => {
             crate::goal_notify::apply_needs_human(
                 home_dir,
@@ -888,8 +893,10 @@ async fn dispatch_inner(
             )
             .await
         }
-        // Unreachable in practice: `parse` refuses every act for this source.
-        DecisionSource::FolderAccess => Err("這則通知沒有可以按的決定。".to_string()),
+        // Unreachable in practice: `parse` refuses every act for these sources.
+        DecisionSource::FolderAccess | DecisionSource::LicenseNotice => {
+            Err("這則通知沒有可以按的決定。".to_string())
+        }
     }
 }
 
@@ -927,6 +934,7 @@ pub(crate) fn settled_verb(
 /// read the same by eye (07 §6 H4) rather than importing this function.
 pub fn reason_prefix(source: DecisionSource) -> &'static str {
     match source {
+        DecisionSource::OwnerAsk => "❓ 等你回答",
         DecisionSource::Goal => "🤔 自主任務等你決定",
         DecisionSource::Kickoff => "🚀 新任務要開工",
         DecisionSource::Approval => "⚠️ 高風險動作需要你同意",
@@ -934,6 +942,7 @@ pub fn reason_prefix(source: DecisionSource) -> &'static str {
         DecisionSource::Autopilot => "🔁 自動規則已暫停",
         DecisionSource::Digest => "📬 你不在的時候",
         DecisionSource::FolderAccess => "🔒 macOS 資料夾權限",
+        DecisionSource::LicenseNotice => "🔑 授權提醒",
     }
 }
 
@@ -1385,6 +1394,13 @@ pub async fn route_bound_text(
     text: &str,
 ) -> Option<Result<String, String>> {
     let command = crate::channel_decision_route::parse_strict_decision(text)?;
+    match crate::owner_ask::chat::reserves_decision_text(home, context) {
+        // Do not fall through with the original command bytes: another
+        // answer could win before the adapter reaches the chat pipeline.
+        Ok(true) => return Some(Err(crate::owner_ask::chat::REFUSED.into())),
+        Ok(false) => {}
+        Err(_) => return Some(Err(crate::owner_ask::chat::REFUSED.into())),
+    }
     if let Some(reply) = crate::channel_decision_route::refuse_chat_admin_text(home, context, &command.id).await {
         return Some(Err(reply));
     }
@@ -1580,6 +1596,13 @@ pub(crate) async fn route_verified_bound_press(
         return Some(crate::approval::owner_confirm::press::handle(ctx, context, data, origin, scope).await);
     }
     let action = crate::decision_action::parse(data)?;
+    if action.source == DecisionSource::OwnerAsk {
+        let result = match check_trusted_decision_access(ctx, context, scope, data).await {
+            Ok(()) => crate::owner_ask::channel::press(ctx, context, origin, &action).await,
+            Err(error) => Err(error),
+        };
+        return Some(PressOutcome::from_result(result));
+    }
     if action.source == DecisionSource::Goal {
         let checked = check_trusted_decision_access(ctx, context, scope, data).await
             .and_then(|_| crate::goal_notify::reply::check_origin(&ctx.home_dir, &action.id, context, origin));
@@ -1667,6 +1690,11 @@ pub(crate) async fn route_trusted_decision_fastlane_with_scope(
 ) -> Option<Result<String, String>> {
     use crate::channel_decision_route::DECISION_REFUSED;
     let command = crate::channel_decision_route::parse_strict_decision(text)?;
+    match crate::owner_ask::chat::reserves_decision_text(&ctx.home_dir, context) {
+        Ok(true) => return Some(Err(crate::owner_ask::chat::REFUSED.into())),
+        Ok(false) => {}
+        Err(_) => return Some(Err(crate::owner_ask::chat::REFUSED.into())),
+    }
     let refused = || Some(Err(DECISION_REFUSED.to_string()));
     if context.validate().is_err() {
         return refused();

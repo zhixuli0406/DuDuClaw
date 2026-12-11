@@ -57,6 +57,14 @@ pub fn write_minimal_config(home: &Path, bind: &str, port: u16) -> Result<()> {
     );
 
     let target = home.join("config.toml");
+    let _lock = crate::fs_lock::lock_exclusive(&target)?;
+    let before = match std::fs::read_to_string(&target) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    crate::company_tools::authority::guard_config_write(home, &before, &content)
+        .map_err(|e| DuDuClawError::Config(e.to_string()))?;
     let tmp = home.join("config.toml.tmp");
     crate::isolation_policy::fence_change(home)?;
     std::fs::write(&tmp, content.as_bytes())?;

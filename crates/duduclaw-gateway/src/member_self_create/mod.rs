@@ -7,4 +7,5 @@ pub mod settings;
 pub(crate) mod create;
 
 #[cfg(test)]
-mod publish_tests;
+#[path = "publish_tests.rs"]
+mod tests;

@@ -168,14 +168,16 @@ impl MethodHandler {
         cache: &crate::runtime_models::RuntimeModelsCache,
     ) -> WsFrame {
         // Cloud models: deduped across providers, each tagged provider/source/
-        // fetched_at.
+        // fetched_at. Codex sources include cli_catalog and cli_bundled; keep
+        // the source on each row so consumers can label both discovery paths.
         let policy = match crate::product_policy::load(&self.home_dir) {
             Ok(p) => p, Err(e) => return WsFrame::error_response("", &e),
         };
-        let mut models = crate::runtime_models::merged_models(cache);
+        let mut models = crate::account_models::catalog::merged_models(&self.home_dir, cache).await;
         models.retain(|model| {
             let provider = model.get("provider").and_then(|v| v.as_str()).unwrap_or("");
             policy.require_runtime(provider).is_ok() && policy.require_provider(provider).is_ok()
+                && model["vendor"].as_str().is_some_and(|vendor| policy.require_provider(vendor).is_ok())
         });
 
         // Local models: scan ~/.duduclaw/models/ for GGUF files
@@ -197,11 +199,14 @@ impl MethodHandler {
                     "id": format!("local:{name}"),
                     "label": format!("{name} ({size_gb:.1}GB)"),
                     "type": "local",
+                    "vendor": "local", "has_account": true, "account_count": 0, "tier": null,
                     "file": name,
                     "size_bytes": size,
                 }));
             }
         }
+
+        add_output_prices(&self.home_dir, &mut models);
 
         // Also read default_model from inference.toml if it exists
         let inf_path = self.home_dir.join("inference.toml");
@@ -214,14 +219,91 @@ impl MethodHandler {
             None
         };
 
+        // Dashboard capabilities come from the same effort implementation used at spawn.
+        let runtime_capabilities: Vec<Value> = duduclaw_core::runtime_catalog::all_ids()
+            .filter(|id| policy.require_runtime(id).is_ok())
+            .filter_map(|id| {
+                let runtime = duduclaw_core::types::RuntimeType::parse(id)?;
+                let levels: Vec<&str> = duduclaw_core::effort::Effort::ALL.iter()
+                    .filter(|level| duduclaw_core::effort::Effort::ceiling_for(runtime)
+                        .is_some_and(|ceiling| **level <= ceiling))
+                    .map(|level| level.as_str()).collect();
+                Some(json!({ "id": id, "effort_levels": levels }))
+            }).collect();
+
         WsFrame::ok_response(
             "",
             json!({
                 "models": models,
                 "default_local": default_model,
                 "discovered_at": cache.fetched_at,
+                "brain_catalog": {
+                    "runtimes": runtime_capabilities,
+                    // Same limit enforced by RuntimeSection::validate_fallbacks.
+                    "max_fallback_hops": 3,
+                },
             }),
         )
+    }
+}
+
+/// Registry rates are USD millicents per million tokens (100,000 mc = $1).
+/// An unreadable override leaves prices unknown rather than advertising stale rates.
+fn add_output_prices(home: &Path, models: &mut [Value]) {
+    let mut registry = duduclaw_llm::ModelRegistry::vendored();
+    let readable = registry.load_override(&home.join("models.toml")).is_ok();
+    for model in models {
+        let price = model.get("id").and_then(Value::as_str)
+            .filter(|id| readable && !id.starts_with("local:"))
+            .and_then(|id| registry.get(id.strip_prefix("compat:").unwrap_or(id)))
+            .map(|info| json!({
+                "per_million_tokens": info.output_mc as f64 / 100_000.0,
+                "currency": "USD",
+            }))
+            .unwrap_or(Value::Null);
+        model["output_price"] = price;
+    }
+}
+
+#[cfg(test)]
+mod output_price_tests {
+    use super::*;
+
+    #[test]
+    fn model_list_output_prices_use_registry_units_and_null_for_unknown() {
+        let home = tempfile::tempdir().unwrap();
+        let mut models = vec![
+            json!({"id": "claude-sonnet-5"}),
+            json!({"id": "compat:anthropic/claude-sonnet-5"}),
+            json!({"id": "unknown/model"}),
+            json!({"id": "local:claude-sonnet-5"}),
+            json!({"id": "unknown/claude-sonnet-5"}),
+        ];
+        add_output_prices(home.path(), &mut models);
+        let registry = duduclaw_llm::ModelRegistry::vendored();
+        let expected = registry.get("anthropic/claude-sonnet-5").unwrap().output_mc as f64 / 100_000.0;
+        assert_eq!(models[0]["output_price"], json!({"per_million_tokens": expected, "currency": "USD"}));
+        assert_eq!(models[1]["output_price"], models[0]["output_price"]);
+        for model in &models[2..] {
+            assert_eq!(model["output_price"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn model_list_output_prices_honor_overrides_including_zero() {
+        let home = tempfile::tempdir().unwrap();
+        let override_path = home.path().join("models.toml");
+        let mut models = vec![json!({"id": "anthropic/claude-sonnet-5"})];
+        for (output_mc, expected) in [(123456, 1.23456), (0, 0.0)] {
+            std::fs::write(&override_path, format!(
+                "[[models]]\nid = \"claude-sonnet-5\"\nprovider = \"anthropic\"\ncontext_window = 1000\nmax_output_tokens = 100\ninput_mc = 0\noutput_mc = {output_mc}\n"
+            )).unwrap();
+            add_output_prices(home.path(), &mut models);
+            assert_eq!(models[0]["output_price"], json!({"per_million_tokens": expected, "currency": "USD"}));
+        }
+        std::fs::write(&override_path, "broken [").unwrap();
+        add_output_prices(home.path(), &mut models);
+        assert_eq!(models[0]["output_price"], Value::Null);
     }
 }
 
@@ -349,5 +431,29 @@ mod claude_account_ready_tests {
             ..healthy_oauth()
         };
         assert!(any_usable_claude_oauth(&[unhealthy, healthy_oauth()]));
+    }
+}
+
+#[cfg(test)]
+mod model_source_tests {
+    #[tokio::test]
+    async fn models_list_preserves_codex_catalog_source() {
+        let home = tempfile::tempdir().unwrap();
+        tokio::fs::write(home.path().join("config.toml"), "[account_loading]\ninherit_host_credentials = false\n").await.unwrap();
+        // The public assembler adds account metadata while preserving discovery.
+
+        for source in ["cli_catalog", "cli_bundled", "fallback"] {
+            let cache: crate::runtime_models::RuntimeModelsCache = serde_json::from_value(serde_json::json!({
+                "providers": {"codex": {"models": [
+                    {"id": "gpt-new", "label": "New GPT", "provider": "codex"}
+                ], "source": source, "fetched_at": "now"}}, "fetched_at": "now"
+            })).unwrap();
+            let models = crate::account_models::catalog::merged_models(home.path(), &cache).await;
+            assert_eq!(models[0]["source"], source);
+            assert_eq!(models[0]["vendor"], "openai");
+            assert_eq!(models[0]["has_account"], false);
+            assert_eq!(models[0]["account_count"], 0);
+            assert!(models[0].get("within_cap").is_none());
+        }
     }
 }

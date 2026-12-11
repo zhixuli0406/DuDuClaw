@@ -695,7 +695,7 @@ class CiWorkflowTests(unittest.TestCase):
         gateway = next(c for c in commands if c[:3] == ["cargo", "nextest", "run"]
                        and "-p" in c and "duduclaw-gateway" in c)
         self.assertEqual(gateway[3:], ["--locked", "--no-fail-fast", "-p", "duduclaw-gateway",
-            "--no-default-features", "-E", "not (test(three_page_pilot_) or test(security_race_tests) or test(resume_tests) or test(f1b_e2e_tests) or test(f5a_e2e_tests))"])
+            "--no-default-features", "-E", "not (test(three_page_pilot_) or test(security_race_tests) or test(/^workflow::resume_tests::/) or test(f1b_e2e_tests) or test(f5a_e2e_tests))"])
         docs = [c for c in commands if c[:2] == ["cargo", "test"] and "--doc" in c]
         self.assertEqual(len(docs), 2)
         self.assertEqual(docs[0], ["cargo", "test", "--locked", "--doc", "--no-fail-fast"] + workspace[5:])

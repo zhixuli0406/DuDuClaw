@@ -120,6 +120,33 @@ describe('TemplatesPage', () => {
     expect(within(dialog).queryByRole('button', { name: 'Create employees' })).not.toBeInTheDocument();
   });
 
+  it.each(['rolled_back', 'cleanup_pending'] as const)('shows %s steps from templates.apply', async (status) => {
+    const implementation = mockWsClient.call.getMockImplementation()!;
+    mockWsClient.call.mockImplementation((method, params) => method === 'templates.apply'
+      ? Promise.resolve({ success: false, agents: [], steps: [
+        { agent: 'new-lead', status, error_code: status === 'cleanup_pending' ? 'cleanup_failed' : null },
+        { agent: 'new-worker', status: 'failed', error_code: 'creation_failed' },
+        { agent: 'new-later', status: 'skipped' },
+      ] }) : implementation(method, params));
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole('button', { name: /Office team/ }));
+    await user.click(await screen.findByRole('button', { name: 'Apply' }));
+    const dialog = screen.getByRole('dialog');
+    await user.type(within(dialog).getByLabelText(/^Identifier/), 'new');
+    await user.type(within(dialog).getByLabelText('Display name'), 'New team');
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Next: review' })).toBeEnabled());
+    await user.click(within(dialog).getByRole('button', { name: 'Next: review' }));
+    await user.click(within(dialog).getByRole('checkbox', { name: en['templates.reviewed'] }));
+    await user.click(within(dialog).getByRole('button', { name: 'Create employees' }));
+    expect(await within(dialog).findByText(en[`teamCreation.status.${status}`])).toBeInTheDocument();
+    expect(within(dialog).getByText(en['teamCreation.reason.creation_failed'])).toBeInTheDocument();
+    expect(within(dialog).getByText(en['teamCreation.status.skipped'])).toBeInTheDocument();
+    expect(within(dialog).queryByText(en['templates.partial'])).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole('button', { name: 'Create employees' })).not.toBeInTheDocument();
+    if (status === 'cleanup_pending') expect(within(dialog).getByRole('link', { name: en['teamCreation.openAgents'] })).toHaveAttribute('href', '/agents');
+  });
+
   it('sends the company revision and narrowed skills when saving', async () => {
     const user = userEvent.setup();
     renderPage();

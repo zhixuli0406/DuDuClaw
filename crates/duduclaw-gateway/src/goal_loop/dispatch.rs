@@ -120,8 +120,9 @@ impl GoalLoopDriver {
             if let Some(error) = refusal {
                 let code = crate::entry_gate::background_refusal_code(&error).unwrap_or("team_config_refused");
                 self.dispatch_failures.lock().await.remove(task_id);
-                self.escalate(inflight, &task, &error,
-                    crate::pause_reason::PauseReason::BlockedNeedsDecision).await?;
+                let pause = if code == "model_tier_exceeded" { crate::pause_reason::PauseReason::ModelTierExceeded }
+                    else { crate::pause_reason::PauseReason::BlockedNeedsDecision };
+                self.escalate(inflight, &task, &error, pause).await?;
                 self.post_activity("goal_loop.entry_refused", &task.assigned_to, Some(task_id),
                     &format!("blocked_needs_decision: {code}")).await;
                 return Ok(true);

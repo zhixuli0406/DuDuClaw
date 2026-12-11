@@ -141,6 +141,8 @@ mod tests {
             google_guard: None,
             google_closed: None,
             source_ordinal: 0,
+            cwd: None,
+            registration_definition: serde_json::json!({}),
         }
     }
 
@@ -189,6 +191,8 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let config = serde_json::from_slice(&std::fs::read(dir.join(".mcp.json")).unwrap()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "trader", &config, &duduclaw_core::resolve_duduclaw_bin());
         (home, dir)
     }
 
@@ -197,8 +201,16 @@ mod tests {
         let (home, dir) = employee_with_broker();
         let path = dir.join(".mcp.json");
         let raw = std::fs::read_to_string(&path).unwrap().replace("\"pw\"", "\"secret://mcp/masterlink/ML_PASSWORD\"");
-        std::fs::write(path, raw).unwrap();
+        std::fs::write(path, &raw).unwrap();
+        assert!(servers_for_tool_loop("trader", home.path(), &dir, &[]).await.unwrap().is_empty(),
+            "an unapproved source edit must not inherit the old catalog entry");
+        // The company catalog pins the approved source, including env refs.
+        // Literal credentials and secret references have different approved identities.
+        let config = serde_json::from_str(&raw).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "trader", &config,
+            &duduclaw_core::resolve_duduclaw_bin());
         let servers = servers_for_tool_loop("trader", home.path(), &dir, &[]).await.unwrap();
+        assert_eq!(servers.len(), 1, "approved secret-reference server must remain mounted");
         assert_eq!(servers[0].args[0], "mcp-proxy");
         let blob = servers[0].env.iter().find(|(key, _)| key == duduclaw_core::mcp_proxy_rewrite::PROXY_UPSTREAM_ENV_VAR).unwrap();
         let env: serde_json::Value = serde_json::from_str(&blob.1).unwrap();
@@ -371,5 +383,71 @@ for line in sys.stdin:
             env.get("DUDUCLAW_LIVE_SENTINEL_API_KEY").is_none(),
             "gateway env must not leak"
         );
+    }
+}
+
+#[cfg(test)]
+mod credential_delivery_tests {
+    use super::*;
+    use duduclaw_core::run_credential::{RunLease, ENV_RUN_CREDENTIAL};
+    use std::io::{BufRead, Write};
+
+    #[test]
+    #[ignore = "native bridge environment fixture, started by the parent test"]
+    fn native_bridge_fixture() {
+        println!();
+        // The runtime-side bridge receives a run proof only to request the
+        // gateway relay; it never receives the dedicated member capability.
+        assert!(duduclaw_core::run_credential::RunCredential::parse(std::env::var(ENV_RUN_CREDENTIAL).unwrap()).is_some());
+        assert!(duduclaw_core::run_credential::ipc::endpoint_path(
+            &std::env::var(duduclaw_core::run_credential::ENV_IDENTITY_ENDPOINT).unwrap()).is_some());
+        assert!(duduclaw_core::run_credential::ipc::server_identity(
+            &std::env::var(duduclaw_core::run_credential::ENV_IDENTITY_SERVER).unwrap()).is_some());
+        let proof = std::env::var(ENV_RUN_CREDENTIAL).unwrap();
+        let expected = std::env::var("DUDUCLAW_FIXTURE_PROOF").unwrap();
+        assert_eq!(proof, expected);
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break; };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else { continue; };
+            if value.get("id").is_none() { continue; }
+            let result = match value["method"].as_str() {
+                Some("initialize") => serde_json::json!({"protocolVersion":value["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"bridge-fixture","version":"1"}}),
+                Some("tools/list") => serde_json::json!({"tools":[]}),
+                _ => {
+                    // Explicit legacy negotiation, rather than a discovery timeout.
+                    println!("{}", serde_json::json!({"jsonrpc":"2.0","id":value["id"],
+                        "error":{"code":-32601,"message":"method not found"}}));
+                    std::io::stdout().flush().unwrap();
+                    continue;
+                },
+            };
+            println!("{}", serde_json::json!({"jsonrpc":"2.0","id":value["id"],"result":result}));
+            std::io::stdout().flush().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_loop_run_credential_reaches_native_bridge_child() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/worker");
+        std::fs::create_dir_all(&dir).unwrap();
+        let def = crate::remote_mcp::bridge_def::installed_def(home.path(), "worker", "service").unwrap();
+        let config = serde_json::json!({"mcpServers":{"service":def}});
+        std::fs::write(dir.join(".mcp.json"), config.to_string()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home.path(), "worker", &config, &duduclaw_core::resolve_duduclaw_bin());
+        let mut servers = servers_for_tool_loop("worker", home.path(), &dir, &[]).await.unwrap();
+        assert_eq!(servers.len(), 1);
+        let mut server = servers.remove(0);
+        let lease = crate::run_identity::bridge_test_lease("api-tool-loop");
+        server.env.push(("DUDUCLAW_FIXTURE_PROOF".into(), lease.credential().expose().into()));
+        // Declared credentials cannot replace the host-issued run proof.
+        server.env.push((ENV_RUN_CREDENTIAL.into(), "forged".into()));
+        let executable = std::env::current_exe().unwrap();
+        let args = ["--exact", "runtime::third_party_mcp::tool_loop::credential_delivery_tests::native_bridge_fixture", "--ignored", "--nocapture"]
+            .into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let client = duduclaw_llm::McpClient::connect_with_lease(
+            &executable.to_string_lossy(), &args, &server.env, std::time::Duration::from_secs(10), Box::new(lease), true,
+        ).await.expect("native bridge child received the host run credential");
+        drop(client);
     }
 }

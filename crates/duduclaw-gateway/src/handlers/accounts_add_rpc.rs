@@ -14,6 +14,15 @@ fn account_table_for_edit(path: &Path) -> Result<(toml::Table, String), String> 
     Ok((table, super::config_commit::content_hash(&text)))
 }
 
+/// TOML stores signed integers; reject overflow rather than wrapping a cap.
+fn account_budget_param(value: Option<&Value>) -> Result<Option<u64>, &'static str> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().filter(|n| *n <= i64::MAX as u64).map(Some)
+            .ok_or("'monthly_budget_cents' must be a non-negative integer or null"),
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CredentialWriteGuard {
     home: PathBuf,
@@ -47,10 +56,70 @@ async fn commit_account_edit(
     guard: Option<CredentialWriteGuard>,
 ) -> Result<(), String> {
     if let Some(guard) = guard {
-        super::config_commit::commit_table_locked_with_guard(path, hash, table, move || guard.verify_admin()).await
+        let before = super::config_commit::read_text_or_empty(path)?;
+        let old = before.parse::<toml::Table>().unwrap_or_default();
+        let verify = guard.clone();
+        super::config_commit::commit_table_locked_with_guard(path, hash, table, move || verify.verify_admin()).await?;
+        let rows = |table: &toml::Table| -> Vec<toml::Table> {
+            table.get("accounts").and_then(|v| v.as_array()).into_iter().flatten()
+                .filter_map(|v| v.as_table().cloned()).collect()
+        };
+        let old_rows = rows(&old);
+        let cli_flag = |row: &toml::Table| row.get("cli_use").and_then(|v| v.as_bool()).unwrap_or(false);
+        for row in rows(table) {
+            let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let previous = old_rows.iter().find(|r| r.get("id") == row.get("id"));
+            if previous.and_then(|r| r.get("base_url")) != row.get("base_url")
+                || previous.and_then(|r| r.get("allow_private_network")) != row.get("allow_private_network") {
+                let host = |value: Option<&toml::Value>| value.and_then(|v| v.as_str())
+                    .and_then(|s| reqwest::Url::parse(s).ok()).and_then(|u| u.host_str().map(str::to_owned));
+                let details = json!({"account_id": id,
+                    "old_host": host(previous.and_then(|r| r.get("base_url"))), "new_host": host(row.get("base_url")),
+                    "allow_private_network": row.get("allow_private_network").and_then(|v| v.as_bool()).unwrap_or(false)});
+                duduclaw_auth::UserDb::new(&guard.home.join("users.db"))
+                    .and_then(|db| db.log_action(Some(&guard.user_id), "account_base_url_changed", Some(id), Some(&details.to_string()), None))
+                    .map_err(|_| "帳號已儲存，但端點變更稽核寫入失敗".to_string())?;
+            }
+            let old_cli = previous.map(cli_flag).unwrap_or(false);
+            let new_cli = cli_flag(&row);
+            if !id.is_empty() && old_cli != new_cli {
+                let details = json!({"account_id": id, "old": old_cli, "new": new_cli});
+                duduclaw_auth::UserDb::new(&guard.home.join("users.db"))
+                    .and_then(|db| db.log_action(Some(&guard.user_id), "account_cli_use_changed", Some(id), Some(&details.to_string()), None))
+                    .map_err(|_| "帳號已儲存，但 CLI 使用變更稽核寫入失敗".to_string())?;
+            }
+        }
+        Ok(())
     } else {
         super::config_commit::commit_table_locked(path, hash, table).await
     }
+}
+
+async fn validate_endpoint_for_save(account: &toml::Table) -> Result<(), String> {
+    duduclaw_agent::account_rotator::validate_cli_use_config(account)?;
+    duduclaw_core::base_url_policy::validate_account_endpoint(account).map_err(str::to_owned)?;
+    if let Some(base) = account.get("base_url").and_then(|v| v.as_str()) {
+        let allow = account.get("allow_private_network").and_then(|v| v.as_bool()).unwrap_or(false);
+        duduclaw_core::base_url_policy::validate_resolved_base_url(base, allow).await.map_err(str::to_owned)?;
+    }
+    Ok(())
+}
+
+fn apply_endpoint_fields(account: &mut toml::Table, params: &Value) -> Result<(), String> {
+    if let Some(value) = params.get("cli_use") {
+        account.insert("cli_use".into(), toml::Value::Boolean(
+            value.as_bool().ok_or("cli_use must be a boolean")?));
+    }
+    if let Some(value) = params.get("base_url") {
+        let raw = value.as_str().ok_or("base_url must be a string")?.trim();
+        if raw.is_empty() { account.remove("base_url"); }
+        else { account.insert("base_url".into(), toml::Value::String(raw.into())); }
+    }
+    if let Some(value) = params.get("allow_private_network") {
+        account.insert("allow_private_network".into(), toml::Value::Boolean(
+            value.as_bool().ok_or("allow_private_network must be a boolean")?));
+    }
+    Ok(())
 }
 
 impl MethodHandler {
@@ -107,6 +176,9 @@ impl MethodHandler {
         probe_base: &str,
         guard: Option<CredentialWriteGuard>,
     ) -> WsFrame {
+        if let Some(guard) = &guard {
+            if let Err(e) = guard.verify_admin() { return WsFrame::error_response("", &e); }
+        }
         let id = match params.get("id").and_then(|v| v.as_str()) {
             Some(id) if !id.is_empty() => id,
             _ => return WsFrame::error_response("", "Missing 'id' parameter"),
@@ -137,14 +209,36 @@ impl MethodHandler {
                 ),
             );
         }
+        let mut endpoint = toml::Table::new();
+        endpoint.insert("provider".into(), toml::Value::String(provider.into()));
+        endpoint.insert("type".into(), toml::Value::String(auth_type.into()));
+        if let Some(label) = params.get("label") {
+            let Some(label) = label.as_str() else { return WsFrame::error_response("", "label must be a string"); };
+            endpoint.insert("label".into(), toml::Value::String(label.trim().into()));
+        }
+        if let Err(e) = apply_endpoint_fields(&mut endpoint, &params) {
+            return WsFrame::error_response("", &e);
+        }
+        if let Err(e) = validate_endpoint_for_save(&endpoint).await {
+            return WsFrame::error_response("", &e);
+        }
         let key = match params.get("key").and_then(|v| v.as_str()) {
-            Some(k) if !k.is_empty() => k,
+            Some(k) if !k.trim().is_empty() => k,
             _ => return WsFrame::error_response("", "Missing 'key' parameter"),
         };
-        let budget_cents = params
-            .get("monthly_budget_cents")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(5000);
+        let probe_models = match params.get("probe_models") {
+            None => true,
+            Some(value) => match value.as_bool() {
+                Some(enabled) => enabled,
+                None => return WsFrame::error_response("", "'probe_models' must be a boolean"),
+            },
+        };
+        let budget_value = params.get("monthly_budget_cents")
+            .filter(|v| !v.as_str().is_some_and(|s| s.trim().is_empty()));
+        let budget_cents = match account_budget_param(budget_value) {
+            Ok(value) => value.unwrap_or(u64::MAX),
+            Err(error) => return WsFrame::error_response("", error),
+        };
         let priority = params.get("priority").and_then(|v| v.as_u64()).unwrap_or(1);
 
         let config_path = self.home_dir.join("config.toml");
@@ -249,7 +343,7 @@ impl MethodHandler {
         // Encrypt the key
         let encrypted = crate::config_crypto::encrypt_value(key, &self.home_dir);
 
-        let entry = build_account_entry(
+        let mut entry = build_account_entry(
             id,
             auth_type,
             provider,
@@ -266,6 +360,10 @@ impl MethodHandler {
                  plaintext in config.toml; run `duduclaw doctor` after fixing the keyfile"
             );
         }
+        if params.get("probe_models").is_some() {
+            entry.table.insert("probe_models".into(), toml::Value::Boolean(probe_models));
+        }
+        entry.table.extend(endpoint);
         arr.push(toml::Value::Table(entry.table));
 
         if let Err(e) = commit_account_edit(&config_path, config_hash, &table, guard).await {
@@ -277,6 +375,7 @@ impl MethodHandler {
         // dispatch/channel-reply call instead of up to 5 minutes later.
         crate::claude_runner::invalidate_rotator_cache().await;
 
+        crate::account_models::schedule_refresh(self.home_dir.clone(), id.to_owned());
         info!(account = %duduclaw_agent::account_rotator::account_log_id(id), auth_type, provider, verified, "accounts.add completed");
         WsFrame::ok_response(
             "",
@@ -372,8 +471,9 @@ impl MethodHandler {
 
     /// `accounts.update` — general edit of a `[[accounts]]` entry (G.5).
     /// Params: `{ account_id, priority?, tags?[], profile?, email?,
-    /// subscription?, label?, monthly_budget_cents? }`. Does NOT touch the
-    /// account secret (use `accounts.add` to (re)set keys). Atomic write.
+    /// subscription?, label?, monthly_budget_cents?, probe_models?, base_url?,
+    /// allow_private_network?, cli_use?, key? }`. A destination change requires a new key.
+    /// Atomic write; endpoint validation precedes commit.
     pub(crate) async fn handle_accounts_update(&self, params: Value) -> WsFrame {
         self.handle_accounts_update_guard(params, None).await
     }
@@ -383,6 +483,9 @@ impl MethodHandler {
     }
 
     async fn handle_accounts_update_guard(&self, params: Value, guard: Option<CredentialWriteGuard>) -> WsFrame {
+        if let Some(guard) = &guard {
+            if let Err(e) = guard.verify_admin() { return WsFrame::error_response("", &e); }
+        }
         let account_id = match params.get("account_id").and_then(|v| v.as_str()) {
             Some(id) if !id.is_empty() => id.to_string(),
             _ => return WsFrame::error_response("", "Missing 'account_id' parameter"),
@@ -410,17 +513,52 @@ impl MethodHandler {
             }
         };
 
+        let old_base = account.get("base_url").cloned();
+        if let Err(e) = apply_endpoint_fields(account, &params) { return WsFrame::error_response("", &e); }
         let mut changes: Vec<String> = Vec::new();
+        if params.get("cli_use").is_some() { changes.push("cli_use".into()); }
+        if old_base.as_ref() != account.get("base_url") {
+            if params.get("allow_private_network").is_none() {
+                account.remove("allow_private_network");
+            }
+            // A destination edit never silently forwards the previous credential.
+            let Some(key) = params.get("key").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+                return WsFrame::error_response("", "服務網址已變更，請重新輸入此端點的 API 金鑰");
+            };
+            let Some(encrypted) = crate::config_crypto::encrypt_value(key, &self.home_dir) else {
+                return WsFrame::error_response("", "無法安全儲存金鑰");
+            };
+            account.remove("api_key");
+            account.remove("anthropic_api_key");
+            account.remove("anthropic_api_key_enc");
+            account.insert("api_key_enc".into(), toml::Value::String(encrypted));
+            changes.push("base_url".into());
+        }
+        if params.get("allow_private_network").is_some() { changes.push("allow_private_network".into()); }
+
+        if let Some(value) = params.get("probe_models") {
+            let Some(enabled) = value.as_bool() else {
+                return WsFrame::error_response("", "'probe_models' must be a boolean");
+            };
+            account.insert("probe_models".into(), toml::Value::Boolean(enabled));
+            changes.push(format!("probe_models = {enabled}"));
+        }
         if let Some(v) = params.get("priority").and_then(|v| v.as_u64()) {
             account.insert("priority".into(), toml::Value::Integer(v as i64));
             changes.push(format!("priority = {v}"));
         }
-        if let Some(v) = params.get("monthly_budget_cents").and_then(|v| v.as_u64()) {
-            account.insert(
-                "monthly_budget_cents".into(),
-                toml::Value::Integer(v as i64),
-            );
-            changes.push(format!("monthly_budget_cents = {v}"));
+        if let Some(value) = params.get("monthly_budget_cents") {
+            match account_budget_param(Some(value)) {
+                Ok(Some(cents)) => {
+                    account.insert("monthly_budget_cents".into(), toml::Value::Integer(cents as i64));
+                    changes.push(format!("monthly_budget_cents = {cents}"));
+                }
+                Ok(None) => {
+                    account.remove("monthly_budget_cents");
+                    changes.push("monthly_budget_cents = unlimited".into());
+                }
+                Err(error) => return WsFrame::error_response("", error),
+            }
         }
         for key in &["profile", "email", "subscription", "label"] {
             if let Some(v) = params.get(*key).and_then(|v| v.as_str()) {
@@ -441,10 +579,11 @@ impl MethodHandler {
             changes.push(format!("tags = [{} entries]", tags.len()));
         }
 
+        if let Err(e) = validate_endpoint_for_save(account).await { return WsFrame::error_response("", &e); }
         if changes.is_empty() {
             return WsFrame::error_response(
                 "",
-                "No valid fields to update (priority/tags/profile/email/subscription/label/monthly_budget_cents)",
+                "No valid fields to update (priority/tags/profile/email/subscription/label/monthly_budget_cents/probe_models/cli_use)",
             );
         }
 
@@ -457,6 +596,7 @@ impl MethodHandler {
         // rotation strategy reflects them on the next call.
         crate::claude_runner::invalidate_rotator_cache().await;
 
+        crate::account_models::schedule_refresh(self.home_dir.clone(), account_id.clone());
         info!(account = %duduclaw_agent::account_rotator::account_log_id(&account_id), changed_fields = changes.len(), "accounts.update completed");
         WsFrame::ok_response(
             "",

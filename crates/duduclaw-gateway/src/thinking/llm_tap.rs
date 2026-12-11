@@ -12,10 +12,11 @@
 //!   (`text_kind`, or `Omitted` when empty), every `RedactedReasoning` part a
 //!   `Redacted` block; for open models (`Raw`) a leading inline `<think>`
 //!   block in the answer text is reported too.
-//! - `live` providers, when the turn's viewer reads thinking text live
-//!   ([`super::policy`]`().wants_live()`): the call goes through the
+//! - `live` providers, when the turn's viewer reads thinking or answers live:
+//!   the call goes through the
 //!   provider's `stream()` instead, `ReasoningDelta`s (and inline `<think>`
-//!   text) are reported as they arrive, and the stream's final
+//!   text) are reported as they arrive. Answer text enters the answer gate
+//!   with one block per tool-loop round, and the stream's final
 //!   [`StreamEvent::Done`] response is what the loop gets.
 
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,8 @@ pub struct ReasoningTap<P> {
     /// rounds.
     rec: Mutex<Recorder>,
     process: Arc<LoopProcess>,
+    answer: super::answer_stream::AnswerProducer,
+    answer_block: std::sync::atomic::AtomicUsize,
 }
 
 impl<P> ReasoningTap<P> {
@@ -57,6 +60,8 @@ impl<P> ReasoningTap<P> {
             live,
             rec: Mutex::new(rec),
             process: Arc::new(LoopProcess::default()),
+            answer: super::answer_stream::AnswerProducer::default(),
+            answer_block: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -100,6 +105,7 @@ impl<P> ReasoningTap<P> {
         &self,
         req: &ChatRequest,
         mut stream: BoxStream<'static, Result<StreamEvent, LlmError>>,
+        block: usize,
     ) -> Result<ChatResponse, LlmError> {
         let mut splitter = ThinkSplitter::new();
         let mut live_text = false;
@@ -111,6 +117,12 @@ impl<P> ReasoningTap<P> {
                     return Err(e);
                 }
             };
+            if self.answer.is_stale() {
+                if let StreamEvent::Done(resp) = ev {
+                    return Ok(with_estimated_usage(req, resp));
+                }
+                continue;
+            }
             match ev {
                 StreamEvent::ReasoningDelta(d) => {
                     live_text |= self.live_delta(&d);
@@ -118,10 +130,18 @@ impl<P> ReasoningTap<P> {
                 StreamEvent::TextDelta(t) if self.text_kind == ThinkingKind::Raw => {
                     let reasoning = splitter.push(&t);
                     live_text |= self.live_delta(&reasoning);
+                    self.answer.emit(&splitter.take_answer(), block, "llm_api");
+                }
+                StreamEvent::TextDelta(t) => {
+                    self.answer.emit(&t, block, "llm_api");
+                }
+                StreamEvent::ToolCallStart { .. } => {
+                    self.answer.flush();
                 }
                 StreamEvent::Done(resp) => {
                     let tail = splitter.finish();
                     live_text |= self.live_delta(&tail);
+                    self.answer.flush();
                     let mut rec = self.rec();
                     if rec.is_open() {
                         rec.end_as(self.text_kind, None, None);
@@ -255,9 +275,10 @@ impl<P: ChatProvider> ChatProvider for ReasoningTap<P> {
     async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
         self.process.end_steps();
         crate::isolation_readiness::check_execution().map_err(LlmError::InvalidRequest)?;
-        if self.live && super::policy().wants_live() {
+        let block = self.answer_block.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.live && (super::policy().wants_live() || super::policy().wants_answer_stream()) {
             match self.inner.stream(req).await {
-                Ok(stream) => return self.drain(req, stream).await,
+                Ok(stream) => return self.drain(req, stream, block).await,
                 // A backend that cannot stream this request (no SSE, rejects
                 // `stream_options`, …) must not fail a turn that worked
                 // before thinking display: answer this call without

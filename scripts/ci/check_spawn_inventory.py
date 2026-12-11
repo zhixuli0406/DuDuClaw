@@ -30,7 +30,7 @@ FACTORIES = {"command_for", "async_command_for"}
 # the unbound APIs so a binding migration still requires inventory review.
 BOUND_SPAWN_APIS = {
     "spawn_bound", "spawn_pty_bound", "spawn_class_bound",
-    "output_for_model_bound", "collect_codex_output_bound",
+    "output_for_model_bound", "output_for_model_bound_lines", "collect_codex_output_bound",
     "spawn_and_handshake_bound", "spawn_with_binding", "spawn_model_bound",
 }
 RAW = {"fork", "vfork", "execve", "execveat", "execv", "execvp", "execl", "posix_spawn", "posix_spawnp", "clone", "clone3", "forkpty", "system", "popen"}

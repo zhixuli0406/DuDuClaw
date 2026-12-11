@@ -258,6 +258,11 @@ fn commit_locked_inner(
             Err(e) => return Ok(Locked::Err(CommitError::Refused(e))),
         };
         if c.key == FileKey::AgentToml {
+            let validation = new.parse::<toml::Table>().map_err(|e| e.to_string())
+                .and_then(|table| crate::native_sessions::config::validate_agent(&table));
+            if let Err(error) = validation {
+                return Ok(Locked::Err(CommitError::Refused(error)));
+            }
             // Only the dedicated adapter supplies this callback. Never infer
             // consent from caller-controlled metadata such as `source`.
             let checked = if odoo_access_guard.is_some() {
@@ -319,6 +324,14 @@ fn commit_locked_inner(
         {
             return Ok(Locked::Err(CommitError::Refused(e)));
         }
+        // Covers structured updates, advanced KV, raw edits, AI proposals,
+        // history restores and the out-of-process MCP writer under the same lock.
+        let tier_permit = if c.key == FileKey::AgentToml {
+            match crate::model_tier::save::check_text(c.home, c.agent_id, &current, &new) {
+                Ok(permit) => Some(permit),
+                Err(error) => return Ok(Locked::Err(CommitError::Refused(error.encode()))),
+            }
+        } else { None };
         if c.key == FileKey::AgentToml {
             let table = match new.parse::<toml::Table>() {
                 Ok(table) => table,
@@ -373,8 +386,16 @@ fn commit_locked_inner(
                     return Ok(Locked::Err(CommitError::Refused(e)));
                 }
             }
+            if let Some(permit) = &tier_permit {
+                if let Err(error) = permit.revalidate() {
+                    return Ok(Locked::Err(CommitError::Refused(error.encode())));
+                }
+            }
             if let Some(publish) = transactional_publication {
-                if let Err(error) = publish(&path, &current, &new) {
+                let result = if let Some(permit) = &tier_permit {
+                    crate::model_tier::save::publish(permit, || publish(&path, &current, &new))
+                } else { publish(&path, &current, &new) };
+                if let Err(error) = result {
                     return Ok(Locked::Err(CommitError::Failed(error)));
                 }
                 if let Err(error) = history::finalize(c.home, c.agent_id, &c.key, &version_id, keep) {
@@ -382,7 +403,14 @@ fn commit_locked_inner(
                     history_warning = Some(error);
                 }
             } else {
-                crate::handlers::config_commit::replace_owner_only(&path, &new)?;
+                if let Some(permit) = &tier_permit {
+                    if let Err(error) = crate::model_tier::save::publish(permit, ||
+                        crate::handlers::config_commit::replace_owner_only(&path, &new).map_err(|error| error.to_string())) {
+                        return Ok(Locked::Err(CommitError::Refused(error)));
+                    }
+                } else {
+                    crate::handlers::config_commit::replace_owner_only(&path, &new)?;
+                }
             }
         }
         // The file already landed. Skip derived baseline work if authority was revoked.
@@ -409,6 +437,7 @@ fn commit_locked_inner(
     };
     match result {
         Ok(Locked::Done(o)) => {
+            crate::native_sessions::sweep::config_committed(&path);
             if !o.unchanged {
                 audit_changed(c, &o);
             }

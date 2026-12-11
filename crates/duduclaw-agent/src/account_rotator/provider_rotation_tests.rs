@@ -6,6 +6,9 @@ fn api_account(id: &str, provider: &str, key: &str) -> Account {
         id: id.to_string(),
         auth_method: AuthMethod::ApiKey,
         provider: provider.to_string(),
+        base_url: None,
+        allow_private_network: false,
+        cli_use: false,
         priority: 10,
         monthly_budget_cents: 5000,
         tags: vec![],
@@ -20,6 +23,7 @@ fn api_account(id: &str, provider: &str, key: &str) -> Account {
         is_healthy: true,
         consecutive_errors: 0,
         spent_this_month: 0,
+        vendor_budget_blocked: false,
         cooldown_until: None,
         last_used: None,
         total_requests: 0,
@@ -183,4 +187,54 @@ async fn gemini_alias_env_emits_canonical_name() {
     assert!(!sel.env_vars.contains_key("GOOGLE_API_KEY"));
 
     unsafe { std::env::remove_var("GOOGLE_API_KEY") };
+}
+
+#[tokio::test]
+async fn unset_budget_never_blocks_and_explicit_budget_still_does() {
+    let home = tempfile::tempdir().unwrap();
+    let table: toml::Table = r#"
+        [account_loading]
+        inherit_host_credentials = false
+        [[accounts]]
+        id = "unlimited"
+        provider = "openai"
+        api_key = "test-unlimited"
+        [[accounts]]
+        id = "limited"
+        provider = "anthropic"
+        api_key = "test-limited"
+        monthly_budget_cents = 25
+        [[accounts]]
+        id = "zero"
+        provider = "xai"
+        api_key = "test-zero"
+        monthly_budget_cents = 0
+    "#.parse().unwrap();
+    let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+    rotator.load_from_config_table_using(home.path(), &table, || None).await.unwrap();
+    rotator.on_success("unlimited", 5001).await;
+    assert!(rotator.select_for_provider_with_pool("openai", &["unlimited".into()]).await.is_some());
+    // Saturating accounting cannot turn unlimited into a hidden cap or panic.
+    rotator.on_success("unlimited", u64::MAX).await;
+    assert!(rotator.select_for_provider_with_pool("openai", &["unlimited".into()]).await.is_some());
+    rotator.on_success("limited", 24).await;
+    // Separate providers prevent an exhausted pool from falling back to unlimited.
+    assert!(rotator.select_for_provider_with_pool("anthropic", &["limited".into()]).await.is_some());
+    rotator.on_success("limited", 1).await;
+    assert!(rotator.select_for_provider_with_pool("anthropic", &["limited".into()]).await.is_none());
+    assert!(rotator.select_for_provider_with_pool("xai", &["zero".into()]).await.is_none());
+}
+
+#[tokio::test]
+async fn custom_endpoint_keys_are_not_available_to_official_endpoint_callers() {
+    let rotator = AccountRotator::new(RotationStrategy::Priority, 120);
+    let mut account = api_account("self-hosted", "openai", "local-key");
+    account.base_url = Some("http://127.0.0.1:8080/v1".into());
+    account.allow_private_network = true;
+    rotator.push_account_for_test(account).await;
+    assert!(rotator.select_for_provider("openai").await.is_none());
+    let selected = rotator.select_for_compat("openai").await.unwrap();
+    assert_eq!(selected.raw_key.as_deref(), Some("local-key"));
+    assert_eq!(selected.base_url.as_deref(), Some("http://127.0.0.1:8080/v1"));
+    assert!(selected.allow_private_network);
 }

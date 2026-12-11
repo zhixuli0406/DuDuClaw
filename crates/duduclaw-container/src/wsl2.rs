@@ -125,7 +125,7 @@ impl Wsl2Runtime {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let admission = if admit_start {
-            Some(duduclaw_core::autonomy_handoff::admit().await
+            Some(duduclaw_core::autonomy_handoff::admit_autonomy().await
                 .map_err(DuDuClawError::Container)?)
         } else { None };
         let child = duduclaw_core::execution_gate::spawn(&mut command, duduclaw_core::execution_gate::ExecutionClass::EmployeeTool).await

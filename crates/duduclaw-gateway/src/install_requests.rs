@@ -1,6 +1,8 @@
 //! Two-stage install approval requests (Skill / MCP).
 //!
-//! Non-admin users cannot install a Skill or MCP server directly. They file
+//! Managers with an explicit SkillsInstall department grant can install skills
+//! and finally approve subordinate skill requests within that department.
+//! Other non-admin users cannot install a Skill or MCP server directly. They file
 //! an **install request** that carries the item's functional description and
 //! its **security-scan verdict**, then it flows through a signature chain:
 //!
@@ -109,6 +111,19 @@ pub struct InstallRequest {
 }
 
 impl InstallRequest {
+    /// A manager-only final approval is bounded by today's grant and target,
+    /// including when the employee moved or the grant was revoked meanwhile.
+    pub(crate) fn recheck_manager_install(&self, home: &Path, decider: &str) -> Result<(), String> {
+        if self.admin_by.is_some() || self.manager_by.is_none() { return Ok(()); }
+        let view = crate::dept_grants::DeptGrantView::load_verified_approver(home, decider);
+        let allowed = self.status == RequestStatus::Approved && self.kind == "skill"
+            && self.manager_by.as_deref() == Some(format!("manager:{decider}").as_str())
+            && self.payload.get("scope").and_then(Value::as_str).is_some_and(|target|
+                crate::dept_grants::department_grant_allows(&view, target,
+                    crate::dept_grants::GrantGroup::SkillsInstall, crate::dept_grants::GrantAction::Decide));
+        if allowed { Ok(()) } else { Err("主管的直接安裝技能授權已失效，未安裝。".into()) }
+    }
+
     /// True when the requester is an employee (needs the manager gate).
     pub fn needs_manager(&self) -> bool {
         self.requester_role == "employee"
@@ -213,6 +228,8 @@ pub enum DecideOutcome {
     /// Fully approved — the handler MUST now run the install and call
     /// [`InstallRequestStore::mark_executed`].
     ReadyToExecute,
+    /// An explicitly authorized manager cleared the final skill gate.
+    ApprovedByManager,
     /// The request was denied.
     Denied,
 }
@@ -395,6 +412,19 @@ impl InstallRequestStore {
         approve: bool,
         reason: &str,
     ) -> Result<DecideOutcome, String> {
+        self.decide_with_skill_grant(id, decider_id, decider_role, decider_department,
+            approve, reason, None).await
+    }
+
+    /// The view is resolved from the authenticated principal by the gateway,
+    /// never from request parameters. Only a concrete employee skill install
+    /// can use it; MCP and shared layers retain the admin gate.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn decide_with_skill_grant(
+        &self, id: &str, decider_id: &str, decider_role: &str,
+        decider_department: Option<&str>, approve: bool, reason: &str,
+        grants: Option<&crate::dept_grants::DeptGrantView>,
+    ) -> Result<DecideOutcome, String> {
         // Opportunistic expiry so a decision can't land on a stale request.
         let _ = self.expire_stale().await;
         let req = self
@@ -457,17 +487,24 @@ impl InstallRequestStore {
                 if !req.manager_may_sign(decider_department) {
                     return Err("此申請屬於其他部門，需由該部門主管核准".into());
                 }
+                let final_approval = req.kind == "skill" && grants.is_some_and(|view| {
+                    req.payload.get("scope").and_then(Value::as_str).is_some_and(|target|
+                        crate::dept_grants::department_grant_allows(view, target,
+                            crate::dept_grants::GrantGroup::SkillsInstall,
+                            crate::dept_grants::GrantAction::Decide))
+                });
                 let n = conn
                     .execute(
-                        "UPDATE install_requests SET manager_by=?1, manager_at=?2
+                        "UPDATE install_requests SET manager_by=?1, manager_at=?2,
+                            status=CASE WHEN ?4 THEN 'approved' ELSE 'pending' END
                          WHERE id=?3 AND status='pending' AND manager_by IS NULL",
-                        params![decider_id, now, id],
+                        params![decider_id, now, id, final_approval],
                     )
                     .map_err(|e| format!("manager approve: {e}"))?;
                 if n == 0 {
                     return Err("此申請已被他人處理".into());
                 }
-                Ok(DecideOutcome::AdvancedToAdmin)
+                Ok(if final_approval { DecideOutcome::ApprovedByManager } else { DecideOutcome::AdvancedToAdmin })
             }
             other => Err(format!("角色 '{other}' 無核准權限")),
         }
@@ -567,6 +604,57 @@ fn row_to_request(row: &rusqlite::Row) -> rusqlite::Result<InstallRequest> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    async fn employee_skill(s: &InstallRequestStore, department: &str, scope: &str, kind: &str) -> String {
+        s.create(kind, "test", "test", "emp", "emp@example.test", "employee", Some(department),
+            "Low", &json!([]), &json!({"scope": scope}), 3600).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn manager_with_grant_final() {
+        let f = crate::dept_grants::tests::fixture().await;
+        let view = crate::dept_grants::DeptGrantView::load(&f.h, &f.mgr_a).await;
+        let s = store();
+        let id = employee_skill(&s, "sales", "a1", "skill").await;
+        assert_eq!(s.decide_with_skill_grant(&id, "manager:mgrA", "manager", Some("sales"),
+            true, "", Some(&view)).await.unwrap(), DecideOutcome::ApprovedByManager);
+        let req = s.get(&id).await.unwrap().unwrap();
+        assert_eq!(req.status, RequestStatus::Approved);
+        assert_eq!(req.manager_by.as_deref(), Some("manager:mgrA"));
+        assert!(req.admin_by.is_none());
+        assert!(s.decide_with_skill_grant(&id, "manager:mgrA", "manager", Some("sales"),
+            true, "", Some(&view)).await.is_err());
+        // A skill grant never approves MCP or company/department-wide installs.
+        for (scope, kind) in [("a1", "mcp"), ("global", "skill"), ("department:sales", "skill"), ("b1", "skill")] {
+            let id = employee_skill(&s, "sales", scope, kind).await;
+            assert_eq!(s.decide_with_skill_grant(&id, "manager:mgrA", "manager", Some("sales"),
+                true, "", Some(&view)).await.unwrap(), DecideOutcome::AdvancedToAdmin);
+        }
+    }
+
+    #[tokio::test]
+    async fn manager_without_grant_stage_one() {
+        let f = crate::dept_grants::tests::fixture().await;
+        f.db.set_dept_grants(&f.admin.user_id, &f.mgr_a.user_id, "sales",
+            &[crate::dept_grants::GrantGroup::Skills], true).unwrap();
+        let view = crate::dept_grants::DeptGrantView::load(&f.h, &f.mgr_a).await;
+        let s = store();
+        let id = employee_skill(&s, "sales", "a1", "skill").await;
+        assert_eq!(s.decide_with_skill_grant(&id, "manager:mgrA", "manager", Some("sales"),
+            true, "", Some(&view)).await.unwrap(), DecideOutcome::AdvancedToAdmin);
+        assert_eq!(s.get(&id).await.unwrap().unwrap().stage(), "awaiting_admin");
+    }
+
+    #[tokio::test]
+    async fn other_department_refused() {
+        let f = crate::dept_grants::tests::fixture().await;
+        let view = crate::dept_grants::DeptGrantView::load(&f.h, &f.mgr_a).await;
+        let s = store();
+        let id = employee_skill(&s, "mfg", "b1", "skill").await;
+        assert!(s.decide_with_skill_grant(&id, "manager:mgrA", "manager", Some("sales"),
+            true, "", Some(&view)).await.is_err());
+        assert_eq!(s.get(&id).await.unwrap().unwrap().stage(), "awaiting_manager");
+    }
 
     #[tokio::test]
     async fn install_request_uses_configured_ttl_for_default_and_explicit_policy() {

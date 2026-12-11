@@ -67,6 +67,8 @@ fn dept_grants_reach_digest_is_canonical_and_sentence_is_user_facing() {
         "核准後，王經理（業務部）將可管理這位 AI 員工的排程與技能；李副理（製造部）將不再能管理這位 AI 員工的用量。");
     let digest = reach_digest(&lines);
     assert_eq!(digest.len(), 64);
+    // Pre-v1.88 digest of this fixture; unchanged by adding skills_install.
+    assert_eq!(digest, "f1e8cde3502e4c58a14c37c24a465826ee64bf18554fc92b657108edcdaa3f29");
     lines[0].groups.reverse();
     lines.reverse();
     lines[0].display_name = "新名字".into();
@@ -77,7 +79,7 @@ fn dept_grants_reach_digest_is_canonical_and_sentence_is_user_facing() {
     assert_eq!(reach_sentence_zh(&[]), None);
     lines[0].groups = GrantGroup::ALL.to_vec();
     let sentence = reach_sentence_zh(&lines).unwrap();
-    assert!(sentence.contains("排程、自動化規則、技能、用量與對外傳送審核"));
+    assert!(sentence.contains("排程、自動化規則、技能、直接安裝技能、用量與對外傳送審核"));
     assert!(!sentence.contains("egress_review"));
 }
 
@@ -453,4 +455,17 @@ fn main_access_hash_is_stable_across_row_order_and_reopen() {
         DROP TABLE saved;").unwrap();
     assert_eq!(db.main_agent_users_display_with_hash().unwrap().1, before);
     assert_eq!(UserDb::new(path.path()).unwrap().main_agent_users_display_with_hash().unwrap().1, before);
+}
+
+#[test]
+fn skills_install_not_implied_by_skills() {
+    let (db, _path) = test_db();
+    let manager = user(&db, "installer", UserRole::Manager);
+    assert!(db.dept_grants_for_user(&manager).unwrap().is_empty());
+    db.set_dept_grants("admin", &manager, "sales", &[GrantGroup::Skills], true).unwrap();
+    assert_eq!(db.dept_grants_for_user(&manager).unwrap()[0].1, vec![GrantGroup::Skills]);
+    let groups = [GrantGroup::Skills, GrantGroup::SkillsInstall];
+    assert_eq!(db.set_dept_grants("admin", &manager, "sales", &groups, false).unwrap_err(), ACKNOWLEDGEMENT_REQUIRED);
+    db.set_dept_grants("admin", &manager, "sales", &groups, true).unwrap();
+    assert!(db.dept_grants_for_user(&manager).unwrap()[0].1.contains(&GrantGroup::SkillsInstall));
 }

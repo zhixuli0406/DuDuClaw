@@ -1035,14 +1035,14 @@ async fn sandbox_admission_refusal_defers_only_before_first_handoff() {
     crate::autonomous_runtime::scope(home, "alice", &[], async {
         assert!(matches!(DispatchError::from_sandbox(failure()), DispatchError::Sandbox(_)));
         duduclaw_core::autonomy_gate::set_pause(home, None, "pause", "operator").unwrap();
-        assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+        assert!(duduclaw_core::autonomy_handoff::admit_autonomy().await.is_err());
         assert!(matches!(DispatchError::from_sandbox(failure()), DispatchError::AutonomyPaused(_)));
     }).await;
     duduclaw_core::autonomy_gate::resume(home, None).unwrap();
     crate::autonomous_runtime::scope(home, "alice", &[], async {
-        duduclaw_core::autonomy_handoff::admit().await.unwrap().handed_off();
+        duduclaw_core::autonomy_handoff::admit_autonomy().await.unwrap().handed_off();
         duduclaw_core::autonomy_gate::set_pause(home, None, "pause", "operator").unwrap();
-        assert!(duduclaw_core::autonomy_handoff::admit().await.is_err());
+        assert!(duduclaw_core::autonomy_handoff::admit_autonomy().await.is_err());
         // A later refused attempt cannot replay an already-started sandbox run.
         assert!(matches!(DispatchError::from_sandbox(failure()), DispatchError::Sandbox(_)));
     }).await;

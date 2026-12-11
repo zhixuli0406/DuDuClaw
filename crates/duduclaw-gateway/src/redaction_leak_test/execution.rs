@@ -107,8 +107,12 @@ async fn run_with_reader(source: &Path, input: &Input, reader: &dyn DataReader, 
     let interceptor = Arc::new(crate::redaction_proxy::RedactionToolInterceptor::new(
         manager.clone(), input.agent.clone(), session.into()).without_restore_scopes());
     let guarded = duduclaw_llm::PolicyExecutor::new(&executor, &agent.capabilities.policy, &input.agent);
-    let result = duduclaw_llm::run_tool_loop_with_provenance(&provider, request, &guarded, 2,
-        duduclaw_llm::ProvenanceConfig::default(), Some(interceptor)).await.map_err(|_| failure())?;
+    // This host diagnostic owns the scripted loopback endpoint and cannot select
+    // a real provider. Retain any initiating model authority through require().
+    let permit = crate::model_tier::require(source, None, "leak-test-fixture", crate::model_tier::TierSite::Utility)
+        .map_err(|_| failure())?;
+    let result = permit.scope(duduclaw_llm::run_tool_loop_with_provenance(&provider, request, &guarded, 2,
+        duduclaw_llm::ProvenanceConfig::default(), Some(interceptor))).await.map_err(|_| failure())?;
     if !authorized() { return Err(failure()); }
     // The general tool loop feeds dispatch refusals back to the model and can
     // still return Ok. A diagnostic requires the selected read to succeed.

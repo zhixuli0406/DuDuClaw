@@ -551,7 +551,7 @@ Quote the 14-day window and point at the policy page.
             home.path(), &trigger, settings(true), input(&trigger), &acc, &sandbox,
             |_| async {
                 // A fake transport sends its request, then waits for a long body.
-                duduclaw_core::autonomy_handoff::admit().await.unwrap().handed_off();
+                duduclaw_core::autonomy_handoff::admit_autonomy().await.unwrap().handed_off();
                 let body = tokio::time::sleep(std::time::Duration::from_secs(60));
                 tokio::pin!(body);
                 tokio::select! {

@@ -577,6 +577,22 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         duduclaw_core::root_key::recovery::initialize(&home_dir);
     }
 
+    // Import legacy installations only after the restore and singleton lock,
+    // before any channel or dispatcher can start third-party tools. Failure
+    // leaves the registry unavailable; built-ins and the Admin recovery UI stay up.
+    if singleton_held {
+        let migration_home = home_dir.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::company_tools_migrate::initialize_on_boot(&migration_home)
+        }).await {
+            Ok(status) if status.registry_state != crate::company_tools_migrate::RegistryState::Ok => {
+                warn!(state = ?status.registry_state, "Company tools registry unavailable; administrator recovery required");
+            }
+            Err(_) => warn!("Company tools registry initialization task failed"),
+            _ => {}
+        }
+    }
+
     let _identity_listener = if singleton_held {
         Some(crate::run_identity::start_listener(&home_dir).await
             .map_err(duduclaw_core::error::DuDuClawError::Security)?)
@@ -1385,6 +1401,25 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         })?,
     );
 
+    // Recheck bindings on every read; this pass also removes idle revoked links.
+    {
+        let sm = session_manager.clone();
+        let home = home_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if crate::member_thread::sweep(&home, &sm).await.is_err() {
+                    tracing::warn!("Member thread maintenance skipped: authority or store unavailable");
+                }
+            }
+        });
+    }
+
+    // Native archives and idle call plaintext: startup, then every hour.
+    crate::native_sessions::sweep::spawn(home_dir.clone());
+
     // Periodic conversation retention (every 6 hours). RM-173: the admin
     // `[sessions] archive_after_days` / `purge_after_days` settings are re-read
     // on every run; an unreadable config archives with the default and never
@@ -1440,6 +1475,18 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                         }
                         Ok(Err(error)) => warn!(%error, "approval cancellation fence store unavailable"),
                         Err(error) => warn!(%error, "approval cancellation fence sweep worker failed"),
+                    }
+                }
+                if duduclaw_core::gateway_instance::held(&hd) {
+                    match crate::claude_runner::get_rotator_cached(&hd).await {
+                        Ok(rotator) => rotator.refresh_month().await,
+                        Err(error) => warn!(%error, "Account month maintenance unavailable"),
+                    }
+                    let home = hd.clone();
+                    match tokio::task::spawn_blocking(move || crate::owner_ask::dispatch_barrier::maintenance(&home)).await {
+                        Ok(Ok(())) => {},
+                        Ok(Err(error)) => warn!(%error, "owner ask dispatch cleanup deferred"),
+                        Err(error) => warn!(%error, "owner ask dispatch cleanup worker failed"),
                     }
                 }
                 crate::cost_telemetry::adaptive_routing_check(&hd).await;
@@ -1694,6 +1741,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
 
     // Store background task handles for graceful shutdown (BE-L4)
     let mut bg_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    bg_handles.push(crate::owner_ask::resume::spawn(reply_ctx.clone()));
 
     // ── OS security line P0 (C1 producer 乙): SecurityPosture poll loop ──
     // Independent of the autopilot engine's own enable/disable gate below —
@@ -2299,12 +2347,17 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                     // Telegram appears on RoutinesPage without a reload.
                     // v1.82 (M1): a non-holder tails it for the dashboard
                     // bridge only — never onto the autopilot bus.
-                    bg_handles.push(crate::autopilot_engine::spawn_events_db_poll(
+                    let (drive_ready_tx, drive_ready_rx) = tokio::sync::oneshot::channel();
+                    bg_handles.push(crate::autopilot_engine::spawn_events_db_poll_ready(
                         bus.clone(),
                         trigger_plan.events_db_to_autopilot.then(|| ap_tx.clone()),
                         Some(event_tx.clone()),
+                        Some(drive_ready_tx),
                     ));
                     info!("Event bus (events.db) poll task started");
+                    if trigger_plan.events_db_to_autopilot {
+                        bg_handles.push(crate::drive_watch::poll::spawn_poll_loop(home_dir.clone(), drive_ready_rx));
+                    }
                     Some(bus)
                 }
                 Err(e) => {
@@ -3479,6 +3532,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             crate::remote_mcp::connect::CALLBACK_PATH,
             get(handle_remote_mcp_oauth_callback),
         )
+        .route(crate::remote_mcp::company_connect::CALLBACK_PATH, get(handle_company_tool_oauth_callback))
         .route(
             "/api/reliability/summary",
             get(handle_reliability_summary_http),
@@ -3633,6 +3687,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             Some(_license_runtime.clone()),
         ),
     )));
+    app = app.merge(crate::model_tier::remote::router(home_dir.clone()));
     app = app.merge(crate::admin_ai::route::router(Arc::new(crate::admin_ai::route::RouteState::with_executor(home_dir.clone(), state.clone()))));
     // RouteState synchronously restores durable sink fences (or records a
     // fail-closed store error) before the listener below can serve any request.
@@ -3643,6 +3698,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     app = app.merge(crate::conversation_ledger::route::router(
         home_dir.clone(), state.handler.registry().clone(),
     ));
+    app = app.merge(crate::owner_ask::route::router(home_dir.clone()));
     // ── Document knowledge base (internal) ────────────────────────
     // `POST /api/internal/knowledge` behind the read-only `knowledge_*` MCP
     // tools: same loopback + signed-identity authentication as the
@@ -9022,8 +9078,14 @@ async fn handle_causal_extract(
     ) else {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // Authorized admin operation with no employee identity. require() still
+    // retains any initiating employee ancestry before minting host authority.
+    let permit = match crate::model_tier::require(&state.home_dir, None, policy.model(), crate::model_tier::TierSite::Utility) {
+        Ok(permit) => permit,
+        Err(_) => return axum::http::StatusCode::FORBIDDEN.into_response(),
+    };
     let store = CausalStore::new(state.home_dir.join("memory.db"));
-    match crate::autonomous_runtime::human_interactive(&state.home_dir,
+    match permit.scope(crate::autonomous_runtime::human_interactive(&state.home_dir,
         crate::causal_extraction_runner::extract_candidates_with_provider(
         &store,
         &scope,
@@ -9033,7 +9095,7 @@ async fn handle_causal_extract(
         provider.as_ref(),
         |scope, provider, model| policy.allows(scope, provider, model),
     )
-    )
+    ))
     .await
     {
         Ok(run) => Json(serde_json::json!({ "run": run })).into_response(),
@@ -17161,6 +17223,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
         prepared_tx
     }).await;
     let mut prepared_rx = prepared_tx.subscribe();
+    let (_thread_bus, mut thread_rx) = crate::member_thread::live::subscribe(&state.home_dir, &user_ctx.user_id);
 
     // Per-connection gate for broadcast events (task gate, employee binding,
     // admin-only kinds, lock screen); see `handlers/push_filter.rs`.
@@ -17538,6 +17601,17 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                     output_lost = true;
                     socket_output_gate!(false, false);
                 }
+            }
+
+            // Owner-addressed thread invalidations never enter the dashboard broadcast.
+            update = thread_rx.recv() => {
+                let Ok(update) = update else { continue; };
+                socket_output_gate!(false, false);
+                if !state.handler.thread_update_visible(&user_ctx, &update).await { continue; }
+                socket_output_gate!(false, true);
+                let frame = WsFrame::event("thread.updated", serde_json::json!({"thread_id":update.thread_id}));
+                let Some(text) = sequence.encode(frame) else { break; };
+                if sink.send(Message::Text(text.into())).await.is_err() { break; }
             }
 
             // Dedicated per-connection step queue: no dashboard broadcast.
@@ -18312,6 +18386,36 @@ mod personal_google_callback_tests {
             .unwrap();
         assert!(!String::from_utf8_lossy(&body).contains("<script>"));
     }
+}
+
+async fn handle_company_tool_oauth_callback(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(pairs): axum::extract::Query<Vec<(String, String)>>,
+) -> axum::response::Response {
+    use crate::remote_mcp::company_connect;
+    let mut values = std::collections::HashMap::new();
+    for (key, value) in pairs {
+        if values.insert(key, value).is_some() {
+            return remote_mcp_result_page(false, company_connect::REFUSED, None);
+        }
+    }
+    if values.contains_key("error") { return remote_mcp_result_page(false, company_connect::REFUSED, None); }
+    let nonce = values.get("state").map(String::as_str).unwrap_or("");
+    let result = company_connect::receive(state.handler.home_dir(), nonce,
+        values.get("code").map(String::as_str).unwrap_or(""), values.get("iss").map(String::as_str));
+    let Ok((base, paste, mode, server)) = result else { return remote_mcp_result_page(false, company_connect::REFUSED, None); };
+    if paste {
+        return remote_mcp_result_page(true, "授權回應已收到，請回原控制台完成連線。", None);
+    }
+    let page = if mode == duduclaw_core::company_tools::AuthMode::Member { "me/connections" } else { "manage/tools" };
+    let Ok(mut destination) = url::Url::parse(&format!("{base}/{page}")) else {
+        return remote_mcp_result_page(false, company_connect::REFUSED, None);
+    };
+    destination.query_pairs_mut().append_pair("tool_state", nonce).append_pair("tool_server", &server);
+    let mut response = axum::response::Redirect::to(destination.as_str()).into_response();
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    response.headers_mut().insert("referrer-policy", axum::http::HeaderValue::from_static("no-referrer"));
+    response
 }
 
 fn html_escape(s: &str) -> String {

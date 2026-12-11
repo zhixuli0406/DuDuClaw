@@ -33,7 +33,7 @@ function fakeDoc(baseURI: string, hasBase: boolean) {
 
 describe('dashboardBasePath', () => {
   it('is / without a <base> element, whatever the page URL', () => {
-    expect(dashboardBasePath(fakeDoc('https://example.com/agents/manage/integrations?tab=mcp', false), 'https://example.com')).toBe('/');
+    expect(dashboardBasePath(fakeDoc('https://example.com/agents/manage/tools?tab=tools', false), 'https://example.com')).toBe('/');
   });
 
   it('uses a same-origin <base href> sub-path with one trailing slash', () => {

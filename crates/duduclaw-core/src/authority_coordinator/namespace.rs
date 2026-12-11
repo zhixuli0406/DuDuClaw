@@ -1,10 +1,10 @@
 //! Pin the authority namespace before opening any advisory lock.
 use std::{fs::File, io, path::Path};
 
-pub(super) const DIRECTORY: &str = ".google-authority";
-pub(super) const INTENT: &str = "intent";
-pub(super) const RESOURCE: &str = "resource";
-pub(super) const EPOCH: &str = "epoch";
+pub(crate) const DIRECTORY: &str = ".google-authority";
+pub(crate) const INTENT: &str = "intent";
+pub(crate) const RESOURCE: &str = "resource";
+pub(crate) const EPOCH: &str = "epoch";
 const NAMES: [&str; 3] = [INTENT, RESOURCE, EPOCH];
 
 fn denied() -> io::Error {
@@ -16,7 +16,7 @@ mod platform {
     use super::*;
     use std::{ffi::CString, fs::{Metadata, OpenOptions}, os::{fd::{AsRawFd, FromRawFd}, unix::fs::{MetadataExt, OpenOptionsExt}}, path::PathBuf};
 
-    pub(super) struct Directory { home: File, directory: File, path: PathBuf, trusted: Option<crate::trusted_home::TrustedHome> }
+    pub(crate) struct Directory { home: File, directory: File, path: PathBuf, trusted: Option<crate::trusted_home::TrustedHome>, name: &'static str }
 
     fn validate(metadata: &Metadata, directory: bool, home: bool) -> io::Result<()> {
         // SAFETY: geteuid has no pointer arguments or preconditions.
@@ -30,7 +30,7 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn same(a: &File, b: &File) -> io::Result<()> {
+    pub(crate) fn same(a: &File, b: &File) -> io::Result<()> {
         let a = a.metadata()?;
         let b = b.metadata()?;
         if a.dev() != b.dev() || a.ino() != b.ino() { return Err(denied()); }
@@ -56,29 +56,32 @@ mod platform {
     }
 
     impl Directory {
-        pub(super) fn open(path: &Path) -> io::Result<Self> {
-            Self::open_inner(path, open_home(path)?, None)
+        pub(crate) fn open(path: &Path) -> io::Result<Self> {
+            Self::open_named(path, DIRECTORY)
         }
-        pub(super) fn open_trusted(trusted: &crate::trusted_home::TrustedHome) -> io::Result<Self> {
+        pub(crate) fn open_named(path: &Path, name: &'static str) -> io::Result<Self> {
+            Self::open_inner(path, open_home(path)?, None, name)
+        }
+        pub(crate) fn open_trusted(trusted: &crate::trusted_home::TrustedHome) -> io::Result<Self> {
             trusted.verify()?;
-            Self::open_inner(trusted.path(), trusted.directory().try_clone()?, Some(trusted.clone()))
+            Self::open_inner(trusted.path(), trusted.directory().try_clone()?, Some(trusted.clone()), DIRECTORY)
         }
-        fn open_inner(path: &Path, home: File, trusted: Option<crate::trusted_home::TrustedHome>) -> io::Result<Self> {
-            let name = CString::new(DIRECTORY).map_err(|_| denied())?;
+        fn open_inner(path: &Path, home: File, trusted: Option<crate::trusted_home::TrustedHome>, directory_name: &'static str) -> io::Result<Self> {
+            let name = CString::new(directory_name).map_err(|_| denied())?;
             // SAFETY: home is a pinned directory fd and name is one component.
             if unsafe { libc::mkdirat(home.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() != io::ErrorKind::AlreadyExists { return Err(error); }
             }
-            let directory = open_at(&home, DIRECTORY, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            let directory = open_at(&home, directory_name, libc::O_RDONLY | libc::O_DIRECTORY)?;
             validate(&directory.metadata()?, true, false)?;
             home.sync_all()?;
-            Ok(Self { home, directory, path: path.to_owned(), trusted })
+            Ok(Self { home, directory, path: path.to_owned(), trusted, name: directory_name })
         }
-        pub(super) fn file(&self, name: &str, create: bool) -> io::Result<File> {
+        pub(crate) fn file(&self, name: &str, create: bool) -> io::Result<File> {
             if let Some(home) = &self.trusted { home.verify()?; }
             same(&self.home, &open_home(&self.path)?)?;
-            let current = open_at(&self.home, DIRECTORY, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            let current = open_at(&self.home, self.name, libc::O_RDONLY | libc::O_DIRECTORY)?;
             validate(&current.metadata()?, true, false)?;
             same(&self.directory, &current)?;
             let file = open_at(&self.directory, name, libc::O_RDWR
@@ -86,7 +89,7 @@ mod platform {
             validate(&file.metadata()?, false, false)?;
             Ok(file)
         }
-        pub(super) fn sync(&self) -> io::Result<()> { self.directory.sync_all() }
+        pub(crate) fn sync(&self) -> io::Result<()> { self.directory.sync_all() }
     }
 }
 
@@ -95,33 +98,39 @@ mod platform {
     use super::*;
     use crate::windows_private_state::SecureDirectory;
 
-    pub(super) struct Directory(SecureDirectory);
+    pub(crate) struct Directory(SecureDirectory);
     impl Directory {
-        pub(super) fn open(home: &Path) -> io::Result<Self> {
+        pub(crate) fn open(home: &Path) -> io::Result<Self> {
             SecureDirectory::open(home, DIRECTORY).map(Self)
         }
-        pub(super) fn file(&self, name: &str, create: bool) -> io::Result<File> {
+        pub(crate) fn open_named(home: &Path, name: &'static str) -> io::Result<Self> {
+            SecureDirectory::open(home, name).map(Self)
+        }
+        pub(crate) fn file(&self, name: &str, create: bool) -> io::Result<File> {
             self.0.open_authority_file(name, create)
         }
-        pub(super) fn sync(&self) -> io::Result<()> { Ok(()) }
+        pub(crate) fn sync(&self) -> io::Result<()> { Ok(()) }
     }
     // SecureDirectory pins every ancestor and each anchor file excludes delete
     // sharing. ACL, reparse-point, type and link-count checks run on every open.
-    pub(super) fn same(_: &File, _: &File) -> io::Result<()> { Ok(()) }
+    pub(crate) fn same(_: &File, _: &File) -> io::Result<()> { Ok(()) }
 }
 
-pub(super) struct Namespace {
+pub(crate) struct Namespace {
     directory: platform::Directory,
     anchors: [File; 3],
-    pub(super) epoch_created: bool,
+    pub(crate) epoch_created: bool,
 }
 impl Namespace {
-    pub(super) fn open(home: &Path) -> io::Result<Self> {
+    pub(crate) fn open(home: &Path) -> io::Result<Self> {
         let directory = platform::Directory::open(home)?;
         Self::from_directory(directory)
     }
+    pub(crate) fn open_named(home: &Path, name: &'static str) -> io::Result<Self> {
+        Self::from_directory(platform::Directory::open_named(home, name)?)
+    }
     #[cfg(unix)]
-    pub(super) fn open_trusted(home: &crate::trusted_home::TrustedHome) -> io::Result<Self> {
+    pub(crate) fn open_trusted(home: &crate::trusted_home::TrustedHome) -> io::Result<Self> {
         Self::from_directory(platform::Directory::open_trusted(home)?)
     }
     fn from_directory(directory: platform::Directory) -> io::Result<Self> {
@@ -135,11 +144,11 @@ impl Namespace {
         directory.sync()?;
         Ok(Self { directory, anchors, epoch_created })
     }
-    pub(super) fn file(&self, name: &str) -> io::Result<File> {
+    pub(crate) fn file(&self, name: &str) -> io::Result<File> {
         let index = NAMES.iter().position(|n| *n == name).ok_or_else(denied)?;
         let file = self.directory.file(name, false)?;
         platform::same(&self.anchors[index], &file)?;
         Ok(file)
     }
-    pub(super) fn sync(&self) -> io::Result<()> { self.directory.sync() }
+    pub(crate) fn sync(&self) -> io::Result<()> { self.directory.sync() }
 }

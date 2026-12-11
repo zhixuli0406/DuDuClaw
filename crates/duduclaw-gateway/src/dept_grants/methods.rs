@@ -53,7 +53,7 @@ pub(crate) const METHOD_COVERAGE: &[(&str, GrantGroup, Coverage)] = &[
     ("skills.remove", Skills, Scoped(Remove)),
     ("skills.restore", Skills, Scoped(Restore)),
     ("skills.install_request", Skills, Scoped(RequestInstall)),
-    ("skills.install", Skills, AdminOnly),
+    ("skills.install", SkillsInstall, Scoped(Create)),
     ("skills.share", Skills, NotDelegated("writes new skill content; owner or admin only")),
     ("skills.adopt", Skills, NotDelegated("writes new skill content; owner or admin only")),
     ("skills.vet", Skills, NotDelegated("authenticated preview; no employee skill mutation")),

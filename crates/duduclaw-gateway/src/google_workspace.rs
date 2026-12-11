@@ -26,6 +26,7 @@ use std::time::Duration;
 use crate::google_apps_script;
 pub mod chat_read;
 pub mod drive_write_policy;
+pub(crate) mod drive_document;
 pub mod chat_send;
 pub(crate) mod native_call;
 pub(crate) mod native_confirmation;
@@ -286,6 +287,10 @@ pub enum GoogleAuthError {
     ClientConfigMissing,
     /// A refresh attempt was made and failed.
     RefreshFailed(String),
+    /// Retryable transport/storage failure; reconnecting cannot repair it.
+    TemporarilyUnavailable,
+    /// Revoked or unusable persistent credentials.
+    ReconnectRequired,
     /// `[integrations.google_service_account]` is configured but unusable
     /// (missing/malformed key file, bad subject, or Google rejected the
     /// assertion). Carries the already-actionable inner message; never key
@@ -317,8 +322,40 @@ impl std::fmt::Display for GoogleAuthError {
                 f,
                 "Failed to refresh Google authorization ({e}). Reconnect Google from the dashboard Integrations → Google page."
             ),
+            GoogleAuthError::TemporarilyUnavailable => f.write_str("Google credentials temporarily unavailable; retry later."),
+            GoogleAuthError::ReconnectRequired => f.write_str("Reconnect Google from the dashboard Integrations page."),
             GoogleAuthError::ServiceAccount(e) => write!(f, "{e}"),
             GoogleAuthError::AppsScript(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl GoogleAuthError {
+    pub(crate) fn needs_reconnect(&self) -> bool {
+        match self {
+            Self::NotConnected { .. } | Self::NoRefreshToken | Self::ClientConfigMissing
+                | Self::ReconnectRequired | Self::ServiceAccount(_) | Self::AppsScript(_) => true,
+            Self::TemporarilyUnavailable => false,
+            Self::RefreshFailed(code) => matches!(code.as_str(), "config_invalid"
+                | "credential_path_conflict" | "credential_path_invalid"
+                | "write_scope_isolated" | "scope_unverified"),
+        }
+    }
+
+    pub(crate) fn from_home_error(error: crate::mcp_oauth::home_store::Error) -> Self {
+        use crate::mcp_oauth::home_store::Error;
+        match error {
+            Error::Io | Error::Stale => Self::TemporarilyUnavailable,
+            Error::WriteScopeIsolated | Error::ScopeUnverified => Self::RefreshFailed(error.to_string()),
+            _ => Self::ReconnectRequired,
+        }
+    }
+
+    pub(crate) fn from_service_account(error: crate::google_service_account::ServiceAccountError) -> Self {
+        match error {
+            crate::google_service_account::ServiceAccountError::RequestFailed(_)
+                | crate::google_service_account::ServiceAccountError::KeyFileUnreadable(_) => Self::TemporarilyUnavailable,
+            other => Self::ServiceAccount(other.to_string()),
         }
     }
 }
@@ -570,7 +607,7 @@ pub struct DriveReadResult {
     pub exported_as: Option<String>,
     pub content: String,
     pub truncated: bool,
-    /// Set when the file could not be rendered as text (binary type).
+    /// Extraction/truncation notice, or why the file could not be rendered as text.
     pub note: Option<String>,
 }
 
@@ -1228,13 +1265,17 @@ fn escape_drive_query_value(s: &str) -> String {
 /// Export MIME type for a Google-native document, or `None` for blobs.
 /// Mapping per Google's export-formats reference: Docs/Slides → `text/plain`,
 /// Sheets → `text/csv` (first sheet only).
-fn export_mime_for(mime: &str) -> Option<&'static str> {
+pub(crate) fn export_mime_for(mime: &str) -> Option<&'static str> {
     native_legacy::export_mime_for(mime)
 }
 
 /// Whether a blob MIME type is safe to render as text in a tool result.
-fn is_text_like_mime(mime: &str) -> bool {
+pub(crate) fn is_text_like_mime(mime: &str) -> bool {
     native_legacy::is_text_like_mime(mime)
+}
+
+pub(crate) fn contains_credential_representation(value: &str, secret: &str) -> bool {
+    native_legacy::contains_credential_representation(value, secret)
 }
 
 /// Extract a Drive/Docs/Slides file id from a share URL, or pass a bare id

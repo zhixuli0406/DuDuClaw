@@ -65,6 +65,14 @@ pub(super) struct ReplyFailure {
     runtime: Option<RuntimeDispatchFailure>,
     secondary: Option<(ReplyOrigin, String)>,
 }
+impl std::fmt::Debug for ReplyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Error strings can contain sensitive provider or subprocess output.
+        f.debug_struct("ReplyFailure")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
 impl std::ops::Deref for ReplyFailure {
     type Target = str;
     fn deref(&self) -> &str {
@@ -122,7 +130,21 @@ impl ReplyFailure {
         self.account_refusal_code().and_then(|code|
             crate::credential_fingerprint::account_refusal_message(&format!("{code}:")))
     }
+    pub(super) fn entry_refusal(&self) -> Option<crate::entry_gate::EntryRefusal> {
+        let decode = crate::entry_gate::background_entry_refusal;
+        decode(&self.summary)
+            .or_else(|| self.runtime.as_ref().and_then(|runtime| {
+                runtime.preflight.as_ref().and_then(|p| decode(&p.error))
+                    .or_else(|| runtime.steps.iter().find_map(|step| match &step.outcome {
+                        RuntimeStepOutcome::ExecutionError(error) | RuntimeStepOutcome::PolicyRefused(error)
+                        | RuntimeStepOutcome::TierRefused(error) => decode(error),
+                        _ => None,
+                    }))
+            }))
+            .or_else(|| self.secondary.as_ref().and_then(|(_, error)| decode(error)))
+    }
     pub(super) fn stop_fallbacks(&self) -> bool {
+        if self.entry_refusal().is_some() { return true; }
         if self.account_refusal_code() == Some("account_config_unavailable") { return true; }
         if self.spawn_resource.is_some() { return true; }
         if self.summary == crate::on_behalf_of::access::MAIN_TURN_REFUSAL { return true; }
@@ -170,6 +192,7 @@ impl ReplyFailure {
     /// configuration (Codex external configuration layers, Grok global MCP
     /// sources) has its own code instead of `unknown` (v1.84.0).
     pub(super) fn reason_code(&self) -> &'static str {
+        if let Some(refusal) = self.entry_refusal() { return refusal.code(); }
         if let Some(code) = self.account_refusal_code() { return code; }
         let gate_error = match &self.runtime {
             Some(runtime) => runtime.steps.iter().find_map(|step| match &step.outcome {
@@ -335,6 +358,9 @@ impl ReplyFailure {
                     RuntimeStepOutcome::PolicyRefused(_) => {
                         format!("{} 未呼叫：產品政策拒絕。", origin.label())
                     }
+                    RuntimeStepOutcome::TierRefused(_) => format!("{} 未呼叫：模型等級超過上限或無法驗證。", origin.label()),
+                    RuntimeStepOutcome::VendorBudgetRefused => format!("{} 未呼叫：廠商預算不足。", origin.label()),
+                    RuntimeStepOutcome::Skipped(reason) => format!("{} 未呼叫：{}。", origin.label(), reason.zh_tw()),
                     RuntimeStepOutcome::NoCompatibleModel => {
                         format!("{} 未呼叫：沒有相容的備援模型。", origin.label())
                     }
@@ -439,6 +465,9 @@ fn plain_step_outcome(step: &crate::failover::RuntimeStep) -> &'static str {
         RuntimeStepOutcome::NotRegistered => "尚未安裝或無法使用，沒有呼叫",
         RuntimeStepOutcome::Cooldown => "正在冷卻，沒有呼叫",
         RuntimeStepOutcome::PolicyRefused(_) => "產品政策不允許，沒有呼叫",
+        RuntimeStepOutcome::TierRefused(_) => "模型等級超過上限或無法驗證，沒有呼叫",
+        RuntimeStepOutcome::VendorBudgetRefused => "廠商預算不足，沒有呼叫",
+        RuntimeStepOutcome::Skipped(_) => "備援條件不符，沒有呼叫",
         RuntimeStepOutcome::NoCompatibleModel => "沒有可用的相容模型，沒有呼叫",
         RuntimeStepOutcome::CrossFamilyRefused => "此工作不允許換到其他模型家族，沒有呼叫",
     }

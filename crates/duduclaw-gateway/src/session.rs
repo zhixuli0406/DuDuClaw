@@ -521,7 +521,37 @@ impl SessionManager {
         // M87-S3 (174-P8)
         let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN process_json TEXT NULL", []);
 
+        Self::m188_member_threads_v1(conn)?;
+
         Ok(())
+    }
+
+    /// M88-S1: additive member metadata in the existing session database.
+    /// Do not use user_version: this database is shared by other migrations.
+    fn m188_member_threads_v1(conn: &Connection) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            conn, rusqlite::TransactionBehavior::Immediate,
+        ).map_err(|e| DuDuClawError::Gateway(format!("M88-S1 begin: {e}")))?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS member_threads (
+        id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+        anchor_session TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
+        UNIQUE(user_id, agent_id));
+        CREATE TABLE IF NOT EXISTS member_thread_links (
+        session_id TEXT PRIMARY KEY NOT NULL,
+        thread_id TEXT NOT NULL REFERENCES member_threads(id) ON DELETE CASCADE,
+        channel TEXT NOT NULL, since TEXT NOT NULL, linked_at TEXT NOT NULL,
+        last_verified_at TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS member_thread_links_thread ON member_thread_links(thread_id);
+        CREATE TABLE IF NOT EXISTS member_presence (
+        user_id TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT NOT NULL,
+        surface TEXT NOT NULL, last_inbound_at TEXT NOT NULL,
+        PRIMARY KEY(user_id, agent_id, session_id));")
+            .map_err(|e| DuDuClawError::Gateway(format!("M88-S1 schema: {e}")))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO session_migrations(name, applied_at) VALUES (?1, ?2)",
+            params!["m188_member_threads_v1", chrono::Utc::now().to_rfc3339()],
+        ).map_err(|e| DuDuClawError::Gateway(format!("M88-S1 marker: {e}")))?;
+        tx.commit().map_err(|e| DuDuClawError::Gateway(format!("M88-S1 commit: {e}")))
     }
 
     /// Read first at every open; only acquire a write lock for invalid bookmarks.
@@ -1648,9 +1678,16 @@ impl SessionManager {
             }
         };
         drop(conn);
+        if let Some(home) = self.db_path.parent() {
+            crate::native_sessions::sweep::session_deleted(home, session_id);
+        }
         let Some(new_id) = new_id else {
             return Ok(None);
         };
+        if let Some(home) = self.db_path.parent() {
+            crate::owner_ask::chat::cancel_session(home, session_id)
+                .map_err(DuDuClawError::Gateway)?;
+        }
         // RM-173 (e): schedules / reminders created in this WebChat
         // conversation report into its id, which now has no row — every run
         // would be refused. Pause (never delete) the schedules aimed at it.
@@ -1767,6 +1804,10 @@ impl SessionManager {
     /// Hard delete — irreversibly removes the session and its messages. This is
     /// the pre-WP5 `delete_session` behaviour, now behind an explicit name.
     pub async fn purge_session(&self, session_id: &str) -> Result<()> {
+        if let Some(home) = self.db_path.parent() {
+            crate::owner_ask::chat::cancel_session(home, session_id)
+                .map_err(DuDuClawError::Gateway)?;
+        }
         {
             let conn = self.acquire().await;
             let tx = conn
@@ -1802,6 +1843,9 @@ impl SessionManager {
                 .map_err(|e| DuDuClawError::Gateway(format!("commit transaction: {e}")))?;
         }
 
+        if let Some(home) = self.db_path.parent() {
+            crate::native_sessions::sweep::session_deleted(home, session_id);
+        }
         info!(session_id, "Session purged (hard delete)");
         // RM-124: schedules / reminders that report into this WebChat
         // conversation die with it (delivery is independently refused for a
@@ -1885,7 +1929,7 @@ impl SessionManager {
     /// sees the `sessions` rows.
     pub async fn erase_sessions_for_contact(&self, contact: &str) -> Result<(u64, u64)> {
         let like = format!("{}:%", gdpr_like_escape(contact));
-        let (webchat_ids, messages, sessions) = {
+        let (webchat_ids, native_ids, messages, sessions) = {
             let conn = self.acquire().await;
             let tx = conn
                 .unchecked_transaction()
@@ -1896,6 +1940,15 @@ impl SessionManager {
                 "SELECT id FROM sessions WHERE id = ?1 OR substr(id, 1, length(?1) + 1) = ?1 || '#' OR id LIKE ?2 ESCAPE '\\'",
                 params![contact, like],
             )?;
+            let native_ids = {
+                let mut stmt = tx.prepare("SELECT id FROM sessions WHERE id = ?1 OR substr(id, 1, length(?1) + 1) = ?1 || '#' OR id LIKE ?2 ESCAPE '\\'")
+                    .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
+                let ids = stmt.query_map(params![contact, like], |r| r.get::<_, String>(0))
+                    .map_err(|e| DuDuClawError::Gateway(e.to_string()))?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
+                ids
+            };
             tx.execute(
                 "DELETE FROM webchat_turn_cancellations WHERE session_id IN (
                      SELECT id FROM sessions WHERE id = ?1 OR substr(id, 1, length(?1) + 1) = ?1 || '#' OR id LIKE ?2 ESCAPE '\\'
@@ -1926,10 +1979,13 @@ impl SessionManager {
                 .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
             tx.commit()
                 .map_err(|e| DuDuClawError::Gateway(format!("commit transaction: {e}")))?;
-            (webchat_ids, messages, sessions)
+            (webchat_ids, native_ids, messages, sessions)
         };
         if sessions > 0 {
             info!(contact, sessions, messages, "GDPR: erased contact sessions");
+        }
+        if let Some(home) = self.db_path.parent() {
+            for id in native_ids { crate::native_sessions::sweep::session_deleted(home, &id); }
         }
         self.cancel_webchat_schedules(&webchat_ids).await;
         Ok((sessions as u64, messages as u64))
@@ -2029,7 +2085,7 @@ impl SessionManager {
         // One transaction, so every statement below sees the same rows.
         // The transaction lives only inside this block so it is dropped
         // before the `.await` below (it is not `Send`).
-        let (purge_webchat_ids, purged) = {
+        let (purge_webchat_ids, purge_native_ids, purged) = {
             let tx = conn
                 .unchecked_transaction()
                 .map_err(|e| DuDuClawError::Gateway(format!("begin transaction: {e}")))?;
@@ -2039,6 +2095,15 @@ impl SessionManager {
                 &format!("SELECT id FROM sessions WHERE {purgeable}"),
                 params![purge_cutoff],
             )?;
+            let native_ids = {
+                let mut stmt = tx.prepare(&format!("SELECT id FROM sessions WHERE {purgeable}"))
+                    .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
+                let ids = stmt.query_map(params![purge_cutoff], |r| r.get::<_, String>(0))
+                    .map_err(|e| DuDuClawError::Gateway(e.to_string()))?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
+                ids
+            };
             for child in ["webchat_turn_cancellations", "session_ccr_references", "session_messages"] {
                 tx.execute(
                     &format!(
@@ -2058,7 +2123,7 @@ impl SessionManager {
                 .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
             tx.commit()
                 .map_err(|e| DuDuClawError::Gateway(format!("commit transaction: {e}")))?;
-            (ids, purged)
+            (ids, native_ids, purged)
         };
 
         if archived > 0 || purged > 0 {
@@ -2068,6 +2133,9 @@ impl SessionManager {
             );
         }
         drop(conn);
+        if let Some(home) = self.db_path.parent() {
+            for id in purge_native_ids { crate::native_sessions::sweep::session_deleted(home, &id); }
+        }
         self.cancel_webchat_schedules(&purge_webchat_ids).await;
         Ok(RetentionOutcome { archived: archived as u64, purged: purged as u64 })
     }
@@ -2794,6 +2862,22 @@ mod tests {
     use tempfile::NamedTempFile;
 
     include!("session_process_tests.rs");
+
+    #[tokio::test]
+    async fn clear_removes_native_thread() {
+        use crate::native_sessions::sweep::tests::{Fixture, SESSION, OTHER};
+        let f = Fixture::new().await;
+        let file = f.seed("codex", "employee", SESSION, &f.generation, 0);
+        let older = f.seed("grok", "employee", SESSION, "older-generation", 0);
+        let keep = f.seed("grok", "other", OTHER, "other-generation", 0);
+        let archived = f.sessions.clear_for_user(SESSION).await.unwrap().unwrap();
+        assert!(!file.exists());
+        assert!(!older.exists());
+        assert!(keep.exists());
+        assert!(f.sessions.archive_state(&archived).await.unwrap().is_some());
+        assert!(f.sessions.clear_for_user(SESSION).await.unwrap().is_none());
+    }
+
 
     #[test]
     fn migration_m87_s1_is_idempotent() {

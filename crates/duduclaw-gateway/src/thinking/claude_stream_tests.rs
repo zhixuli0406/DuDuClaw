@@ -184,6 +184,179 @@ fn unknown_thinking_option_matches_only_the_rejected_option() {
 }
 
 #[test]
+fn flag_added_without_thinking_summary() {
+    for level in [SinkLevel::Off, SinkLevel::Signal, SinkLevel::Status] {
+        let policy = ThinkingPolicy { level, answer_stream: true, ..ThinkingPolicy::INACTIVE };
+        for version in [None, Some((2, 1, 316)), Some(THINKING_DISPLAY_MIN_CLI)] {
+            assert_eq!(extra_args_for_version(&policy, version, false), [PARTIAL_MESSAGES_FLAG]);
+        }
+    }
+}
+
+#[test]
+fn thinking_retry_keeps_partial_flag() {
+    let policy = ThinkingPolicy { level: SinkLevel::Summary, answer_stream: true, ..ThinkingPolicy::INACTIVE };
+    assert_eq!(extra_args_for_version(&policy, None, true), [PARTIAL_MESSAGES_FLAG]);
+}
+
+#[test]
+fn unknown_partial_option_matches_only_the_rejected_option() {
+    for error in ["error: unknown option '--include-partial-messages'", "ERROR: Unknown Option `--include-partial-messages`", "unknown option: --include-partial-messages\n"] {
+        assert!(unknown_partial_messages_option(error), "{error}");
+    }
+    for error in ["unknown option '--model'\ntry --include-partial-messages", "unknown option '--include-partial-messages-extra'", "unknown option '--include-partial-messages=true'", "model said unknown option '--include-partial-messages'", ""] {
+        assert!(!unknown_partial_messages_option(error), "{error}");
+    }
+}
+
+pub(crate) fn answer_sink_at(home: &std::path::Path) -> (
+    Arc<crate::thinking::ThinkingSink>,
+    Arc<Mutex<Vec<crate::channel_reply::ProgressEvent>>>,
+) {
+    std::fs::create_dir_all(home.join("agents/agnes")).unwrap();
+    std::fs::write(home.join("config.toml"), "").unwrap();
+    std::fs::write(home.join("agents/agnes/agent.toml"), "").unwrap();
+    std::fs::write(home.join("agents/agnes/CONTRACT.toml"), "[boundaries]\nmust_not = ['private report']\n").unwrap();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let captured = got.clone();
+    let cb: crate::channel_reply::ProgressCallback = Box::new(move |event| captured.lock().unwrap().push(event));
+    let (_, sink) = crate::thinking::install(Some(ThinkingPolicy {
+        answer_stream: true, level: SinkLevel::Off, ..ThinkingPolicy::INACTIVE
+    }), Some(cb), crate::thinking::SinkCtx {
+        home: home.to_path_buf(), agent_id: "agnes".into(), redaction: None,
+    });
+    (sink.unwrap(), got)
+}
+
+pub(crate) const ANSWER_TOOL_FIXTURE: &[&str] = &[
+    r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}"#,
+    r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"先"}}}"#,
+    r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"查報表"}}}"#,
+    // Tool start must flush even when the text stop event is missing.
+    r#"{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}}}"#,
+    r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"先查報表"},{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"report.txt"}}]}}"#,
+    r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"tool result must not stream"}]}}"#,
+    r#"{"type":"stream_event","event":{"type":"message_stop"}}"#,
+    r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m2"}}}"#,
+    // API indices restart at zero, while answer block numbers keep increasing.
+    r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}"#,
+    r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"兩份報表一致。"}}}"#,
+    r#"{"type":"stream_event","event":{"type":"content_block_stop","index":0}}"#,
+    r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"兩份報表一致。"}]}}"#,
+    r#"{"type":"result","subtype":"success","is_error":false,"result":"兩份報表一致。"}"#,
+];
+
+pub(crate) fn answer_blocks(events: &[crate::channel_reply::ProgressEvent]) -> Vec<(usize, u64, String)> {
+    events.iter().filter_map(|event| match event {
+        crate::channel_reply::ProgressEvent::AnswerDelta(delta) => Some((delta.block, delta.epoch, delta.text.clone())),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn protected_answer_stream_requires_confirmed_signed_partial_flag() {
+    let cases = [
+        (true, false, None, true),
+        (true, false, Some(false), true),
+        (true, false, Some(true), true),
+        (false, false, None, false),
+        (false, true, Some(true), false),
+        (true, true, Some(true), true),
+        (true, true, Some(false), false),
+        (true, true, None, false),
+    ];
+    for (wants, isolation, signed, expected) in cases {
+        assert_eq!(
+            answer_stream_enabled(isolation, signed, wants),
+            expected,
+            "wants={wants} isolation={isolation} signed={signed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn text_delta_routed_when_answer_stream() {
+    let home = tempfile::tempdir().unwrap();
+    let (sink, got) = answer_sink_at(home.path());
+    crate::thinking::scope_turn(Some(sink), async {
+        let mut parser = ClaudeStreamThinking::new();
+        feed(&mut parser, PARTIAL_FIXTURE);
+        parser.finish();
+    }).await;
+    let events = got.lock().unwrap();
+    assert_eq!(answer_blocks(&events), [(0, 0, "兩份報表一致。".into())]);
+    assert!(!events.iter().any(|event| matches!(event, crate::channel_reply::ProgressEvent::Thinking(_))));
+}
+
+#[tokio::test]
+async fn tool_boundary_flushes_and_message_indices_do_not_reset_answer_blocks() {
+    let home = tempfile::tempdir().unwrap();
+    let (sink, got) = answer_sink_at(home.path());
+    crate::thinking::scope_turn(Some(sink), async {
+        let mut parser = ClaudeStreamThinking::new();
+        feed(&mut parser, &ANSWER_TOOL_FIXTURE[..4]);
+        assert_eq!(answer_blocks(&got.lock().unwrap()), [(0, 0, "先查報表".into())]);
+        feed(&mut parser, &ANSWER_TOOL_FIXTURE[4..]);
+        parser.finish();
+    }).await;
+    assert_eq!(answer_blocks(&got.lock().unwrap()), [
+        (0, 0, "先查報表".into()), (1, 0, "兩份報表一致。".into()),
+    ]);
+}
+
+#[tokio::test]
+async fn subagent_text_ignored() {
+    let home = tempfile::tempdir().unwrap();
+    let (sink, got) = answer_sink_at(home.path());
+    crate::thinking::scope_turn(Some(sink), async {
+        let mut parser = ClaudeStreamThinking::new();
+        feed(&mut parser, &PARTIAL_FIXTURE[..10]);
+        for line in ANSWER_TOOL_FIXTURE {
+            let mut event: Value = serde_json::from_str(line).unwrap();
+            event["parent_tool_use_id"] = serde_json::json!("task_1");
+            parser.observe(&event);
+        }
+        feed(&mut parser, &PARTIAL_FIXTURE[10..]);
+        parser.finish();
+    }).await;
+    assert_eq!(answer_blocks(&got.lock().unwrap()), [(0, 0, "兩份報表一致。".into())]);
+}
+
+#[tokio::test]
+async fn answer_stream_stays_stopped_after_retry_withhold_or_answerer_change() {
+    use crate::channel_reply::ProgressEvent;
+    for reason in ["fallback", "contract", "answerer"] {
+        let home = tempfile::tempdir().unwrap();
+        let (sink, got) = answer_sink_at(home.path());
+        crate::thinking::scope_turn(Some(sink), async {
+            let mut parser = ClaudeStreamThinking::new();
+            feed(&mut parser, PARTIAL_FIXTURE);
+            match reason {
+                "fallback" => crate::thinking::attempt_started("claude_cli_retry"),
+                "contract" => {
+                    let event = serde_json::json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"private report. "}}});
+                    parser.observe(&event);
+                    parser.finish();
+                }
+                _ => {
+                    crate::claude_runner::CHANNEL_REPLY_AGENT_ID.scope("other".into(), async {
+                        feed(&mut parser, PARTIAL_FIXTURE);
+                    }).await;
+                }
+            }
+            feed(&mut parser, PARTIAL_FIXTURE);
+            parser.finish();
+        }).await;
+        let events = got.lock().unwrap();
+        assert_eq!(answer_blocks(&events), [(0, 0, "兩份報表一致。".into())], "{reason}");
+        let resets: Vec<_> = events.iter().filter_map(|event| match event {
+            ProgressEvent::AnswerReset { reason } => Some(*reason), _ => None,
+        }).collect();
+        assert_eq!(resets, [if reason == "fallback" { "fallback" } else { "withheld" }]);
+    }
+}
+
+#[test]
 fn debug_log_elides_partial_messages_and_thinking() {
     for line in PARTIAL_FIXTURE {
         let parsed: Value = serde_json::from_str(line).unwrap();

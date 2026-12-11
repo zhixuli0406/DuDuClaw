@@ -22,8 +22,8 @@ import type { SystemStatus } from '@/lib/api';
 const AGENTS = [{ name: 'nova', display_name: 'Nova', status: 'active', role: 'main', sandboxed: false }];
 
 function LocationProbe() {
-  const { pathname, search } = useLocation();
-  return <div data-testid="loc">{pathname + search}</div>;
+  const { pathname, search, hash } = useLocation();
+  return <div data-testid="loc">{pathname + search + hash}</div>;
 }
 
 function renderAppAt(path: string) {
@@ -39,7 +39,7 @@ function renderAppAt(path: string) {
 
 async function expectLandsOn(from: string, to: string) {
   renderAppAt(from);
-  await waitFor(() => expect(screen.getByTestId('loc')).toHaveTextContent(to));
+  await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe(to));
 }
 
 function setEdition(profile: 'personal' | 'enterprise') {
@@ -80,6 +80,8 @@ beforeEach(() => {
   mockWsClient.call.mockImplementation((method: string) =>
     method === 'users.me'
       ? Promise.resolve({ user: useAuthStore.getState().user, bindings: [], dept_grants: [] })
+      : method === 'company_tools.list'
+      ? Promise.resolve({ builtin: [], sources: [], catalog: [], registry_state: 'ok' })
       : method === 'growth.snapshot'
       ? Promise.resolve(null)
       : REJECTS_TO_SAFE_DEFAULT.has(method)
@@ -101,18 +103,6 @@ describe('App routes — legacy paths land somewhere real (WP-A §2-8/§2-13)', 
     await expectLandsOn('/approvals', '/inbox');
   });
 
-  it('/mcp → the 整合 tab that actually renders it', async () => {
-    await expectLandsOn('/mcp', '/manage/integrations?tab=mcp');
-  });
-
-  it('/mcp-keys → the same tab (access keys live under 工具伺服器)', async () => {
-    await expectLandsOn('/mcp-keys', '/manage/integrations?tab=mcp');
-  });
-
-  it('/odoo → the Odoo tab', async () => {
-    await expectLandsOn('/odoo', '/manage/integrations?tab=odoo');
-  });
-
   it('/wizard → /welcome (the one real first-run surface)', async () => {
     await expectLandsOn('/wizard', '/welcome');
   });
@@ -121,6 +111,33 @@ describe('App routes — legacy paths land somewhere real (WP-A §2-8/§2-13)', 
     await expectLandsOn('/legacy-dashboard', '/');
   });
 });
+
+const legacyIntegrationsPath = ['', 'manage', 'integrations'].join('/');
+const companyToolsRedirects = [
+  [legacyIntegrationsPath, '/manage/tools'],
+  ...['mcp', 'notion', 'github', 'tools', 'unknown'].map(tab => [
+    `${legacyIntegrationsPath}?tab=${tab}`, '/manage/tools?tab=tools',
+  ]),
+  ...['google', 'odoo', 'keys', 'identity'].map(tab => [
+    `${legacyIntegrationsPath}?tab=${tab}`, `/manage/tools?tab=${tab}`,
+  ]),
+  [`${legacyIntegrationsPath}?tab=mcp&filter=hello%20world#details`, '/manage/tools?tab=tools&filter=hello+world#details'],
+  ['/marketplace', '/manage/tools?view=catalog'],
+  ['/marketplace?tab=google&filter=notes#catalog', '/manage/tools?filter=notes&view=catalog#catalog'],
+  ['/mcp', '/manage/tools?tab=tools'],
+  ['/mcp-keys', '/manage/tools?tab=keys'],
+  ['/odoo', '/manage/tools?tab=odoo'],
+  ['/mcp-keys?tab=google&filter=notes', '/manage/tools?tab=keys&filter=notes'],
+];
+
+for (const edition of ['enterprise', 'personal'] as const) {
+  describe(`App routes — company tools redirects (${edition})`, () => {
+    it.each(companyToolsRedirects)('%s → %s', async (from, to) => {
+      setEdition(edition);
+      await expectLandsOn(from, to);
+    });
+  });
+}
 
 describe('App routes — machine console access', () => {
   it.each(['employee', 'manager'] as const)('blocks %s from a direct console URL', async role => {

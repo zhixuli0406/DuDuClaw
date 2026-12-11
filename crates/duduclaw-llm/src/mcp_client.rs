@@ -508,6 +508,7 @@ enum McpTransport {
 /// read-until-matching-id loop suffices without a background reader task.
 pub struct McpClient {
     run_identity: Option<Box<dyn duduclaw_core::run_credential::RunLease>>,
+    request_boundary: Option<Arc<dyn ClientCallBoundary>>,
     transport: McpTransport,
     next_id: AtomicI64,
     timeout: Duration,
@@ -608,15 +609,19 @@ impl McpClient {
         stderr: std::process::Stdio,
         clear_env: bool,
     ) -> Result<Self, McpError> {
-        Self::spawn_and_handshake_bound(command, args, envs, timeout, stderr, clear_env, None).await
+        Self::spawn_and_handshake_bound(command, args, envs, timeout, stderr, clear_env, None, None).await
     }
 
     async fn spawn_and_handshake_bound(
         command: &str, args: &[String], envs: &[(String, String)], timeout: Duration,
         stderr: std::process::Stdio, clear_env: bool,
         binding: Option<duduclaw_core::run_credential::SpawnBinding>,
+        cwd: Option<&duduclaw_core::company_tools::cwd::AuthorizedCwd>,
     ) -> Result<Self, McpError> {
         let mut cmd = stdio_command(command, args, envs, stderr, clear_env)?;
+        if let Some(cwd) = cwd {
+            cwd.apply(cmd.as_std_mut()).map_err(|e| McpError::Spawn(e.to_string()))?;
+        }
         if binding.is_some() {
             cmd.env_remove(duduclaw_core::run_credential::ENV_IDENTITY_URL);
         }
@@ -643,6 +648,7 @@ impl McpClient {
                 stdout: BufReader::new(stdout),
             },
             run_identity: None,
+            request_boundary: None,
             next_id: AtomicI64::new(1),
             timeout,
             label: command.to_string(),
@@ -684,6 +690,16 @@ impl McpClient {
             .build()
             .map_err(|_| McpError::Spawn("MCP HTTP client unavailable".into()))?;
 
+        Self::connect_http_with_client(url, headers, timeout, http).await
+    }
+
+    /// Host-managed probes can supply a DNS-pinned, non-redirecting client.
+    pub async fn connect_http_with_client(
+        url: &str, headers: &[(String, String)], timeout: Duration, http: reqwest::Client,
+    ) -> Result<Self, McpError> {
+        if !http_endpoint_allowed(url) {
+            return Err(McpError::Spawn("MCP HTTP endpoint is not allowed".into()));
+        }
         let mut client = Self {
             transport: McpTransport::Http {
                 http,
@@ -694,6 +710,7 @@ impl McpClient {
                 legacy: None,
             },
             run_identity: None,
+            request_boundary: None,
             next_id: AtomicI64::new(1),
             timeout,
             label: "remote-http".into(),
@@ -732,6 +749,7 @@ impl McpClient {
                 legacy: None,
             },
             run_identity: None,
+            request_boundary: None,
             next_id: AtomicI64::new(1),
             timeout: recipe.operation_timeout,
             label: "scoped-http".into(),
@@ -1126,6 +1144,11 @@ impl McpClient {
                 .await
                 .map_err(|_| McpError::Io("scoped MCP authority is no longer valid".into()))?;
         }
+        // Every POST, including discovery, notifications and protocol rounds,
+        // keeps registration authority through the credential-bearing send.
+        let _request_lease = self.request_boundary.as_ref().map(|boundary|
+            boundary.begin_transport_request()).transpose()
+            .map_err(|_| McpError::Io("MCP registration no longer permits transport".into()))?;
         let mut req = http
             .post(legacy.as_ref().map(|l| l.endpoint.as_str()).unwrap_or(url.as_str()))
             .timeout(timeout)
@@ -1336,6 +1359,9 @@ pub trait ClientCallLease: Send + Sync {
 /// Admission sees final arguments; completion is based on model-visible payload.
 #[async_trait]
 pub trait ClientCallBoundary: Send + Sync {
+    /// Transport admission only; tool approval remains in begin_scoped_call.
+    /// The caller holds this owned lease across each HTTP send.
+    fn begin_transport_request(&self) -> Result<Option<Box<dyn ClientCallLease>>, String> { Ok(None) }
     /// Runs before collision resolution and model exposure. The same boundary
     /// owns call admission; a failed listing must never produce an ungated slot.
     fn filter_tools(&self, _tools: &mut Vec<McpToolDef>) -> Result<(), String> { Ok(()) }
@@ -1532,6 +1558,9 @@ impl ToolRegistry {
         let mut scoped_operation_timeouts = HashMap::new();
         let mut closed_client_indices = HashSet::new();
         for (index, (name, client)) in clients.iter_mut().enumerate() {
+            if let RegistryClient::Persistent(client) = client {
+                client.request_boundary = client_boundaries.get(&index).cloned();
+            }
             if let RegistryClient::ScopedHttp(slot) = client {
                 if name.trim().is_empty() {
                     return Err(McpError::Spawn(
@@ -3078,6 +3107,31 @@ mod process_tree_cancellation_tests {
 #[cfg(test)]
 mod execution_backend_equivalence_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_loop_stdio_keeps_cwd_handle_after_symlink_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let approved = root.path().join("agents/alice/work");
+        let moved = root.path().join("agents/alice/held");
+        let bob = root.path().join("agents/bob");
+        std::fs::create_dir_all(&approved).unwrap();
+        std::fs::create_dir_all(&bob).unwrap();
+        let definition = serde_json::json!({"command":"/bin/sh", "cwd":approved});
+        let cwd = duduclaw_core::company_tools::fingerprint::spawn_cwd(root.path(), "alice", &definition).unwrap().unwrap();
+        let script = root.path().join("fake-server.sh");
+        let report = root.path().join("cwd.txt");
+        std::fs::write(&script, "#!/bin/sh\npwd -P > \"$1\"\n").unwrap();
+        std::fs::rename(&approved, &moved).unwrap();
+        std::os::unix::fs::symlink(&bob, &approved).unwrap();
+        let result = McpClient::spawn_and_handshake_bound(
+            "/bin/sh", &[script.to_str().unwrap().into(), report.to_str().unwrap().into()],
+            &[], Duration::from_secs(5), std::process::Stdio::null(), true, None, Some(&cwd),
+        ).await;
+        drop(cwd);
+        assert!(result.is_err(), "the fake server reports cwd and exits before handshake");
+        assert_eq!(std::fs::read_to_string(report).unwrap().trim(), moved.canonicalize().unwrap().to_str().unwrap());
+    }
 
     #[test]
     fn every_stdio_frame_redacts_run_credentials_before_dispatch() {

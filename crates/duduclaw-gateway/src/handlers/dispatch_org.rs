@@ -325,6 +325,13 @@ impl MethodHandler {
                 boxed_frame(|| self.handle_users_audit_log(params)).await
             }
 
+            method if method.split('.').next() == Some("company_tools") => {
+                require_admin!();
+                boxed_frame(|| self.handle_company_tools_rpc(method, params, ctx)).await
+            }
+            method if method.split('.').take(2).eq(["me", "tools"]) => {
+                boxed_frame(|| self.handle_me_tools_rpc(method, params, ctx)).await
+            }
             "mcp.list" => {
                 require_admin!();
                 boxed_frame(|| self.handle_mcp_list()).await
@@ -791,6 +798,9 @@ impl MethodHandler {
             // fails closed ("session not found") before any turns are exposed.
             "chat.sessions.history" => boxed_frame(|| self.handle_chat_sessions_history(params, ctx)).await,
             "chat.sessions.continue" => boxed_frame(|| self.handle_chat_sessions_continue(params, ctx)).await,
+            // Ownership is resolved from the authenticated member, even for Admin.
+            "chat.threads.list" | "chat.threads.open" | "chat.threads.history" =>
+                boxed_frame(|| self.handle_chat_threads(method, params, ctx)).await,
             // RM-173: restore one of the caller's own archived conversations.
             // Same session-resolved gate as `chat.sessions.history`, plus
             // write-scope (own conversation only in the filtered mode).

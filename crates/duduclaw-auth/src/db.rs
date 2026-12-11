@@ -179,11 +179,29 @@ impl UserDb {
     /// Seed a newly created MFA policy table atomically with the verified
     /// installation default. Existing policy values are never overwritten.
     pub fn new_with_mfa_default(db_path: &Path, enforced: bool) -> Result<Self, String> {
+        Self::new_admitted(db_path, enforced, None)
+    }
+
+    /// Initialize under the caller's existing seat reservation. The reservation
+    /// must cover this database's home; migrations and recounts still run.
+    pub fn new_under_admission(db_path: &Path,
+        admission: &duduclaw_core::agent_seats::SeatAdmission) -> Result<Self, String> {
+        Self::new_admitted(db_path, false, Some(admission))
+    }
+
+    fn new_admitted(db_path: &Path, enforced: bool,
+        borrowed: Option<&duduclaw_core::agent_seats::SeatAdmission>) -> Result<Self, String> {
         let home = if db_path == Path::new(":memory:") { None }
             else { Some(db_path.parent().ok_or("user database has no home")?.to_path_buf()) };
+        if borrowed.is_some_and(|admission| home.as_deref() != Some(admission.home())) {
+            return Err("user database seat admission home mismatch".into());
+        }
         // RM-212 migration participates in the same lock as creates and imports.
-        let admission = home.as_deref().map(duduclaw_core::agent_seats::SeatAdmission::acquire)
-            .transpose().map_err(|e| e.to_string())?;
+        let owned = if borrowed.is_none() {
+            home.as_deref().map(duduclaw_core::agent_seats::SeatAdmission::acquire)
+                .transpose().map_err(|e| e.to_string())?
+        } else { None };
+        let admission = borrowed.or(owned.as_ref());
         // Create private databases before SQLite opens them so WAL/SHM inherit
         // owner-only permissions. Never reopen an existing inode just to chmod:
         // closing that descriptor would drop this process's SQLite locks.
@@ -461,6 +479,8 @@ impl UserDb {
         crate::mfa::bootstrap::migrate(&conn)?;
         // M87-U1 / 216-P1: additive member self-create tables (after department grants).
         crate::self_create::migrate(&conn)?;
+        // M88-U1: member/department model tier ceilings are authorization data.
+        migrate_model_tier_caps(&conn)?;
         // L1-B4 chat-proof revocation: a fresh, non-reusable id per handshake.
         // Legacy proofs stay NULL; they cannot match an RM-028 receipt.
         if !has_column(&conn, "channel_identities", "proof_id")? {
@@ -2514,13 +2534,35 @@ pub fn restore_shared_bindings_in_transaction(
 /// Grant cleanup runs in the user's UPDATE/DELETE transaction, including raw
 /// SQL writers. Existing user writers own the ACL generation bump. Triggers
 /// cannot identify the authenticated actor, so audit attribution is system.
+pub(crate) fn migrate_model_tier_caps(conn: &Connection) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS model_tier_caps (
+            scope TEXT NOT NULL CHECK (scope IN ('user','department')),
+            subject TEXT NOT NULL,
+            level_id TEXT NOT NULL,
+            set_by TEXT NOT NULL,
+            set_at TEXT NOT NULL,
+            PRIMARY KEY (scope, subject));
+         CREATE TRIGGER IF NOT EXISTS model_tier_caps_user_delete AFTER DELETE ON users
+         BEGIN
+            UPDATE auth_meta SET value=value+1 WHERE key='acl_generation'
+                AND EXISTS(SELECT 1 FROM model_tier_caps WHERE scope='user' AND subject=OLD.id);
+            DELETE FROM model_tier_caps WHERE scope='user' AND subject=OLD.id;
+         END;",
+    ).map_err(|e| format!("failed to migrate model tier caps: {e}"))?;
+    crate::model_tier_epoch::migrate(&tx)?;
+    tx.commit().map_err(|e| format!("failed to migrate model tier caps: {e}"))
+}
+
 fn migrate_department_grants(conn: &Connection) -> Result<(), String> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|e| format!("failed to migrate department grants: {e}"))?;
+    dept_grants_skills_install_v188(&tx)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS department_manager_grants (
             user_id TEXT NOT NULL, department TEXT NOT NULL,
-            grp TEXT NOT NULL CHECK (grp IN ('schedules','automation','skills','cost','egress_review')),
+            grp TEXT NOT NULL CHECK (grp IN ('schedules','automation','skills','skills_install','cost','egress_review')),
             granted_by TEXT NOT NULL, granted_at TEXT NOT NULL,
             PRIMARY KEY (user_id, department, grp));
          CREATE TABLE IF NOT EXISTS main_agent_users (
@@ -2554,4 +2596,81 @@ fn migrate_department_grants(conn: &Connection) -> Result<(), String> {
          END;",
     ).map_err(|e| format!("failed to migrate department grants: {e}"))?;
     tx.commit().map_err(|e| format!("failed to migrate department grants: {e}"))
+}
+
+/// Rebuild the legacy CHECK constraint atomically, retaining every grant and
+/// its provenance. Cleanup triggers belong to users and are recreated by the
+/// enclosing migration before commit. No new authority is backfilled.
+fn dept_grants_skills_install_v188(conn: &Connection) -> Result<(), String> {
+    let sql: Option<String> = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='department_manager_grants'",
+        [], |row| row.get(0),
+    ).optional().map_err(|e| format!("dept_grants_skills_install_v188: {e}"))?;
+    if sql.is_none_or(|sql| sql.contains("'skills_install'")) { return Ok(()); }
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS department_grants_user_update;
+         DROP TRIGGER IF EXISTS department_grants_user_delete;
+         CREATE TABLE department_manager_grants_v188 (
+            user_id TEXT NOT NULL, department TEXT NOT NULL,
+            grp TEXT NOT NULL CHECK (grp IN ('schedules','automation','skills','skills_install','cost','egress_review')),
+            granted_by TEXT NOT NULL, granted_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, department, grp));
+         INSERT INTO department_manager_grants_v188 SELECT * FROM department_manager_grants;
+         DROP TABLE department_manager_grants;
+         ALTER TABLE department_manager_grants_v188 RENAME TO department_manager_grants;"
+    ).map_err(|e| format!("dept_grants_skills_install_v188: {e}"))
+}
+
+#[cfg(test)]
+mod skills_install_migration_tests {
+    use super::*;
+
+    #[test]
+    fn dept_grants_skills_install_v188_preserves_grants_and_cleanup() {
+        let (db, _path) = crate::test_support::test_db();
+        let manager = db.create_user("manager@example.test", "manager", "password-test", UserRole::Manager).unwrap();
+        let conn = db.conn();
+        conn.execute_batch(
+            "DROP TRIGGER department_grants_user_update;
+             DROP TRIGGER department_grants_user_delete;
+             DROP TABLE department_manager_grants;
+             CREATE TABLE department_manager_grants (
+                user_id TEXT NOT NULL, department TEXT NOT NULL,
+                grp TEXT NOT NULL CHECK (grp IN ('schedules','automation','skills','cost','egress_review')),
+                granted_by TEXT NOT NULL, granted_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, department, grp));"
+        ).unwrap();
+        conn.execute("INSERT INTO department_manager_grants VALUES (?1,'sales','skills','admin','original')", [&manager.id]).unwrap();
+        migrate_department_grants(&conn).unwrap();
+        migrate_department_grants(&conn).unwrap();
+        let row: (String, String, String) = conn.query_row(
+            "SELECT grp, granted_by, granted_at FROM department_manager_grants", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(row, ("skills".into(), "admin".into(), "original".into()));
+        conn.execute("INSERT INTO department_manager_grants VALUES (?1,'sales','skills_install','admin','new')", [&manager.id]).unwrap();
+        assert!(conn.execute("INSERT INTO department_manager_grants VALUES (?1,'sales','unknown','admin','new')", [&manager.id]).is_err());
+        conn.execute("UPDATE users SET role='employee' WHERE id=?1", [&manager.id]).unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM department_manager_grants", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod admitted_open_tests {
+    use super::*;
+
+    #[test]
+    fn admitted_open_keeps_migrations_and_rejects_foreign_home() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let admission = duduclaw_core::agent_seats::SeatAdmission::acquire(home.path()).unwrap();
+        let db = UserDb::new_under_admission(&home.path().join("users.db"), &admission).unwrap();
+        assert!(db.list_users().unwrap().is_empty());
+        assert!(db.acl_generation().is_ok());
+        assert!(db.conn().query_row("SELECT COUNT(*) FROM avatar_seat_grants", [],
+            |row| row.get::<_, i64>(0)).is_ok());
+        assert!(UserDb::new_under_admission(&other.path().join("users.db"), &admission).is_err());
+        assert!(!other.path().join("users.db").exists());
+        assert!(UserDb::new_under_admission(Path::new(":memory:"), &admission).is_err());
+    }
 }

@@ -978,27 +978,76 @@ pub struct RevocationTarget {
     pub policy: OutboundPolicy,
 }
 
+impl Drop for RevocationTarget {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.token.zeroize();
+        self.creds.client_id.zeroize();
+        self.creds.client_secret.zeroize();
+    }
+}
+
 pub fn revocation_target(home: &Path, agent_id: &str, server: &str) -> Option<RevocationTarget> {
     let rec = store::get(home, agent_id, server).ok()??;
     let secrets = store::open(home, &rec).ok()?;
     let o = secrets.oauth?;
-    let endpoint = Url::parse(o.revocation_endpoint.as_deref()?).ok()?;
-    let mcp_url = Url::parse(&secrets.url).ok()?;
-    let (token, hint) = match o.refresh_token {
-        Some(r) if !r.is_empty() => (r, "refresh_token"),
-        _ => (o.access_token, "access_token"),
+    make_revocation_target(
+        &secrets.url, o.revocation_endpoint.as_deref()?,
+        &o.client_id, o.client_secret.as_deref(), &o.token_endpoint_auth,
+        &o.access_token, o.refresh_token.as_deref(),
+    )
+}
+
+/// Shared target construction for employee and per-person OAuth grants.
+pub(crate) fn make_revocation_target(
+    url: &str, endpoint: &str, client_id: &str, client_secret: Option<&str>,
+    token_endpoint_auth: &str, access_token: &str, refresh_token: Option<&str>,
+) -> Option<RevocationTarget> {
+    let endpoint = Url::parse(endpoint).ok()?;
+    let mcp_url = Url::parse(url).ok()?;
+    let (token, hint) = match refresh_token.filter(|token| !token.is_empty()) {
+        Some(token) => (token, "refresh_token"),
+        None if !access_token.is_empty() => (access_token, "access_token"),
+        None => return None,
     };
     Some(RevocationTarget {
         endpoint,
         creds: ClientCredentials {
-            client_id: o.client_id,
-            client_secret: o.client_secret,
-            token_endpoint_auth: o.token_endpoint_auth,
+            client_id: client_id.to_string(),
+            client_secret: client_secret.map(str::to_string),
+            token_endpoint_auth: token_endpoint_auth.to_string(),
         },
-        token,
+        token: token.to_string(),
         hint,
         policy: OutboundPolicy::for_mcp_url(&mcp_url),
     })
+}
+
+/// Read before local removal if the caller needs provider-revocation metadata.
+/// Storage errors are errors, never a lookup of another person's/shared token.
+pub fn member_revocation_target(home: &Path, user_id: &str, server: &str) -> Result<Option<RevocationTarget>, String> {
+    let Some(record) = super::member_store::get(home, user_id, server)? else { return Ok(None); };
+    let tokens = super::member_store::open(home, &record)?;
+    super::company_store::get(home, server)?.ok_or("remote MCP company definition missing")?;
+    let definition = super::company_store::load_definition(home, server)?;
+    let client = definition.oauth.as_ref().ok_or("remote MCP OAuth client missing")?;
+    let Some(endpoint) = client.revocation_endpoint.as_ref() else { return Ok(None); };
+    Ok(make_revocation_target(
+        &definition.url, endpoint, &client.client_id,
+        client.client_secret.as_ref().map(|v| v.as_str()), &client.token_endpoint_auth,
+        &tokens.access_token, tokens.refresh_token.as_ref().map(|v| v.as_str()),
+    ))
+}
+
+/// Revoke local access even if decryption/provider metadata is unavailable.
+pub fn disconnect_member(home: &Path, user_id: &str, server: &str) -> Result<bool, String> {
+    super::member_store::remove(home, user_id, server)
+}
+
+/// Local company removal primitive. Provider outcomes follow the same policy
+/// as `revoke_at_provider`, never an unverified claim of upstream revocation.
+pub fn disconnect_members_for_server(home: &Path, server: &str) -> Result<usize, String> {
+    Ok(super::member_store::remove_server(home, server)?.len())
 }
 
 /// Dynamic providers do not establish the upstream account or shared-grant
@@ -1044,6 +1093,9 @@ pub fn status_list(home: &Path, agent_filter: Option<&str>) -> Result<Vec<Value>
 /// Why the bridge has no usable credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthError {
+    /// A personal grant is mandatory; never substitute a shared credential.
+    MemberRequired,
+    CompanyRequired,
     /// Not connected / needs sign-in; the message tells the operator what to do.
     NotConnected(String),
     /// A transient failure (network, token endpoint down).
@@ -1054,6 +1106,8 @@ impl std::fmt::Display for AuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             // This Display is used by every bridge transport and model-visible RPC.
+            Self::CompanyRequired => f.write_str("管理員尚未連線這個工具，請洽管理員重新連線。"),
+            Self::MemberRequired => f.write_str(super::member_credential::CONNECT_ACCOUNT),
             Self::NotConnected(_) => f.write_str("MCP sign-in unavailable; reconnect in the dashboard"),
             Self::Transient(_) => f.write_str("MCP sign-in temporarily unavailable; retry later"),
         }
@@ -1099,6 +1153,15 @@ fn load_usable(
     agent_id: &str,
     server: &str,
 ) -> Result<(RemoteServerRecord, RemoteSecrets), AuthError> {
+    // Member mode must never reach legacy shared credentials, including event
+    // polling. The run-bound member route is implemented separately.
+    let registry = duduclaw_core::company_tools::CompanyTools::load(home)
+        .map_err(|_| AuthError::NotConnected("company tool registry unavailable".into()))?;
+    let source = registry.source(server).map_err(|_| AuthError::NotConnected("company tool registry unavailable".into()))?
+        .ok_or_else(|| not_connected(agent_id, server, "is not registered"))?;
+    if !source.enabled || source.auth_mode == duduclaw_core::company_tools::AuthMode::Member {
+        return Err(not_connected(agent_id, server, "requires a verified member connection"));
+    }
     let rec = store::get(home, agent_id, server)
         .map_err(AuthError::Transient)?
         .ok_or_else(|| not_connected(agent_id, server, "is not set up"))?;
@@ -1235,7 +1298,12 @@ pub async fn upstream_auth(
     force_refresh: bool,
     seen: Option<&str>,
 ) -> Result<UpstreamAuth, AuthError> {
-    upstream_auth_inner(home, agent_id, server, None, force_refresh, seen).await
+    let source = bridge_source(home, agent_id, server)?;
+    match source.auth_mode {
+        duduclaw_core::company_tools::AuthMode::Member => Err(AuthError::MemberRequired),
+        duduclaw_core::company_tools::AuthMode::None => anonymous_auth(home, agent_id, server),
+        duduclaw_core::company_tools::AuthMode::Company => company_auth(home, agent_id, server, None, force_refresh, seen, &source).await,
+    }
 }
 
 /// Credential access for the native employee bridge, including revalidation
@@ -1246,10 +1314,129 @@ pub(super) async fn upstream_auth_for_bridge(
     agent_id: &str,
     server: &str,
     agent_token: &str,
+    run: Option<&super::member_credential::BridgeCredential>,
     force_refresh: bool,
     seen: Option<&str>,
 ) -> Result<UpstreamAuth, AuthError> {
-    upstream_auth_inner(home, agent_id, server, Some(agent_token), force_refresh, seen).await
+    super::bridge::verify_identity(home, agent_id, agent_token).map_err(AuthError::Transient)?;
+    let source = bridge_source(home, agent_id, server)?;
+    let auth = match source.auth_mode {
+        duduclaw_core::company_tools::AuthMode::Member =>
+            run.ok_or(AuthError::MemberRequired)?.auth(home, agent_id, server, force_refresh, seen).await?,
+        duduclaw_core::company_tools::AuthMode::None => anonymous_auth(home, agent_id, server)?,
+        duduclaw_core::company_tools::AuthMode::Company =>
+            company_auth(home, agent_id, server, Some(agent_token), force_refresh, seen, &source).await?,
+    };
+    // A mode/definition change during IPC/refresh cannot deliver the old mode.
+    if bridge_source(home, agent_id, server)? != source {
+        return Err(AuthError::NotConnected("company tool changed".into()));
+    }
+    super::bridge::verify_identity(home, agent_id, agent_token).map_err(AuthError::Transient)?;
+    Ok(auth)
+}
+
+/// Read the live mode before opening any token store. Assignment is required
+/// even for trusted gateway event polling.
+fn bridge_source(home: &Path, agent: &str, server: &str) -> Result<duduclaw_core::company_tools::ToolSource, AuthError> {
+    use duduclaw_core::company_tools::{CompanyTools, SourceKind};
+    let unavailable = || not_connected(agent, server, "is unavailable");
+    let registry = CompanyTools::load(home).map_err(|_| unavailable())?;
+    let source = registry.source(server).map_err(|_| unavailable())?.ok_or_else(unavailable)?;
+    if !source.enabled || source.kind != SourceKind::Remote
+        || !registry.assigned_agents(server).map_err(|_| unavailable())?.iter().any(|id| id == agent) {
+        return Err(unavailable());
+    }
+    Ok(source)
+}
+
+fn anonymous_auth(home: &Path, agent: &str, server: &str) -> Result<UpstreamAuth, AuthError> {
+    let url = if super::company_store::get(home, server).map_err(AuthError::NotConnected)?.is_some() {
+        super::company_store::load_definition(home, server).map_err(AuthError::NotConnected)?.url.to_string()
+    } else {
+        let record = store::get(home, agent, server).map_err(AuthError::NotConnected)?
+            .ok_or_else(|| not_connected(agent, server, "is unavailable"))?;
+        store::open(home, &record).map_err(AuthError::NotConnected)?.url
+    };
+    // No token, OAuth, or custom header from either store reaches this lane.
+    Ok(UpstreamAuth { url: validate_remote_url(&url).map_err(AuthError::NotConnected)?,
+        authorization: None, expires_at: None, headers: vec![] })
+}
+
+pub(super) fn server_stream(home: &Path, agent: &str, server: &str) -> Result<bool, AuthError> {
+    let source = bridge_source(home, agent, server)?;
+    if source.auth_mode == duduclaw_core::company_tools::AuthMode::Company
+        && source.origin == duduclaw_core::company_tools::Origin::Migrated {
+        if let Some(record) = store::get(home, agent, server).map_err(AuthError::NotConnected)? {
+            return Ok(record.server_stream);
+        }
+    }
+    Ok(super::company_store::get(home, server).map_err(AuthError::NotConnected)?.is_some_and(|r| r.server_stream))
+}
+
+fn company_upstream(record: &super::company_store::CompanyServerRecord, secrets: &super::company_store::CompanySecrets)
+    -> Result<UpstreamAuth, AuthError>
+{
+    let url = validate_remote_url(&secrets.definition.url).map_err(AuthError::NotConnected)?;
+    let scope = secrets.oauth_tokens.as_ref().and_then(|t| t.scope.as_ref()).map(|s| s.as_str()).unwrap_or("");
+    let client = secrets.definition.oauth.as_ref();
+    if crate::google_oauth_policy::is_google_oauth_route("remote_mcp", client.map(|c| c.issuer.as_str()).unwrap_or(""),
+        url.as_str(), client.map(|c| c.token_endpoint.as_str()).unwrap_or(""), scope.split_whitespace()) {
+        return Err(AuthError::CompanyRequired);
+    }
+    let authorization = match record.auth {
+        AuthKind::None => None,
+        AuthKind::Bearer => Some(format!("Bearer {}", secrets.bearer.as_ref().ok_or(AuthError::CompanyRequired)?.as_str())),
+        AuthKind::Oauth => Some(super::scoped_auth::authorization(secrets.oauth_tokens.as_ref().ok_or(AuthError::CompanyRequired)?).to_string()),
+    };
+    let headers = secrets.definition.headers.iter().map(|(k, v)| (k.clone(), v.to_string())).collect();
+    Ok(UpstreamAuth { url, authorization, expires_at: record.access_expires_at, headers })
+}
+
+async fn company_auth(home: &Path, agent: &str, server: &str, agent_token: Option<&str>, force: bool, seen: Option<&str>,
+    source: &duduclaw_core::company_tools::ToolSource) -> Result<UpstreamAuth, AuthError>
+{
+    use super::{company_store, scoped_auth};
+    // Only migrated registrations retain the legacy per-employee precedence.
+    // A broken/disconnected legacy row is an error, not a switch of accounts.
+    if source.origin == duduclaw_core::company_tools::Origin::Migrated
+        && store::get(home, agent, server).map_err(AuthError::NotConnected)?.is_some() {
+        return upstream_auth_inner(home, agent, server, agent_token, force, seen).await;
+    }
+    let load = || company_store::load_company_connection(home, server, source.auth_mode)
+        .map_err(|_| AuthError::CompanyRequired);
+    let (record, secrets) = load()?;
+    let current = company_upstream(&record, &secrets)?;
+    if record.auth != AuthKind::Oauth {
+        if force && record.auth != AuthKind::None { return Err(AuthError::CompanyRequired); }
+        return Ok(current);
+    }
+    if !force && !scoped_auth::expiring(record.access_expires_at) { return Ok(current); }
+    let _lock = scoped_auth::refresh_lock(home, "company", "company", server).await.map_err(AuthError::Transient)?;
+    if let Some(token) = agent_token { super::bridge::verify_identity(home, agent, token).map_err(AuthError::Transient)?; }
+    if bridge_source(home, agent, server)? != *source { return Err(AuthError::CompanyRequired); }
+    let (record, secrets) = load()?;
+    let current = company_upstream(&record, &secrets)?;
+    if !scoped_auth::expiring(record.access_expires_at)
+        && (!force || seen.is_some_and(|seen| Some(seen) != current.authorization.as_deref())) { return Ok(current); }
+    let tokens = secrets.oauth_tokens.as_ref().ok_or(AuthError::CompanyRequired)?;
+    let fresh = scoped_auth::refresh(&secrets.definition, tokens).await;
+    if let Some(token) = agent_token { super::bridge::verify_identity(home, agent, token).map_err(AuthError::Transient)?; }
+    let _lease = duduclaw_core::company_tools::authority::transport_lease(home).map_err(|_| AuthError::CompanyRequired)?;
+    if bridge_source(home, agent, server)? != *source { return Err(AuthError::CompanyRequired); }
+    let (next, expiry) = match fresh {
+        Ok(fresh) => fresh,
+        Err(TokenError::InvalidGrant(_)) => {
+            company_store::update_if_current(home, &record, |r, _| { r.status = ConnStatus::NeedsReauth; })
+                .map_err(AuthError::NotConnected)?;
+            return Err(AuthError::CompanyRequired);
+        },
+        Err(_) => return Err(AuthError::Transient("refresh unavailable".into())),
+    };
+    if !company_store::update_if_current(home, &record, |r, s| {
+        r.access_expires_at = expiry; s.oauth_tokens = Some(next);
+    }).map_err(AuthError::NotConnected)? { return Err(AuthError::CompanyRequired); }
+    let (record, secrets) = load()?;
+    company_upstream(&record, &secrets)
 }
 
 async fn upstream_auth_inner(
@@ -1604,6 +1791,19 @@ mod tests {
     }
 
     fn bridge_test_token(home: &Path) -> String {
+        // Credential reads now share the fail-closed company registry boundary.
+        let rows = store::load_all(home).unwrap();
+        crate::company_tools_migrate::initialize_fixture(home, |writer| {
+            use duduclaw_core::company_tools::{ToolSource,SourceKind,AuthMode,DefaultPolicy,Origin};
+            for row in &rows {
+                let at = store::now_rfc3339();
+                writer.upsert_source(&ToolSource { server:row.server.clone(),kind:SourceKind::Remote,display_name:None,
+                    enabled:true,auth_mode:AuthMode::Company,default_policy:DefaultPolicy::Legacy,origin:Origin::Migrated,
+                    added_at:at.clone(),updated_at:at.clone(),added_by:"fixture".into(),updated_by:"fixture".into() })?;
+                writer.assign(&row.server, &row.agent_id, &at, "fixture")?;
+            }
+            Ok(())
+        }).unwrap();
         let key = duduclaw_core::ensure_identity_key(home).unwrap();
         duduclaw_core::mint_identity_token(&key, "a1")
     }
@@ -1830,7 +2030,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let token = bridge_test_token(dir.path());
         for (agent, token) in [("a1", ""), ("other", token.as_str()), ("a1", "forged")] {
-            let err = upstream_auth_for_bridge(dir.path(), agent, "missing", token, false, None)
+            let err = upstream_auth_for_bridge(dir.path(), agent, "missing", token, None, false, None)
                 .await.err().expect("invalid identity must not read credentials");
             assert!(matches!(&err, AuthError::Transient(reason)
                 if reason == "MCP remote bridge identity rejected"), "{err:?}");
@@ -1843,7 +2043,7 @@ mod tests {
     async fn bridge_auth_refuses_records_that_are_not_connected() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let e = upstream_auth_for_bridge(home, "a1", "missing", &bridge_test_token(home), false, None)
+        let e = upstream_auth_for_bridge(home, "a1", "missing", &bridge_test_token(home), None, false, None)
             .await
             .err()
             .unwrap();
@@ -1855,7 +2055,7 @@ mod tests {
             &super::super::bridge_def::candidate_def("https://mcp.example.com/mcp"),
         )
         .unwrap();
-        let e = upstream_auth_for_bridge(home, "a1", "s1", &bridge_test_token(home), false, None)
+        let e = upstream_auth_for_bridge(home, "a1", "s1", &bridge_test_token(home), None, false, None)
             .await
             .err()
             .unwrap();
@@ -1896,7 +2096,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = match upstream_auth_for_bridge(home, "a1", "legacy-google", &bridge_test_token(home), false, None).await {
+        let err = match upstream_auth_for_bridge(home, "a1", "legacy-google", &bridge_test_token(home), None, false, None).await {
             Err(err) => err,
             Ok(_) => panic!("legacy Google credential must be fenced"),
         };
@@ -1960,7 +2160,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = match upstream_auth_for_bridge(home, "a1", "legacy-google-bearer", &bridge_test_token(home), false, None).await {
+        let err = match upstream_auth_for_bridge(home, "a1", "legacy-google-bearer", &bridge_test_token(home), None, false, None).await {
             Err(err) => err,
             Ok(_) => panic!("legacy Google-hosted bearer must be fenced"),
         };
@@ -2026,3 +2226,7 @@ mod tests {
         assert!(oauth_secret_matches_google(&stored));
     }
 }
+
+#[cfg(test)]
+#[path = "connect_mode_tests.rs"]
+mod mode_tests;

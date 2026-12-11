@@ -65,7 +65,7 @@ export function MessageBubble({
             ))}
           </div>
         )}
-        {message.content && (message.role === 'assistant' ? (
+        {message.content && (message.role === 'assistant' && message.noticeKind !== 'owner_question' ? (
           <MarkdownContent text={message.content} citations={citations} onOpen={(chunkId) => setOpenChunk(chunkId)} />
         ) : (
           <div className={cn('whitespace-pre-wrap break-words', isSystem && 'flex items-start gap-1.5')}>

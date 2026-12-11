@@ -433,14 +433,33 @@ impl MethodHandler {
         // refusal carries the counted employees for the (Admin) dashboard.
         let batch_admission = match self.admit_agent_seats(names.len(), None).await {
             Ok(admission) => admission,
-            Err(refusal) => return Ok(seat_refusal_result(refusal)),
+            Err(refusal) => {
+                let mut result = seat_refusal_result(refusal);
+                result["steps"] = json!(names.iter().map(|agent|
+                    json!({"agent":agent,"status":"skipped","error_code":"seat_limit"})).collect::<Vec<_>>());
+                return Ok(result);
+            }
         };
         let premium_dir = if roles.iter().any(|r|r.premium) {
             self.premium_dir_unlocked().await.map_err(|_|"Premium templates are locked")?
         } else { self.home_dir.join("company_templates") };
         let role_targets: BTreeMap<String,String> = roles.iter().zip(&names).map(|(r,n)|(r.role.role_id.clone(),n.clone())).collect();
+        // Revalidate after taking admission: an earlier creator could have
+        // published between the preview check and the batch reservation.
+        for target in &names {
+            if self.home_dir.join("agents").join(target).symlink_metadata().is_ok() {
+                return Err("Employee name already exists".into());
+            }
+        }
+        let mut journal = crate::expert_replace_journal::ReplaceJournal::creation(&self.home_dir, id)
+            .map_err(|e| e.to_string())?;
+        journal.team_creation = true;
+        journal.save(&self.home_dir).map_err(|e| e.to_string())?;
         let mut created = vec![];
+        let mut attempted = 0;
+        let outcome: Result<(), (&str, Value)> = async {
         for (index, mut item) in roles.into_iter().enumerate() {
+            attempted = index;
             // Reload and validate from disk before each employee creation. A
             // concurrent narrowing or unreadable/tampered template stops the batch.
             if let Some(key) = id.strip_prefix("company:") {
@@ -450,52 +469,133 @@ impl MethodHandler {
                     Err(error) => Some(error),
                 };
                 if let Some(error) = refusal {
-                    return Ok(json!({"success":false,"agents":created,"warning":"template_changed",
-                        "error":format!("已停止建立其餘員工：{error}")}));
+                    return Err(("template_changed", json!(error)));
                 }
             }
             // A new team has its own front desk; no accidental link back to
             // the original template's or another team's employee ids.
             {
-                let mut table: toml::Table = item.role.agent_toml.parse().map_err(|_|"Invalid template")?;
-                let agent = table.get_mut("agent").and_then(toml::Value::as_table_mut).ok_or("Invalid template identity")?;
+                let mut table: toml::Table = item.role.agent_toml.parse().map_err(|_|("creation_failed", json!("Invalid template")))?;
+                let agent = table.get_mut("agent").and_then(toml::Value::as_table_mut).ok_or(("creation_failed", json!("Invalid template identity")))?;
                 agent.insert("reports_to".into(),toml::Value::String(if !is_team || index==0 {String::new()} else {role_targets.get(&item.role.reports_to).cloned().unwrap_or_else(||names[0].clone())}));
                 agent.insert("role".into(),toml::Value::String("specialist".into()));
                 agent.insert("department".into(),toml::Value::String(department.into()));
-                item.role.agent_toml=toml::to_string(&table).map_err(|_|"Invalid template")?;
+                item.role.agent_toml=toml::to_string(&table).map_err(|_|("creation_failed", json!("Invalid template")))?;
             }
             let display_name = if is_team { format!("{} · {}",params.get("display_name").and_then(Value::as_str).unwrap_or(name),item.role.display_name) }
                 else {params.get("display_name").and_then(Value::as_str).unwrap_or(name).to_string()};
             let create_params = json!({"name":names[index],"display_name":display_name,"department":department});
+            // Intent is persisted before the writer can publish a directory.
+            // Seat admission excludes concurrent employee creation/reuse.
+            journal.record_new_agent(&self.home_dir, &names[index])
+                .map_err(|e| ("journal_failed", json!(e.to_string())))?;
+            for path in [self.home_dir.join("skill_state").join(format!("{}.json", names[index])),
+                self.home_dir.join("evals").join(&names[index])] {
+                if !path.exists() {
+                    journal.record_new_path(&self.home_dir, &path)
+                        .map_err(|e| ("journal_failed", json!(e.to_string())))?;
+                }
+            }
             let response = self.create_template_with_skills(&create_params,caller,&premium_dir,&item.role.role_id,&item.role,item.skills.as_ref(),item.premium,item.premium && item.revision.is_none(), &item.disabled_skills, Some(&batch_admission)).await;
             if !matches!(response,WsFrame::Response{ok:true,..}) {
                 let error = match response { WsFrame::Response { error, .. } => error, _ => None };
-                // A structured refusal (seat limit reached mid-batch) keeps
-                // `error` a string and carries the details separately.
-                if let Some(refusal) = error.as_ref().filter(|e| e.get("code").and_then(Value::as_str)
-                    == Some(duduclaw_core::agent_seats::SEAT_LIMIT_ERROR_CODE)) {
-                    let mut out = seat_refusal_result(refusal.clone());
-                    out["agents"] = json!(created);
-                    return Ok(out);
-                }
-                let error = match error { Some(Value::Object(o)) => o.get("message").cloned(), other => other };
-                return Ok(json!({"success":false,"agents":created,"warning":"creation_failed","error":error}));
+                return Err(("creation_failed", error.unwrap_or(json!("Employee creation failed"))));
             }
             created.push(names[index].clone());
             for user in &users {
+                journal.record_binding(&self.home_dir, user, &names[index])
+                    .map_err(|e| ("journal_failed", json!(e.to_string())))?;
                 let response = self.bind_user_agent_under(json!({"user_id":user,"agent_name":names[index],"access_level":"operator"}),caller,&batch_admission).await;
                 if !matches!(response,WsFrame::Response{ok:true,..}) {
-                    return Ok(json!({"success":false,"agents":created,"warning":"binding_failed"}));
+                    return Err(("binding_failed", json!("Employee user binding failed")));
                 }
             }
             after_member(index).await;
         }
-        if let Err(error) = batch_admission.recount(self.effective_agent_cap().await) {
-            return Ok(json!({"success":false,"agents":created,"warning":"seat_limit","error":error}));
+        batch_admission.recount(self.effective_agent_cap().await)
+            .map_err(|error| ("seat_limit", json!(error)))?;
+        Ok(())
+        }.await;
+        if let Err((warning, error)) = outcome {
+            return Ok(self.rollback_team_creation(&journal, &names, &created, attempted,
+                warning, error, caller, &batch_admission).await);
         }
-        drop(batch_admission);
-        Ok(json!({"success":true,"agents":created}))
+        if let Err(error) = journal.finish_creation(&self.home_dir) {
+            return Ok(self.rollback_team_creation(&journal, &names, &created, attempted,
+                "journal_failed", json!(error.to_string()), caller, &batch_admission).await);
+        }
+        Ok(json!({"success":true,"agents":created,"steps":names.iter().map(|agent|
+            json!({"agent":agent,"status":"created","error_code":null})).collect::<Vec<_>>()}))
     }
+    /// Called before this handler is published to request/background workers.
+    pub(super) async fn recover_team_creations(&self) {
+        for journal in crate::expert_replace_journal::list(&self.home_dir) {
+            if journal.creation_finished { journal.remove(&self.home_dir); continue; }
+            if !journal.team_creation || duduclaw_core::platform::process_alive(journal.pid) { continue; }
+            let Ok(admission) = self.acquire_seat_admission().await else { continue; };
+            if !journal.path(&self.home_dir).is_file() { continue; }
+            let names = journal.written_agents.clone();
+            let result = self.rollback_team_creation(&journal, &names, &names, names.len(),
+                "creation_interrupted", json!("Team creation interrupted"),
+                &UserContext::admin_fallback(), &admission).await;
+            tracing::warn!(steps = %result["steps"], "interrupted team creation recovered");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rollback_team_creation(&self, journal: &crate::expert_replace_journal::ReplaceJournal,
+        names: &[String], created: &[String], attempted: usize, warning: &str, error: Value,
+        caller: &UserContext, admission: &duduclaw_core::agent_seats::SeatAdmission) -> Value {
+        let mut pending = std::collections::BTreeSet::new();
+        // Run the normal employee lifecycle in reverse publication order.
+        // A writer can fail after publishing but before returning success, so
+        // use the journal's ids rather than only its successful responses.
+        for agent in journal.written_agents.iter().rev() {
+            if self.home_dir.join("agents").join(agent).symlink_metadata().is_ok() {
+                let frame = self.remove_agent_under_with_fence(json!({"agent_id":agent}), admission, true).await;
+                if !matches!(frame, WsFrame::Response { ok:true, .. }) {
+                    pending.insert(agent.clone());
+                    let _ = duduclaw_core::employee_incarnation::mark_cleanup_pending(&self.home_dir, agent);
+                }
+            }
+        }
+        let undo = if pending.is_empty() {
+            crate::expert_replace_journal::undo_creation(&self.home_dir, journal, admission)
+        } else {
+            // Keep directories available to the lifecycle retry. Deleted status
+            // already releases their seats; failed lifecycle cleanup must not
+            // lose the files its retry needs.
+            crate::expert_replace_journal::UndoOutcome::default()
+        };
+        if !undo.failures.is_empty() {
+            pending.extend(journal.written_agents.iter().cloned());
+        }
+        // Preserve the journal and fence when a lifecycle cleanup is pending,
+        // even if moving the directory aside successfully released its seat.
+        for agent in journal.written_agents.iter().filter(|_| !pending.is_empty()) {
+            if let Err(e) = duduclaw_core::employee_incarnation::mark_cleanup_pending(&self.home_dir, agent) {
+                tracing::warn!(%agent, %e, "team rollback cleanup fence failed");
+            }
+        }
+        if pending.is_empty() && journal.finish_creation(&self.home_dir).is_err() {
+            pending.extend(journal.written_agents.iter().cloned());
+        }
+        let _ = self.registry.write().await.scan().await;
+        let steps: Vec<Value> = names.iter().enumerate().map(|(index, agent)| {
+            let status = if pending.contains(agent) { "cleanup_pending" }
+                else if created.contains(agent) { "rolled_back" }
+                else if index == attempted { "failed" } else { "skipped" };
+            json!({"agent":agent,"status":status,"error_code":match status {
+                "cleanup_pending" => Some("cleanup_failed"), "failed" => Some(warning), _ => None,
+            }})
+        }).collect();
+        duduclaw_security::audit::append_audit_event(&self.home_dir,
+            &duduclaw_security::audit::AuditEvent::new("team_apply_rollback", &caller.user_id,
+                duduclaw_security::audit::Severity::Warning,
+                json!({"steps":steps,"cleanup_errors":undo.failures,"backup":journal.backup})));
+        json!({"success":false,"agents":[],"warning":warning,"error":error,"steps":steps})
+    }
+
 }
 
 /// `templates.apply` result for a seat refusal (RM-149): the batch shape the
@@ -549,9 +649,10 @@ mod revision_tests {
         }).await.unwrap();
         assert_eq!(result["success"], false);
         assert_eq!(result["warning"], "template_changed");
-        assert_eq!(result["agents"], json!(["concurrent-member-0"]));
+        assert_eq!(result["agents"], json!([]));
+        assert_eq!(result["steps"][0]["status"], "rolled_back");
         assert_eq!(company::get(home.path(), &team.id).unwrap().revision, 2);
-        assert!(handler.registry.read().await.get("concurrent-member-0").is_some());
+        assert!(handler.registry.read().await.get("concurrent-member-0").is_none());
         assert!(!home.path().join("agents/concurrent-member-1").exists());
     }
 
@@ -598,5 +699,99 @@ mod revision_tests {
         assert_eq!(result["agents"], json!([]));
         assert!(!home.path().join("agents/over-member-0").exists());
         assert!(!home.path().join("agents/over-member-1").exists());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn failed_batch(break_cleanup: bool) -> (tempfile::TempDir, Value) {
+        let home = tempfile::tempdir().unwrap();
+        let config = include_str!("../../../../templates/evaluator/agent.toml");
+        let member = company::draft("Member", "", config, "Helpful", "", BTreeMap::new(), false, vec![]).unwrap();
+        let team = company::create_team(home.path(), "Team", "", vec![member.clone(), member.clone(), member]).unwrap();
+        // A pre-existing employee is never one of the journal's owned ids.
+        let existing = home.path().join("agents/existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("agent.toml"), config.replace("evaluator", "existing")).unwrap();
+        let handler = MethodHandler::new(home.path().into()).await;
+        let params = json!({"id":format!("company:{}", team.id),"revision":1,"name":"batch","reviewed":true});
+        let result = handler.library_apply_members(&params, &UserContext::admin_fallback(), |_| {
+            let path = home.path().to_path_buf();
+            let team = team.clone();
+            async move {
+                let edits = team.members.iter().map(|m| company::MemberEdit {
+                    id: m.id.clone(), edit: company::TemplateEdit {
+                        name: m.name.clone(), description: m.description.clone(), skills: vec![],
+                        allowed_tools: vec!["Read".into()], denied_tools: vec!["Bash".into()],
+                    },
+                }).collect();
+                company::update_team(&path, &team.id, 1, "Changed", "", edits).unwrap();
+                if break_cleanup {
+                    // Make the normal soft-delete write fail after creation;
+                    // its durable cleanup fence must survive the error.
+                    let target = path.join("agents/batch-member-0/agent.toml");
+                    std::fs::remove_file(&target).unwrap();
+                    std::fs::create_dir(&target).unwrap();
+                }
+            }
+        }).await.unwrap();
+        assert!(existing.join("agent.toml").is_file());
+        (home, result)
+    }
+
+    #[tokio::test]
+    async fn mid_batch_failure_rolls_back() {
+        let (home, result) = failed_batch(false).await;
+        assert_eq!(result["success"], false);
+        assert_eq!(result["agents"], json!([]));
+        assert!(!home.path().join("agents/batch-member-0").exists());
+        assert!(!home.path().join("agents/batch-member-1").exists());
+        assert!(duduclaw_core::agent_seats::seat_holders(home.path()).unwrap().iter()
+            .all(|seat| seat.id != "batch-member-0"));
+        assert!(crate::expert_replace_journal::list(home.path()).is_empty());
+
+    }
+
+    #[tokio::test]
+    async fn rollback_failure_marks_cleanup_pending() {
+        let (home, result) = failed_batch(true).await;
+        assert_eq!(result["steps"][0]["status"], "cleanup_pending");
+        assert!(duduclaw_core::employee_incarnation::cleanup_pending(home.path(), "batch-member-0").unwrap());
+        assert_eq!(crate::expert_replace_journal::list(home.path()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn steps_reported() {
+        let (_, result) = failed_batch(false).await;
+        assert_eq!(result["steps"], json!([
+            {"agent":"batch-member-0","status":"rolled_back","error_code":null},
+            {"agent":"batch-member-1","status":"failed","error_code":"template_changed"},
+            {"agent":"batch-member-2","status":"skipped","error_code":null}
+        ]));
+    }
+
+    #[tokio::test]
+    async fn interrupted_creation_recovered_on_boot() {
+        let home = tempfile::tempdir().unwrap();
+        let handler = MethodHandler::new(home.path().into()).await;
+        let config = include_str!("../../../../templates/evaluator/agent.toml");
+        let member = company::draft("Member", "", config, "Helpful", "", BTreeMap::new(), false, vec![]).unwrap();
+        company::save_new(home.path(), &member).unwrap();
+        let role = member;
+        let params = json!({"id":format!("company:{}", role.id),"name":"interrupted","reviewed":true,"revision":1});
+        assert_eq!(handler.library_apply(&params, &UserContext::admin_fallback()).await.unwrap()["success"], true);
+        let mut journal = crate::expert_replace_journal::ReplaceJournal::creation(home.path(), "fixture").unwrap();
+        // Reconstruct the persisted intent at the crash boundary.
+        journal.team_creation = true;
+        journal.pid = 0;
+        journal.note_agent(home.path(), "interrupted");
+        journal.save(home.path()).unwrap();
+        drop(handler);
+        let recovered = MethodHandler::new(home.path().into()).await;
+        assert!(recovered.registry.read().await.get("interrupted").is_none());
+        assert!(!home.path().join("agents/interrupted").exists());
+        assert!(crate::expert_replace_journal::list(home.path()).is_empty());
     }
 }

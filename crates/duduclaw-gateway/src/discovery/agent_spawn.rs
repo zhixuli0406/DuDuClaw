@@ -638,7 +638,9 @@ impl AttemptRunner for ClaudeAttemptRunner {
                 if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
                     crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(crate::runtime::GoalRoundAttribution {
                         episode_id: req.run_id.clone(), round: req.cell_id.strip_prefix('r').and_then(|v|v.split('-').next()).and_then(|v|v.parse().ok())
-                    }, telemetry.record(&req.agent_id, crate::cost_telemetry::RequestType::Dispatch,
+                    }, telemetry.record_account(crate::cost_telemetry::AccountAttribution::managed(
+                        &account.id, &account.provider, &account.auth_method, "claude"),
+                        &req.agent_id, crate::cost_telemetry::RequestType::Dispatch,
                         summary.model.as_deref().unwrap_or(""), usage)).await;
                 }
             }
@@ -714,6 +716,7 @@ impl AttemptRunnerFactory {
             .map_err(|_| AttemptInfraError::Spawn("invalid account configuration".into()))?;
         let rotator = AccountRotator::new(RotationStrategy::RoundRobin, 120);
         rotator.load_from_config_table(&home_dir, &table).await.map_err(AttemptInfraError::Spawn)?;
+        crate::cost_telemetry::seed_account_spend(&rotator, &home_dir).await;
         Ok(Self { home_dir, attempt: config.attempt.clone(), quota:super::attempt_container::QuotaLimits {max_run_bytes:config.max_run_bytes,max_total_bytes:config.max_total_bytes}, allow_unconfined: config.allow_unconfined, operator_identity,
             budget: Some(budget), account_rotator: Some(Arc::new(rotator)),
             extra_read_paths: config.attempt_extra_read_paths.clone(), max_concurrency: 4 })
@@ -873,7 +876,9 @@ impl AttemptRunner for ContainerAttemptRunner {
                 if let Some(telemetry)=crate::cost_telemetry::get_telemetry() {
                     crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(crate::runtime::GoalRoundAttribution {
                         episode_id:req.run_id.clone(),round:req.cell_id.strip_prefix('r').and_then(|v|v.split('-').next()).and_then(|v|v.parse().ok())
-                    },telemetry.record(&req.agent_id,crate::cost_telemetry::RequestType::Dispatch,summary.model.as_deref().unwrap_or(""),usage)).await;
+                    },telemetry.record_account(crate::cost_telemetry::AccountAttribution::managed(
+                        &account.id, &account.provider, &account.auth_method, family.name()),
+                        &req.agent_id,crate::cost_telemetry::RequestType::Dispatch,summary.model.as_deref().unwrap_or(""),usage)).await;
                 }
             }
             if let Err(AttemptInfraError::CleanupFailed(reason))=&result {return Err(AttemptInfraError::CleanupFailed(reason.clone()));}

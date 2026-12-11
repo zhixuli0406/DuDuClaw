@@ -16,6 +16,8 @@ pub struct McpConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerDef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<std::path::PathBuf>,
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -32,6 +34,7 @@ pub fn playwright_mcp_config(headless: bool) -> McpConfig {
 
     let mut servers = std::collections::HashMap::new();
     servers.insert("playwright".to_string(), McpServerDef {
+        cwd: None,
         command: "npx".to_string(),
         args,
         env: std::collections::HashMap::new(),
@@ -103,6 +106,7 @@ pub fn browserbase_mcp_config(
     gemini_api_key: &str,
 ) -> Result<McpConfig, String> {
     let template = McpServerDef {
+        cwd: None,
         command: "npx".to_string(),
         args: vec!["-y".to_string(), BROWSERBASE_MCP_PACKAGE.to_string()],
         env: env_placeholders(&BROWSERBASE_REQUIRED_ENV),
@@ -763,6 +767,7 @@ pub struct McpRemoteHint {
 /// connection exists yet).
 fn remote_placeholder_def() -> McpServerDef {
     McpServerDef {
+        cwd: None,
         command: "duduclaw".into(),
         args: vec!["mcp-remote-bridge".into()],
         env: Default::default(),
@@ -963,6 +968,7 @@ pub fn marketplace_catalog() -> Vec<McpCatalogItem> {
             featured: true,
             requires_oauth: false,
             default_def: McpServerDef {
+                cwd: None,
                 command: "npx".into(),
                 args: vec!["-y".into(), PLAYWRIGHT_MCP_PACKAGE.into(), "--headless".into()],
                 env: Default::default(),
@@ -980,6 +986,7 @@ pub fn marketplace_catalog() -> Vec<McpCatalogItem> {
             featured: false,
             requires_oauth: false,
             default_def: McpServerDef {
+                cwd: None,
                 command: "npx".into(),
                 args: vec!["-y".into(), BROWSERBASE_MCP_PACKAGE.into()],
                 env: env_placeholders(&BROWSERBASE_REQUIRED_ENV),
@@ -997,6 +1004,7 @@ pub fn marketplace_catalog() -> Vec<McpCatalogItem> {
             featured: true,
             requires_oauth: false,
             default_def: McpServerDef {
+                cwd: None,
                 command: "npx".into(),
                 args: vec![
                     "-y".into(),
@@ -1018,6 +1026,7 @@ pub fn marketplace_catalog() -> Vec<McpCatalogItem> {
             featured: false,
             requires_oauth: false,
             default_def: McpServerDef {
+                cwd: None,
                 command: "npx".into(),
                 args: vec!["-y".into(), "@modelcontextprotocol/server-memory".into()],
                 env: Default::default(),
@@ -1141,18 +1150,49 @@ fn migrate_before_config_edit(agent_dir: &Path, path: &Path) -> Result<(), Strin
 /// Add a server entry to an agent's `.mcp.json`, creating the file if needed.
 /// Writes atomically via temp file + rename.
 pub fn add_server_to_config(agent_dir: &Path, name: &str, def: &McpServerDef) -> Result<(), String> {
+    add_server_to_config_transactional(agent_dir, name, def, |_, write| write())
+}
+
+/// Coordinate an install with a gateway-owned registry transaction. The callback
+/// must commit its transaction before returning success. Keep the config lock
+/// through commit and compensation, including when the registry commit fails.
+pub fn add_server_to_config_transactional(
+    agent_dir: &Path, name: &str, def: &McpServerDef,
+    transaction: impl FnOnce(&McpServerDef, &mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
     let path = agent_dir.join(".mcp.json");
     with_mcp_config_lock(&path, || {
         migrate_before_config_edit(agent_dir, &path)?;
+        // Capture only the migrated, encrypted form; never restore plaintext.
+        let previous = match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Cannot read MCP config: {e}")),
+        };
         let mut config = read_mcp_config(agent_dir)?;
         let mut def = def.clone();
         protect_server_env(agent_dir, name, &mut def)?;
-        config.mcp_servers.insert(name.to_string(), def);
-        let json = serde_json::to_string_pretty(&config)
+        config.mcp_servers.insert(name.to_string(), def.clone());
+        let json = serde_json::to_vec_pretty(&config)
             .map_err(|e| format!("Failed to serialize MCP config: {e}"))?;
-        write_owner_only_atomic(&path, json.as_bytes())
+        let mut written = false;
+        let result = transaction(&def, &mut || {
+            write_owner_only_atomic(&path, &json)?;
+            written = true;
+            Ok(())
+        });
+        if let Err(error) = result {
+            if written {
+                let restored = match previous {
+                    Some(bytes) => write_owner_only_atomic(&path, &bytes),
+                    None => std::fs::remove_file(&path).map_err(|e| e.to_string()),
+                };
+                restored.map_err(|e| format!("{error}; MCP config rollback failed: {e}"))?;
+            }
+            return Err(error);
+        }
+        Ok(())
     })?;
-
     info!(path = %path.display(), server = name, "MCP server added to config");
     Ok(())
 }
@@ -1185,6 +1225,28 @@ pub fn remove_server_from_config(agent_dir: &Path, server_name: &str) -> Result<
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn transactional_install_restores_config_on_registry_commit_failure() {
+        let home = TempDir::new().unwrap();
+        let agent = home.path().join("agents/alice");
+        std::fs::create_dir_all(&agent).unwrap();
+        let path = agent.join(".mcp.json");
+        let def = McpServerDef { cwd: None, command: "fixture-mcp".into(), args: vec![], env: Default::default() };
+        for previous in [None, Some(b"{\"mcpServers\":{}}".as_slice())] {
+            if let Some(bytes) = previous { std::fs::write(&path, bytes).unwrap(); }
+            let result = add_server_to_config_transactional(&agent, "crm", &def, |_, write| {
+                write()?;
+                assert!(read_mcp_config(&agent)?.mcp_servers.contains_key("crm"));
+                Err("injected registry commit failure".into())
+            });
+            assert!(result.unwrap_err().contains("injected registry commit failure"));
+            match previous {
+                Some(bytes) => assert_eq!(std::fs::read(&path).unwrap(), bytes),
+                None => assert!(!path.exists()),
+            }
+        }
+    }
 
     #[test]
     fn playwright_config_headless() {
@@ -1347,6 +1409,7 @@ mod tests {
         std::fs::create_dir_all(&agent).unwrap();
         let mut config = browserbase_mcp_config("sk-full-private", "project-private", "sk-gemini-private").unwrap();
         config.mcp_servers.insert("duduclaw".into(), McpServerDef {
+            cwd: None,
             command: "duduclaw".into(), args: vec!["mcp-server".into()],
             env: [("DUDUCLAW_AGENT_TOKEN".into(), "platform-token".into())].into(),
         });
@@ -1368,7 +1431,7 @@ mod tests {
         std::fs::create_dir_all(&agent).unwrap();
         let original = r#"{"mcpServers":{"old":{"command":"npx","env":{"API_KEY":"sk-legacy-neighbor"}}}}"#;
         std::fs::write(agent.join(".mcp.json"), original).unwrap();
-        let def = McpServerDef { command: "npx".into(), args: vec![], env: Default::default() };
+        let def = McpServerDef { cwd: None, command: "npx".into(), args: vec![], env: Default::default() };
         add_server_to_config(&agent, "new", &def).unwrap();
         let raw = std::fs::read_to_string(agent.join(".mcp.json")).unwrap();
         assert!(!raw.contains("sk-legacy-neighbor"));
@@ -1398,7 +1461,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let agent = home.path().join("agents/alice");
         std::fs::create_dir_all(&agent).unwrap();
-        let def = McpServerDef { command: "npx".into(), args: vec![],
+        let def = McpServerDef { cwd: None, command: "npx".into(), args: vec![],
             env: [("API_KEY".into(), "sk-remove-private".into())].into() };
         add_server_to_config(&agent, "first", &def).unwrap();
         add_server_to_config(&agent, "second", &def).unwrap();
@@ -1522,6 +1585,7 @@ mod tests {
     #[test]
     fn dead_prefix_check_catches_old_names() {
         let def = McpServerDef {
+            cwd: None,
             command: "npx".into(),
             args: vec!["-y".into(), "@anthropic-ai/mcp-server-playwright".into()],
             env: Default::default(),
@@ -1538,6 +1602,7 @@ mod tests {
         // Write initial config with another server
         let mut initial = McpConfig { mcp_servers: std::collections::HashMap::new() };
         initial.mcp_servers.insert("memory".to_string(), McpServerDef {
+            cwd: None,
             command: "npx".to_string(),
             args: vec!["-y".to_string(), "@modelcontextprotocol/server-memory".to_string()],
             env: std::collections::HashMap::new(),
@@ -2076,6 +2141,7 @@ mod tests {
         std::fs::create_dir_all(&agent_dir).unwrap();
         assert!(ensure_duduclaw_absolute_path(&agent_dir).unwrap());
         let def = McpServerDef {
+            cwd: None,
             command: "npx".into(),
             args: vec!["-y".into(), "@playwright/mcp".into()],
             env: Default::default(),

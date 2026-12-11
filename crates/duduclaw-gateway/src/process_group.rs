@@ -60,6 +60,7 @@ pub(crate) fn spawn_model_bound(
     // Keep the wrapper small while clearing the slot only when first polled.
     Box::pin(async move {
         let _ = MODEL_SPAWN_FAILURE.try_with(|slot| *slot.borrow_mut() = None);
+        duduclaw_core::model_handoff::revalidate().map_err(std::io::Error::other)?;
         let (result, failure) = duduclaw_execution::command::spawn_failure::capture(
             BackendChild::spawn_class_bound(cmd, class, binding),
         ).await;
@@ -78,6 +79,7 @@ pub(crate) fn backend_error(error: std::io::Error, operation: &str) -> String {
 
 fn render_backend_error(required: bool, error: std::io::Error, operation: &str) -> String {
     let detail = error.to_string();
+    if crate::entry_gate::background_refusal_code(&detail).is_some() { return detail; }
     if required {
         duduclaw_agent::mcp_spawn_gate::spawn_gate_error(&format!(
             "受保護模式無法執行此工作，請由管理員檢查隔離服務與執行授權：{detail}"
@@ -168,6 +170,45 @@ pub(crate) async fn drain_bounded<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// Retain a bounded transcript and use offsets into it instead of an unbounded
+/// `read_line` buffer. On either overflow, stop observing but drain through EOF.
+pub(crate) async fn drain_stdout_lines<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    retained: &mut Vec<u8>,
+    observer: &mut (dyn FnMut(&str) + Send),
+) -> std::io::Result<bool> {
+    use tokio::io::AsyncReadExt;
+    const MAX_LINE_BYTES: usize = 1024 * 1024;
+    let mut buffer = [0u8; 8192];
+    let mut line_start = 0;
+    let mut truncated = false;
+    loop {
+        let count = reader.read(&mut buffer).await?;
+        if count == 0 {
+            if !truncated && line_start < retained.len() {
+                let line = String::from_utf8_lossy(&retained[line_start..]);
+                observer(&duduclaw_core::run_credential::redact(&line));
+            }
+            return Ok(truncated);
+        }
+        let start = retained.len();
+        let keep = count.min(MAX_STDOUT_BYTES.saturating_sub(start));
+        retained.extend_from_slice(&buffer[..keep]);
+        if truncated { continue; }
+        for index in start..retained.len() {
+            if retained[index] == b'\n' {
+                let line = String::from_utf8_lossy(&retained[line_start..index]);
+                observer(&duduclaw_core::run_credential::redact(&line));
+                line_start = index + 1;
+            } else if index - line_start >= MAX_LINE_BYTES {
+                truncated = true;
+                break;
+            }
+        }
+        truncated |= keep < count;
+    }
+}
+
 /// Collect a CLI while keeping ownership of its leader. The deadline includes
 /// writing stdin and draining both pipes, so a stalled reader cannot outlive it.
 /// Version probes use this path: it does not take an autonomy lease.
@@ -176,7 +217,7 @@ pub async fn output(
     input: Option<&[u8]>,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, OutputError> {
-    collect_output(cmd, input, timeout, false, None).await
+    Box::pin(collect_output(cmd, input, timeout, false, None, None)).await
 }
 
 /// Model spawn. One admission lease is held across `spawn` and released before
@@ -187,14 +228,24 @@ pub async fn output_for_model(
     input: Option<&[u8]>,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, OutputError> {
-    output_for_model_bound(cmd, input, timeout, None).await
+    Box::pin(output_for_model_bound(cmd, input, timeout, None)).await
 }
 
 pub async fn output_for_model_bound(
     cmd: &mut tokio::process::Command, input: Option<&[u8]>, timeout: std::time::Duration,
     binding: Option<duduclaw_core::run_credential::SpawnBinding>,
 ) -> Result<std::process::Output, OutputError> {
-    let mut output = collect_output(cmd, input, timeout, true, binding).await?;
+    Box::pin(output_for_model_bound_lines(cmd, input, timeout, binding, None)).await
+}
+
+/// Observe complete, bounded JSONL lines while preserving model spawn ownership,
+/// credential redaction, deadlines, and the existing total stdout retention cap.
+pub(crate) async fn output_for_model_bound_lines(
+    cmd: &mut tokio::process::Command, input: Option<&[u8]>, timeout: std::time::Duration,
+    binding: Option<duduclaw_core::run_credential::SpawnBinding>,
+    observer: Option<&mut (dyn FnMut(&str) + Send)>,
+) -> Result<std::process::Output, OutputError> {
+    let mut output = Box::pin(collect_output(cmd, input, timeout, true, binding, observer)).await?;
     output.stdout = duduclaw_core::run_credential::redact(&String::from_utf8_lossy(&output.stdout)).into_owned().into_bytes();
     output.stderr = duduclaw_core::run_credential::redact(&String::from_utf8_lossy(&output.stderr)).into_owned().into_bytes();
     Ok(output)
@@ -206,6 +257,7 @@ async fn collect_output(
     timeout: std::time::Duration,
     admit: bool,
     binding: Option<duduclaw_core::run_credential::SpawnBinding>,
+    observer: Option<&mut (dyn FnMut(&str) + Send)>,
 ) -> Result<std::process::Output, OutputError> {
     use tokio::io::AsyncWriteExt;
     use std::process::Stdio;
@@ -213,7 +265,7 @@ async fn collect_output(
         .stdout(Stdio::piped()).stderr(Stdio::piped());
     let admission = if admit {
         Some(
-            crate::autonomous_runtime::admit_current()
+            Box::pin(crate::autonomous_runtime::admit_current())
                 .await
                 .map_err(|error| OutputError::Io(std::io::Error::other(error)))?,
         )
@@ -236,7 +288,9 @@ async fn collect_output(
     let mut stderr = managed.child().stderr.take().expect("piped stderr");
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let result = tokio::time::timeout(timeout, async {
+    // Box the joined pipes so this frame holds a pointer. Unoptimised poll
+    // copies the future; the drains are constructed one level down.
+    let result = tokio::time::timeout(timeout, Box::pin(async {
         tokio::try_join!(
             async {
                 if let (Some(sink), Some(bytes)) = (stdin.as_mut(), input) {
@@ -247,7 +301,13 @@ async fn collect_output(
                 drop(stdin.take());
                 Ok::<(), std::io::Error>(())
             },
-            drain_bounded(&mut stdout, &mut out, MAX_STDOUT_BYTES, false),
+            async {
+                if let Some(observer) = observer {
+                    drain_stdout_lines(&mut stdout, &mut out, observer).await
+                } else {
+                    drain_bounded(&mut stdout, &mut out, MAX_STDOUT_BYTES, false).await
+                }
+            },
             drain_bounded(&mut stderr, &mut err, MAX_STDERR_BYTES, true),
             async {
                 let status = managed.child().wait().await?;
@@ -255,7 +315,7 @@ async fn collect_output(
                 Ok::<_, std::io::Error>(status)
             },
         )
-    }).await;
+    })).await;
     match result {
         Ok(Ok((_, stdout_truncated, _, status))) => {
             if status.success() && !stdout_truncated { managed.disarm(); }
@@ -264,7 +324,7 @@ async fn collect_output(
                 // A partial JSON/text reply must never be accepted as a complete
                 // utility answer, even if the subprocess reported exit zero.
                 return Err(OutputError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData, "CLI stdout exceeded the 8 MiB retention limit",
+                    std::io::ErrorKind::InvalidData, "CLI stdout exceeded the 8 MiB retention limit or 1 MiB JSONL line limit",
                 )));
             }
             Ok(std::process::Output { status, stdout: out, stderr: err })
@@ -613,16 +673,26 @@ mod windows_tests {
 
 #[cfg(all(test, unix))]
 pub(crate) async fn test_spawn_resource_error(errno: i32) -> Result<(), String> {
+    let home = tempfile::tempdir().unwrap();
+    let _db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+    crate::trigger_route::tests::write_agent(&home.path().join("agents"),
+        "spawn-fixture", "Spawn", "", "specialist", "");
+    let permit = crate::model_tier::require(home.path(), Some("spawn-fixture"),
+        "claude-haiku-4-5", crate::model_tier::TierSite::Primary).unwrap();
     let mut cmd = tokio::process::Command::new("/bin/sh");
     // SAFETY: the child hook only constructs an errno; it does not allocate or lock.
     unsafe { cmd.pre_exec(move || Err(std::io::Error::from_raw_os_error(errno))); }
-    spawn_model_bound(&mut cmd, ExecutionClass::ModelProbe, None).await
+    permit.scope(spawn_model_bound(&mut cmd, ExecutionClass::ModelProbe, None)).await
         .map(|_| ()).map_err(|error| backend_error(error, "test spawn"))
 }
 
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn process_group_spawn_resource_capture_is_scoped_and_clears_success() {
+    let home = tempfile::tempdir().unwrap();
+    let permit = crate::model_tier::require(home.path(), Some("fixture"), "local:test",
+        crate::model_tier::TierSite::Primary).unwrap();
+    permit.scope(async {
     let (result, resource) = capture_spawn_failure(async {
         let _ = test_spawn_resource_error(libc::EAGAIN).await;
         Ok::<_, String>(())
@@ -641,4 +711,5 @@ async fn process_group_spawn_resource_capture_is_scoped_and_clears_success() {
     }).await;
     assert!(resource.is_none());
     assert!(current_spawn_failure().is_none());
+    }).await;
 }

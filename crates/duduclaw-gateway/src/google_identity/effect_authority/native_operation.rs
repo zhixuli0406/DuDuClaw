@@ -106,8 +106,12 @@ impl PendingGoogleCall {
         }
         let chat_audit = matches!(native_tool.as_str(), "google_chat_spaces" | "google_chat_messages")
             .then(|| (self.context.home.clone(), self.context.agent.clone(), native_tool.clone()));
+        let drive_lang = (native_tool == "drive_read").then(|| crate::trigger_route::texts::lang_for(&self.context.home));
         let authority = self.resolve().await?.acquire_effect().await?;
         let mut result = authority.execute_native(template).await.map_err(ClosedNativeFailure::into_refusal)?;
+        if let Some(lang) = drive_lang {
+            crate::google_workspace::drive_document::localize_result(&mut result, lang);
+        }
         if let Some((home, agent, tool)) = chat_audit {
             crate::google_workspace::chat_read::localize_error_result(&mut result, crate::trigger_route::texts::lang_for(&home));
             crate::google_workspace::chat_read::audit(&home, &agent, &tool, &arguments, &result);

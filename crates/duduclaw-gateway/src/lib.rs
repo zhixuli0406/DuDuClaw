@@ -197,6 +197,7 @@ pub mod display_bridge;
 pub mod audio_bridge;
 // ── H3g-b: surface a failed /data migration (H3g) to the dashboard ───────
 pub mod migration_alert;
+pub mod company_tools_migrate;
 // ── D4a: network settings (Wi-Fi over iwd D-Bus) — `network.*` RPCs +
 // `/api/first-run/network/*` OOBE pre-auth endpoints ─────────────────────
 pub mod network;
@@ -221,6 +222,7 @@ pub mod connector_lifecycle;
 pub mod consolidation_failures;
 pub(crate) mod conversation_queue;
 pub mod conversation_ledger;
+pub mod owner_ask;
 pub mod cost_telemetry;
 pub mod decision_action;
 pub mod decision_capture;
@@ -238,6 +240,7 @@ pub mod github_workspace;
 pub mod google_apps_script;
 pub(crate) mod google_data_consent;
 pub mod google_identity;
+pub mod drive_watch;
 pub mod google_personal;
 mod google_signin;
 pub mod google_service_account;
@@ -304,6 +307,8 @@ pub mod distributor_store;
 mod image_data;
 pub mod license_rev;
 pub mod license_runtime;
+pub(crate) mod license_notice;
+pub mod license_settings;
 pub mod license_seed;
 pub mod license_serve;
 pub mod license_transport;
@@ -313,6 +318,7 @@ pub mod notify_governance;
 // modules (goal / approval / install / autopilot) share. Authorization and
 // card rendering deliberately stay with them.
 pub(crate) mod history_privacy;
+pub(crate) mod member_thread;
 pub(crate) mod notify_push;
 pub mod notify_stats;
 pub mod posture_watch;
@@ -343,6 +349,7 @@ pub mod approval;
 pub mod approval_notify;
 pub mod audit_export;
 pub mod budget;
+pub mod vendor_budget;
 pub mod canvas;
 pub mod canvas_css;
 pub mod canvas_doc;
@@ -524,6 +531,7 @@ pub mod mdns;
 pub mod media;
 pub mod metrics;
 pub mod model_capabilities;
+pub mod model_tier;
 pub mod office_docs;
 pub mod otel;
 pub mod otp_delivery;
@@ -547,6 +555,7 @@ pub mod scheduled_webchat;
 pub mod risk_detector;
 pub mod run_steps;
 pub(crate) mod autonomous_runtime;
+pub mod native_sessions;
 pub mod runtime;
 pub mod runtime_config;
 pub mod entry_gate;
@@ -554,6 +563,7 @@ pub mod runtime_dispatch;
 mod runtime_turn;
 pub mod runtime_install;
 pub mod runtime_models;
+pub mod account_models;
 pub mod screenshot_audit;
 pub mod search_index;
 /// Credential redaction for operator-visible channel diagnostics (WP12).
@@ -587,6 +597,8 @@ pub mod task_spec;
 mod chat_link_intercept;
 pub mod telegram;
 mod telegram_send;
+mod telegram_rich;
+pub mod telegram_table_format;
 pub mod tts;
 pub mod tts_kokoro;
 pub mod uki_patch;
@@ -822,6 +834,13 @@ pub mod credential_ledger;
 pub mod credential_declaration;
 
 mod egress_registry;
+mod company_tools_gate;
+mod company_tools_install;
+mod company_tool_definition;
+#[cfg(test)]
+mod company_tools_parity_tests;
+#[cfg(test)]
+mod models_accounts_matrix_tests;
 
 pub(crate) mod live_events;
 

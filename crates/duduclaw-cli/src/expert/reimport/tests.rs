@@ -56,6 +56,16 @@ fn trash_entries(home: &Path, id: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn assert_no_replacement_backups(home: &Path) {
+    // A successful fresh import removes its creation journal but may leave
+    // this directory empty. Neither backups nor pending journals may remain.
+    match std::fs::read_dir(home.join("experts/_replaced")) {
+        Ok(mut entries) => assert!(entries.next().is_none(), "nothing was moved to a backup and no journal remains"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => panic!("cannot inspect replacement backups: {error}"),
+    }
+}
+
 #[tokio::test]
 async fn importing_an_agent_does_not_create_users_database() {
     let home = tempfile::tempdir().unwrap();
@@ -174,12 +184,22 @@ async fn a_failed_replacement_puts_the_earlier_import_back() {
     let src = tempfile::tempdir().unwrap();
     let first = source(src.path(), "my-advisor", "舊版規則。");
     assert_eq!(run(home.path(), &first, false, ReimportMode::Fresh).await.0, None);
+    let agent_path = home.path().join("agents/my-advisor/agent.toml");
+    let instructions_path = home.path().join("agents/my-advisor/INSTRUCTIONS.md");
+    let record_path = home.path().join("experts/my-advisor/install.json");
+    let old_agent = std::fs::read(&agent_path).unwrap();
+    let old_instructions = std::fs::read(&instructions_path).unwrap();
+    let old_record = std::fs::read(&record_path).unwrap();
+    assert_no_replacement_backups(home.path());
     // A different pack named as the replacement of `my-advisor`.
     let other = source(src.path(), "other-pack", "別的。");
     let (code, _) = run(home.path(), &other, false, replace("my-advisor", false)).await;
     assert_eq!(code, Some("import.replace_mismatch"));
     // Checked before anything moved: the earlier import never left.
-    assert!(!home.path().join("experts/_replaced").exists(), "nothing was moved to a backup");
+    assert_no_replacement_backups(home.path());
+    assert_eq!(std::fs::read(&agent_path).unwrap(), old_agent);
+    assert_eq!(std::fs::read(&instructions_path).unwrap(), old_instructions);
+    assert_eq!(std::fs::read(&record_path).unwrap(), old_record);
     assert!(home.path().join("agents/my-advisor/agent.toml").is_file());
     assert!(crate::expert::read_record(home.path(), "my-advisor").is_some());
     assert!(!home.path().join("agents/other-pack").exists());
@@ -319,6 +339,11 @@ async fn a_replace_over_the_agent_cap_moves_nothing() {
     let src = tempfile::tempdir().unwrap();
     let v1 = team_pack(&src.path().join("v1"), &[Member { name: "lead", reports_to: "", department: "" }], false, false);
     assert_eq!(run(home.path(), &v1, false, ReimportMode::Fresh).await.0, None);
+    let agent_path = home.path().join("agents/lead/agent.toml");
+    let record_path = home.path().join("experts/team-pack/install.json");
+    let old_agent = std::fs::read(&agent_path).unwrap();
+    let old_record = std::fs::read(&record_path).unwrap();
+    assert_no_replacement_backups(home.path());
     let three = [
         Member { name: "lead", reports_to: "", department: "" },
         Member { name: "helper", reports_to: "lead", department: "" },
@@ -328,8 +353,12 @@ async fn a_replace_over_the_agent_cap_moves_nothing() {
     let o = PipelineOpts { agent_cap: Some(2), reimport: replace("team-pack", false), ..Default::default() };
     let err = cmd_install_with(home.path(), v2.to_str().unwrap(), o).await.unwrap_err();
     assert_eq!(failure_of(&err).unwrap().code, "import.quota_exceeded");
-    assert!(!home.path().join("experts/_replaced").exists(), "nothing was moved to a backup");
+    assert_no_replacement_backups(home.path());
+    assert_eq!(std::fs::read(&agent_path).unwrap(), old_agent);
+    assert_eq!(std::fs::read(&record_path).unwrap(), old_record);
     assert!(home.path().join("agents/lead/agent.toml").is_file());
+    assert!(!home.path().join("agents/helper").exists());
+    assert!(!home.path().join("agents/writer").exists());
     assert!(trash_entries(home.path(), "lead").is_empty());
 }
 

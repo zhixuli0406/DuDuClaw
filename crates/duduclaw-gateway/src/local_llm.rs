@@ -441,6 +441,7 @@ pub(crate) async fn try_local_tool_loop(
     }
     req.messages.push(ChatMessage::user(prompt));
     req.tools = tools;
+    crate::prompt_identity::add_owner_ask_to_request(&mut req, &duduclaw_core::duduclaw_home()).await;
 
     // P1-4: enforce the agent's static PolicyKernel policy on this local
     // tool-loop path (complete mediation, I3). Empty policy → the kernel

@@ -14,6 +14,9 @@ fn employee(mcp_json: Option<&str>) -> (tempfile::TempDir, std::path::PathBuf) {
     std::fs::create_dir_all(&dir).unwrap();
     if let Some(body) = mcp_json {
         std::fs::write(dir.join(".mcp.json"), body).unwrap();
+        if let Ok(config) = serde_json::from_str(body) {
+            crate::company_tools_gate::fixtures::register_config(home.path(), "trader", &config, Path::new(EXE));
+        }
     }
     (home, dir)
 }
@@ -636,6 +639,7 @@ async fn live_codex_spawn_refuses_external_native_mcp() {
     let home = std::path::PathBuf::from(home);
     let runtime = CodexRuntime { codex_path: shim };
     let ctx = crate::runtime::RuntimeContext {
+        native: None,
         agent_dir: Some(home.join("agents").join(&agent)),
         system_prompt: String::new(),
         model: String::new(),
@@ -646,7 +650,7 @@ async fn live_codex_spawn_refuses_external_native_mcp() {
         conversation_history: Vec::new(),
         capabilities: None,
         account_pool: Vec::new(),
-        effort: None,
+        effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
         allow_cross_family_failover: true,
     };
     let layer_dir = tempfile::tempdir().unwrap();
@@ -689,4 +693,32 @@ fn marker_only_container_reaches_proxy_and_remote_bridge_after_env_scrub() {
             assert!(!overrides.process_env.iter().any(|(key, _)| key == "DUDUCLAW_IN_CONTAINER"));
         }
     }
+}
+
+#[test]
+fn codex_run_credential_reaches_bridge_env_vars_without_persistence() {
+    use duduclaw_core::run_credential::{ENV_RUN_CREDENTIAL, ENV_IDENTITY_ENDPOINT, ENV_IDENTITY_SERVER};
+    let body = json!({"mcpServers":{"bridge":{"command":EXE,
+        "args":["mcp-remote-bridge","--agent","trader","--server","bridge"]}}}).to_string();
+    let (home, dir) = employee(Some(&body));
+    let servers = gated_servers(&dir, home.path(), &own_server(home.path()), false).unwrap();
+    let overrides = override_args(&servers, true, None, &[], home.path()).unwrap();
+    let mut command = tokio::process::Command::new("codex-fixture");
+    let lease = crate::run_identity::bridge_test_lease("codex");
+    lease.apply(&mut command);
+    let env: std::collections::HashMap<_, _> = command.as_std().get_envs()
+        .filter_map(|(k, v)| v.map(|v| (k.to_str().unwrap().to_owned(), v.to_str().unwrap().to_owned()))).collect();
+    let rendered = overrides.args.iter().find_map(|arg| arg.strip_prefix("mcp_servers.bridge.env_vars=")).unwrap();
+    let config: toml::Value = format!("keys={rendered}").parse().unwrap();
+    let mut child = std::collections::HashMap::new();
+    for name in config["keys"].as_array().unwrap().iter().filter_map(toml::Value::as_str) {
+        if let Some(value) = env.get(name) { child.insert(name.to_string(), value.clone()); }
+    }
+    assert!(crate::remote_mcp::member_credential::BridgeCredential::from_values(
+        child[ENV_RUN_CREDENTIAL].clone(), child[ENV_IDENTITY_ENDPOINT].clone(), child[ENV_IDENTITY_SERVER].clone()).is_some());
+    assert!(!overrides.args.iter().any(|a| a.contains(&env[ENV_RUN_CREDENTIAL])));
+    // Old CLI versions cannot forward run proofs via env_vars. They get no
+    // plaintext fallback in argv/config; member tools refuse at the bridge.
+    let old = override_args(&servers, false, None, &[], home.path()).unwrap();
+    assert!(!old.args.iter().any(|a| a.contains(ENV_RUN_CREDENTIAL)));
 }

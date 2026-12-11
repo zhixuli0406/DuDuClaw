@@ -3,6 +3,9 @@
 use duduclaw_auth::models::UserRole;
 
 const EMPLOYEE_METHODS: &[&str] = &[
+    "chat.threads.list",
+    "chat.threads.open",
+    "chat.threads.history",
     "autopilot.affecting_me",
     "agents.org_chart",
     "org.chart",
@@ -32,6 +35,24 @@ const EMPLOYEE_METHODS: &[&str] = &[
 const MANAGER_METHODS: &[&str] = &["org.propose_change", "org.pending_changes", "org.placement"];
 
 pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
+    if super::grok_leftovers_rpc::owns(method) { return Some(UserRole::Admin); }
+    if method.split('.').next() == Some("model_tiers") || method == "me.model_cap" {
+        return Some(super::model_tiers_rpc::minimum_role(method).unwrap_or(UserRole::Admin));
+    }
+    if matches!(method, "accounts.refresh_models" | "accounts.update" | "accounts.vendor_budget.set") { return Some(UserRole::Admin); }
+    if method.split('.').take(2).eq(["tools", "third_party_rows"]) {
+        return Some(UserRole::Admin);
+    }
+    if method.split('.').take(2).eq(["me", "tools"]) {
+        return Some(if super::me_tools_rpc::METHODS.contains(&method) { UserRole::Employee } else { UserRole::Admin });
+    }
+    if method.split('.').next() == Some("company_tools") {
+        return Some(UserRole::Admin);
+    }
+    if method.split('.').next() == Some("drive_watch") {
+        // Company watches have no authoritative department ownership.
+        return Some(UserRole::Admin);
+    }
     if matches!(method, "approvals.confirm_policy.get" | "approvals.confirm_policy.set")
         || method.split('.').take(2).eq(["approvals", "confirm_policy"]) {
         return Some(UserRole::Admin);
@@ -61,8 +82,14 @@ pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     if EMPLOYEE_METHODS.contains(&method) {
         return Some(UserRole::Employee);
     }
+    if method.split('.').take(2).eq(["chat", "threads"]) {
+        return Some(UserRole::Admin);
+    }
     if MANAGER_METHODS.contains(&method) {
         return Some(UserRole::Manager);
+    }
+    if method == "system.outage_status" {
+        return Some(UserRole::Admin);
     }
     let namespace = method.split('.').next().unwrap_or("");
     // Isolation connector lifecycle: Admin, plus step-up in its handler.

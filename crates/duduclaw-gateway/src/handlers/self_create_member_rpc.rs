@@ -15,6 +15,7 @@ pub(super) fn owns(method: &str) -> bool {
 }
 
 fn refusal(code: &str) -> WsFrame {
+    if crate::model_tier::save::SaveRefusal::decode(code).is_some() { return WsFrame::error_response("", code); }
     let code = match code {
         "self_create_confirm_required" => "self_create_confirm_required",
         "self_create_delete_pending" => "self_create_delete_pending",
@@ -31,6 +32,7 @@ fn refusal(code: &str) -> WsFrame {
         "self_create_name_invalid" => "請輸入 1 至 64 字的名稱，且不可包含控制字元或不安全的指令。",
         "self_create_template_unavailable" => "此範本目前無法使用，請重新選擇。",
         "self_create_template_changed" => "範本已變更或暫停開放，請重新載入。",
+        "self_create_avatar_exists" => "你已經有 AI 分身。",
         "self_create_member_limit" => "你建立的 AI 員工已達上限，請先刪除一位或聯絡管理員。",
         "self_create_company_full" => "公司 AI 員工名額已滿，請聯絡管理員。",
         "self_create_tools_unbounded" | "self_create_policy_violation" => "此範本無法安全建立，請聯絡管理員。",

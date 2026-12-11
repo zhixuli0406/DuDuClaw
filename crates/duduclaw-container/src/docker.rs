@@ -371,7 +371,7 @@ impl ContainerRuntime for DockerRuntime {
     }
 
     async fn start(&self, id: &ContainerId) -> Result<()> {
-        let mut admission = duduclaw_core::autonomy_handoff::admit().await
+        let mut admission = duduclaw_core::autonomy_handoff::admit_autonomy().await
             .map_err(DuDuClawError::Container)?;
         admission.request_started();
         self.client

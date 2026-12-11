@@ -37,12 +37,17 @@ async fn permitted_task(home: &Path, agent: &str) -> Option<String> {
 
 /// The list, dispatcher and handler use the same fail-closed round predicate.
 pub(crate) async fn allowed(home: &Path, agent: &str) -> bool {
-    permitted_task(home, agent).await.is_some()
+    super::ask_owner::allowed(home, agent).await || permitted_task(home, agent).await.is_some()
 }
 
 pub(crate) async fn handle(args: &Value, home: &Path, actor: RecordActor<'_>) -> Value {
     let Some(agent) = actor.agent() else { return tool_error("goal_ask requires an employee goal round"); };
-    let Some(task) = permitted_task(home, agent).await else { return tool_error("goal_ask requires your own active goal round"); };
+    super::ask_owner::with_dispatch_barrier(home, agent, "goal_ask", handle_locked(args, home, actor)).await
+        .unwrap_or_else(|()| tool_error("無法確認詢問狀態，請立即結束本輪，不得繼續呼叫工具。"))
+}
+
+async fn handle_locked(args: &Value, home: &Path, actor: RecordActor<'_>) -> Value {
+    let Some(agent) = actor.agent() else { return tool_error("goal_ask requires an employee goal round"); };
     let Some(fields) = args.as_object() else { return tool_error("invalid goal_ask arguments"); };
     if fields.keys().any(|key| !matches!(key.as_str(), "question" | "options" | "ttl_secs")) {
         return tool_error("unknown goal_ask argument");
@@ -65,6 +70,19 @@ pub(crate) async fn handle(args: &Value, home: &Path, actor: RecordActor<'_>) ->
             _ => return tool_error("ttl_secs must be a positive integer"),
         },
     };
+    if options.len() >= 2 {
+        // The old schema has no default index. Preserve its option order and
+        // choose the first option; round up seconds so conversion never shortens
+        // the requested wait (the gateway still clamps bounds and deadlines).
+        return super::ask_owner::handle(&serde_json::json!({
+            "question": question, "options": options, "default_option": 0,
+            "wait_mins": (ttl as u64).div_ceil(60),
+        }), home, actor).await;
+    }
+    // Only the deprecated 0/1-option shape uses the old protected-goal rail.
+    // The forwarding alias above uses the same host-verified eligibility as
+    // ask_owner on every supported runtime/platform.
+    let Some(task) = permitted_task(home, agent).await else { return tool_error("goal_ask requires your own active goal round"); };
     let store = match duduclaw_gateway::task_store::TaskStore::open(home) {
         Ok(store) => store,
         Err(_) => return tool_error("task store unavailable"),

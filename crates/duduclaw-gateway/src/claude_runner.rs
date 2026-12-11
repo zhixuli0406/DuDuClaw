@@ -819,10 +819,10 @@ async fn call_claude_for_agent_impl(
                     crate::runtime_config::ensure_model_provider(model, turn.runtime_settings.provider)
                         .map_err(|_| (crate::entry_gate::EntryRefusal::ModelProviderMismatch {
                             model: model.clone(), provider: turn.runtime_settings.provider,
-                        }, turn.runtime_settings.fallback))?;
+                        }, turn.runtime_settings.first_fallback()))?;
                 }
                 turn.model = crate::entry_gate::check_model(agent_id, model, turn.runtime_settings.provider)
-                    .map_err(|refusal| (refusal, turn.runtime_settings.fallback))?;
+                    .map_err(|refusal| (refusal, turn.runtime_settings.first_fallback()))?;
                 Ok(turn)
             })
     } else {
@@ -912,6 +912,10 @@ async fn call_claude_for_agent_resolved(
     crate::runtime_turn::register_current(&agent_name);
     let agent_id = if agent_id == "default" { agent_name.as_str() } else { agent_id };
     let claude_model = snapshot.model.clone();
+    let tier_permit = crate::model_tier::require(home_dir, Some(agent_id), &claude_model, crate::model_tier::TierSite::Primary)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     // OTel: record the resolved model on the `invoke_agent` span.
     tracing::Span::current().record(crate::otel::attrs::REQUEST_MODEL, claude_model.as_str());
     let fallback_model = snapshot.sections.model.fallback.clone().unwrap_or_default();
@@ -1030,7 +1034,7 @@ async fn call_claude_for_agent_resolved(
     };
     // Effort is normally read from the cwd (which is the agent dir); resolve
     // it explicitly here so an overridden cwd cannot lose it.
-    let dispatch_effort = crate::runtime_dispatch::chat_effort(Some(&agent_dir));
+    let dispatch_effort = crate::runtime_dispatch::chat_effort_for(Some(&agent_dir), duduclaw_core::types::RuntimeType::Claude);
 
     // RFC-25 Phase 2: when the delegated agent's [runtime] provider is not
     // Claude, route the whole task through the provider-agnostic choke-point
@@ -1107,7 +1111,7 @@ async fn call_claude_for_agent_resolved(
     crate::runtime_config::ensure_model_provider(&claude_model, delegation_settings.provider)
         .map_err(|_| crate::entry_gate::background_refusal_with_fallback(&crate::entry_gate::EntryRefusal::ModelProviderMismatch {
             model: claude_model.clone(), provider: delegation_settings.provider,
-        }, delegation_settings.fallback))?;
+        }, delegation_settings.first_fallback()))?;
 
     // HIGH-A (2026-07 review): `moa:<name>` virtual models are API-mode only —
     // they must NEVER reach a CLI spawn (`claude -p --model moa:x` 404s
@@ -1138,7 +1142,9 @@ async fn call_claude_for_agent_resolved(
             &[],
         )
         .await
-        .map_err(|e| format!("MoA 模型 `{claude_model}` 需要 API 模式（無法經由 CLI 執行）：{e}"));
+        .map_err(|e| if is_admission_refusal(&e) { e } else {
+            format!("MoA 模型 `{claude_model}` 需要 API 模式（無法經由 CLI 執行）：{e}")
+        });
     }
 
     if let Some(provider) = delegation_settings.non_claude_provider() {
@@ -1234,7 +1240,7 @@ async fn call_claude_for_agent_resolved(
             Box::pin(crate::runtime_dispatch::run_claude_runtime_fallback(crate::runtime_dispatch::AgentPrompt {
                 agent_dir: Some(dir), home_dir, agent_id, prompt, system_prompt: system, model,
                 max_tokens: 8192, provider_override: None, conversation_history: &[], request_type,
-                runtime_settings: Some(settings), effort: dispatch_effort,
+                runtime_settings: Some(settings), effort: None,
                 allow_cross_family_failover: overrides.allow_cross_family_failover,
                 purpose: crate::runtime_dispatch::SpawnPurpose::EmployeeTurn,
             }, &error)).await.map(|result| result.map(|response| response.content)
@@ -1302,7 +1308,7 @@ async fn call_claude_for_agent_resolved(
                 Err(e) if is_admission_refusal(&e) => Err(e),
                 Err(ref e)
                     if FailoverManager::model_fallback_for(&claude_model, &fallback_model, e)
-                        .is_some() =>
+                        .is_some() && crate::failover::model::tier_allows(home_dir, agent_id, &fallback_model) =>
                 {
                     warn!(
                         primary = %claude_model,
@@ -1314,6 +1320,7 @@ async fn call_claude_for_agent_resolved(
                         .await;
                     crate::budget::gate_before_spawn(home_dir, Some(&agent_dir), agent_id, "claude_model_fallback")
                         .await.map_err(|e| e.legacy_message())?;
+                    crate::thinking::answer_stream::attempt_started("model");
                     call_with_rotation(
                         home_dir,
                         agent_id,
@@ -1394,6 +1401,7 @@ async fn call_claude_for_agent_resolved(
                     info!(agent = %agent_name, "Query served by local model (cost saved)");
                     return Ok(response);
                 }
+                Err(e) if is_admission_refusal(&e) => return Err(e),
                 Err(e) if e == "ROUTER_ESCALATE_TO_CLOUD" => {
                     info!(agent = %agent_name, "Router: query too complex → escalating to SDK");
                 }
@@ -1401,6 +1409,7 @@ async fn call_claude_for_agent_resolved(
                     warn!(agent = %agent_name, error = %e, "Local offload failed → escalating to SDK");
                 }
             }
+            crate::thinking::answer_stream::attempt_started("local_offload");
         }
     }
 
@@ -1452,7 +1461,7 @@ async fn call_claude_for_agent_resolved(
                 let is_fallback_trigger = is_llm_fallback_error(&e);
                 let can_model_fallback =
                     FailoverManager::model_fallback_for(&claude_model, &fallback_model, &e)
-                        .is_some();
+                        .is_some() && crate::failover::model::tier_allows(home_dir, agent_id, &fallback_model);
 
                 if can_model_fallback {
                     // Model-level fallback takes priority over account-level
@@ -1470,6 +1479,7 @@ async fn call_claude_for_agent_resolved(
                         .await;
                     crate::budget::gate_before_spawn(home_dir, Some(&agent_dir), agent_id, "claude_model_fallback")
                         .await.map_err(|e| e.legacy_message())?;
+                    crate::thinking::answer_stream::attempt_started("model");
                     return call_with_rotation(
                         home_dir,
                         agent_id,
@@ -1495,6 +1505,7 @@ async fn call_claude_for_agent_resolved(
                     // and the two models are the same (or fallback is unset).
                     // Fall through to Direct API (account-level fallback).
                     warn!(agent = %agent_name, "All CLI accounts rate-limited → trying Direct API fallback");
+                    crate::thinking::answer_stream::attempt_started("direct_api");
                 } else {
                     // "cli" mode or non-retriable error → report error
                     return Err(e);
@@ -1560,7 +1571,8 @@ async fn call_claude_for_agent_resolved(
         Ok(text) => Ok(text),
         Err(e) if is_admission_refusal(&e) => Err(e),
         Err(ref e)
-            if FailoverManager::model_fallback_for(&claude_model, &fallback_model, e).is_some() =>
+            if FailoverManager::model_fallback_for(&claude_model, &fallback_model, e).is_some()
+                && crate::failover::model::tier_allows(home_dir, agent_id, &fallback_model) =>
         {
             warn!(
                 primary = %claude_model,
@@ -1569,6 +1581,7 @@ async fn call_claude_for_agent_resolved(
                 "LLM Direct API timeout/overloaded — attempting model fallback"
             );
             emit_llm_fallback_audit(home_dir, agent_id, &claude_model, &fallback_model, e).await;
+            crate::thinking::answer_stream::attempt_started("model");
             try_direct_api(
                 home_dir,
                 &agent_dir,
@@ -1590,6 +1603,7 @@ async fn call_claude_for_agent_resolved(
         }
         Err(e) => Err(e),
     }
+    }).await
 }
 
 /// Confidence routing reads employee tiers from the admitted artifact too.
@@ -1722,12 +1736,19 @@ fn build_llm_provider_with_key(
     provider_id: &str,
     key: &str,
 ) -> Result<Box<dyn duduclaw_llm::ChatProvider>, String> {
+    // Keep the display tap INSIDE RecordingProvider: the outer complete()
+    // still records each round's final usage when the inner tap drains SSE.
+    fn tapped<P: duduclaw_llm::ChatProvider + 'static>(
+        provider: P, kind: crate::thinking::ThinkingKind,
+    ) -> Box<dyn duduclaw_llm::ChatProvider> {
+        Box::new(crate::thinking::llm_tap::ReasoningTap::new(provider, "direct_api", kind, true))
+    }
     let auth = duduclaw_llm::ApiAuth::new(key.to_string());
     match provider_id {
-        "openai" => Ok(Box::new(duduclaw_llm::providers::OpenAiProvider::new(auth))),
-        "gemini" | "google" => Ok(Box::new(duduclaw_llm::providers::GeminiProvider::new(auth))),
+        "openai" => Ok(tapped(duduclaw_llm::providers::OpenAiProvider::new(auth), crate::thinking::ThinkingKind::Summary)),
+        "gemini" | "google" => Ok(tapped(duduclaw_llm::providers::GeminiProvider::new(auth), crate::thinking::ThinkingKind::Summary)),
         other => duduclaw_llm::providers::OpenAiCompatProvider::from_preset(other, auth)
-            .map(|p| Box::new(p) as Box<dyn duduclaw_llm::ChatProvider>)
+            .map(|p| tapped(p, crate::thinking::ThinkingKind::Raw))
             // Fail closed: no preset → no guessed base URL.
             .ok_or_else(|| format!("no direct-API preset for provider {other}")),
     }
@@ -1784,23 +1805,37 @@ fn build_llm_chat_request(
 /// member call (proposers + aggregator) under the calling agent — previously
 /// MoA usage was completely invisible to CostTelemetry (2026-07 HIGH-B).
 pub(crate) struct RecordingProvider {
+    home_dir: std::path::PathBuf,
     inner: Box<dyn duduclaw_llm::ChatProvider>,
     agent_id: String,
     request_type: crate::cost_telemetry::RequestType,
     cost_acc: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    account: crate::cost_telemetry::AccountAttribution,
+    charge: Option<(std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String)>,
 }
 
 impl RecordingProvider {
+    pub(crate) fn with_account(mut self, account: crate::cost_telemetry::AccountAttribution,
+        charge: Option<(std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String)>) -> Self {
+        self.account = account;
+        self.charge = charge;
+        self
+    }
+
     pub(crate) fn new(
         inner: Box<dyn duduclaw_llm::ChatProvider>,
+        home_dir: &Path,
         agent_id: &str,
         request_type: crate::cost_telemetry::RequestType,
     ) -> Self {
         Self {
             inner,
+            home_dir: home_dir.to_path_buf(),
             agent_id: agent_id.to_string(),
             request_type,
             cost_acc: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            account: crate::cost_telemetry::usage_account(),
+            charge: None,
         }
     }
 }
@@ -1819,7 +1854,10 @@ impl duduclaw_llm::ChatProvider for RecordingProvider {
             .map_err(duduclaw_llm::LlmError::InvalidRequest)?;
         // Each provider transport admits immediately before sending, including
         // every tool-loop iteration. Billing must not retain its lease.
-        let resp = self.inner.complete(req).await?;
+        let permit = crate::model_tier::require(&self.home_dir, Some(&self.agent_id), &req.model,
+            crate::model_tier::TierSite::DirectApi).map_err(|e| duduclaw_llm::LlmError::InvalidRequest(e.into_error()))?;
+        permit.revalidate().map_err(|e| duduclaw_llm::LlmError::InvalidRequest(e.into_error()))?;
+        let resp = permit.scope(self.inner.complete(req)).await?;
         // Reasoning fold: bill reasoning exactly once at the output rate
         // (mirrors the legacy single-shot mapping).
         let usage = crate::cost_telemetry::TokenUsage {
@@ -1832,9 +1870,12 @@ impl duduclaw_llm::ChatProvider for RecordingProvider {
             crate::cost_telemetry::cost_for(&resp.model_used, &usage),
             std::sync::atomic::Ordering::Relaxed,
         );
+        if let Some((rotator, id)) = &self.charge {
+            rotator.on_success(id, crate::cost_telemetry::cost_for(&resp.model_used, &usage)).await;
+        }
         if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
             telemetry
-                .record(&self.agent_id, self.request_type, &resp.model_used, &usage)
+                .record_account(self.account.clone(), &self.agent_id, self.request_type, &resp.model_used, &usage)
                 .await;
         }
         Ok(resp)
@@ -1852,7 +1893,10 @@ impl duduclaw_llm::ChatProvider for RecordingProvider {
     > {
         crate::isolation_readiness::check_execution()
             .map_err(duduclaw_llm::LlmError::InvalidRequest)?;
-        self.inner.stream(req).await
+        let permit = crate::model_tier::require(&self.home_dir, Some(&self.agent_id), &req.model,
+            crate::model_tier::TierSite::DirectApi).map_err(|e| duduclaw_llm::LlmError::InvalidRequest(e.into_error()))?;
+        permit.revalidate().map_err(|e| duduclaw_llm::LlmError::InvalidRequest(e.into_error()))?;
+        permit.scope(self.inner.stream(req)).await
     }
 }
 
@@ -2087,7 +2131,7 @@ mod delegation_context_tests {
     }
 }
 
-fn mcp_client_envs_in(agent_id: &str, home: &Path) -> Vec<(String, String)> {
+pub(crate) fn mcp_client_envs_in(agent_id: &str, home: &Path) -> Vec<(String, String)> {
     // Identity pair: id + (when `<home>/identity.key` exists) the WP21 debt ⑧
     // `DUDUCLAW_AGENT_TOKEN`. Without the token this path is the one MCP
     // spawn point that `[delegation] require_identity_token = true` would
@@ -2292,8 +2336,19 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
     let mut external_boundaries = Vec::new();
     let mut credential_observers = Vec::new();
     for ext in externals {
+        // Hold through credential delivery AND initialize/handshake. Host-built
+        // Google mounts retain their independent live authority.
+        let registry_lease = if ext.google_guard.is_none() && ext.google_closed.is_none() {
+            match duduclaw_core::company_tools::authority::transport_lease(&home_dir) {
+                Ok(lease) => Some(lease),
+                Err(_) => continue,
+            }
+        } else { None };
+        let Some(boundary) = crate::egress_registry::RegistryBoundary::for_external(&home_dir, agent_id, &ext) else {
+            continue;
+        };
         if let Some(mount) = ext.google_closed.clone() {
-            external_boundaries.push((clients.len(), ext.name.clone()));
+            external_boundaries.push((clients.len(), boundary));
             clients.push((ext.name.clone(), mount.registry_slot()));
             filters.push(ext.filter);
             continue;
@@ -2301,6 +2356,14 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
         // Transport per entry: `url` ⇒ remote Streamable HTTP (Google
         // Workspace official MCP, DocuSeal self-hosted /mcp, …); otherwise
         // spawn the stdio child as before.
+        let spawn_cwd = if ext.url.is_none() {
+            let mut definition = serde_json::json!({"command":ext.command,"args":ext.args});
+            if let Some(cwd) = &ext.cwd { definition["cwd"] = serde_json::json!(cwd); }
+            match duduclaw_core::company_tools::fingerprint::spawn_cwd(&home_dir, agent_id, &definition) {
+                Ok(cwd) => cwd,
+                _ => continue,
+            }
+        } else { None };
         let connected = match &ext.url {
             Some(url) => {
                 duduclaw_llm::McpClient::connect_http(
@@ -2311,20 +2374,24 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
                 .await
             }
             None => {
-                duduclaw_llm::McpClient::connect_with_lease(
+                duduclaw_llm::McpClient::connect_with_binding_in(
                     &ext.command,
                     &ext.args,
                     &ext.env,
                     duduclaw_llm::DEFAULT_MCP_TIMEOUT,
-                    Box::new(run_identity.issue()?), true,
+                    duduclaw_core::run_credential::SpawnBinding::pending(std::time::Instant::now()
+                        + std::time::Duration::from_secs(crate::runtime_config::call_timeout_secs(Some(&agent_dir)).saturating_add(60))),
+                    spawn_cwd.as_ref(),
                 )
                 .await
             }
         };
+        drop(spawn_cwd);
+        drop(registry_lease);
         match connected {
             Ok(c) => {
                 info!(server = %ext.name, "external MCP server mounted");
-                external_boundaries.push((clients.len(), ext.name.clone()));
+                external_boundaries.push((clients.len(), boundary));
                 if let Some(guard) = ext.google_guard {
                     google_guards.push((clients.len(), guard));
                 }
@@ -2366,9 +2433,9 @@ pub(crate) async fn build_mcp_tool_registry_checked_in(
         }
     }
 
-    let boundaries = external_boundaries.into_iter().map(|(client, server)| {
+    let boundaries = external_boundaries.into_iter().map(|(client, boundary)| {
         let boundary: std::sync::Arc<dyn duduclaw_llm::ClientCallBoundary> = std::sync::Arc::new(
-            crate::egress_registry::RegistryBoundary::new(&home_dir, agent_id, &server),
+            boundary,
         );
         (client, boundary)
     }).collect();
@@ -2463,6 +2530,12 @@ async fn resolve_provider_key(
             .map(|env| (env.id, env.raw_key)),
         None => None,
     };
+    if let Some(r) = rotator {
+        if r.vendor_budget_refused(provider).await { return Err(crate::vendor_budget::REFUSAL.into()); }
+        if r.budget_refused(provider).await {
+            return Err("no_usable_account: account budget reached or spend ledger unavailable".into());
+        }
+    }
     let env_key = duduclaw_llm::resolve_env_key(provider);
     choose_key_source(rotator_pick, env_key).ok_or_else(|| {
         format!(
@@ -2493,6 +2566,7 @@ async fn resolve_provider_key(
     )
 )]
 async fn run_llm_provider(
+    home_dir: &Path,
     agent_id: &str,
     prompt: &str,
     model: &str,
@@ -2503,6 +2577,8 @@ async fn run_llm_provider(
     rotator: Option<&duduclaw_agent::account_rotator::AccountRotator>,
     capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
 ) -> Result<String, ChainError> {
+    crate::vendor_budget::gate(home_dir, provider_id, true).await
+        .map_err(|message| ChainError { message, failover: true })?;
     // G3: resolve the key (rotator → env). A missing key is terminal for this
     // candidate — nothing to retry with on the same provider.
     let key_source = match resolve_provider_key(provider_id, rotator).await {
@@ -2541,10 +2617,17 @@ async fn run_llm_provider(
 
     let cost_acc = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let provider = RecordingProvider {
+        home_dir: home_dir.to_path_buf(),
         inner: base_provider,
         agent_id: agent_id.to_string(),
         request_type,
         cost_acc: cost_acc.clone(),
+        account: match &account_id {
+            Some(id) => crate::cost_telemetry::AccountAttribution::managed(id, provider_id,
+                &duduclaw_agent::account_rotator::AuthMethod::ApiKey, "openai_compat"),
+            None => crate::cost_telemetry::AccountAttribution::host("openai_compat", provider_id, true),
+        },
+        charge: None,
     };
 
     // G2: MCP tool registry (fail-safe → tools-less bare completion).
@@ -2584,6 +2667,7 @@ async fn run_llm_provider(
         Some(reg) => {
             // Fail-closed capability filter — never advertise a denied tool.
             req.tools = filter_tool_defs(reg.tool_defs(), capabilities);
+            crate::prompt_identity::add_owner_ask_to_request(&mut req, home_dir).await;
             // P1-4: enforce the agent's static PolicyKernel policy on the
             // direct-API tool loop too (complete mediation, I3). Empty policy →
             // kernel abstains (passthrough).
@@ -2651,6 +2735,10 @@ async fn run_llm_provider(
         None => provider.complete(&req).await,
     };
 
+    if let (Some(r), Some(id)) = (rotator, &account_id) {
+        let cost = cost_acc.load(std::sync::atomic::Ordering::Relaxed);
+        if outcome.is_ok() || cost > 0 { r.on_success(id, cost).await; }
+    }
     match outcome {
         Ok(resp) => {
             {
@@ -2664,13 +2752,14 @@ async fn run_llm_provider(
                     resp.usage.output_tokens + resp.usage.reasoning_tokens,
                 );
             }
-            if let (Some(r), Some(id)) = (rotator, &account_id) {
-                r.on_success(id, cost_acc.load(std::sync::atomic::Ordering::Relaxed))
-                    .await;
-            }
             Ok(resp.text())
         }
         Err(e) => {
+            if let duduclaw_llm::LlmError::InvalidRequest(message) = &e {
+                if crate::entry_gate::background_refusal_code(message).is_some() {
+                    return Err(ChainError { message: message.clone(), failover: false });
+                }
+            }
             let failover = llm_err_is_chain_failover(&e);
             if let (Some(r), Some(id)) = (rotator, &account_id) {
                 match &e {
@@ -2691,6 +2780,7 @@ async fn run_llm_provider(
 /// stringly-typed for the legacy call sites. Thin wrapper over
 /// [`run_llm_provider`] with rotation + tools.
 async fn try_llm_provider_api(
+    home_dir: &Path,
     agent_id: &str,
     prompt: &str,
     model: &str,
@@ -2702,6 +2792,7 @@ async fn try_llm_provider_api(
     capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
 ) -> Result<String, String> {
     run_llm_provider(
+        home_dir,
         agent_id,
         prompt,
         model,
@@ -2755,8 +2846,12 @@ async fn try_direct_api(
     crate::budget::gate_before_spawn(home_dir, Some(agent_dir), agent_id, "direct_api_attempt")
         .await.map_err(|e| e.legacy_message())?;
     crate::product_policy::require_model(crate::product_policy::load(home_dir)?, model)?;
+    let tier_permit = crate::model_tier::require(home_dir, Some(agent_id), model, crate::model_tier::TierSite::DirectApi)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     if let DirectApiRoute::LlmProvider(provider_id) = direct_api_route(model) {
         return try_llm_provider_api(
+            home_dir,
             agent_id,
             prompt,
             model,
@@ -2770,6 +2865,13 @@ async fn try_direct_api(
         .await;
     }
 
+    crate::vendor_budget::gate(home_dir, "anthropic", true).await?;
+    if let Some(r) = rotator {
+        if r.budget_refused("anthropic").await {
+            return Err("no_usable_account: account budget reached or spend ledger unavailable".into());
+        }
+    }
+    let mut selected_api_account = None;
     let mut api_key = get_api_key(home_dir).await;
     if api_key.is_empty() {
         // 2026-09-05 (DuDuClaw OS): a key added through `accounts.add` (the
@@ -2788,6 +2890,7 @@ async fn try_direct_api(
                     {
                         if !key.is_empty() {
                             info!(account = %duduclaw_agent::account_rotator::account_log_id(&env.id), "Direct API: using the stored [[accounts]] API key");
+                            selected_api_account = Some(env.id.clone());
                             api_key = key;
                         }
                     }
@@ -2815,6 +2918,16 @@ async fn try_direct_api(
     )
     .await?;
 
+    let account = match selected_api_account.as_deref() {
+        Some(id) => crate::cost_telemetry::AccountAttribution::managed(id, "anthropic",
+            &duduclaw_agent::account_rotator::AuthMethod::ApiKey, "claude"),
+        None => crate::cost_telemetry::AccountAttribution::host("claude", "anthropic", true),
+    };
+    if let (Some(rotator), Some(id)) = (rotator, selected_api_account.as_deref()) {
+        let cost = response.usage.as_ref().map(|usage| crate::cost_telemetry::cost_for(model, usage))
+            .unwrap_or_else(|| ((prompt.len() + response.text.len()) / 1000).max(1) as u64);
+        rotator.on_success(id, cost).await;
+    }
     // Record telemetry
     if let Some(ref usage) = response.usage {
         // OTel: record usage on the `chat` span.
@@ -2822,11 +2935,12 @@ async fn try_direct_api(
         span.record(crate::otel::attrs::USAGE_INPUT_TOKENS, usage.input_tokens);
         span.record(crate::otel::attrs::USAGE_OUTPUT_TOKENS, usage.output_tokens);
         if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
-            telemetry.record(agent_id, request_type, model, usage).await;
+            telemetry.record_account(account, agent_id, request_type, model, usage).await;
         }
     }
 
     Ok(response.text)
+    }).await
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -2928,7 +3042,10 @@ where
     Fut: std::future::Future<Output = Result<String, ChainError>>,
 {
     let mut last = String::new();
-    for model in candidates {
+    for (attempt, model) in candidates.iter().enumerate() {
+        if attempt > 0 {
+            crate::thinking::answer_stream::attempt_started("direct_api_model");
+        }
         match dispatch(model.clone()).await {
             Ok(text) => return Ok(text),
             Err(ce) if ce.failover => {
@@ -2980,6 +3097,8 @@ async fn try_direct_api_chain(
     crate::on_behalf_of::access::check_final_main_spawn(home_dir, Some(agent_dir), None).await?;
     let policy = crate::product_policy::load(home_dir)?;
     crate::product_policy::require_model(policy, preferred_model)?;
+    crate::model_tier::require(home_dir, Some(agent_id), preferred_model, crate::model_tier::TierSite::DirectApi)
+        .and_then(|permit| permit.revalidate()).map_err(crate::model_tier::TierRefusal::into_error)?;
     // Rotator is best-effort: if it can't be built we still resolve keys via env.
     let rotator = get_rotator(home_dir).await.ok();
 
@@ -2998,9 +3117,11 @@ async fn try_direct_api_chain(
         }
     }
 
-    let candidates = order_direct_api_candidates(preferred_model, fallbacks, |p| {
+    let mut candidates = order_direct_api_candidates(preferred_model, fallbacks, |p| {
         providers_with_keys.contains(p)
     });
+    candidates = crate::model_tier::filter_candidates(home_dir, agent_id, candidates)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
     if candidates.is_empty() {
         // Fail-safe: nothing resolvable — fall back to the single-shot legacy
         // attempt on the preferred model so its own "no key" error surfaces.
@@ -3021,6 +3142,10 @@ async fn try_direct_api_chain(
 
     let rotator_ref = rotator.as_deref();
     drive_direct_api_chain(&candidates, |model| async move {
+        let tier_permit = crate::model_tier::require(home_dir, Some(agent_id), &model, crate::model_tier::TierSite::DirectApi)
+            .map_err(|error| ChainError { message: error.into_error(), failover: false })?;
+        tier_permit.scope(async {
+
         if let Err(refusal) = crate::budget::gate_before_spawn(home_dir, Some(agent_dir), agent_id, "direct_api_chain").await {
             return Err(ChainError { message: refusal.legacy_message(), failover: false });
         }
@@ -3057,6 +3182,7 @@ async fn try_direct_api_chain(
             }
         } else {
             run_llm_provider(
+                home_dir,
                 agent_id,
                 prompt,
                 &bare,
@@ -3069,6 +3195,7 @@ async fn try_direct_api_chain(
             )
             .await
         }
+        }).await
     })
     .await
 }
@@ -3402,6 +3529,18 @@ async fn call_local_inference_raw(
         .await
         .ok_or_else(|| "Local inference engine not available".to_string())?;
 
+    // Local router hops all use the actual local engine (the policy's lowest
+    // tier), but must retain the employee's authority through every request.
+    let local_model = match model_id {
+        Some(model) => model.to_owned(),
+        None => engine.compat_endpoint().await.map(|endpoint| endpoint.model)
+            .or_else(|| engine.config().default_model.clone()).unwrap_or_default(),
+    };
+    let permit = crate::model_tier::require(home_dir, agent_id, &format!("local:{local_model}"),
+        crate::model_tier::TierSite::Primary).map_err(crate::model_tier::TierRefusal::into_error)?;
+    permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+    permit.scope(async {
+    let result = async {
     // ── WP-D: never fabricate a model ─────────────────────────────
     // On the appliance the local endpoint is configured by default (the
     // image ships llama.cpp's server), so `enabled = true` says nothing
@@ -3500,6 +3639,12 @@ async fn call_local_inference_raw(
     );
 
     Ok(response.text)
+    }.await;
+    // Provider adapters may wrap transport errors; retain a typed refusal so
+    // a revoked local call cannot escape into the cloud fallback path.
+    duduclaw_core::model_handoff::revalidate()?;
+    result
+    }).await
 }
 
 /// Get or create a cached AccountRotator — valid until a credential write
@@ -3555,6 +3700,17 @@ async fn get_rotator_from_cache(
         .map_err(|_| "invalid account configuration".to_owned())?;
     let config_table: toml::Table = config_content.parse()
         .map_err(|_| "invalid account configuration".to_owned())?;
+    static REJECTED_TIMEZONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Err(error) = duduclaw_agent::account_rotator::configured_timezone(&config_table) {
+        if !REJECTED_TIMEZONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!(%error, "Account timezone rejected; keeping previous configuration");
+        }
+        if let Some(cached) = cache.read().await.as_ref().filter(|cached| cached.home == home_dir) {
+            return Ok(cached.rotator.clone());
+        }
+        return Err(error);
+    }
+    REJECTED_TIMEZONE.store(false, std::sync::atomic::Ordering::Relaxed);
     // Ordinary configuration edits still refresh selection strategy/budgets,
     // but only the separate credential digest releases persisted backoff.
     use sha2::Digest;
@@ -3604,6 +3760,7 @@ async fn get_rotator_from_cache(
     // Rebuild
     let rotator = duduclaw_agent::account_rotator::create_from_config(&config_table);
     rotator.load_from_config_table(home_dir, &config_table).await?;
+    crate::cost_telemetry::seed_account_spend(&rotator, home_dir).await;
     let resolved = rotator.credential_fingerprint().ok_or("credential material unavailable")?;
     // Policy comes from the validated snapshot above, never a second config read.
     // Credential files are still resolved during loading; do not publish under
@@ -3703,7 +3860,7 @@ async fn call_with_rotation(
     // P1/WP-3: explicit effort wins, else the dispatched agent's own
     // `agent.toml [model] effort` (`work_dir` is the agent directory).
     let effort = effort.or_else(|| {
-        crate::runtime_dispatch::chat_effort(identity.config_dir.or(work_dir))
+        crate::runtime_dispatch::chat_effort_for(identity.config_dir.or(work_dir), duduclaw_core::types::RuntimeType::Claude)
     });
 
     // Pre-flight: check 200K price cliff
@@ -3791,6 +3948,7 @@ async fn call_with_rotation(
     // One attempt per account: without this, Priority re-picked the same
     // refusing account on every attempt (2026-10-22 incident).
     let mut tried: Vec<String> = Vec::new();
+    let mut attempted = false;
 
     for attempt in 0..max_attempts {
         let budget_dir = identity.config_dir.or(work_dir).map(Path::to_path_buf).unwrap_or_else(||
@@ -3821,6 +3979,11 @@ async fn call_with_rotation(
 
         info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), method = ?selected.auth_method, attempt, bare_mode, "Trying account");
 
+        // Skipped OAuth accounts did not produce an answer attempt.
+        if attempted {
+            crate::thinking::answer_stream::attempt_started("account");
+        }
+        attempted = true;
         let bare_scope = BARE_MODE.scope(
             bare_mode,
             call_claude_with_env(
@@ -3834,7 +3997,9 @@ async fn call_with_rotation(
                 identity,
             ),
         );
-        match bare_scope.await {
+        let account = crate::cost_telemetry::AccountAttribution::managed(&selected.id, &selected.provider, &selected.auth_method, "claude");
+        crate::cost_telemetry::set_usage_account(account.clone());
+        match crate::cost_telemetry::with_usage_account(account.clone(), bare_scope).await {
             Ok(response) => {
                 // Use telemetry-based cost if usage available, else rough estimate
                 let cost = if let Some(ref usage) = response.usage {
@@ -3865,33 +4030,35 @@ async fn call_with_rotation(
                 // outage touches disk at most once per 60 s).
                 crate::auth_outage::record_recovery(home_dir, outage_agent_id(agent_id)).await;
 
-                // Record telemetry
-                if let Some(ref usage) = response.usage {
-                    crate::runtime::record_role_usage(crate::role_turns::RoleTurnUsage {
-                        usage_input_tokens: Some(usage.total_input()),
-                        usage_output_tokens: Some(usage.output_tokens),
-                        usage_cache_read_tokens: Some(usage.cache_read_tokens),
-                        usage_legs: None,
-                    });
-                    if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
-                        if let Ok(a) = crate::runtime::ROLE_COST_ATTRIBUTION.try_with(Clone::clone)
-                        {
-                            telemetry
-                                .record_team_role(
-                                    agent_id,
-                                    request_type,
-                                    a.role,
-                                    &a.episode_id,
-                                    model,
-                                    usage,
-                                )
-                                .await;
-                        } else {
-                            telemetry.record(agent_id, request_type, model, usage).await;
+                // Record telemetry with the selected credential, including direct callers.
+                crate::cost_telemetry::with_usage_account(account, async {
+                    if let Some(ref usage) = response.usage {
+                        crate::runtime::record_role_usage(crate::role_turns::RoleTurnUsage {
+                            usage_input_tokens: Some(usage.total_input()),
+                            usage_output_tokens: Some(usage.output_tokens),
+                            usage_cache_read_tokens: Some(usage.cache_read_tokens),
+                            usage_legs: None,
+                        });
+                        if let Some(telemetry) = crate::cost_telemetry::get_telemetry() {
+                            if let Ok(a) = crate::runtime::ROLE_COST_ATTRIBUTION.try_with(Clone::clone)
+                            {
+                                telemetry
+                                    .record_team_role(
+                                        agent_id,
+                                        request_type,
+                                        a.role,
+                                        &a.episode_id,
+                                        model,
+                                        usage,
+                                    )
+                                    .await;
+                            } else {
+                                telemetry.record(agent_id, request_type, model, usage).await;
+                            }
                         }
                     }
-                }
 
+                }).await;
                 return Ok(response.text);
             }
             Err(e) => {
@@ -3937,16 +4104,13 @@ async fn call_with_rotation(
     // Note: the AccountRotator already includes env-var and [api]-section keys
     // as accounts, so retrying with get_api_key() here would be redundant.
     //
-    // D7 (2026-09-08 incident): when the last error is an *authentication*
-    // failure, this is not "a bad minute" — every scheduled job in the
+    // D7 (2026-09-08 incident): when the last error is an authentication
+    // or quota failure, this is not "a bad minute" — every scheduled job in the
     // install is dead until a human pastes a new token. Raise the alarm once
     // per outage. Non-fatal and non-blocking-by-design: `record_outage`
     // swallows its own errors, so the caller's error string is unchanged.
-    if crate::channel_reply::classify_cli_failure(&last_error)
-        == crate::channel_reply::FailureReason::AuthFailed
-    {
-        crate::auth_outage::record_outage(home_dir, outage_agent_id(agent_id), &last_error).await;
-    }
+    let next_retry_at = rotator.next_retry_at("anthropic").await.map(|at| at.to_rfc3339());
+    crate::auth_outage::record_dispatch_failure(home_dir, outage_agent_id(agent_id), &last_error, Some("claude"), next_retry_at.as_deref()).await;
     Err(format!("All accounts exhausted. Last error: {last_error}"))
 }
 
@@ -4138,6 +4302,16 @@ async fn call_claude_streaming(
     let final_home = mcp_observer.map(|(home, _)| home.to_path_buf())
         .or_else(|| final_dir.as_deref().and_then(duduclaw_core::preset::agent_home_dir))
         .unwrap_or_else(duduclaw_core::platform::duduclaw_home);
+    let tier_model = protected_input.map(|(_, _, _, model)| model.to_owned()).unwrap_or_else(|| {
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        args.windows(2).find(|pair| pair[0] == "--model")
+            .and_then(|pair| pair[1].to_str()).unwrap_or("").to_owned()
+    });
+    let tier_agent = mcp_observer.map(|(_, agent)| agent)
+        .or_else(|| final_dir.as_deref().and_then(|dir| dir.file_name()).and_then(|id| id.to_str()));
+    let tier_permit = crate::model_tier::require(&final_home, tier_agent, &tier_model, crate::model_tier::TierSite::Primary)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     if protected_input.is_some() {
         crate::on_behalf_of::access::check_final_main_spawn(
             &final_home, final_dir.as_deref(), Some(cmd),
@@ -4469,6 +4643,7 @@ async fn call_claude_streaming(
         text: result_text,
         usage: token_usage,
     })
+    }).await
 }
 
 // ── Delegation context (task-local) ──────────────────────────
@@ -5100,6 +5275,27 @@ mod role_cache_ttl_tests {
             .map(|value| value.to_string_lossy().into_owned())
     }
 
+    #[test]
+    fn claude_run_credential_reaches_bridge_inherited_environment() {
+        use duduclaw_core::run_credential::{ENV_RUN_CREDENTIAL, RunCredential};
+        let home = tempfile::tempdir().unwrap();
+        let (command, _guards) = prepare_claude_cmd("claude-fixture", "report", "fixture-model", "",
+            None, None, home.path(), None, SpawnIdentity::default()).unwrap();
+        let mut inherited: std::collections::HashMap<String, String> = command.as_std().get_envs()
+            .filter_map(|(k, v)| v.map(|v| (k.to_str().unwrap().into(), v.to_str().unwrap().into()))).collect();
+        let proof = inherited[ENV_RUN_CREDENTIAL].clone();
+        assert!(RunCredential::parse(proof.clone()).is_some());
+        let def = crate::remote_mcp::bridge_def::installed_def(home.path(), "worker", "service").unwrap();
+        let exe = duduclaw_core::resolve_duduclaw_bin();
+        let own = duduclaw_core::mcp_proxy_rewrite::canonical_duduclaw_server(home.path(), "worker", &exe);
+        let config = crate::redaction_proxy::rewrite_mcp_config_for_proxy(
+            &serde_json::json!({"mcpServers":{"service":def}}), &exe, &own).unwrap();
+        let env = config["mcpServers"]["service"]["env"].as_object().unwrap();
+        for (key, value) in env { if let Some(value) = value.as_str() { inherited.insert(key.clone(), value.into()); } }
+        assert_eq!(inherited[ENV_RUN_CREDENTIAL], proof);
+        assert!(!config.to_string().contains(&proof));
+    }
+
     #[tokio::test]
     async fn local_backend_equivalence_claude_runner() {
         let home = tempfile::tempdir().unwrap();
@@ -5331,6 +5527,11 @@ async fn call_claude_with_env(
         .unwrap_or_else(duduclaw_core::platform::duduclaw_home);
     let observer_agent = identity.config_dir.or(work_dir).and_then(|dir| dir.file_name()).and_then(|s| s.to_str()).unwrap_or("system").to_string();
     let hard_max_timeout_secs = crate::runtime_config::claude_timeout_secs(&home, identity.config_dir.or(work_dir));
+    let _owner_ask_turn = crate::turn_context::register_current_turn(&observer_agent);
+    let owner_ask_prompt = crate::prompt_identity::with_owner_ask_for_cli(
+        system_prompt, &home, &observer_agent, capabilities,
+    ).await;
+    let system_prompt = owner_ask_prompt.as_str();
     if duduclaw_core::execution_gate::isolation_required() {
         if !env_vars.is_empty() || effort.is_some() || identity.mcp_config.is_some() {
             return Err(protected_claude_options_refusal());
@@ -6065,6 +6266,37 @@ mod chain_tests {
     // ── G1: chain driver (failover advances / terminal short-circuits) ──
 
     #[tokio::test]
+    async fn model_chain_advances_stream_epoch_and_resets_once() {
+        use crate::channel_reply::ProgressEvent;
+        use crate::thinking::answer_stream::tests::{home, rig};
+        for sent in [false, true] {
+            let home = home();
+            let (sink, events) = rig(home.path());
+            let candidates = vec!["a".into(), "b".into(), "c".into()];
+            let result = crate::thinking::scope_turn(Some(Arc::new(sink)),
+                drive_direct_api_chain(&candidates, |model| async move {
+                    crate::thinking::emit_answer_delta(
+                        if model == "c" { "第三模型。 " } else if sent { "舊模型。 " } else { "<thi" },
+                        0, "fixture",
+                    );
+                    if model == "c" { Ok("正式答案".into()) }
+                    else { Err(ChainError { message: "503 unavailable".into(), failover: true }) }
+                }),
+            ).await.unwrap();
+            assert_eq!(result, "正式答案");
+            let events = events.lock().unwrap();
+            if sent {
+                assert_eq!(events.len(), 2);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 0 && d.text == "舊模型。 "));
+                assert!(matches!(&events[1], ProgressEvent::AnswerReset { reason: "fallback" }));
+            } else {
+                assert_eq!(events.len(), 1);
+                assert!(matches!(&events[0], ProgressEvent::AnswerDelta(d) if d.epoch == 2 && d.text == "第三模型。 "));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn chain_failover_advances_then_succeeds() {
         let candidates = vec!["a".to_string(), "b".to_string()];
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -6323,6 +6555,11 @@ mod redaction_proxy_cli_args_tests {
         dir
     }
 
+    fn register_mcp(home: &std::path::Path, dir: &std::path::Path) {
+        let config = serde_json::from_slice(&std::fs::read(dir.join(".mcp.json")).unwrap()).unwrap();
+        crate::company_tools_gate::fixtures::register_config(home, "agnes", &config, &duduclaw_core::resolve_duduclaw_bin());
+    }
+
     fn enable_redaction(home: &std::path::Path) {
         std::fs::write(
             home.join("config.toml"),
@@ -6366,6 +6603,7 @@ mod redaction_proxy_cli_args_tests {
         for (global, employee) in [("shadow", "off"), ("ask", "off"), ("block", "off"), ("off", "ask")] {
             std::fs::write(tmp.path().join("config.toml"), format!("[security]\negress_guard='{global}'\n")).unwrap();
             std::fs::write(dir.join("agent.toml"), format!("[capabilities]\negress_guard='{employee}'\n")).unwrap();
+            register_mcp(tmp.path(), &dir);
             let (args, _guard) = mcp_proxy_cli_args(tmp.path(), Some(&dir)).unwrap().expect("egress needs response tainting");
             assert_eq!(args.len(), 3);
             assert_eq!(args[0], "--mcp-config");
@@ -6387,6 +6625,7 @@ mod redaction_proxy_cli_args_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = agent_dir_with_mcp_json(tmp.path());
         std::fs::write(tmp.path().join("config.toml"), "[security]\negress_guard='off'\n").unwrap();
+        register_mcp(tmp.path(), &dir);
         assert!(
             mcp_proxy_cli_args(tmp.path(), Some(&dir))
                 .unwrap()
@@ -6487,6 +6726,7 @@ mod redaction_proxy_cli_args_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = agent_dir_with_mcp_json(tmp.path());
         enable_redaction(tmp.path());
+        register_mcp(tmp.path(), &dir);
 
         let (args, guard) = mcp_proxy_cli_args(tmp.path(), Some(&dir))
             .unwrap()
@@ -6894,7 +7134,11 @@ mod process_tree_cancellation_tests {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.current_dir(dir.path())
             .args(["-c", "/bin/sleep 300 & echo $! > grandchild.pid; wait"]);
-        let task = tokio::spawn(async move { super::call_claude_streaming(&mut cmd, None, None, 1800, 900, 50, None, None).await });
+        let home = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            super::call_claude_streaming(&mut cmd, None, None, 1800, 900, 50,
+                Some((&home, "fixture")), None).await
+        });
         let pid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Some(pid) = std::fs::read_to_string(dir.path().join("grandchild.pid"))
@@ -7031,7 +7275,7 @@ mod background_entry_tests {
                 assert_eq!(error.contains("A fallback runtime is configured, but it was not used because the model setting itself is incorrect."),
                     !fallback.is_empty());
                 assert!(is_admission_refusal(&error));
-                assert!(!crate::failover::claude_runtime_fallback_eligible(&error, Some(&RuntimeType::Codex)));
+                assert!(!crate::failover::claude_runtime_fallback_eligible(&error, &[RuntimeType::Codex]));
             }
         }
         assert_eq!(crate::model_call_probe::calls(), before);
@@ -7068,7 +7312,7 @@ mod background_entry_tests {
                 assert_eq!(crate::model_call_probe::calls(), before);
                 assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
                 assert!(is_admission_refusal(&error));
-                assert!(!crate::failover::claude_runtime_fallback_eligible(&error, Some(&RuntimeType::Codex)));
+                assert!(!crate::failover::claude_runtime_fallback_eligible(&error, &[RuntimeType::Codex]));
                 assert!(FailoverManager::model_fallback_for("claude-sonnet-4-6", "claude-haiku-4-5", &error).is_none());
             }
         }

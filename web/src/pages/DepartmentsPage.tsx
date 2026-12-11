@@ -1,3 +1,4 @@
+import { ModelCapControl, useModelCaps } from './users/ModelCapControls';
 import { useCallback, useEffect, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { api, type DepartmentInfo } from '@/lib/api';
@@ -50,6 +51,7 @@ export function isValidDepartmentName(name: string): boolean {
  */
 export function DepartmentsPage() {
   const intl = useIntl();
+  const modelCaps = useModelCaps();
   const [departments, setDepartments] = useState<DepartmentInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -73,6 +75,7 @@ export function DepartmentsPage() {
   }, [fetchDepartments]);
 
   const handleRemove = async (dept: DepartmentInfo) => {
+    if (modelCaps.enabled && (!modelCaps.ready || modelCaps.caps.some(c => c.scope === 'department' && c.subject === dept.name))) return;
     try {
       // Content exists ⇒ the confirm dialog already spelled out that the wiki
       // pages / skills go with it, so pass force.
@@ -122,7 +125,7 @@ export function DepartmentsPage() {
       ) : (
         <div className="overflow-hidden rounded-xl border border-surface-border">
           <ListGridContainer
-            columns={COLUMNS}
+            columns={modelCaps.enabled ? COLUMNS.replace('2.5rem', 'minmax(0,1fr) 2.5rem') : COLUMNS}
             className="!h-auto [&>[aria-hidden]]:hidden"
             header={
               <ListGridHeader>
@@ -130,6 +133,7 @@ export function DepartmentsPage() {
                 <ListGridHeaderCell>{intl.formatMessage({ id: 'departments.col.members' })}</ListGridHeaderCell>
                 <ListGridHeaderCell>{intl.formatMessage({ id: 'departments.col.wiki' })}</ListGridHeaderCell>
                 <ListGridHeaderCell>{intl.formatMessage({ id: 'departments.col.skills' })}</ListGridHeaderCell>
+                {modelCaps.enabled && <ListGridHeaderCell>{intl.formatMessage({ id: 'model.cap.title' })}</ListGridHeaderCell>}
                 <ListGridHeaderCell aria-hidden />
               </ListGridHeader>
             }
@@ -158,6 +162,7 @@ export function DepartmentsPage() {
                 <ListGridCell>
                   <span className="font-mono text-xs tabular-nums text-muted-foreground">{d.skills}</span>
                 </ListGridCell>
+                {modelCaps.enabled && <ListGridCell><ModelCapControl state={modelCaps} scope="department" subject={d.name} name={d.name} /></ListGridCell>}
                 <ListGridCell className="justify-end">
                   <DropdownMenu>
                     <DropdownMenuTrigger
@@ -175,9 +180,11 @@ export function DepartmentsPage() {
                     <DropdownMenuContent>
                       <DropdownMenuItem
                         variant="destructive"
-                        disabled={d.agent_count > 0}
+                        disabled={d.agent_count > 0 || (modelCaps.enabled && (!modelCaps.ready || modelCaps.caps.some(c => c.scope === 'department' && c.subject === d.name)))}
                         title={
-                          d.agent_count > 0
+                          modelCaps.enabled && (!modelCaps.ready || modelCaps.caps.some(c => c.scope === 'department' && c.subject === d.name))
+                            ? intl.formatMessage({ id: 'model.cap.clearBeforeDelete' })
+                            : d.agent_count > 0
                             ? intl.formatMessage({ id: 'departments.remove.blocked' })
                             : intl.formatMessage({ id: 'departments.remove' })
                         }

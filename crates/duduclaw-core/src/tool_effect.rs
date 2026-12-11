@@ -191,7 +191,7 @@ pub fn effect_of_builtin(tool_name: &str) -> Option<ToolEffect> {
         | "discovery_artifact" | "meeting_transcribe_status" | "admin_settings_read" => Read,
 
         // ── draft ───────────────────────────────────────────────────────
-        "goal_ask" | "gmail_create_draft" | "canvas_push" | "plan_start" | "skill_from_recording"
+        "ask_owner" | "goal_ask" | "gmail_create_draft" | "canvas_push" | "plan_start" | "skill_from_recording"
         | "synthesize_speech" | "meeting_transcribe" | "meeting_upload_link" => Draft,
 
         // ── send ────────────────────────────────────────────────────────
@@ -309,7 +309,7 @@ pub fn reads_private(tool_name: &str) -> Option<bool> {
         | "credential_declare" | "computer_workspace_write" | "create_agent" | "create_reminder" | "create_task"
         | "delete_cron_task" | "desktop_record_start" | "desktop_record_stop"
         | "discovery_cancel" | "docs_append" | "docs_create" | "docs_replace_text" | "sheets_create" | "sheets_update" | "drive_create_file" | "drive_copy_file" | "drive_update_file" | "drive_move_file" | "drive_trash_file" | "docs_insert_text" | "docs_format" | "sheets_add_sheet" | "sheets_add_note" | "calendar_update_event" | "evolution_toggle" | "github_issue_comment"
-        | "goal_ask" | "gmail_create_draft" | "goals_create" | "gtasks_complete" | "gtasks_create"
+        | "ask_owner" | "goal_ask" | "gmail_create_draft" | "goals_create" | "gtasks_complete" | "gtasks_create"
         | "knowledge_add_source" | "llamafile_start" | "llamafile_stop" | "mail_send" | "odoo_message_send"
         | "memory_alias_add" | "memory_invalidate_by_origin" | "memory_store" | "model_download"
         | "model_load" | "model_search" | "model_unload" | "notion_page_append"
@@ -451,7 +451,7 @@ pub fn egress_capable(tool_name: &str) -> Option<bool> {
         | "desktop_record_stop" | "diff_branches" | "discovery_artifact" | "discovery_cancel"
         | "discovery_catalog" | "discovery_list" | "discovery_tree" | "evolution_status"
         | "evolution_toggle" | "execute_program" | "file_read" | "fork_cost" | "fork_run"
-        | "goal_ask" | "github_status" | "goals_create" | "goals_list" | "google_status" | "gtasks_lists"
+        | "ask_owner" | "goal_ask" | "github_status" | "goals_create" | "goals_list" | "google_status" | "gtasks_lists"
         | "hardware_info" | "identity_resolve" | "inference_mode" | "inference_status"
         | "inspect_branches" | "knowledge_get_passage" | "knowledge_list_collections"
         | "knowledge_search" | "list_agents" | "list_cron_tasks" | "list_reminders"
@@ -913,6 +913,8 @@ pub fn effect_from_annotations(ann: &ToolAnnotations, _trust_read_hint: bool) ->
 /// Why a third-party tool is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThirdPartyBlock {
+    /// Company registration, assignment or definition approval is unavailable.
+    Company,
     /// An `action_rules` entry says `block`.
     Rule,
     /// The process runs in the explore lane and the tool is not `read`.
@@ -923,6 +925,7 @@ impl ThirdPartyBlock {
     /// Audit token.
     pub fn as_str(&self) -> &'static str {
         match self {
+            ThirdPartyBlock::Company => "company_registry",
             ThirdPartyBlock::Rule => "action_rule",
             ThirdPartyBlock::Lane => "explore_lane",
         }
@@ -941,9 +944,10 @@ pub enum ThirdPartyDecision {
 }
 
 /// One employee's policy for tools of servers other than DuDuClaw's own:
-/// its `action_rules` plus an inert legacy trust list.
+/// company authority, `action_rules`, and an inert legacy trust list.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ThirdPartyPolicy {
+    pub company: crate::company_tools::CompanySourceView,
     pub rules: ActionRules,
     /// Retained for config compatibility; never authorizes an annotation downgrade.
     pub trusted_read_hint_servers: Vec<String>,
@@ -960,9 +964,7 @@ impl ThirdPartyPolicy {
         effect_from_annotations(ann, self.trusts_read_hint(server))
     }
 
-    /// Is there anything to enforce outside the explore lane? `false` means
-    /// the proxy would only pass frames through, which is the pre-2026-10-08
-    /// behaviour (no rules ⇒ no friction).
+    /// Whether employee action rules are present. Company and lane gates apply independently.
     pub fn has_rules(&self) -> bool {
         !self.rules.is_absent() || self.rules.malformed
     }
@@ -971,7 +973,7 @@ impl ThirdPartyPolicy {
     ///
     /// The explore lane admits only `read`, and a lane value other than
     /// `explore` refuses everything (as for DuDuClaw's own tools). Outside
-    /// the lane the action rules decide; no rule ⇒ allow.
+    /// the lane the action rules decide; no rule uses the registered default.
     pub fn decide(
         &self,
         server: &str,
@@ -979,6 +981,10 @@ impl ThirdPartyPolicy {
         ann: &ToolAnnotations,
         lane: &ProcessLane,
     ) -> ThirdPartyDecision {
+        use crate::company_tools::{CompanySourceView, DefaultPolicy};
+        let CompanySourceView::Enabled { default_policy } = self.company else {
+            return ThirdPartyDecision::Block(ThirdPartyBlock::Company);
+        };
         let effect = self.effect(server, ann);
         let lane_ok = match lane {
             ProcessLane::Normal => true,
@@ -990,7 +996,9 @@ impl ThirdPartyPolicy {
             Some(ActionVerdict::Block) => ThirdPartyDecision::Block(ThirdPartyBlock::Rule),
             _ if !lane_ok => ThirdPartyDecision::Block(ThirdPartyBlock::Lane),
             Some(ActionVerdict::Ask) => ThirdPartyDecision::Ask,
-            _ => ThirdPartyDecision::Allow,
+            Some(ActionVerdict::Allow) => ThirdPartyDecision::Allow,
+            None if default_policy == DefaultPolicy::AskAll => ThirdPartyDecision::Ask,
+            None => ThirdPartyDecision::Allow,
         }
     }
 }
@@ -1061,12 +1069,56 @@ pub const EXPLORE_LANE_BUILTIN_TOOLS: &[&str] = &["Read", "Glob", "Grep", "WebFe
 #[cfg(test)]
 mod tests {
     #[test]
+    fn resolve_matches_shared_fixture() {
+        use super::*;
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/action_rules_resolve_cases.json"
+        )).unwrap();
+        for case in cases.as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let tool = case["tool"].as_str().unwrap();
+            let effect: ToolEffect = case["effect"].as_str().unwrap().parse().unwrap();
+            let rules = ActionRules::from_value(case["rules"].clone());
+            let decision = rules.resolve(tool, effect);
+            assert_eq!(serde_json::to_value(decision.map(|v| v.as_str())).unwrap(), case["decision"], "{name}");
+
+            // UI provenance: only winning rules at the selected specificity
+            // count. Exact and wildcard tool rules share one precedence level.
+            let by_tool = rules.tool_rule_verdict(tool);
+            let floor = rules.malformed && effect.is_side_effecting()
+                && by_tool.or_else(|| rules.rules.iter().filter_map(|r| match r.target {
+                    ActionTarget::Effect(e) if e == effect => Some(r.verdict),
+                    _ => None,
+                }).max()).is_none_or(|v| v < ActionVerdict::Ask);
+            let (reason, locked) = if floor {
+                ("malformed", true)
+            } else if let Some(verdict) = by_tool {
+                let protected = rules.rules.iter().any(|r| match &r.target {
+                    ActionTarget::Tool(entry) if r.verdict == verdict
+                        && crate::tool_catalog::tool_entry_matches(entry, tool) => {
+                        entry.contains('(') || entry.contains('*')
+                            || entry.strip_prefix("mcp__").is_some_and(|rest| !rest.contains("__"))
+                    }
+                    _ => false,
+                });
+                if protected { ("rule_tool_wildcard", true) } else { ("rule_tool_exact", false) }
+            } else if decision.is_some() {
+                ("rule_effect", true)
+            } else {
+                ("none", false)
+            };
+            assert_eq!(case["reason"], reason, "{name}");
+            assert_eq!(case["locked"], locked, "{name}");
+        }
+    }
+
+    #[test]
     fn goal_ask_is_a_private_free_draft_with_closed_scope() {
         use super::*;
         assert_eq!(effect_of_builtin("goal_ask"), Some(ToolEffect::Draft));
         assert_eq!(reads_private("goal_ask"), Some(false));
         // The integration registry already includes goal_ask; do not register it twice.
-        assert_eq!(crate::mcp_tool_defs::tools().count(), 287);
+        assert_eq!(crate::mcp_tool_defs::tools().count(), 288);
         assert_eq!(crate::mcp_tool_defs::tools().filter(|tool| tool.name == "goal_ask").count(), 1);
         assert!(ProcessLane::Explore.permits(ToolEffect::Draft));
         assert!(!ProcessLane::Invalid.permits(ToolEffect::Draft));
@@ -1354,6 +1406,7 @@ mod tests {
                 { "tool": "mcp__notion__*", "verdict": "allow" },
             ])),
             trusted_read_hint_servers: vec!["github".into()],
+            company: crate::company_tools::CompanySourceView::Enabled { default_policy: crate::company_tools::DefaultPolicy::Legacy },
         };
         assert!(p.has_rules());
         let n = ProcessLane::Normal;
@@ -1369,10 +1422,65 @@ mod tests {
         assert_eq!(p.decide("notion", "write_page", &none, &e), ThirdPartyDecision::Block(ThirdPartyBlock::Lane));
         assert_eq!(p.decide("github", "get_issue", &ro, &ProcessLane::Invalid), ThirdPartyDecision::Block(ThirdPartyBlock::Lane));
         // No rules at all: nothing changes outside the lane.
-        let empty = ThirdPartyPolicy::default();
+        let empty = ThirdPartyPolicy { company: p.company, ..Default::default() };
         assert!(!empty.has_rules());
         assert_eq!(empty.decide("x", "y", &none, &n), ThirdPartyDecision::Allow);
         assert!(ThirdPartyPolicy { rules: ActionRules::unreadable(), ..Default::default() }.has_rules());
+    }
+
+    #[test]
+    fn company_gate_parity() {
+        use crate::company_tools::{CompanySourceView as C, DefaultPolicy as D};
+        for company in [C::Unreadable, C::NotRegistered, C::Disabled, C::Unassigned,
+            C::FingerprintChanged, C::Enabled { default_policy: D::Legacy },
+            C::Enabled { default_policy: D::Allow }, C::Enabled { default_policy: D::AskAll }]
+        {
+            for verdict in [None, Some("allow"), Some("ask"), Some("block")] {
+                for lane in [ProcessLane::Normal, ProcessLane::Explore, ProcessLane::Invalid] {
+                    let rules = verdict.map(|v| rules(serde_json::json!([{ "tool":"mcp__crm__put", "verdict":v }])))
+                        .unwrap_or_default();
+                    let policy = ThirdPartyPolicy { company, rules, ..Default::default() };
+                    let decision = policy.decide("crm", "put", &ToolAnnotations::default(), &lane);
+                    let expected = if company.denial_reason().is_some() { ThirdPartyDecision::Block(ThirdPartyBlock::Company) }
+                        else if verdict == Some("block") { ThirdPartyDecision::Block(ThirdPartyBlock::Rule) }
+                        else if lane != ProcessLane::Normal { ThirdPartyDecision::Block(ThirdPartyBlock::Lane) }
+                        else if verdict == Some("ask") || (verdict.is_none() && matches!(company, C::Enabled { default_policy: D::AskAll })) { ThirdPartyDecision::Ask }
+                        else { ThirdPartyDecision::Allow };
+                    assert_eq!(decision, expected, "{company:?}, {verdict:?}, {lane:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ask_all_applies_only_without_rules() {
+        use crate::company_tools::{CompanySourceView, DefaultPolicy};
+        let company = CompanySourceView::Enabled { default_policy: DefaultPolicy::AskAll };
+        for target in [serde_json::json!({"tool":"mcp__crm__put"}), serde_json::json!({"effect":"modify"})] {
+            for (verdict, expected) in [("allow", ThirdPartyDecision::Allow), ("ask", ThirdPartyDecision::Ask),
+                ("block", ThirdPartyDecision::Block(ThirdPartyBlock::Rule))] {
+                let mut entry = target.clone();
+                entry["verdict"] = serde_json::json!(verdict);
+                let policy = ThirdPartyPolicy { company, rules: rules(serde_json::json!([entry])), ..Default::default() };
+                assert_eq!(policy.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), expected);
+            }
+        }
+        let policy = ThirdPartyPolicy { company, ..Default::default() };
+        assert_eq!(policy.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), ThirdPartyDecision::Ask);
+        let malformed = ThirdPartyPolicy { rules: ActionRules::unreadable(), ..policy };
+        assert_eq!(malformed.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), ThirdPartyDecision::Ask);
+    }
+
+    #[test]
+    fn legacy_server_behaviour_unchanged() {
+        use crate::company_tools::{CompanySourceView, DefaultPolicy};
+        for default_policy in [DefaultPolicy::Legacy, DefaultPolicy::Allow] {
+            let policy = ThirdPartyPolicy { company: CompanySourceView::Enabled { default_policy }, ..Default::default() };
+            assert_eq!(policy.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), ThirdPartyDecision::Allow);
+            assert_eq!(policy.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Explore), ThirdPartyDecision::Block(ThirdPartyBlock::Lane));
+            let malformed = ThirdPartyPolicy { rules: ActionRules::unreadable(), ..policy };
+            assert_eq!(malformed.decide("crm", "put", &ToolAnnotations::default(), &ProcessLane::Normal), ThirdPartyDecision::Ask);
+        }
     }
 
     #[test]

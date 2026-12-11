@@ -643,9 +643,14 @@ async fn accounts_add_rejects_unknown_type() {
 #[test]
 fn accounts_list_row_surfaces_provider() {
     let status = duduclaw_agent::account_rotator::AccountStatus {
+        month_key: String::new(),
+        budget_detail: None,
         id: "acct-gemini".to_string(),
         auth_method: "api_key".to_string(),
         provider: "gemini".to_string(),
+        base_url: None,
+        allow_private_network: false,
+        cli_use: false,
         priority: 1,
         is_healthy: true,
         spent_this_month: 0,
@@ -666,6 +671,7 @@ fn accounts_list_row_surfaces_provider() {
     };
     let row = account_status_to_json(&status);
     assert_eq!(row["provider"], json!("gemini"));
+    assert_eq!(row["cli_use"], json!(false));
     assert_eq!(row["tags"], json!([]), "v1.68.0: tags are part of the row");
     assert_eq!(row["id"], json!("acct-gemini"));
 
@@ -973,4 +979,193 @@ async fn home_snapshot_handler_refuses_external_target_and_preserves_bad_read() 
     std::fs::create_dir(&path).unwrap();
     assert!(handler.read_toml_write_snapshot(&path).await.is_err());
     assert!(path.is_dir());
+}
+
+#[tokio::test]
+async fn account_models_opt_out_round_trips_without_reformatting_accounts() {
+    let home = tempfile::tempdir().unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    let response = handler.handle_accounts_add(json!({
+        "id": "probe-opt-out", "type": "api_key", "provider": "openai",
+        "key": "fixture-openai-key", "probe_models": false,
+    })).await;
+    assert!(matches!(response, WsFrame::Response { ok: true, .. }));
+    let before: toml::Table = std::fs::read_to_string(home.path().join("config.toml")).unwrap().parse().unwrap();
+    let old = &before["accounts"].as_array().unwrap()[0];
+    assert_eq!(old["probe_models"].as_bool(), Some(false));
+    assert_eq!(old["provider"].as_str(), Some("openai"));
+    let response = handler.handle_accounts_update(json!({"account_id":"probe-opt-out", "probe_models":true})).await;
+    assert!(matches!(response, WsFrame::Response { ok: true, .. }));
+    let after: toml::Table = std::fs::read_to_string(home.path().join("config.toml")).unwrap().parse().unwrap();
+    let mut expected = old.clone();
+    expected.as_table_mut().unwrap().insert("probe_models".into(), toml::Value::Boolean(true));
+    assert_eq!(after["accounts"].as_array().unwrap()[0], expected);
+    let response = handler.handle_accounts_update(json!({"account_id":"probe-opt-out", "probe_models":"false"})).await;
+    assert!(matches!(response, WsFrame::Response { ok: false, .. }));
+    let current: toml::Table = std::fs::read_to_string(home.path().join("config.toml")).unwrap().parse().unwrap();
+    assert_eq!(current, after);
+}
+
+#[test]
+fn account_models_refresh_requires_admin() {
+    assert_eq!(super::super::dashboard_scope::minimum_role("accounts.refresh_models"), Some(UserRole::Admin));
+}
+
+#[tokio::test]
+async fn compat_requires_label() {
+    let home = tempfile::tempdir().unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    let response = handler.handle_accounts_add(json!({"id":"local", "provider":"compat",
+        "key":"fixture", "base_url":"http://127.0.0.1:8080/v1", "allow_private_network":true})).await;
+    assert!(matches!(response, WsFrame::Response { ok: false, .. }));
+    assert!(!home.path().join("config.toml").exists());
+}
+
+#[tokio::test]
+async fn account_endpoint_save_and_update_share_policy() {
+    let home = tempfile::tempdir().unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    let params = json!({"id":"local", "provider":"compat", "label":"Local AI", "key":"fixture",
+        "base_url":"http://127.0.0.1:8080/v1", "allow_private_network":true});
+    for (field, value) in [("allow_private_network", json!(false)), ("base_url", json!("https://169.254.169.254/v1")),
+        ("base_url", json!("https://user:secret@localhost/v1")), ("base_url", json!("http://8.8.8.8/v1")),
+        ("provider", json!("anthropic")), ("type", json!("oauth"))] {
+        let mut bad = params.clone(); bad[field] = value;
+        assert!(matches!(handler.handle_accounts_add(bad).await, WsFrame::Response { ok: false, .. }));
+    }
+    assert!(matches!(handler.handle_accounts_add(params).await, WsFrame::Response { ok: true, .. }));
+    let path = home.path().join("config.toml");
+    let before = std::fs::read_to_string(&path).unwrap();
+    for update in [json!({"account_id":"local", "base_url":"http://127.0.0.1:8081/v1"}),
+        json!({"account_id":"local", "allow_private_network":false}),
+        json!({"account_id":"local", "label":""}),
+        json!({"account_id":"local", "base_url":"https://169.254.169.254/v1", "key":"replacement"})] {
+        assert!(matches!(handler.handle_accounts_update(update).await, WsFrame::Response { ok: false, .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+    assert!(matches!(handler.handle_accounts_update(json!({"account_id":"local",
+        "base_url":"http://127.0.0.1:8081/v1", "key":"replacement", "allow_private_network":true})).await, WsFrame::Response { ok: true, .. }));
+    let saved: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    let row = saved["accounts"][0].as_table().unwrap();
+    assert_eq!(row["base_url"].as_str(), Some("http://127.0.0.1:8081/v1"));
+    assert_eq!(duduclaw_agent::account_rotator::resolve_api_key(home.path(), row).await, "replacement");
+}
+
+#[tokio::test]
+async fn account_add_unset_budget_is_unlimited_and_preserves_stored_budgets() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, "[[accounts]]\nid = 'existing'\nprovider = 'openai'\napi_key = 'fixture'\nmonthly_budget_cents = 5000\n").unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    for (id, budget) in [("absent", None), ("null", Some(json!(null))), ("empty", Some(json!(""))),
+        ("zero", Some(json!(0))), ("limited", Some(json!(1234)))] {
+        let mut params = json!({"id":id, "provider":"openai", "key":"fixture", "probe_models":false});
+        if let Some(value) = budget { params["monthly_budget_cents"] = value; }
+        assert!(matches!(handler.handle_accounts_add(params).await, WsFrame::Response { ok: true, .. }));
+    }
+    let table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    let accounts = table["accounts"].as_array().unwrap();
+    assert_eq!(accounts[0]["monthly_budget_cents"].as_integer(), Some(5000));
+    for row in &accounts[1..4] { assert!(row.get("monthly_budget_cents").is_none()); }
+    assert_eq!(accounts[4]["monthly_budget_cents"].as_integer(), Some(0));
+    assert_eq!(accounts[5]["monthly_budget_cents"].as_integer(), Some(1234));
+    let before = std::fs::read_to_string(&path).unwrap();
+    for value in [json!(-1), json!(1.5), json!("5000"), json!(u64::MAX)] {
+        assert!(matches!(handler.handle_accounts_add(json!({"id":"bad", "provider":"openai", "key":"fixture",
+            "monthly_budget_cents":value})).await, WsFrame::Response { ok: false, .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn account_budget_clear_is_admin_only_and_uses_config_commit() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, "# preserve comment\n[[accounts]]\nid = 'key'\nprovider = 'openai'\napi_key = 'fixture'\nmonthly_budget_cents = 5000\n[[accounts]]\nid = 'other'\napi_key = 'fixture'\nmonthly_budget_cents = 42\n").unwrap();
+    let db = UserDb::new(&home.path().join("users.db")).unwrap();
+    let user = db.create_user("clear-admin@test.invalid", "Admin", "isolated-test-password", UserRole::Admin).unwrap();
+    let admin = UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other, member_key_id: None, credential_epoch: 0,
+        user_id: user.id.clone(), email: user.email, role: UserRole::Admin,
+        agent_access: Default::default(), must_change_password: false, team_access: Default::default(), acl_generation: 0,
+    };
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    assert_eq!(super::super::dashboard_scope::minimum_role("accounts.update"), Some(UserRole::Admin));
+    let update = |budget| json!({"account_id":"key", "monthly_budget_cents":budget});
+    let before = std::fs::read_to_string(&path).unwrap();
+    for value in [json!(-1), json!(1.5), json!(""), json!("100"), json!(u64::MAX)] {
+        assert!(matches!(handler.handle("accounts.update", update(value), &admin).await, WsFrame::Response { ok: false, .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+    assert!(matches!(handler.handle("accounts.update", json!({"account_id":"key", "label":"Kept"}), &admin).await,
+        WsFrame::Response { ok: true, .. }));
+    let table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(table["accounts"][0]["monthly_budget_cents"].as_integer(), Some(5000));
+    assert!(matches!(handler.handle("accounts.update", update(json!(null)), &admin).await, WsFrame::Response { ok: true, .. }));
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let table: toml::Table = raw.parse().unwrap();
+    assert!(raw.contains("# preserve comment"));
+    assert!(table["accounts"][0].get("monthly_budget_cents").is_none());
+    assert_eq!(table["accounts"][1]["monthly_budget_cents"].as_integer(), Some(42));
+    assert!(matches!(handler.handle("accounts.update", update(json!(0)), &admin).await, WsFrame::Response { ok: true, .. }));
+    let before = std::fs::read_to_string(&path).unwrap();
+    db.update_user(&admin.user_id, None, Some(UserRole::Manager), None).unwrap();
+    assert!(matches!(handler.handle("accounts.update", update(json!(null)), &admin).await, WsFrame::Response { ok: false, .. }));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn account_cli_use_changes_are_audited_without_secrets() {
+    let home = tempfile::tempdir().unwrap();
+    let db = UserDb::new(&home.path().join("users.db")).unwrap();
+    let user = db.create_user("cli-use-admin@test.invalid", "Admin", "isolated-test-password", UserRole::Admin).unwrap();
+    let admin = UserContext {
+        origin: duduclaw_auth::acl::ContextOrigin::Other, member_key_id: None, credential_epoch: 0,
+        user_id: user.id.clone(), email: user.email, role: UserRole::Admin,
+        agent_access: Default::default(), must_change_password: false, team_access: Default::default(), acl_generation: 0,
+    };
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    let secret = "sk-cli-use-fixture-secret";
+    assert!(matches!(handler.handle("accounts.add", json!({"id":"plain", "provider":"openai", "key":secret, "probe_models":false}), &admin).await,
+        WsFrame::Response { ok: true, .. }));
+    assert!(db.query_audit_log(Some(&admin.user_id), Some("account_cli_use_changed"), 10).unwrap().is_empty());
+    assert!(matches!(handler.handle_accounts_add(json!({"id":"unguarded", "provider":"openai", "key":secret, "probe_models":false, "cli_use":true})).await,
+        WsFrame::Response { ok: true, .. }));
+    assert!(db.query_audit_log(Some(&admin.user_id), Some("account_cli_use_changed"), 10).unwrap().is_empty());
+    assert!(matches!(handler.handle("accounts.add", json!({"id":"cli", "provider":"openai", "key":secret, "probe_models":false, "cli_use":true}), &admin).await,
+        WsFrame::Response { ok: true, .. }));
+    let rows = db.query_audit_log(Some(&admin.user_id), Some("account_cli_use_changed"), 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].user_id.as_deref(), Some(admin.user_id.as_str()));
+    assert_eq!(rows[0].target.as_deref(), Some("cli"));
+    let detail: serde_json::Value = serde_json::from_str(rows[0].detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail, json!({"account_id":"cli", "old":false, "new":true}));
+    assert!(!rows[0].detail.as_deref().unwrap_or("").contains(secret));
+    assert!(matches!(handler.handle("accounts.update", json!({"account_id":"cli", "cli_use":true}), &admin).await,
+        WsFrame::Response { ok: true, .. }));
+    assert_eq!(db.query_audit_log(Some(&admin.user_id), Some("account_cli_use_changed"), 10).unwrap().len(), 1);
+    assert!(matches!(handler.handle("accounts.update", json!({"account_id":"cli", "cli_use":false}), &admin).await,
+        WsFrame::Response { ok: true, .. }));
+    let rows = db.query_audit_log(Some(&admin.user_id), Some("account_cli_use_changed"), 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    let details: Vec<serde_json::Value> = rows.iter().map(|row| {
+        let detail = row.detail.as_deref().unwrap();
+        assert!(!detail.contains(secret));
+        serde_json::from_str(detail).unwrap()
+    }).collect();
+    assert!(details.contains(&json!({"account_id":"cli", "old":false, "new":true})));
+    assert!(details.contains(&json!({"account_id":"cli", "old":true, "new":false})));
+}
+
+#[tokio::test]
+async fn compat_without_key_is_refused_even_with_private_network_consent() {
+    let home = tempfile::tempdir().unwrap();
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    for key in [None, Some(""), Some("   ")] {
+        let mut params = json!({"id":"local", "provider":"compat", "label":"Local AI",
+            "base_url":"http://127.0.0.1:8080/v1", "allow_private_network":true});
+        if let Some(key) = key { params["key"] = json!(key); }
+        assert!(matches!(handler.handle_accounts_add(params).await, WsFrame::Response { ok: false, .. }));
+        assert!(!home.path().join("config.toml").exists());
+    }
 }

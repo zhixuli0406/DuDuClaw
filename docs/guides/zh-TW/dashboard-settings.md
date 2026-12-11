@@ -1,5 +1,127 @@
-# 儀表板設定對照表（v1.87.0）
+# 儀表板設定對照表（v1.88.0）
 
+## 接續原生對話（v1.88.0）
+
+員工編輯頁 →「腦袋與引擎」→「接續原生對話」寫入員工設定 `[runtime] native_resume`（預設 `false`，只有管理員能改）。開啟後，有沙箱的 **Codex 或 Grok** 員工會接續 AI 服務自己的工作階段。完全存取權限（沒有沙箱）的員工儲存 `true` 會被拒絕。其他引擎不會出現這個開關，已儲存的值會保留但不生效。全公司的 `[native_sessions] enabled` 也必須開著。完全存取權限的員工、原生 Linux 受保護模式、背景工作、探索、目標任務、排程、委派工作與團隊角色都不會接續。Windows 每一輪都完整帶入前文。
+
+| 設定鍵 | 檔案 | 預設 | 讀不到或格式錯誤時 |
+|---|---|---|---|
+| `[runtime] native_resume` | 員工 `agent.toml` | `false` | 關閉 |
+| `[native_sessions] enabled` | `config.toml` | `true` | `false`：所有員工都完整帶入前文 |
+| `[native_sessions] idle_days` | `config.toml` | `14`（1～90） | `14`；超出範圍時取最接近的邊界值 |
+
+**開啟前的風險說明：** 原生對話閒置時加密保存，金鑰只在閘道記憶體裡。呼叫期間會解密到這次呼叫專用的資料夾，同一個作業系統帳號下的其他員工或程式有可能在呼叫期間讀到明文；資料夾權限與 CLI 設定檔都無法保證讀取隔離。只在能接受這段暴露、且員工有沙箱時開啟。成功、錯誤、逾時或取消時都會重新封存並刪除資料夾。中斷或未經確認的回覆一律不接續。程式當掉時，明文會留到下一次清理殘留呼叫。
+
+接續的前提是指示、模型、CLI 版本、帳號、工作目錄、權限都沒有變，而且已送達的對話相符；任何一項對不上，就開新的原生對話並完整帶入前文。找不到原生工作階段時，只有在 CLI 還沒有任何輸出的情況下，才會完整帶入前文重試一次；開始輸出後才出錯，就照一般的失敗流程處理。超過 64 MiB 上限的封存會略過。不論有沒有開啟接續，Codex 的用量都包含快取的輸入 token。Grok 員工不再使用 Grok 自己的跨對話記憶，每次呼叫結束都會移除該次的工作階段；舊版留下的紀錄可到「系統設定 → 進階設定 → 健康診斷 → Grok 舊紀錄」掃描與清除。詳見[接續原生對話](../../features/zh-TW/83-native-session-resume.md)。
+
+## 回覆邊寫邊顯示（v1.88.0）
+
+| 控制項 | 設定鍵 | 預設 | 誰能改 | 生效時間 |
+|---|---|---|---|---|
+| 「系統設定 → 一般 → 網頁對話邊寫邊顯示」 | `config.toml [webchat] stream_reply` | `true`（沒寫也是 `true`） | 管理員 | 下一則回覆，不需重新啟動 |
+| 員工編輯頁 →「腦袋與引擎 → 邊寫邊顯示」（「跟隨公司設定」／「關閉」） | `agent.toml [model] stream_reply` | 未設定＝跟隨公司設定 | 員工擁有者或管理員 | 下一則回覆，不需重新啟動 |
+
+兩個鍵儲存時都只接受布林值。員工的值只能收窄：`false` 讓這位員工關閉，`true` 或未設定時跟隨公司設定。`config.toml` 或 `agent.toml` 讀不到、TOML 格式錯誤或值不是布林時，一律不邊寫邊顯示。只用在登入後的網頁對話（儀表板帳號與成員 API 金鑰）和主控台；通訊軟體、網站小工具訪客與 Odoo 網站線上客服訪客不適用。這項設定和 `[thinking] display` 互不影響。支援的引擎、改用備援時的行為與協定訊框，見 [AI 回覆邊寫邊顯示](../../features/zh-TW/85-answer-streaming.md)。
+
+## 腦袋與引擎：推理力度與備援服務（v1.88.0）
+
+| 控制項 | 設定鍵 | 值 | 誰能改 |
+|---|---|---|---|
+| 「推理力度（預設）」 | `[model] effort` | `low`、`medium`、`high`、`xhigh`、`max`；空白＝用服務預設 | 員工擁有者或管理員 |
+| 「依 AI 服務分別設定」 | `[model.effort_by_runtime]`，鍵是引擎 ID（`claude`、`codex`、`grok`、`openai_compat`） | 同上五種；選「跟隨預設」會移除該鍵 | 員工擁有者或管理員 |
+| 「依序接手的 AI 服務」 | `[runtime] fallback`（第一段，維持原樣）加上 `[runtime] fallbacks = ["…"]` | 合計最多 3 個 | 只有管理員（畫面顯示「由管理員設定」） |
+
+- 儀表板只提供低、中、高。已存的 `xhigh` 或 `max` 照常生效，畫面標示「（目前設定）」。各引擎會把值壓到自己能接受的範圍：Claude 最高 `max`，Codex 最高 `xhigh`（並依所選 Codex 模型回報的檔位再收斂），Grok 與 OpenAI 相容 API 最高 `high`。Qwen、Kimi、Copilot、Kiro、Cursor、Mistral Vibe、OpenCode 沒有推理力度可調，畫面不顯示這一列，已存的值會被忽略。
+- 每則回覆的推理力度依序取：團隊角色或背景工作明確指定的值 → 實際回答引擎的 `[model.effort_by_runtime]`（每一段備援都重新計算）→ `[model] effort`。
+- 儲存時會拒絕不認得的引擎、沒有推理力度的引擎，以及五種以外的值。手動編輯的檔案有錯誤項目時，只忽略那一項並記錄警告。
+- 備援鏈是 `fallback` 接著 `fallbacks`，去掉重複與主要引擎後最多 3 段。儲存超過 3 段、重複的引擎、與主要引擎相同的引擎或不認得的引擎都會被拒絕；手動編輯的檔案會截成 3 段並警告，不認得的名稱略過。每一段自動挑相容的模型。政策、冷卻、引擎不存在、沒有相容模型、模型等級上限、跨家族規則或廠商預算擋下時，跳到下一段；員工自己的預算用完、背景工作被拒或機器資源耗盡時，整條鏈停止。
+- 舊版只認得 `fallback`，降版後備援鏈只剩第一段。
+
+## Telegram 表格顯示方式（v1.88.0）
+
+管理員到「管理 → 通道 → Telegram → 行為與存取 → 行為 → 表格顯示方式」選擇。每次送出時讀取，儲存後立即生效，不需重新啟動。全公司一個值，共用 bot 與各員工自己的 Telegram bot 都套用。
+
+| 設定鍵 | 預設 | 值 |
+|---|---|---|
+| `[channels] telegram_table_format` | `"list"` | `"list"` 直式，每筆一段，儲存格不截斷；`"rich"` Telegram 原生表格；`"pre"` 原本的等寬區塊（每格截到 28 個顯示寬度） |
+
+選「Telegram 原生表格」時必須勾選「我了解這項影響，並已確認公司同仁的 Telegram 版本。」。同仁使用舊版 Telegram 時可能看到「不支援的訊息」，系統無法得知。只有含表格、而且在 Telegram 限制內（最多 20 欄、約 500 個區塊、32,768 字）的回覆才用原生表格；超出限制或被 Telegram 拒收時，同一則回覆改用直式送出。值缺漏、讀不到或看不懂時用 `"list"`，每個行程只警告一次。
+
+## AI 帳號、預算與 CLI 使用（v1.88.0）
+
+「管理 → 帳戶與登入」（管理員）依廠商分組列出帳號，每個帳號顯示可用模型、本月花費或 token 用量與預算。詳見 [AI 帳號、模型清單與模型等級](../../features/zh-TW/81-ai-accounts-and-model-tiers.md)。
+
+| 控制項 | 設定鍵 | 預設 | 說明 |
+|---|---|---|---|
+| 編輯帳號 →「月預算 (USD)」 | `[[accounts]] monthly_budget_cents` | 未設定＝不限 | 只用於 API 金鑰帳號。清空欄位（`null`）即移除上限 |
+| 編輯帳號 →「用於 Codex 引擎」 | `[[accounts]] cli_use` | `false` | 只限使用官方端點的 OpenAI API 金鑰，需勾選按量計費的確認。用完時不會改回主機登入。畫面無法替 xAI 金鑰開啟；Grok 員工的帳號池有已開啟的 xAI 金鑰時，這位員工會拒絕啟動 |
+| 編輯帳號 →「不要自動取得模型清單（只用內建價目表）」 | `[[accounts]] probe_models` | `true` | `false` 時使用該廠商的價目表 |
+| 廠商群組 →「廠商預算」 | `[vendor_budgets.<廠商>] monthly_cents` | 未設定＝不限 | 見下方「每家廠商的每月預算」 |
+| 原始設定編輯器 | `[account_budget] timezone` | 主機時區 | 見「帳號預算時區」 |
+
+帳號與廠商預算的變更都走加鎖的設定寫入路徑，寫入時會重新確認操作者仍是管理員。變更帳號的服務網址時，另外記錄稽核事件 `account_base_url_changed`，內容是新舊兩個主機名稱。
+
+### 每家廠商的每月預算
+
+管理員可以替每家廠商設定共用的每月上限，單位是美分。在儀表板到「管理 → 帳戶與登入」，在廠商群組按「廠商預算」（留空或按「清空（不限）」即移除）。原始設定編輯器的寫法：
+
+```toml
+[account_budget]
+timezone = "Asia/Taipei"
+
+[vendor_budgets.openai]
+monthly_cents = 20000
+```
+
+只有按量計費的帳本花費算進這 200 美元上限，訂閱 token 另外顯示。沒有這一節代表不設上限；明確設為 0 會停用按量請求。月份依 `[account_budget] timezone`，沒設定時用主機時區。個別 API 金鑰帳號沒設預算時不限花費。
+
+管理員 RPC `accounts.vendor_budget.set {vendor, monthly_cents}` 透過加鎖的設定寫入路徑儲存；傳 `monthly_cents: null` 移除上限。`accounts.budget_summary` 回傳 `vendors: [{vendor, spent_cents, budget_cents?, metered_accounts, subscription_tokens}]`。達到上限時，該廠商的受管帳號與環境變數金鑰都會被拒絕，備援鏈改試下一段；訂閱帳號照常。尚無帳本代表花費為零；既有帳本讀不到時，設有上限的按量請求暫停；廠商預算設定讀不到時，所有按量帳號暫停。
+
+## 模型等級與成員上限（企業版，v1.88.0）
+
+| 控制項 | 存放位置 | 誰能改 | 生效時間 |
+|---|---|---|---|
+| 「管理 → 進階設定 → 模型等級」 | `config.toml [model_tiers] levels` 與 `[model_tiers.assign]` | 管理員 | 儲存後立即 |
+| 「管理 → 進階設定 → 成員」／「部門」→「模型上限」 | 帳號資料庫（`users.db`），不在 `config.toml` | 管理員 | 儲存後立即 |
+
+- 等級 1～6 個，由低到高；`id` 只能用 `a-z`、`0-9`、`_`、`-`（最長 32 字元），儀表板裡的等級名稱最多 12 個字。沒有 `[model_tiers]` 時，第一次儲存前頁面建議三級：基本（每百萬 token 輸出價格 US$ 5 以下）、標準（US$ 20 以下）、進階（其餘）。沒分級的模型算最高級；`local:*` 模型固定最低級。
+- 實際上限取成員個人與部門上限中較嚴的一個，套用在擁有者包含啟用中非管理員成員的 AI 員工；有多位這樣的擁有者時取最嚴的。管理員不受上限限制。
+- 還有上限指向的等級、或設了上限的部門，都不能刪除。同時有人修改時會被拒絕，並顯示「設定剛被其他人修改，請重新整理。」
+- 超過上限的模型一律不能儲存，管理員也一樣；員工編輯頁、`agent_update`、成員自建 AI 與分身都會檢查。執行時，主要模型超過上限會拒絕回覆，超過上限的備援段會跳過。
+- `config.toml`、`[model_tiers]` 或帳號資料庫讀不到時，擁有者有上限的 AI 員工會被拒絕，頁面顯示「模型等級設定無法讀取」並附原始設定編輯器的連結。擁有者都沒有上限的員工不受影響。
+- 詳見 [AI 帳號、模型清單與模型等級](../../features/zh-TW/81-ai-accounts-and-model-tiers.md#模型等級與成員上限企業版)。
+
+## AI 主動詢問（v1.88.0）
+
+兩種版本的管理員都可以到「系統設定 → 進階設定 → AI 主動詢問」修改 `[owner_ask]`。表單走共用的設定寫入路徑，並比對載入時的版本雜湊；同時有人修改時會被拒絕，重新載入後再改。設定檔讀不到或缺少雜湊時無法儲存。
+
+| 設定鍵 | 預設 | 說明 |
+| --- | --- | --- |
+| `enabled` | `true` | 允許 AI 員工提問 |
+| `default_wait_mins` | `30` | 預設等待分鐘數 |
+| `min_wait_mins` | `5` | 最短等待時間 |
+| `max_wait_mins` | `1440` | 最長等待時間 |
+| `timeout_action` | `"default"` | `"default"` 採用建議的預設選項繼續；`"pause"` 暫停等人決定 |
+| `presence_window_mins` | `30` | 只能在原始設定編輯器修改。在對話以外提出的問題，也會送到擁有者在這段分鐘數內有訊息往來、與該員工的網頁或通訊軟體對話 |
+
+等待時間用正整數分鐘，且最短 ≤ 預設 ≤ 最長。`timeout_action` 值無效、設定檔讀不到時都當成暫停。從暫停改成採用預設時，要先確認了解：沒人回答的工作會用建議選項繼續。回答永遠不會代替審批，需要審批的動作仍要等審批。員工的 `agent.toml [owner_ask] timeout_action = "pause"` 只能讓自己更嚴格，不能放寬全公司的暫停。詳見 [AI 主動詢問](../../features/zh-TW/84-owner-ask.md)。
+
+## 成員對話串（v1.88.0）
+
+管理員可以透過有稽核的 `system.update_config`（巢狀或點號鍵）或 `config.toml` 進階編輯器修改下列布林值，只有管理員能改，非布林值會被拒絕。每次操作都重新讀檔，不需重新啟動。
+
+```toml
+[people]
+member_threads = true
+own_channel_history = true
+```
+
+| 設定鍵 | 有效設定下的預設 | 作用 |
+|---|---|---|
+| `people.member_threads` | `true` | 讓成員在工作台的共用對話串，接續自己和同一位 AI 員工在通訊軟體的已驗證私訊。設成 `false` 會關閉對話串存取、前文合併、在線狀態與即時更新 |
+| `people.own_channel_history` | `true` | 成員對話串、個人通道紀錄與一次性接續都需要它；設成 `false` 也會關閉對話串 |
+
+設定檔不存在、讀不到、不是一般檔案、是符號連結、TOML 錯誤、`[people]` 不是表格，或任一鍵不是布林值時，成員對話串關閉。有效設定裡沒寫的鍵用預設值。只有 Telegram、LINE、Slack、Google Chat 已驗證的一對一對話適用，從綁定生效時間起算；群組與背景工作不包含在內。詳見[通訊軟體對話紀錄](../../features/zh-TW/80-channel-conversation-record.md)。
 
 ## 組織圖可見範圍（企業版）
 
@@ -407,6 +529,22 @@ Heartbeat 的 `cron_timezone`、摘要的 `timezone`、主動通知勿擾時段�
 
 **新安裝的引擎。** 從儀表板安裝的引擎不需要重新啟動服務就能立即使用。重新偵測（`runtime.detect`）只有在偵測結果有變動時才會重建引擎清單，每個資料目錄最多每分鐘一次；員工的執行引擎或備援引擎找不到時，最多每分鐘重新檢查一次。
 
+### 帳號預算時區
+
+在原始設定編輯器填入 `[account_budget] timezone = "Asia/Taipei"`，可指定帳號預算使用的 IANA 時區；省略時使用主機時區。帳號維持原本的 `[[accounts]]` 格式，不需要搬移設定。例如：
+
+```toml
+[account_budget]
+timezone = "Asia/Taipei"
+
+[[accounts]]
+id = "openai-main"
+provider = "openai"
+```
+
+原始編輯器會在存檔前檢查型別與 IANA 名稱，有效變更在下次載入帳號時生效。若外部修改寫入無效時區，會保留上一份有效帳號設定，並記錄一次錯誤，直到載入有效時區。按量計費帳號的花費跨重啟累計，依此時區在每個日曆月開始時歸零；帳本讀不到時，有預算上限的帳號暫停使用，訂閱帳號與未設上限的帳號仍可使用。
+
+
 ## 設定 → 進階 → 安全與紀錄 → 記憶：個人話題
 
 | 控制項 | 設定鍵 | 生效時機 |
@@ -605,8 +743,10 @@ WebChat 與儀表板 RPC 連線原本就由伺服器每 30 秒送出 WebSocket p
 | 工具與權限 → 平行分支 | `[fork] enabled` |
 | 工具與權限 → 出站內容防護 | `[guardrails] enabled`、`block_secrets`、`block_injection_echo`、`redact_pii`、`deny_phrases` |
 | 工具與權限 → 權限 | `[permissions]` 四個旗標（見下方） |
-| 腦袋與引擎 → 推理力度 | `[model] effort` |
-| 腦袋與引擎 → AI 後端／備援後端 | `[runtime] provider`／`fallback`，新增 qwen、kimi、copilot、kiro、cursor、vibe、opencode |
+| 腦袋與引擎 → 推理力度（預設）／依 AI 服務分別設定（v1.88.0） | `[model] effort`／`[model.effort_by_runtime]`；見[推理力度與備援服務](#腦袋與引擎推理力度與備援服務v1880) |
+| 腦袋與引擎 → 主要 AI 服務／依序接手的 AI 服務 | `[runtime] provider`／`fallback`，以及（v1.88.0）`fallbacks`，最多 3 個備援服務，包含 qwen、kimi、copilot、kiro、cursor、vibe、opencode |
+| 腦袋與引擎 → 邊寫邊顯示（v1.88.0） | `[model] stream_reply`；見[回覆邊寫邊顯示](#回覆邊寫邊顯示v1880) |
+| 腦袋與引擎 → 接續原生對話（v1.88.0） | `[runtime] native_resume`（只限管理員）；見[接續原生對話](#接續原生對話v1880) |
 | 腦袋與引擎 → 精簡啟動內容 | `[runtime] minimal_context` |
 | 腦袋與引擎 → 單次執行時間上限 | `[runtime] timeout_secs`: 30 秒至全域最高上限；Claude 與其他執行環境皆適用。預設值與驗證方式見上方 v1.82.0 限制說明。 |
 | 腦袋與引擎 → 輔助模型 | `[model] utility`：Codex 與 OpenAI 相容 API 留白時沿用主要模型；Claude 預設 `claude-haiku-4-5`；Grok 與通用 CLI 改用全域背景設定 |
@@ -628,7 +768,7 @@ Claude 輔助呼叫使用員工的 `account_pool` 並跳過不可用帳號。預
 
 輔助呼叫（含分類與評審）使用專用執行模式。Claude 使用無工具、單回合的輕量路徑；OpenAI 相容 API 只送出一次不帶工具的請求，不進入工具迴圈。Codex 使用受限模式：唯讀沙箱、不注入平台 MCP 設定、每次建立只有擁有者能存取的空白暫存工作目錄、忽略使用者設定，且不保存工作階段。呼叫結束後刪除暫存目錄，包含錯誤與逾時；系統提示放進 prompt，不寫入 `AGENTS.md`。明確指定 Codex 的 judge 與團隊 verifier 也使用此模式。Grok 與通用 CLI 仍不支援輔助執行，員工背景工作改用全域輔助後端／模型（預設 Claude／`claude-haiku-4-5`），每個員工／後端組合記錄一次警告。全域後端必須是 Claude、Codex 或 OpenAI 相容 API；不支援的全域後端或明確指定會被拒絕。明確指定的 Codex 判官遭拒時直接使驗收失敗，不以預設判官重試；其他後端維持既有降級策略。Codex 可能保留內建讀取工具，剩餘風險見[安全防禦](../../features/zh-TW/05-security-defense.md)。
 
-**只限管理員的欄位。** `[agent] reports_to`、`department`、`name`，整個 `[capabilities]`，`[container] sandbox_enabled`、`network_access`、`readonly_project`，`[permissions]` 的五個旗標（`can_modify_own_soul`、`can_create_agents`、`can_send_cross_agent`、`can_schedule_tasks`、`can_modify_own_skills`）與（v1.76.0）`[permissions] allowed_channels`，`[guardrails] enabled` 與 `block_secrets`，`[channels] public_trigger`（v1.76），以及（v1.76.0）各員工自己的 bot token `[channels.discord]`、`[channels.telegram]`、`[channels.slack]`、`[channels.googlechat]`、整個 `[odoo]`、`[runtime] provider` 與 `fallback`、`[prompt] cli_bare_mode`、整個 `[os_watch]`、`[model] account_pool`、設成或取消 `role = "main"`，還有放寬預算：調高 `monthly_limit_cents` 或 `daily_cap_cents`、拿掉上限（0 代表不限）、關閉 `hard_stop`、開啟技能內容不設上限（`[evolution] skill_budget_unlimited`），或把 `when_unavailable` 從 `deny` 改成 `allow`。員工的負責人仍可以新增或調低上限、打開 `hard_stop`、關閉技能內容不設上限。非管理員送出改動會被拒絕，管理員改動成功後寫稽核事件 `agent_authority_changed`，被拒絕的嘗試寫 `agent_authority_refused`。換模型會自動切換執行環境時，非管理員會看到說明。`org.toml` 只在 `reports_to` 或 `department` 真的變了才更新。`agents.inspect` 以 `admin_only_fields` 回傳對應的表單欄位，編輯頁對非管理員停用這些欄位。
+**只限管理員的欄位。** `[agent] reports_to`、`department`、`name`，整個 `[capabilities]`，`[container] sandbox_enabled`、`network_access`、`readonly_project`，`[permissions]` 的五個旗標（`can_modify_own_soul`、`can_create_agents`、`can_send_cross_agent`、`can_schedule_tasks`、`can_modify_own_skills`）與（v1.76.0）`[permissions] allowed_channels`，`[guardrails] enabled` 與 `block_secrets`，`[channels] public_trigger`（v1.76），以及（v1.76.0）各員工自己的 bot token `[channels.discord]`、`[channels.telegram]`、`[channels.slack]`、`[channels.googlechat]`、整個 `[odoo]`、`[runtime] provider`、`fallback`、（v1.88.0）`fallbacks` 與 `native_resume`、`[prompt] cli_bare_mode`、整個 `[os_watch]`、`[model] account_pool`、設成或取消 `role = "main"`，還有放寬預算：調高 `monthly_limit_cents` 或 `daily_cap_cents`、拿掉上限（0 代表不限）、關閉 `hard_stop`、開啟技能內容不設上限（`[evolution] skill_budget_unlimited`），或把 `when_unavailable` 從 `deny` 改成 `allow`。員工的負責人仍可以新增或調低上限、打開 `hard_stop`、關閉技能內容不設上限。非管理員送出改動會被拒絕，管理員改動成功後寫稽核事件 `agent_authority_changed`，被拒絕的嘗試寫 `agent_authority_refused`。換模型會自動切換執行環境時，非管理員會看到說明。`org.toml` 只在 `reports_to` 或 `department` 真的變了才更新。`agents.inspect` 以 `admin_only_fields` 回傳對應的表單欄位，編輯頁對非管理員停用這些欄位。
 
 **誰能存檔（v1.76.0，行為變更）。** `agents.update` 每次存檔都從帳號資料庫重新讀取呼叫者的角色與員工綁定，寫入前在檔案鎖內再讀一次。解除綁定、停用帳號或要求改密碼，在對方下一次存檔就生效，不用等登入過期。任何途徑寫 `agent.toml`（這頁、聊天裡的 `/model`、設定檔進階編輯、系統自動修改）都會保留註解與鍵的順序、留下版本（見[設定檔](#設定檔v1760)），並寫 `agent_file_changed`。存檔後無法重新載入員工清單時，訊息改為「已儲存，但暫時無法立即套用；請稍後重新整理，仍未生效請重新啟動服務」（系統沒有定期重新載入）。
 
@@ -803,6 +943,16 @@ macOS 上的 gateway 改為已簽章的 App「DuDuClaw Gateway.app」（識別�
 **變更多久會生效。** 在同一個資料目錄執行 `duduclaw license activate`、`import`、`refresh` 或 `deactivate` 寫入的授權，執行中的服務約一分鐘內自動套用，不需重新啟動；`activate` 與 `refresh` 執行完會印出這句說明。服務也會定期詢問原廠授權是否有變動：啟動後 2 到 5 分鐘第一次，之後每 25 到 35 分鐘一次，只有原廠回報有變動時才下載並驗證新授權。原廠調整的內容（例如名額）因此約半小時內就會到達。原廠服務不支援這項檢查時，服務改為每天再確認一次，授權仍依方案原本的更新週期（最長 7 天）更新。只有持有執行個體鎖的那個閘道會做這項檢查，而且要已安裝授權。排程同步發現另一次同步剛失敗或連不上原廠時，約一小時後再試（55 到 65 分鐘）；它自己的請求失敗時，等到原本的更新週期。服務啟動時最多等授權檔 45 秒，超過就先當作讀不到授權啟動，等檔案可以讀取時再套用。無法解析的授權檔會在 15 分鐘後、檔案變動時與每次同步時重新讀取。同時最多兩個授權檔操作，其他操作會回報授權檔正被使用。
 
 **授權檔。** `license.json` 可以是指向一般檔案的符號連結，例如掛載進來的機密檔。其他特殊檔案與超過 64 KiB 的檔案會被拒絕。服務或指令存入新授權時，會把連結換成一般檔案，不會透過連結寫入原本的檔案，也不會備份連結指向的檔案。原廠回應的大小上限是 256 KiB。
+
+### Mac 綁定自動更新
+
+| 檔案 | 設定鍵 | 預設值 | 儀表板位置 |
+|---|---|---|---|
+| `config.toml` | `[license] auto_binding_update` | 設定可讀且格式正確時為 `true` | 只在原始設定編輯器 |
+
+Mac 的舊式授權綁定若由硬體 UUID 推導，而且仍與本機相符，閘道授權同步及 `duduclaw license refresh`／`rebind` 會附上推導證明，讓授權轉為不受電腦名稱影響的新式綁定。回傳授權須通過既有簽章與綁定驗證才會安裝；換到另一台電腦仍須核准。
+
+**隱私說明：**證明含有 Mac 的硬體 UUID 與主機名稱，透過授權服務的安全連線傳送，僅用於當次比對；客戶端不寫入日誌或檔案，授權服務也不保存這兩項資料。將 `[license] auto_binding_update` 設為 `false` 即不傳送證明，沿用既有核准流程。設定檔不存在、無法讀取、TOML 格式錯誤或設定值型別錯誤時，也不傳送證明。可讀且格式正確的設定若缺少此鍵，則使用預設值。每次請求都會重新讀取，不須重啟。
 
 ## 思考過程顯示
 
@@ -1355,3 +1505,17 @@ WebChat 回覆串流結束後，確認卡仍會保留修改說明。本人每次
 
 
 診斷只允許共用員工或呼叫者自己的 Personal 員工，全程重新檢查歸屬，不接受 break-glass。它不建立暫存 home，原文、對照、金鑰與請求都留在記憶體。來源 handle 驗證支援 Linux／macOS，其他平台拒絕；SQLite 必須沒有並行寫入、採 rollback journal 模式、無側錄檔且不超過 64 MiB。檔案允許根目錄若涵蓋部署 home 或位於其中，也會拒絕。
+
+## Google Chat 送檔與附件讀取
+
+管理員到「管理 → 通道 → Google Chat → 行為與存取 → 行為 → AI 產出的檔案怎麼送」，選「上傳到雲端硬碟並傳連結」，貼上雲端硬碟資料夾 ID 或 HTTPS 網址；可選擇「一對一私訊時，把檔案分享給提出要求的同仁」（預設關閉）。閱讀資料夾存取說明，勾選「我了解檔案存取與分享的影響」後儲存，立即生效。欄位檢查 ID／網址格式，只儲存 ID；資料夾是否存在及寫入權限在送檔時確認。也可在 `config.toml` 設定：
+
+```toml
+[channels]
+googlechat_file_delivery = "notice" # notice | drive_link
+googlechat_file_folder_id = "" # Drive folder ID
+googlechat_file_share_with_requester = false
+```
+
+
+同一個 Google Chat 行為區塊的「私訊附件用同仁本人的 Google 連線讀取」對應 `[googlechat] read_attachments_as_sender`，預設 `true`，每次處理時讀取，不需重啟。只在一對一私訊、已驗證綁定的同仁，且本人已在「我的連線」開啟雲端硬碟讀取並同意這位 AI 員工時才會讀取；群組不使用發話者的連線。「我的連線」的雲端硬碟讀取卡片也會說明此用途。條件不符時保留附件通知，貼上的 Drive 連結維持既有處理。

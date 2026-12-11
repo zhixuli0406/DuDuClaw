@@ -742,6 +742,7 @@ mod tests {
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-receipts-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-live-state-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-goal-receipts-v187.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/session-member-threads-v188.sql")).unwrap();
         // The pinned text is the gateway's own schema.
         assert!(include_str!("../../duduclaw-import/src/session-origin-proofs-v182.sql")
             .replace("\r\n", "\n")
@@ -756,6 +757,8 @@ mod tests {
         expected.execute_batch(include_str!("../../duduclaw-import/src/users-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/users-incarnation-v187.sql")).unwrap();
         expected.execute_batch("ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;").unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/users-model-tiers-v188.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/users-password-only-step-up-v188.sql")).unwrap();
         assert_eq!(schema(&actual),schema(&expected));
         let upgraded_home=tempfile::tempdir().unwrap();
         let upgraded_path=upgraded_home.path().join("users.db");
@@ -883,13 +886,14 @@ mod tests {
         let receipts=include_str!("../../duduclaw-import/src/session-receipts-v187.sql");
         let live=include_str!("../../duduclaw-import/src/session-live-state-v187.sql");
         let goals=include_str!("../../duduclaw-import/src/session-goal-receipts-v187.sql");
+        let threads=include_str!("../../duduclaw-import/src/session-member-threads-v188.sql");
         let continued="ALTER TABLE sessions ADD COLUMN continued_from TEXT;";
-        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),continued,proofs,refs,channel,receipts,live,goals]);
+        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),continued,proofs,refs,channel,receipts,live,goals,threads]);
         let from_v181=catalog(&[include_str!("../../duduclaw-import/src/session-v181.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads]);
         let from_v181_upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v181-upgraded.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals]);
-        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v187.sql"),proofs,refs,channel,receipts,live,goals]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads]);
+        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v187.sql"),proofs,refs,channel,receipts,live,goals,threads]);
         for (release,start,expected) in [("v1.80.x",include_str!("../../duduclaw-import/src/session-v180.sql"),&upgraded),
             ("v1.79.3",include_str!("../../duduclaw-import/src/session-v1793.sql"),&upgraded),
             ("v1.81 fresh",include_str!("../../duduclaw-import/src/session-v181.sql"),&from_v181),
@@ -900,7 +904,7 @@ mod tests {
             drop(crate::session::SessionManager::new(&path).unwrap());
             drop(crate::channel_settings::ChannelSettingsManager::from_session_db(&path).unwrap());
             let actual=schema(&Connection::open(&path).unwrap());
-            assert_eq!(actual,*expected,"{release} store upgraded to v1.87");
+            assert_eq!(actual,*expected,"{release} store upgraded to v1.88");
             assert_ne!(actual,fresh,"{release}");
             // Reopening (the next start) changes nothing.
             drop(crate::session::SessionManager::new(&path).unwrap());

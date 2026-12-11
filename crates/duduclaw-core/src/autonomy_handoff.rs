@@ -1,5 +1,5 @@
 //! Host-installed admission at transport boundaries, once per outbound call.
-//! Task-local hooks keep human requests unchanged and avoid a gateway dependency.
+//! Model calls additionally require explicit employee or host authority.
 use crate::autonomy_gate::AdmissionGuard;
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -41,10 +41,12 @@ pub fn scope_owned<F: Future>(
 }
 
 #[derive(Clone)]
-pub struct CapturedScope(Hooks);
+pub struct CapturedScope(Option<Hooks>, Option<crate::model_handoff::Check>);
 
 pub fn capture() -> Option<CapturedScope> {
-    HOOKS.try_with(|hooks| CapturedScope(hooks.clone())).ok()
+    let hooks = HOOKS.try_with(Clone::clone).ok();
+    let tier = crate::model_handoff::capture();
+    if hooks.is_none() && tier.is_none() { None } else { Some(CapturedScope(hooks, tier)) }
 }
 
 pub fn restore<F: Future>(
@@ -54,33 +56,57 @@ pub fn restore<F: Future>(
     let future = Box::pin(future);
     async move {
         match scope {
-            Some(scope) => HOOKS.scope(scope.0, future).await,
+            Some(scope) => crate::model_handoff::restore(scope.1, async move {
+                match scope.0 { Some(hooks) => HOOKS.scope(hooks, future).await, None => future.await }
+            }).await,
             None => future.await,
         }
     }
 }
 
-/// Must be acquired immediately before send/spawn, never around a tool loop.
-pub async fn admit() -> Result<HandoffGuard, String> {
+/// Autonomy-only lease for generic process work. Acquire immediately before
+/// send/spawn, never around a tool loop. Model HTTP transports must use admit().
+pub async fn admit_autonomy() -> Result<AutonomyHandoffGuard, String> {
     let hooks = HOOKS.try_with(Clone::clone).ok();
     let admission = match &hooks {
         Some(hooks) => (hooks.admit)().await?,
         None => None,
     };
-    Ok(HandoffGuard {
+    duduclaw_execution::model_handoff::revalidate_inherited_model()?;
+    Ok(AutonomyHandoffGuard {
         admission,
         hooks,
         request_started: false,
     })
 }
 
-pub struct HandoffGuard {
+/// Autonomy lease for non-model work. Cannot be passed to a provider HTTP sink.
+pub struct AutonomyHandoffGuard {
     admission: Option<AdmissionGuard>,
     hooks: Option<Hooks>,
     request_started: bool,
 }
 
+/// A model handoff always owns explicit authority, even after leaving its scope.
+pub struct HandoffGuard {
+    tier: crate::model_handoff::Check,
+    autonomy: AutonomyHandoffGuard,
+}
+
+pub async fn admit() -> Result<HandoffGuard, String> {
+    let autonomy = admit_autonomy().await?;
+    crate::model_handoff::revalidate()?;
+    let tier = crate::model_handoff::capture().ok_or("model_call_scope_missing")?;
+    Ok(HandoffGuard { tier, autonomy })
+}
+
 impl HandoffGuard {
+    pub fn revalidate_model(&self) -> Result<(), String> { self.tier.revalidate() }
+    pub fn request_started(&mut self) { self.autonomy.request_started(); }
+    pub fn handed_off(self) { self.autonomy.handed_off(); }
+}
+
+impl AutonomyHandoffGuard {
     /// A failed/cancelled HTTP send may already have reached the server. Keep
     /// the lease until send ends, but never later replay it as an unstarted turn.
     pub fn request_started(&mut self) {
@@ -98,7 +124,7 @@ impl HandoffGuard {
     }
 }
 
-impl Drop for HandoffGuard {
+impl Drop for AutonomyHandoffGuard {
     fn drop(&mut self) {
         if self.request_started
             && let Some(hooks) = &self.hooks

@@ -7,6 +7,7 @@ import { DriveWriteMemberCard } from '@/components/connections/DriveWriteMemberC
 import { DriveWriteConfirmations } from '@/components/connections/DriveWriteConfirmationCard';
 import { OdooConnectionCard } from '@/components/connections/OdooConnectionCard';
 import { GoogleSigninCard } from '@/components/connections/GoogleSigninCard';
+import { ToolAccountsCard } from '@/components/me/ToolAccountsCard';
 import { StandingSendGrants } from '@/components/connections/StandingSendGrants';
 import { ChatLinkCard } from '@/components/connections/ChatLinkCard';
 import { useAuthStore } from '@/stores/auth-store';
@@ -58,7 +59,7 @@ export function MyConnectionsPage() {
     finishing.current = state;
     // Remove the nonce from browser history immediately; the code never
     // reaches this page and authentication remains in the normal WS client.
-    setQuery({}, {replace:true});
+    setQuery(previous => { const next = new URLSearchParams(previous); next.delete('google_state'); return next; }, {replace:true});
     void run(()=>api.personalGoogle.finish(state));
   },[query,setQuery,run]);
   const connect = async (purpose?: 'meeting' | 'drive_tools' | 'chat_send') => {
@@ -80,6 +81,7 @@ export function MyConnectionsPage() {
       </li>)}</ul>
     </CardContent></Card>}
     </>}
+    <ToolAccountsCard />
     <Card><CardHeader><CardTitle>Google</CardTitle></CardHeader><CardContent className="space-y-3">
       {error ? <ErrorState error={error} onRetry={()=>void load()} /> : !status ? <Skeleton className="h-40 w-full" /> : <>
       {status.connection && <><p className="font-medium">{status.connection.account_email}</p><p className="text-sm">{t(`myConnections.status.${status.connection.status}`)}</p>
@@ -115,6 +117,7 @@ export function MyConnectionsPage() {
       {status.connection && <section className="space-y-3 rounded-lg border border-border p-4" aria-labelledby="drive-tools-google-consent">
         <h2 id="drive-tools-google-consent" className="font-medium">{t('myConnections.driveTools.title')}</h2>
         <p className="text-sm leading-6">{t('myConnections.driveTools.description')}</p>
+        <p className="text-sm leading-6">{t('myConnections.driveTools.chatAttachments')}</p>
         <p className="break-all text-xs text-muted-foreground">https://www.googleapis.com/auth/drive.readonly</p>
         <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={driveToolsConfirmed} onChange={e=>setDriveToolsConfirmed(e.target.checked)}/>{t('myConnections.driveTools.confirm')}</label>
         <Button variant="outline" disabled={busy||!status.client_configured||status.requires_login||!googleDataConfirmed||!driveToolsConfirmed} onClick={()=>void connect('drive_tools')}>{t('myConnections.driveTools.authorize')}</Button>

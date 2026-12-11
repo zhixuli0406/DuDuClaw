@@ -275,8 +275,8 @@ impl RevProbeState {
                 normal_interval()
             }
             // Another sync ran moments ago; try again on the normal cadence.
-            SyncOutcome::Busy { .. } => normal_interval(),
-            SyncOutcome::Offline { reason } | SyncOutcome::Failed { reason } | SyncOutcome::UnreadableLicenseFile { reason } => self.transient(reason),
+            SyncOutcome::Busy { .. } | SyncOutcome::RebindRequested { .. } => normal_interval(),
+            SyncOutcome::Offline { reason } | SyncOutcome::Failed { reason } | SyncOutcome::UnreadableLicenseFile { reason } | SyncOutcome::BindingInvalid { reason } => self.transient(reason),
         }
     }
 
@@ -313,7 +313,7 @@ pub async fn rev_probe_loop(runtime: LicenseRuntime) {
                     &home,
                     sub,
                     move || fetch_rev(url, sub, fp),
-                    move || rt.sync_now(),
+                    move || rt.sync_from_probe(),
                 )
                 .await
         } else {

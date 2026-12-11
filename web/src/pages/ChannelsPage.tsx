@@ -14,6 +14,7 @@ import {
   type ChannelAccessSettings,
 } from '@/lib/api';
 import { client } from '@/lib/ws-client';
+import { parseTomlSubset } from '@/lib/config-toml';
 import { toast, formatError } from '@/lib/toast';
 import { useConnectionStore } from '@/stores/connection-store';
 import { useSystemStore } from '@/stores/system-store';
@@ -971,6 +972,236 @@ function TagListEditor({
   );
 }
 
+/** Global Telegram table style stored in config.toml through the guarded raw-config commit path. */
+function TelegramTableFormatSettings() {
+  const intl = useIntl();
+  const t = (id: string) => intl.formatMessage({ id });
+  const [format, setFormat] = useState<'list' | 'rich' | 'pre'>('list');
+  const [content, setContent] = useState<string | null>(null);
+  const [baseHash, setBaseHash] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.configRaw.get('config').then((result) => {
+      if (cancelled) return;
+      // Older gateways and partial RPC responses may omit fields. Keep the
+      // editor unavailable unless both the text and CAS token are present.
+      if (typeof result?.content !== 'string' || typeof result.hash !== 'string') {
+        setError(t('channels.telegramTable.unavailable'));
+        return;
+      }
+      const match = result.content.match(/^telegram_table_format\s*=\s*["'](list|rich|pre)["']\s*$/m);
+      setFormat((match?.[1] as 'list' | 'rich' | 'pre' | undefined) ?? 'list');
+      setContent(result.content);
+      setBaseHash(result.hash);
+    }).catch((reason) => {
+      if (!cancelled) setError(formatError(reason));
+    }).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  const save = async () => {
+    if (content === null || baseHash === null || (format === 'rich' && !acknowledged)) return;
+    setSaving(true);
+    setError(null);
+    setSaved(false);
+    try {
+      const channelsHeader = /^\[channels\]\s*$/m;
+      const table = content.match(/^\[channels\]\s*\n([\s\S]*?)(?=^\[|$(?![\s\S]))/m);
+      let nextContent: string;
+      if (table) {
+        const body = table[1];
+        const keyLine = /^telegram_table_format\s*=.*$/m;
+        const nextBody = keyLine.test(body)
+          ? body.replace(keyLine, `telegram_table_format = "${format}"`)
+          : `${body}${body.endsWith('\n') || body.length === 0 ? '' : '\n'}telegram_table_format = "${format}"\n`;
+        nextContent = content.replace(table[0], `[channels]\n${nextBody}`);
+      } else if (channelsHeader.test(content)) {
+        nextContent = content.replace(channelsHeader, `[channels]\ntelegram_table_format = "${format}"`);
+      } else {
+        nextContent = `${content}${content.endsWith('\n') || content.length === 0 ? '' : '\n'}\n[channels]\ntelegram_table_format = "${format}"\n`;
+      }
+      await api.configRaw.set('config', nextContent, baseHash);
+      const fresh = await api.configRaw.get('config');
+      if (typeof fresh?.content !== 'string' || typeof fresh.hash !== 'string') throw new Error(t('channels.telegramTable.unavailable'));
+      setContent(fresh.content);
+      setBaseHash(fresh.hash);
+      setAcknowledged(false);
+      setSaved(true);
+      toast.success(t('channels.detail.saved'));
+    } catch (reason) {
+      setError(formatError(reason));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-3 border-b pb-4">
+      <SettingsRow label={t('channels.telegramTable.title')} description={t('channels.telegramTable.help')}>
+        <Select value={format} disabled={loading || Boolean(error)} onValueChange={(value) => { setFormat(value as 'list' | 'rich' | 'pre'); setSaved(false); }}>
+          <SelectTrigger><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="list">{t('channels.telegramTable.list')}</SelectItem>
+            <SelectItem value="rich">{t('channels.telegramTable.rich')}</SelectItem>
+            <SelectItem value="pre">{t('channels.telegramTable.pre')}</SelectItem>
+          </SelectContent>
+        </Select>
+      </SettingsRow>
+      {format === 'rich' && <div className="space-y-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
+        <p>{t('channels.telegramTable.risk')}</p>
+        <label className="flex items-start gap-2">
+          <input type="checkbox" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} />
+          <span>{t('channels.telegramTable.acknowledge')}</span>
+        </label>
+      </div>}
+      {loading && <p role="status" className="text-xs text-muted-foreground">{t('common.loading')}</p>}
+      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+      <div className="flex items-center justify-end gap-3">
+        {saved && <span role="status" className="text-xs text-muted-foreground">{t('channels.detail.saved.inline')}</span>}
+        <Button variant="outline" size="sm" onClick={() => void save()} disabled={loading || saving || Boolean(error) || (format === 'rich' && !acknowledged)}>
+          {saving ? t('common.saving') : t('common.save')}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** Normalize only Drive folder IDs and HTTPS links on the exact Drive host. */
+function googleChatFolderId(value: string): string | null {
+  const text = value.trim();
+  if (/^[A-Za-z0-9_-]{10,128}$/.test(text) && !['permissions', 'revisions', 'comments', 'emptyTrash'].includes(text)) return text;
+  try {
+    const url = new URL(text);
+    if (url.protocol !== 'https:' || url.hostname !== 'drive.google.com' || url.port || url.username || url.password) return null;
+    const match = url.pathname.match(/^\/drive\/(?:u\/\d+\/)?folders\/([A-Za-z0-9_-]{10,128})\/?$/);
+    return match ? googleChatFolderId(match[1]) : null;
+  } catch { return null; }
+}
+
+/** Patch only the named table's scalar lines, preserving unrelated settings. */
+function setGoogleChatConfigValues(content: string, section: string, values: Record<string, string | boolean>): string {
+  const header = new RegExp(`^[ \t]*\\[(?:${section}|"${section}"|'${section}')\\][ \t]*(?:#.*)?\\r?$`, 'm');
+  const match = header.exec(content);
+  const lines = Object.entries(values).map(([key, value]) => `${key} = ${JSON.stringify(value)}`);
+  if (!match) return `${content}${content.endsWith('\n') || !content ? '' : '\n'}\n[${section}]\n${lines.join('\n')}\n`;
+  const start = match.index + match[0].length;
+  const rest = content.slice(start);
+  const end = rest.search(/^[ \t]*\[/m);
+  const body = end < 0 ? rest : rest.slice(0, end);
+  let next = body;
+  Object.keys(values).forEach((key, index) => {
+    const keyLine = new RegExp(`^[ \t]*(?:${key}|"${key}"|'${key}')[ \t]*=.*$`, 'm');
+    next = keyLine.test(next) ? next.replace(keyLine, () => lines[index]) : `${next}${next.endsWith('\n') ? '' : '\n'}${lines[index]}\n`;
+  });
+  return content.slice(0, start) + next + (end < 0 ? '' : rest.slice(end));
+}
+
+function GoogleChatFileSettings() {
+  const intl = useIntl();
+  const t = (key: string) => intl.formatMessage({ id: `channels.googleChatFiles.${key}` });
+  const [raw, setRaw] = useState<{ content: string; hash: string } | null>(null);
+  const [delivery, setDelivery] = useState('notice');
+  const [folder, setFolder] = useState('');
+  const [share, setShare] = useState(false);
+  const [read, setRead] = useState(false);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+
+  const load = useCallback(async () => {
+    const result = await api.configRaw.get('config');
+    if (typeof result?.content !== 'string' || typeof result.hash !== 'string' || !result.hash.trim()) throw new Error(t('unavailable'));
+    const tables = parseTomlSubset(result.content);
+    const channels = tables.channels ?? {};
+    const mode = channels.googlechat_file_delivery ?? 'notice';
+    const folderId = channels.googlechat_file_folder_id ?? '';
+    const sharing = channels.googlechat_file_share_with_requester ?? false;
+    const reading = tables.googlechat?.read_attachments_as_sender ?? true;
+    if (typeof mode !== 'string' || !['notice', 'drive_link'].includes(mode) || typeof folderId !== 'string' || typeof sharing !== 'boolean' || typeof reading !== 'boolean') throw new Error(t('unavailable'));
+    setDelivery(String(mode)); setFolder(folderId); setShare(sharing); setRead(reading);
+    setRaw({ content: result.content, hash: result.hash });
+  // Reload only when the locale changes, never when the user edits the form.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [intl]);
+
+  useEffect(() => {
+    let cancelled = false;
+    load().catch(reason => { if (!cancelled) setLoadError(formatError(reason)); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [load]);
+
+  const folderId = googleChatFolderId(folder);
+  const disabled = loading || saving || Boolean(loadError) || !raw;
+  const needsAcknowledgement = delivery === 'drive_link';
+  const changed = () => { setAcknowledged(false); setSaved(false); };
+  const save = async () => {
+    if (disabled || !raw || (needsAcknowledgement && (!folderId || !acknowledged))) return;
+    setSaving(true); setSaveError(null); setSaved(false);
+    try {
+      let content = setGoogleChatConfigValues(raw.content, 'channels', {
+        googlechat_file_delivery: delivery,
+        googlechat_file_folder_id: folderId ?? '',
+        googlechat_file_share_with_requester: share,
+      });
+      content = setGoogleChatConfigValues(content, 'googlechat', { read_attachments_as_sender: read });
+      await api.configRaw.set('config', content, raw.hash);
+      // Re-read the committed artifact and its new CAS token.
+      setRaw(null);
+      await load();
+      setAcknowledged(false); setSaved(true);
+    } catch (reason) { setSaveError(formatError(reason)); }
+    finally { setSaving(false); }
+  };
+
+  return <section aria-label={t('title')} className="space-y-3 border-b pb-4">
+    <SettingsRow label={t('title')} description={t('help')}>
+      <Select value={delivery} disabled={disabled} onValueChange={value => { if (value) { setDelivery(value); changed(); } }}>
+        <SelectTrigger aria-label={t('title')}><SelectValue /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="notice">{t('notice')}</SelectItem>
+          <SelectItem value="drive_link">{t('driveLink')}</SelectItem>
+        </SelectContent>
+      </Select>
+    </SettingsRow>
+    {delivery === 'drive_link' && <>
+      <SettingsRow label={t('folder')} description={t('folderHelp')} tier="text">
+        <Input aria-label={t('folder')} aria-invalid={!folderId} disabled={disabled} value={folder} onChange={event => { setFolder(event.target.value); changed(); }} />
+      </SettingsRow>
+      {!folderId && <p role="alert" className="text-xs text-destructive">{t('invalidFolder')}</p>}
+      <SettingsRow label={t('share')} description={t('shareHelp')}>
+        <Switch aria-label={t('share')} disabled={disabled} checked={share} onCheckedChange={value => { setShare(Boolean(value)); changed(); }} />
+      </SettingsRow>
+      <div className="space-y-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
+        <p>{t('risk')}</p>
+        {share && <p>{t('shareRisk')}</p>}
+        <label className="flex items-start gap-2"><input type="checkbox" disabled={disabled} checked={acknowledged} onChange={event => setAcknowledged(event.target.checked)} /><span>{t('acknowledge')}</span></label>
+      </div>
+    </>}
+    <SettingsRow label={t('read')} description={t('readHelp')}>
+      <Switch aria-label={t('read')} disabled={disabled} checked={read} onCheckedChange={value => { setRead(Boolean(value)); changed(); }} />
+    </SettingsRow>
+    {loading && <p role="status">{intl.formatMessage({ id: 'common.loading' })}</p>}
+    {loadError && <p role="alert" className="text-xs text-destructive">{t('unavailable')} {loadError}</p>}
+    {saveError && <p role="alert" className="text-xs text-destructive">{saveError}</p>}
+    <div className="flex items-center justify-end gap-3">
+      {saved && <span role="status" className="text-xs text-muted-foreground">{intl.formatMessage({ id: 'channels.detail.saved.inline' })}</span>}
+      <Button variant="outline" size="sm" disabled={disabled || (needsAcknowledgement && (!folderId || !acknowledged))} onClick={() => void save()}>{intl.formatMessage({ id: saving ? 'common.saving' : 'common.save' })}</Button>
+    </div>
+  </section>;
+}
+
 /** 行為 tab (E1) — `channels.config_get`/`channels.config_set`. */
 function ChannelBehaviorTab({ platform, active }: { platform: string; active: boolean }) {
   const role = useAuthStore((state) => state.user?.role);
@@ -987,7 +1218,28 @@ function ChannelBehaviorTab({ platform, active }: { platform: string; active: bo
     setLoading(true);
     setLoadError(null);
     api.channels.configGet(platform)
-      .then((r) => { if (!cancelled) setSettings(r.settings); })
+      .then((r) => {
+        if (cancelled) return;
+        const next = r?.settings;
+        // Do not render or save partial settings: treating missing allowlists
+        // as empty could overwrite restrictions, and malformed lists crash
+        // TagListEditor during render (outside this promise's catch handler).
+        const isStringList = (value: unknown): value is string[] =>
+          Array.isArray(value) && value.every((item) => typeof item === 'string');
+        if (!next || r.success !== true
+          || !isStringList(next.allowed_channels) || !isStringList(next.allowed_guilds)
+          || typeof next.mention_only !== 'boolean' || typeof next.auto_thread !== 'boolean'
+          || typeof next.agent_override !== 'string'
+          || (next.dm_reply_placement !== undefined && !['main', 'thread'].includes(next.dm_reply_placement))
+          || (next.shared_bot_binding !== undefined && typeof next.shared_bot_binding !== 'boolean')
+          || (next.unbound_reply !== undefined && typeof next.unbound_reply !== 'string')
+          || !['auto', 'embed', 'plain'].includes(next.response_mode)
+          || (next.thread_archive_minutes !== null && typeof next.thread_archive_minutes !== 'string')) {
+          setSettings(null);
+          return;
+        }
+        setSettings(next);
+      })
       .catch((e) => { if (!cancelled) setLoadError(formatError(e)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
@@ -1020,7 +1272,7 @@ function ChannelBehaviorTab({ platform, active }: { platform: string; active: bo
   }
   if (loadError || !settings) {
     return (
-      <div className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
+      <div role="alert" className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
         <AlertTriangle className="mt-0.5 size-3 shrink-0" />
         <span>{loadError ?? t('channels.detail.loadFailed')}</span>
       </div>
@@ -1037,6 +1289,8 @@ function ChannelBehaviorTab({ platform, active }: { platform: string; active: bo
     <div className="space-y-5">
       <SettingsSection>
         <SettingsCard>
+          {platform === 'telegram' && role === 'admin' && <TelegramTableFormatSettings />}
+          {platform === 'googlechat' && role === 'admin' && <GoogleChatFileSettings />}
           {platform === 'googlechat' && (
             <SettingsRow label={t('channels.detail.behavior.dmReplyPlacement')} description={t('channels.detail.behavior.dmReplyPlacement.help')}>
               <Select value={settings.dm_reply_placement ?? 'main'} onValueChange={(v) => update('dm_reply_placement', v as 'main' | 'thread')}>
@@ -1197,7 +1451,7 @@ function ChannelAccessTab({ platform, active }: { platform: string; active: bool
   const loadPairing = useCallback(() => {
     setPairingLoading(true);
     api.channels.pairingList()
-      .then((r) => setApproved(r.approved ?? []))
+      .then((r) => setApproved(Array.isArray(r?.approved) ? r.approved : []))
       .catch((e) => toast.error(formatError(e)))
       .finally(() => setPairingLoading(false));
   }, []);

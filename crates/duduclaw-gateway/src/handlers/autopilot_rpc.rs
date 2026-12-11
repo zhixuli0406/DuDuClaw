@@ -321,8 +321,8 @@ pub(super) fn autopilot_update_definition(
         "trigger_event", "conditions", "action", "sequence", "active_window", "run_policy",
     ].iter().any(|key| params.get(*key).is_some());
     // Preserve legacy company definitions for toggles and renames, even if
-    // current validators reject them. Department writes always revalidate.
-    if !changes_definition && row.owner_department.is_none() {
+    // current validators reject them. Department and Drive writes always revalidate.
+    if !changes_definition && row.owner_department.is_none() && row.trigger_event != "drive_file" {
         return Ok(row);
     }
     if let Some(v) = params.get("trigger_event") {
@@ -457,6 +457,147 @@ mod tests {
 
     fn notify_rule() -> Value {
         json!({"name":"test", "action":{"type":"notify", "channel":"webchat", "chat_id":"test", "text":"hello"}})
+    }
+
+    fn drive_rule(home: &Path) -> (Value, String) {
+        use crate::drive_watch::store::{self, DriveWatch};
+        duduclaw_core::identity_token::ensure_key(home).unwrap();
+        let watch = DriveWatch::new("folder".into(), "admin".into(), "company:test".into(),
+            "cursor".into(), Utc::now().to_rfc3339());
+        store::insert(home, watch.clone()).unwrap();
+        let mut params = notify_rule();
+        params["trigger_event"] = json!("drive_file");
+        params["conditions"] = json!({"all":[
+            {"field":"watch_id","op":"eq","value":watch.id},
+            {"field":"kind","op":"in","value":["created","modified","removed"]}
+        ]});
+        (params, watch.id)
+    }
+
+    #[tokio::test]
+    async fn drive_file_valid_rule_create_update_and_revalidate() {
+        let (f, store, root) = automation_fixture().await;
+        let (params, _) = drive_rule(&f.home);
+        let saved = response_payload(f.handler.handle_autopilot_create(params, &root).await);
+        let id = saved["rule"]["id"].as_str().unwrap();
+        let row = store.get_rule(id).await.unwrap().unwrap();
+        validate_autopilot_rule_for_save(&f.home, &row).unwrap();
+        for prefix in ["image/", "application/vnd.google-apps.", "text/plain", "application/x-test+json"] {
+            let mut conditions: Value = serde_json::from_str(&row.conditions).unwrap();
+            conditions["all"].as_array_mut().unwrap().push(json!({"field":"mime_type","op":"starts_with","value":prefix}));
+            response_payload(f.handler.handle_autopilot_update(json!({"rule_id":id,"conditions":conditions}), &root).await);
+            validate_autopilot_rule_for_save(&f.home, &store.get_rule(id).await.unwrap().unwrap()).unwrap();
+        }
+        response_payload(f.handler.handle_autopilot_update(json!({"rule_id":id,"enabled":false}), &root).await);
+    }
+
+    #[tokio::test]
+    async fn drive_file_rejects_invalid_conditions_on_create_update_and_revalidation() {
+        let (f, store, root) = automation_fixture().await;
+        let (params, _) = drive_rule(&f.home);
+        let saved = response_payload(f.handler.handle_autopilot_create(params.clone(), &root).await);
+        let id = saved["rule"]["id"].as_str().unwrap();
+        let row = store.get_rule(id).await.unwrap().unwrap();
+        let good = params["conditions"].clone();
+        let watch = good["all"][0].clone();
+        let kinds = good["all"][1].clone();
+        let mime = json!({"field":"mime_type","op":"starts_with","value":"image/"});
+        let mut cases = vec![
+            ("null", Value::Null), ("empty", json!({})), ("empty all", json!({"all":[]})),
+            ("array root", json!([])), ("all not array", json!({"all":{}})),
+            ("leaf root", watch.clone()), ("any", json!({"any":[watch,kinds]})),
+            ("nested", json!({"all":[{"all":[watch,kinds]}]})),
+            ("nested any", json!({"all":[watch,{"any":[kinds]}]})),
+            ("root extras", json!({"all":[watch,kinds],"any":[]})),
+            ("missing watch", json!({"all":[kinds]})), ("missing kinds", json!({"all":[watch]})),
+            ("duplicate watch", json!({"all":[watch,watch,kinds]})),
+            ("duplicate kinds", json!({"all":[watch,kinds,kinds]})),
+            ("duplicate MIME", json!({"all":[watch,kinds,mime,mime]})),
+            ("extra field", json!({"all":[watch,kinds,{"field":"name","op":"eq","value":"report"}]})),
+            ("empty leaf", json!({"all":[watch,kinds,{}]})),
+            ("null leaf", json!({"all":[watch,kinds,null]})),
+        ];
+        for value in [json!(""), json!(" "), json!("missing-watch"), Value::Null, json!([]), json!(42)] {
+            let mut conditions = good.clone();
+            conditions["all"][0]["value"] = value;
+            cases.push(("invalid watch", conditions));
+        }
+        for value in [json!([]), json!([""]), json!(["created","unknown"]), json!(["Created"]),
+            json!(["created","created"]), json!([1]), json!("created"), Value::Null] {
+            let mut conditions = good.clone();
+            conditions["all"][1]["value"] = value;
+            cases.push(("invalid kinds", conditions));
+        }
+        for value in [json!(""), json!("image"), json!("/png"), json!("image/*"), json!("image/p ng"),
+            json!("image/png;foo=bar"), json!("image/png/extra"), json!("image/圖"), json!("image/\n"),
+            Value::Null, json!(42)] {
+            let mut bad_mime = mime.clone();
+            bad_mime["value"] = value;
+            cases.push(("invalid MIME", json!({"all":[watch,kinds,bad_mime]})));
+        }
+        for (index, invalid_op) in [(0, "in"), (0, "contains"), (1, "eq"), (2, "eq")] {
+            let mut conditions = json!({"all":[watch,kinds,mime]});
+            conditions["all"][index]["op"] = json!(invalid_op);
+            cases.push(("wrong operator", conditions));
+        }
+        for key in ["field", "op", "value"] {
+            let mut conditions = good.clone();
+            conditions["all"][0].as_object_mut().unwrap().remove(key);
+            cases.push(("missing leaf key", conditions));
+        }
+        let mut extra = good.clone();
+        extra["all"][0]["extra"] = json!(true);
+        cases.push(("extra leaf key", extra));
+        for (label, conditions) in cases {
+            let mut invalid = params.clone();
+            invalid["conditions"] = conditions.clone();
+            assert!(matches!(f.handler.handle_autopilot_create(invalid, &root).await,
+                WsFrame::Response {ok:false, ..}), "create: {label}");
+            assert!(matches!(f.handler.handle_autopilot_update(json!({"rule_id":id,"conditions":conditions}), &root).await,
+                WsFrame::Response {ok:false, ..}), "update: {label}");
+            let mut persisted = row.clone();
+            persisted.conditions = conditions.to_string();
+            assert!(validate_autopilot_rule_for_save(&f.home, &persisted).is_err(), "persisted: {label}");
+            assert!(validate_drive_file_rule(&f.home, &persisted).is_err(), "runtime: {label}");
+            assert!(autopilot_update_definition(&f.home, &json!({"enabled":true}), &persisted).is_err(), "toggle: {label}");
+        }
+        assert_eq!(store.list_rules().await.unwrap().len(), 1);
+        assert_eq!(store.get_rule(id).await.unwrap().unwrap().conditions, row.conditions);
+    }
+
+    #[tokio::test]
+    async fn drive_file_rejects_department_sequence_and_missing_watch_state() {
+        let (f, _, root) = automation_fixture().await;
+        let (params, watch_id) = drive_rule(&f.home);
+        let row = autopilot_create_definition(&f.home, &params, &root, None).unwrap();
+        assert!(autopilot_create_definition(&f.home, &params, &root, Some("sales".into())).is_err());
+        let mut department = row.clone();
+        department.owner_department = Some("sales".into());
+        assert!(validate_autopilot_rule_for_save(&f.home, &department).is_err());
+        assert!(autopilot_update_definition(&f.home, &json!({"enabled":true}), &department).is_err());
+        let sequence = json!({"first":{"event":"task_created"},"then":{"event":"channel_message"},"within_secs":60});
+        let mut sequenced = params.clone();
+        sequenced["sequence"] = sequence.clone();
+        assert!(autopilot_create_definition(&f.home, &sequenced, &root, None).is_err());
+        assert!(autopilot_update_definition(&f.home, &json!({"sequence":sequence}), &row).is_err());
+        let mut persisted = row.clone();
+        persisted.sequence = Some(sequence.to_string());
+        assert!(validate_autopilot_rule_for_save(&f.home, &persisted).is_err());
+        persisted = row.clone();
+        persisted.conditions = "not JSON".into();
+        assert!(validate_autopilot_rule_for_save(&f.home, &persisted).is_err());
+        crate::drive_watch::store::remove(&f.home, &watch_id).unwrap();
+        assert!(validate_autopilot_rule_for_save(&f.home, &row).is_err());
+        assert!(autopilot_create_definition(&f.home, &params, &root, None).is_err());
+        for update in [json!({"enabled":true}), json!({"name":"renamed"}), json!({"conditions":params["conditions"]})] {
+            assert!(autopilot_update_definition(&f.home, &update, &row).is_err());
+        }
+        let bad_home = crate::fs_safe::gateway_private_test_home();
+        duduclaw_core::identity_token::ensure_key(bad_home.path()).unwrap();
+        let path = crate::drive_watch::store::store_path(bad_home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"invalid SQLite").unwrap();
+        assert!(validate_autopilot_rule_for_save(bad_home.path(), &row).is_err());
     }
 
     fn skill_rule(template: &str) -> Value {

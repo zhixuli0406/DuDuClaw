@@ -294,25 +294,22 @@ impl MethodHandler {
                     .and_then(|n| n.as_str())
                     .map(str::to_string)
             });
-        match self.spawn_confirmed_pack_cli_with_bin(bin, &args, 300).await {
-            Ok(output) => {
-                let record = slug.and_then(|s| crate::expert_admin::read_record(&self.home_dir, &s));
-                let placement = staged::report::placement_report(
-                    &self.home_dir,
-                    pack_dir,
-                    record.as_ref(),
-                    &preexisting,
-                );
-                if let Ok(dir) = eg::draft_dir(&self.home_dir, draft_id) {
-                    let _ = tokio::fs::remove_dir_all(&dir).await;
-                }
-                WsFrame::ok_response(
-                    "",
-                    json!({ "success": true, "output": output, "placement": placement }),
-                )
+        let mut result = self.confirmed_pack_result(bin, &args, 300).await;
+        if result["success"] == true {
+            let record = slug.and_then(|s| crate::expert_admin::read_record(&self.home_dir, &s));
+            let placement = staged::report::placement_report(
+                &self.home_dir,
+                pack_dir,
+                record.as_ref(),
+                &preexisting,
+            );
+            if let Ok(dir) = eg::draft_dir(&self.home_dir, draft_id) {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
             }
-            // The dashboard adds its own "安裝失敗" prefix: send the reason only.
-            Err(e) => WsFrame::error_response("", &e),
+            result["placement"] = json!(placement);
+            WsFrame::ok_response("", result)
+        } else {
+            WsFrame::ok_response("", result)
         }
     }
 }

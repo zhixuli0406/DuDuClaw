@@ -19,7 +19,7 @@ use crate::remote_mcp::{self, bridge_def, connect, store};
 /// server. Refuses to replace a different server already installed under the
 /// same name. Same scan as every other install.
 pub(crate) fn install_remote_entry(home: &Path, agent_id: &str, server: &str) -> Result<(), String> {
-    use duduclaw_agent::mcp_template::{add_server_to_config, read_mcp_config};
+    use duduclaw_agent::mcp_template::{read_mcp_config};
     let agent_dir = home.join("agents").join(agent_id);
     if !agent_dir.is_dir() {
         return Err(format!("Agent '{agent_id}' not found"));
@@ -31,15 +31,13 @@ pub(crate) fn install_remote_entry(home: &Path, agent_id: &str, server: &str) ->
                 "employee '{agent_id}' already has a different MCP server named '{server}'; remove it or pick another name"
             ));
         }
-        if existing.command == def.command && existing.args == def.args && existing.env == def.env {
-            return Ok(());
-        }
     }
     let scan = crate::mcp_scan::scan_mcp_server_def(server, &def);
     if !scan.passed {
         return Err(format!("Security scan rejected the bridge entry: risk {:?}", scan.risk_level));
     }
-    add_server_to_config(&agent_dir, server, &def)
+    crate::company_tools_install::install_to_agent(home, agent_id, server, &def, "admin:remote-connect",
+        duduclaw_core::company_tools::Origin::Remote)
 }
 
 /// [`install_remote_entry`] for the HTTP callback in `server.rs`.
@@ -195,7 +193,8 @@ impl MethodHandler {
         });
         let is_admin = ctx.role == UserRole::Admin;
         let frame = if is_admin {
-            self.handle_mcp_import_install(install_params.take()).await
+            self.handle_mcp_import_install_from(install_params.take(),
+                duduclaw_core::company_tools::Origin::Registry).await
         } else {
             self.handle_mcp_install_request(install_params.take(), ctx).await
         };
@@ -567,6 +566,9 @@ mod tests {
         let home = dir.path();
         let agent_dir = home.join("agents").join("a1");
         std::fs::create_dir_all(&agent_dir).unwrap();
+        crate::company_tools_migrate::initialize_fixture(home, |_| Ok(())).unwrap();
+        crate::remote_mcp::bridge_def::prepare_for_install(home, "a1", "zap",
+            &bridge_def::candidate_def("https://example.com/mcp")).unwrap();
         install_remote_entry(home, "a1", "zap").unwrap();
         let cfg = duduclaw_agent::mcp_template::read_mcp_config(&agent_dir).unwrap();
         let def = &cfg.mcp_servers["zap"];
@@ -574,10 +576,11 @@ mod tests {
         // Idempotent.
         install_remote_entry(home, "a1", "zap").unwrap();
         // A different server under the same name is not replaced.
-        duduclaw_agent::mcp_template::add_server_to_config(
-            &agent_dir,
+        crate::company_tools_install::install_to_agent(
+            home, "a1",
             "fs",
-            &duduclaw_agent::mcp_template::McpServerDef { command: "npx".into(), args: vec!["-y".into(), "x".into()], env: Default::default() },
+            &duduclaw_agent::mcp_template::McpServerDef { cwd: None, command: "npx".into(), args: vec!["-y".into(), "x".into()], env: Default::default() },
+            "fixture", duduclaw_core::company_tools::Origin::Manual,
         )
         .unwrap();
         assert!(install_remote_entry(home, "a1", "fs").is_err());

@@ -11,6 +11,7 @@ import {
   buildUpdatePayload,
   conditionsToRows,
   emptyRuleForm,
+  driveConditionRows,
   formStateFromRule,
   parseConditionValue,
   type AutopilotRule,
@@ -27,7 +28,7 @@ import {
 const SERVER_CREATE_TRIGGERS = [
   'task_created', 'task_updated', 'task_status_changed', 'activity_new',
   'channel_message', 'agent_idle', 'run_at_risk', 'os_file',
-  'os_frontmost', 'tick', 'security_event', 'odoo_event', 'mcp_event',
+  'os_frontmost', 'tick', 'security_event', 'odoo_event', 'mcp_event', 'drive_file',
 ];
 const SERVER_LEGACY_TRIGGERS = ['cron_tick'];
 const SERVER_KNOWN_TRIGGERS = [...SERVER_CREATE_TRIGGERS, ...SERVER_LEGACY_TRIGGERS];
@@ -37,12 +38,40 @@ const SERVER_REQUIRED: Record<string, string[]> = {
   run_skill: ['target_agent', 'skill_name'],
   proactive_notify: ['channel', 'chat_id', 'text'],
 };
-const ENGINE_OPS = ['eq', 'neq', 'in', 'not_in', 'gt', 'gte', 'lt', 'lte', 'contains'];
+const ENGINE_OPS = ['eq', 'neq', 'in', 'not_in', 'gt', 'gte', 'lt', 'lte', 'contains', 'starts_with'];
+const DRIVE_WATCH_IDS = ['fixture-watch'];
 
 function serverAccepts(payload: Record<string, unknown>): string | null {
   if (typeof payload.name !== 'string' || !payload.name) return 'name is required';
   const ev = payload.trigger_event as string;
   if (!SERVER_KNOWN_TRIGGERS.includes(ev)) return `unknown trigger_event '${ev}'`;
+  if (ev === 'drive_file') {
+    if (payload.owner_department != null || payload.sequence != null) return 'drive_file scope or sequence';
+    const conditions = payload.conditions as Record<string, unknown> | null;
+    if (!conditions || Object.keys(conditions).length !== 1 || !Array.isArray(conditions.all)) {
+      return 'drive_file requires a single all group';
+    }
+    const seen = new Set<string>();
+    for (const item of conditions.all) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return 'invalid drive_file condition';
+      const leaf = item as Record<string, unknown>;
+      if (Object.keys(leaf).length !== 3 || !['field', 'op', 'value'].every(key => key in leaf)) {
+        return 'invalid drive_file leaf';
+      }
+      const { field, op, value } = leaf;
+      if (typeof field !== 'string' || seen.has(field)) return 'duplicate drive_file field';
+      seen.add(field);
+      if (field === 'watch_id' && op === 'eq') {
+        if (typeof value !== 'string' || !value.trim() || !DRIVE_WATCH_IDS.includes(value)) return 'unknown watch';
+      } else if (field === 'kind' && op === 'in') {
+        if (!Array.isArray(value) || !value.length || new Set(value).size !== value.length
+          || !value.every(kind => ['created', 'modified', 'removed'].includes(kind))) return 'invalid kinds';
+      } else if (field === 'mime_type' && op === 'starts_with') {
+        if (typeof value !== 'string' || !/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]*$/.test(value)) return 'invalid MIME prefix';
+      } else return 'unsupported drive_file condition';
+    }
+    if (!seen.has('watch_id') || !seen.has('kind')) return 'missing drive_file condition';
+  }
   const action = payload.action as Record<string, unknown>;
   if (!action || typeof action !== 'object') return 'action must be a JSON object';
   const req = SERVER_REQUIRED[action.type as string];
@@ -71,6 +100,9 @@ function filledForm(trigger: string, actionType: FormActionType): RuleFormState 
     ...emptyRuleForm('sales-lead'),
     name: `rule ${trigger} ${actionType}`,
     triggerEvent: trigger,
+    ...(trigger === 'drive_file' ? {
+      conditions: driveConditionRows(DRIVE_WATCH_IDS[0], ['created', 'modified'], 'application/'),
+    } : {}),
     steps: [{ ...emptyStep(actionType, 'sales-lead'),
       prompt: 'Handle {task.title}',
       skillName: 'weekly-report',
@@ -100,7 +132,7 @@ describe('buildCreatePayload — every offered trigger × action', () => {
   for (const trigger of FORM_TRIGGER_EVENTS) {
     for (const actionType of FORM_ACTION_TYPES) {
       it(`${trigger} → ${actionType} is accepted by the server`, () => {
-        const { payload, issues } = buildCreatePayload(filledForm(trigger, actionType));
+        const { payload, issues } = buildCreatePayload(filledForm(trigger, actionType), { driveWatchIds: DRIVE_WATCH_IDS });
         expect(issues).toEqual([]);
         expect(payload).not.toBeNull();
         expect(serverAccepts(payload as unknown as Record<string, unknown>)).toBeNull();

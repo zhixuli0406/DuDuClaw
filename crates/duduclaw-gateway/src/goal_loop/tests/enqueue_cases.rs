@@ -438,7 +438,7 @@ async fn pause_after_goal_preflight_prevents_policy_model_handoff() {
                 }),
             ).await;
             assert!(matches!(outcome, duduclaw_core::autonomy_gate::MutationOutcome::Applied(_)));
-            if let Ok(admission) = duduclaw_core::autonomy_handoff::admit().await {
+            if let Ok(admission) = duduclaw_core::autonomy_handoff::admit_autonomy().await {
                 self.model_calls.fetch_add(1, Ordering::SeqCst);
                 admission.handed_off();
             }

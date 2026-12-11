@@ -31,7 +31,7 @@ MCPツールです。
 | `gtasks_create` | write | ユーザーのGoogle Tasksに実際のタスクを作成する。 |
 | `gtasks_complete` | write | タスクを完了済みとしてマークする。 |
 | `drive_search` | read | ファイル**名と全文**でDriveを検索する(ゴミ箱内のファイルは除外、新しい順)。オプションで厳密なMIMEフィルターを指定可能。 |
-| `drive_read` | read | Driveのファイルをテキストとして読み取る: Docs／Slidesはプレーンテキストとしてエクスポート、Sheetsは(**最初のシートのみ**)CSVとしてエクスポート、テキスト系のファイルはそのまま読み取る。バイナリ型はメタデータと注記のみを返し、バイナリ内容そのものは返さない。 |
+| `drive_read` | read | Drive をテキストとして読む：Docs／Slides はプレーンテキスト、Sheets は CSV（**最初のシートのみ**）、テキストファイルはそのまま。ネイティブ Google 接続では、Linux の隔離文書サービスまたは macOS の隔離子プロセスが利用できる場合に PDF・Office の文字抽出が可能（入力 20 MiB、出力 60,000 文字。[制限](mcp-tools.md#drive-document-text)）。macOS の隔離子プロセスは .xls と .ods を抽出しません。Windows は非対応です。未対応形式やサービス利用不可の場合はメタデータと説明を返す。 |
 | `docs_read` | read | Google Documentの文書順にテキストを読み取る(表のセルのテキストを含む)。 |
 | `docs_append` | write | Docの**末尾**にテキストを追記する。 |
 | `docs_create` | write | マイドライブのルートに文書を作成。本文は任意。 |

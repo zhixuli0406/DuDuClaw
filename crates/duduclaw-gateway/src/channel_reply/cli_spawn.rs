@@ -20,7 +20,7 @@ pub(crate) async fn call_claude_cli_public(
     home_dir: &Path,
     agent_dir: Option<&Path>,
 ) -> Result<String, String> {
-    crate::autonomous_runtime::require_utility_context(home_dir).await?;
+    Box::pin(crate::autonomous_runtime::require_utility_context(home_dir)).await?;
     if !KNOWN_EVOLUTION_MODELS.contains(&model) {
         warn!(
             model,
@@ -30,7 +30,9 @@ pub(crate) async fn call_claude_cli_public(
     let prompt = if system_prompt.is_empty() { user_message.to_string() }
         else { format!("{system_prompt}\n\n{user_message}") };
     let pool = crate::runtime::load_utility_account_pool(agent_dir)?;
-    call_claude_cli_lightweight(&prompt, model, home_dir, &pool).await
+    // The lightweight body (rotation, utility spawn, bounded CLI output) is
+    // larger than a default test thread once it is inlined into this frame.
+    Box::pin(call_claude_cli_lightweight(&prompt, model, home_dir, &pool)).await
 }
 
 #[cfg(test)]
@@ -139,21 +141,23 @@ pub(crate) async fn call_claude_cli_lightweight(
     home_dir: &Path,
     account_pool: &[String],
 ) -> Result<String, String> {
-    crate::autonomous_runtime::require_utility_context(home_dir).await?;
+    Box::pin(crate::autonomous_runtime::require_utility_context(home_dir)).await?;
     #[cfg(test)]
     if CAPTURE_UTILITY_INPUT.try_with(|_| ()).is_ok() {
         return Ok(String::from_utf8(claude_utility_input(prompt).unwrap().to_vec()).unwrap());
     }
-    let rotator = crate::claude_runner::get_rotator_cached(home_dir).await
+    let rotator = Box::pin(crate::claude_runner::get_rotator_cached(home_dir)).await
         .map_err(|_| "account_config_unavailable: account configuration could not be loaded".to_string())?;
-    run_rotated_utility(&rotator, account_pool, |env, hint| async move {
+    Box::pin(run_rotated_utility(&rotator, account_pool, |env, hint| async move {
         let prompt = match hint {
             Some(hint) => format!("{prompt}\n<retry_context>{hint}</retry_context>"),
             None => prompt.to_owned(),
         };
-        spawn_claude_utility(&prompt, model, home_dir, &env,
-            crate::runtime_dispatch::SpawnPurpose::Utility).await
-    }, prompt.len()).await
+        // One hop's CLI future stays on the heap so rotation's task-local
+        // only copies this box (unoptimised poll copies the wrapped future).
+        Box::pin(spawn_claude_utility(&prompt, model, home_dir, &env,
+            crate::runtime_dispatch::SpawnPurpose::Utility)).await
+    }, prompt.len())).await
 }
 
 /// Shared rotation loop, then the legacy machine login/API-key lane. Only
@@ -166,14 +170,14 @@ where
     F: Fn(std::collections::HashMap<String, String>, Option<String>) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
-    let result = rotate_cli_spawn_with_policy(rotator, pool, &spawn, input_len, true).await;
+    let result = Box::pin(rotate_cli_spawn_with_policy(rotator, pool, &spawn, input_len, true)).await;
     match result {
         Err(ref error) if error.starts_with("no accounts available:")
             || error.starts_with("All accounts exhausted.") => {
             if !rotator.allows_host_credentials() {
                 return Err("no_usable_account: host credential fallback is disabled".into());
             }
-            spawn(std::collections::HashMap::new(), None).await
+            Box::pin(spawn(std::collections::HashMap::new(), None)).await
         }
         other => other,
     }
@@ -197,11 +201,11 @@ async fn spawn_claude_utility(
     if purpose != crate::runtime_dispatch::SpawnPurpose::Utility {
         return Err("utility_purpose_required".into());
     }
-    crate::autonomous_runtime::require_utility_context(home_dir).await?;
+    Box::pin(crate::autonomous_runtime::require_utility_context(home_dir)).await?;
     let claude_path =
         duduclaw_core::which_claude().ok_or_else(|| "claude CLI not found in PATH".to_string())?;
 
-    let api_key = if env.is_empty() { get_api_key(home_dir).await } else { None };
+    let api_key = if env.is_empty() { Box::pin(get_api_key(home_dir)).await } else { None };
 
     if env.is_empty() && api_key.as_ref().is_none_or(|key| key.trim().is_empty()) {
         // Probe the exact scrubbed default environment that would be used for
@@ -211,10 +215,10 @@ async fn spawn_claude_utility(
         auth.args(["auth", "status"]);
         auth.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped()).kill_on_drop(true);
-        let output = duduclaw_core::execution_gate::with_runtime(
+        let output = Box::pin(duduclaw_core::execution_gate::with_runtime(
             duduclaw_core::execution_gate::RuntimeKind::Claude,
-            crate::process_group::output_for_model(&mut auth, None, std::time::Duration::from_secs(10)),
-        ).await.map_err(|e| match e {
+            Box::pin(crate::process_group::output_for_model(&mut auth, None, std::time::Duration::from_secs(10))),
+        )).await.map_err(|e| match e {
             crate::process_group::OutputError::Timeout => "no_usable_account: login status timed out".to_owned(),
             crate::process_group::OutputError::Io(e) => crate::process_group::backend_error(e, "Claude login status unavailable"),
         })?;
@@ -244,11 +248,11 @@ async fn spawn_claude_utility(
     cmd.kill_on_drop(true);
 
     let timeout_secs = crate::runtime_config::claude_timeout_secs(home_dir, None);
-    let output = duduclaw_core::execution_gate::with_runtime(
+    let output = Box::pin(duduclaw_core::execution_gate::with_runtime(
         duduclaw_core::execution_gate::RuntimeKind::Claude,
-        crate::process_group::output_for_model(&mut cmd, claude_utility_input(prompt),
-            std::time::Duration::from_secs(timeout_secs)),
-    ).await
+        Box::pin(crate::process_group::output_for_model(&mut cmd, claude_utility_input(prompt),
+            std::time::Duration::from_secs(timeout_secs))),
+    )).await
         .map_err(|e| match e {
             crate::process_group::OutputError::Timeout => format!("claude CLI hard timeout ({timeout_secs}s, utility call)"),
             crate::process_group::OutputError::Io(e) => {
@@ -269,7 +273,7 @@ async fn spawn_claude_utility(
                 }
             }
             if event.get("type").and_then(|v| v.as_str()) == Some("result") {
-                crate::runtime_dispatch::record_claude_utility_result(home_dir, &event, observed_model.as_deref()).await;
+                Box::pin(crate::runtime_dispatch::record_claude_utility_result(home_dir, &event, observed_model.as_deref())).await;
                 result_error |= event.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
                 if result_error {
                     if let Some(errors) = event.get("errors").and_then(|v| v.as_array()) {
@@ -517,7 +521,7 @@ pub(crate) async fn call_claude_cli_rotated(
     // choke-point) wins; otherwise fall back to the answering agent's own
     // `agent.toml [model] effort`. `work_dir` is the agent directory. Both
     // absent ⇒ `None` and the argv is byte-identical.
-    let effort = effort.or_else(|| crate::runtime_dispatch::chat_effort(work_dir));
+    let effort = effort.or_else(|| crate::runtime_dispatch::chat_effort_for(work_dir, duduclaw_core::types::RuntimeType::Claude));
     let rotator = chat_rotator_or_default(crate::claude_runner::get_rotator_cached(home_dir).await).await?;
     let Some(rotator) = rotator else {
         // Fresh install — no accounts configured. Use ambient env.
@@ -687,7 +691,14 @@ where
         tried.push(selected.id.clone());
         info!(account = %duduclaw_agent::account_rotator::account_log_id(&selected.id), attempt, "Channel CLI attempt");
 
-        match spawn(selected.env_vars.clone(), retry_hint.clone()).await {
+        if attempt > 0 {
+            crate::thinking::answer_stream::attempt_started("account");
+        }
+        let account = crate::cost_telemetry::AccountAttribution::managed(
+            &selected.id, &selected.provider, &selected.auth_method, "claude");
+        crate::cost_telemetry::set_usage_account(account.clone());
+        match crate::cost_telemetry::with_usage_account(account,
+            Box::pin(spawn(selected.env_vars.clone(), retry_hint.clone()))).await {
             Ok(text) => {
                 // Channel calls don't extract token usage from streams, so cost
                 // is 0 (OAuth subscription) or a rough estimate (API key).
@@ -703,6 +714,7 @@ where
             Err(e) => {
                 // Host exhaustion cannot be repaired by rotating accounts.
                 if crate::process_group::current_spawn_failure().is_some() { return Err(e); }
+                if crate::entry_gate::background_refusal_code(&e).is_some() { return Err(e); }
                 if crate::work_outcome::is_work_result(&e) { return Err(e); }
                 if crate::credential_fingerprint::account_refusal_message(&e).is_some() { return Err(e); }
                 // `.mcp.json` spawn gate: the employee's MCP configuration
@@ -780,6 +792,9 @@ mod utility_profile_tests {
             id: id.to_string(),
             auth_method: AuthMethod::OAuth,
             provider: "anthropic".to_string(),
+            base_url: None,
+            allow_private_network: false,
+            cli_use: false,
             priority,
             monthly_budget_cents: 0,
             tags: vec![],
@@ -794,6 +809,7 @@ mod utility_profile_tests {
             is_healthy: true,
             consecutive_errors: 0,
             spent_this_month: 0,
+            vendor_budget_blocked: false,
             cooldown_until: None,
             last_used: None,
             total_requests: 0,
@@ -941,13 +957,14 @@ mod utility_profile_tests {
         let mut runtimes: std::collections::HashMap<RuntimeType, Box<dyn AgentRuntime>> = std::collections::HashMap::new();
         runtimes.insert(RuntimeType::Codex, Box::new(VendorRuntime { rotator, calls: calls.clone() }));
         let context = RuntimeContext {
+            native: None,
             agent_dir: None, home_dir: home.path().to_owned(), agent_id: "worker".into(),
             system_prompt: String::new(), model: "claude-sonnet-4-6".into(), max_tokens: 8,
             preferred_provider: None, conversation_history: vec![], capabilities: None,
-            account_pool: vec![], effort: None, allow_cross_family_failover: true,
+            account_pool: vec![], effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None, allow_cross_family_failover: true,
         };
         let response = crate::failover::FailoverManager::new(120).after_claude_failure(
-            &RuntimeRegistry::with_runtimes(runtimes), Some(&RuntimeType::Codex),
+            &RuntimeRegistry::with_runtimes(runtimes), &[RuntimeType::Codex],
             "hello", &context, &["gpt-5.4".into()], &error).await.unwrap();
         assert_eq!(response.runtime_name, "codex");
         assert_eq!(calls.load(Ordering::SeqCst), 1);

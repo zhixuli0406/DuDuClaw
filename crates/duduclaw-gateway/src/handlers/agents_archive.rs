@@ -136,6 +136,13 @@ impl MethodHandler {
     }
 
     pub(super) async fn remove_agent_under(&self, params: Value, admission: &duduclaw_core::agent_seats::SeatAdmission) -> WsFrame {
+        self.remove_agent_under_with_fence(params, admission, false).await
+    }
+
+    /// A team rollback retains its cleanup fences until the entire journal is
+    /// terminal, so a partially rolled-back id cannot be reused before recovery.
+    pub(super) async fn remove_agent_under_with_fence(&self, params: Value,
+        admission: &duduclaw_core::agent_seats::SeatAdmission, keep_cleanup_pending: bool) -> WsFrame {
         let agent_id = match params.get("agent_id").and_then(|v| v.as_str()) {
             Some(id) if !id.is_empty() => id.to_string(),
             _ => return WsFrame::error_response("", "Missing 'agent_id' parameter"),
@@ -175,7 +182,7 @@ impl MethodHandler {
                 if !crate::agent_files::writer::rescan_registry_after_delete(&self.registry, &agent_id).await {
                     cleanup_errors.push("Employee deleted, but registry reload is pending");
                 }
-                return self.finish_agent_removal(agent_id, cleanup_errors).await;
+                return self.finish_agent_removal_with_fence(agent_id, cleanup_errors, keep_cleanup_pending).await;
             }
         }
 
@@ -207,7 +214,7 @@ impl MethodHandler {
         if let Err(e) = self.offboard_agent_toml_under(&agent_id, "deleted", admission).await {
             return WsFrame::error_response("", &format!("Failed to soft-delete agent: {e}"));
         }
-        self.finish_agent_removal(agent_id, cleanup_errors).await
+        self.finish_agent_removal_with_fence(agent_id, cleanup_errors, keep_cleanup_pending).await
     }
 
     // Attempt invalidation before retiring/publishing the identity, but carry
@@ -223,7 +230,16 @@ impl MethodHandler {
         cleanup_errors
     }
 
-    async fn finish_agent_removal(&self, agent_id: String, mut cleanup_errors: Vec<&'static str>) -> WsFrame {
+    async fn finish_agent_removal(&self, agent_id: String, cleanup_errors: Vec<&'static str>) -> WsFrame {
+        self.finish_agent_removal_with_fence(agent_id, cleanup_errors, false).await
+    }
+
+    async fn finish_agent_removal_with_fence(&self, agent_id: String,
+        mut cleanup_errors: Vec<&'static str>, keep_cleanup_pending: bool) -> WsFrame {
+        if crate::native_sessions::sweep::remove_agent(&self.home_dir, &agent_id).is_err() {
+            warn!(count = 1, "Native archives pending cleanup after employee deletion");
+            cleanup_errors.push("Employee deleted, but native history cleanup is pending");
+        }
         self.kb_own_offboard(&agent_id).await;
         if let Err(error) = crate::computer_use_sessions::workspace_admin::admin_sessions(&self.home_dir)
             .forget_login(&agent_id, "agent_removed").await {
@@ -268,7 +284,7 @@ impl MethodHandler {
             cleanup_errors.push("Employee deleted, but profile history cleanup is pending");
         }
 
-        if cleanup_errors.is_empty() {
+        if cleanup_errors.is_empty() && !keep_cleanup_pending {
             if let Err(error) = duduclaw_core::employee_incarnation::complete_cleanup(&self.home_dir, &agent_id) {
                 warn!(agent = %agent_id, %error, "employee cleanup fence remains pending");
                 cleanup_errors.push("Employee deleted, but its cleanup fence could not be cleared");

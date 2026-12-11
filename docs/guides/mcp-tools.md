@@ -354,6 +354,14 @@ Kokoro or Piper models. Paid TTS keys are held only by the gateway and are not
 available to this process. Audio is returned as base64, in MP3 or WAV format
 according to the provider.
 
+## Automation rules
+
+`autopilot_list` returns company-wide rule counts (`total`, `enabled`, and
+`disabled`) alongside the rules. By default it lists enabled rules only;
+pass `{"enabled_only": false}` to include disabled rules. The dashboard's
+manager page is scoped to the manager's department, so its visible list can
+differ from this MCP tool's company-wide counts.
+
 ## Per-employee tool list pruning
 
 In an employee's overview, Admins can open **Tool list pruning** to select a mode, inspect unused tools and estimated token savings, or restore the list while pruning is on. The selector uses the existing employee update path. The status and restore RPCs are Admin-only: `agents.tool_pruning_status {agent_id}` and `agents.tool_pruning_restore {agent_id}`. Estimates use each candidate tool's serialized definition length divided by four; they are not tokenizer measurements or measured provider savings.
@@ -568,6 +576,8 @@ build the model's tool list from name, description and input schema only.
 ### `tasks_create` schedules
 
 For a cron `schedule`, `cron_timezone` defaults to the company time zone. If it is unset or invalid, the schedule uses UTC and the confirmation says so. Member-created routines use UTC with a notice when the company time zone observes daylight saving. One-shot `schedule` times must include a UTC offset, for example `2026-11-28T09:00:00+08:00`.
+
+An AI employee can schedule work for itself or for an employee in its delegated `reports_to` subtree, subject to its `can_schedule_tasks` setting and record authorization. It cannot schedule work for unrelated employees. A human Manager can create a cron schedule for an AI employee in a department only when an administrator grants that Manager the department's **Schedules** permission; without the grant, creation is refused. Dashboard grants apply to the selected department and do not extend to chat or personal API-key calls.
 
 
 
@@ -1164,10 +1174,39 @@ Per-employee changes use the admin browser RPC `odoo.agent_access_set {agent_id,
 
 History follows `[channels] record_outbound_notices` and outbound re-redaction. An ambiguous destination is not recorded. History failures do not turn a delivered message into a send failure. Only when the loopback connection cannot be established does MCP use the direct sender under the existing tool and recipient gates, consuming any exact-message approval once. A successful direct send still reports success, with a warning that history was not recorded. Authentication refusals, timeouts, lost replies, and unverifiable responses never trigger direct sending or automatic retries. Check the destination before retrying an uncertain send.
 
+### `ask_owner` — pause a turn to ask its owner
+
+`ask_owner` accepts `question` (1–1,000 Unicode characters), `options` (2–4
+strings of 1–60 characters each), a required zero-based `default_option`, and
+optional integer `wait_mins`. The gateway clamps the wait to the configured
+bounds and any goal deadline. Unknown fields, including `approval_id`, are
+refused. The caller cannot supply an employee, owner, session or task selector.
+
+The tool is listed and callable only when the signed gateway route confirms
+that this employee's live turn can ask: an eligible private chat, its own goal
+round, or a schedule. Groups, autopilot and unknown turns cannot ask. Disabling
+`[owner_ask] enabled` hides it; an unavailable or unverifiable route refuses it.
+Its scope is `admin` and effect is `Draft`; these never bypass turn eligibility.
+Protected runs use the host's employee grant and registered conversation turn.
+
+A successful call returns `id`, `paused: true` and `end_round: true` immediately.
+The AI must end the turn; it must not poll or continue working while waiting.
+The tool list becomes empty and further calls in that turn are refused. An
+unreadable pause status also stops tools. Options, answers and timeout defaults
+are data, never authorization, and cannot replace an approval card.
+
 ### `goal_ask` — ask a human during a goal round
 
+**Deprecated since v1.88.0; removal may start in v1.90.0.** The old name stays
+listed and callable under its existing goal-round gates, with the description
+prefix `[deprecated → ask_owner]`. Use `ask_owner` in new integrations.
+Calls with 2–4 options forward to `ask_owner`, selecting the first option as the
+default and rounding `ttl_secs` up to minutes (omitted: 1,440 minutes), then
+applying the gateway's wait bounds. Forwarding also requires live route
+eligibility. Calls with 0–1 options keep the legacy flow described below.
+
 `goal_ask` accepts `question` (1–1,000 Unicode characters), optional `options`
-(up to five strings of 1–60 characters each), and optional positive integer
+(0–1 strings of 1–60 characters each in the legacy flow), and optional positive integer
 `ttl_secs` (default 86,400 seconds, capped at the task's deadline). Unknown
 arguments and malformed values are refused; it has no task or employee selector.
 
@@ -1268,3 +1307,13 @@ rechecks task ownership and status in the question-write transaction.
 **Run leak test** is available only to Admins in the existing redaction settings (`/app/system/settings/advanced#redaction`). Fill in employee, read-only tool, KEY=VALUE arguments and optional user text; confirm the inputs and complete password + TOTP step-up. `redaction.leak_test.run` executes in the gateway, rechecks live Admin authority before starting, rejects concurrent runs and returns only counts/boolean checks. The optional Keep control stores a gateway-named `.summary.json`, never raw captures. The `duduclaw redaction leak-test` CLI command and approval-inbox kind have been removed. See [actual model-request verification](../features/55-data-sources.md#verify-actual-model-requests) for limits and prerequisites.
 
 This is a dashboard RPC, not an MCP tool; no agent token or member API key can invoke it.
+
+<a id="drive-document-text"></a>
+
+## Reading PDF and Office files from Drive
+
+`drive_read {file_id}` can extract text from PDF, Word (`.docx`), PowerPoint (`.pptx`) and spreadsheets (`.xlsx`, `.xls`, `.ods`) through a native Google connection. The file must have a verifiable size of at most 20 MiB (20 × 1,024 × 1,024 bytes); the download is also capped at that size. Extracted text is limited to 60,000 characters, with `truncated: true` and a notice when shortened. The Linux isolated document service retains its limits: 30 seconds, 512 MiB memory, at most 1,000 PDF pages, bounded archive expansion and 128 KiB of extracted UTF-8 text. The macOS isolated child times out after 30 seconds and does not apply a 512 MiB address-space limit. Exceeding a service limit refuses the file rather than returning partial parsing results.
+
+Binary extraction is available when the Linux isolated document service or the macOS isolated child is available. The macOS child supports PDF, `.docx`, `.pptx` and `.xlsx`, and does not extract `.xls` or `.ods`. If the sandbox is unavailable it does not fall back to unconfined parsing. Windows is not supported. Linux installations without an available service return an explanation; parsing never falls back to the gateway process. Platform execution has not yet been verified for this change. The legacy token-taking reader and Apps Script Bridge do not support binary extraction. Unsupported formats, unavailable services and parsing timeouts return no document text. Images and scanned documents are not processed with OCR.
+
+Extracted text is untrusted tool-result data. It is screened for injected instructions before truncation, stripped of one-time credentials, and passes through the existing credential masking and configured tool-result redaction paths. Google-native exports and text files retain their existing behavior; Sheets export still covers only the first sheet.

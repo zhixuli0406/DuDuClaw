@@ -900,6 +900,11 @@ pub(crate) async fn handle_agent_update(
             tracing::warn!(agent = %agent_id, error = %re, "org.toml rollback failed on agent_update");
         }
         drop(org_lock);
+        if let Some(refusal) = duduclaw_gateway::model_tier::save::SaveRefusal::decode(&e) {
+            let error = refusal.payload();
+            return serde_json::json!({"content":[{"type":"text", "text":error["message"]}],
+                "isError":true, "error":error});
+        }
         if e == AI_AUTHORITY_REFUSED {
             return serde_json::json!({
                 "content":[{"type":"text", "text":AI_AUTHORITY_REFUSED}], "isError":true
@@ -1013,6 +1018,15 @@ mod skill_budget_authority_tests {
     use super::*;
 
     #[test]
+    fn fallbacks_is_admin_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let before = toml::Table::new();
+        let after: toml::Table = "[runtime]\nfallbacks=['codex','grok']".parse().unwrap();
+        assert_eq!(check_ai_authority(tmp.path(), RecordActor::Agent("rep"), "rep",
+            &before, &after, None), Err(AI_AUTHORITY_REFUSED.into()));
+    }
+
+    #[test]
     fn ai_skill_budget_unlimited_enabling_is_refused_and_audited() {
         let tmp = tempfile::tempdir().unwrap();
         let before = toml::Table::new();
@@ -1071,5 +1085,43 @@ mod db_source_grant_binding_tests {
         let after: toml::Table = toml::from_str("[capabilities]\ndb_sources=['crm','hr']\n").unwrap();
         assert!(check_ai_authority(tmp.path(), RecordActor::Agent("lead"), "rep", &before, &after, Some(&["crm".into()])).is_err());
         assert!(check_ai_authority(tmp.path(), RecordActor::Agent("lead"), "rep", &before, &after, Some(&["crm".into(), "hr".into()])).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tier {
+    use super::*;
+
+    #[tokio::test]
+    async fn mcp_agent_update_over_cap_rejected() {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let home = builder.tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let member = db.create_user("tier@test.invalid", "Member", "password123", duduclaw_auth::UserRole::Employee).unwrap();
+        db.bind_agent(&member.id, "evaluator", duduclaw_auth::AccessLevel::Owner).unwrap();
+        db.set_model_tier_cap(&duduclaw_auth::UserContext::admin_fallback(),
+            duduclaw_auth::model_tier_caps::CapScope::User, &member.id, "basic", || Ok(())).unwrap();
+        std::fs::write(home.path().join("config.toml"), "[model_tiers]\nlevels=[{id='basic',label='基本'},{id='advanced',label='進階'}]\n[model_tiers.assign]\n'claude-haiku-4-5'='basic'\n'claude-sonnet-4-6'='advanced'\n").unwrap();
+        let dir = home.path().join("agents/evaluator");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.toml");
+        let before = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/evaluator/agent.toml"));
+        std::fs::write(&path, before).unwrap();
+        for key in ["model", "fallback_model"] {
+            let mut params = serde_json::json!({"agent_id":"evaluator"});
+            params[key] = "claude-sonnet-4-6".into();
+            let response = handle_agent_update(&params, home.path(), RecordActor::Operator("dashboard")).await;
+            assert_eq!(response["isError"], true, "{response}");
+            assert_eq!(response["error"]["code"], "model_tier_exceeded", "{response}");
+            for language in ["zh-TW", "en", "ja-JP"] {
+                assert!(response["error"]["messages"][language].as_str().is_some_and(|s| !s.is_empty()));
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
     }
 }

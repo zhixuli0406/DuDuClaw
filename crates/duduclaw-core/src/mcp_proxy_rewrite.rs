@@ -327,7 +327,7 @@ fn classify_gated_transport(def: &Value) -> Result<bool, &'static str> {
     }
     if !matches!(kind, None | Some("stdio"))
         || !object.get("command").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
-        || object.keys().any(|key| !matches!(key.as_str(), "command" | "args" | "env" | "type"))
+        || object.keys().any(|key| !matches!(key.as_str(), "command" | "args" | "env" | "type" | "cwd"))
     {
         return Err("unsupported or ambiguous stdio transport");
     }
@@ -335,6 +335,12 @@ fn classify_gated_transport(def: &Value) -> Result<bool, &'static str> {
         || object.get("env").is_some_and(|env| !env.as_object().is_some_and(|env| env.values().all(Value::is_string)))
     {
         return Err("stdio args and env must contain only strings");
+    }
+    // The proxy admits and opens the registered cwd through the company gate.
+    // Never forward this raw path as a native CLI process option.
+    if object.get("cwd").is_some_and(|cwd| !cwd.as_str().is_some_and(|path|
+        !path.contains('\0') && Path::new(path).is_absolute())) {
+        return Err("stdio cwd must be an absolute path");
     }
     Ok(false)
 }
@@ -655,6 +661,10 @@ mod tests {
             json!({"command": "server", "transport": "future"}),
             json!({"command": "server", "args": [3]}),
             json!({"command": "server", "env": {"KEY": 3}}),
+            json!({"command": "server", "cwd": "relative"}),
+            json!({"command": "server", "cwd": null}),
+            json!({"command": "server", "cwd": 3}),
+            json!({"command": "server", "cwd": "/tmp/invalid\u{0000}"}),
         ] {
             let config = json!({"mcpServers": {"unknown": entry}});
             for rewrite in [rewrite_mcp_config_for_gate, rewrite_mcp_config_for_runtime_gate] {
@@ -669,6 +679,23 @@ mod tests {
         let result = rewrite_mcp_config_for_gate(&config, exe, purpose, &own).unwrap();
         assert_eq!(result.config["mcpServers"]["stdio"]["args"][0], "mcp-proxy");
         assert_eq!(result.config["mcpServers"]["stdio"]["args"][4], "server");
+    }
+
+    #[test]
+    fn gate_routes_pinned_stdio_cwd_through_proxy_in_both_runtime_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = Path::new("/opt/duduclaw");
+        let own = cfg("/opt/duduclaw")["mcpServers"]["duduclaw"].clone();
+        let purpose = ProxyPurpose { redaction: false, tool_gate: true, secret_env: false };
+        let config = json!({"mcpServers":{"stdio":{
+            "command":"server", "cwd":home.path().canonicalize().unwrap()
+        }}});
+        for rewrite in [rewrite_mcp_config_for_gate, rewrite_mcp_config_for_runtime_gate] {
+            let result = rewrite(&config, exe, purpose, &own).unwrap();
+            let entry = &result.config["mcpServers"]["stdio"];
+            assert_eq!(entry["args"][0], "mcp-proxy");
+            assert!(entry.get("cwd").is_none(), "only the proxy's admitted handle may set cwd");
+        }
     }
 
     #[test]

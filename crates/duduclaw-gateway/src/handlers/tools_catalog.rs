@@ -135,6 +135,8 @@ impl MethodHandler {
                     { "name": "system.identity_grace_start", "description": "Accept unverified AI-employee identities for at most 30 days (admin + current password; audited)" },
                     { "name": "system.identity_grace_end", "description": "End the identity-token grace now and return to strict mode (admin; audited)" },
                     { "name": "accounts.add", "description": "Add a new account (provider defaults to anthropic). Since v1.74.0, type=oauth needs accept_subscription_risk: true (else error code subscription_risk_not_accepted); the same parameter is required by auth.cli_login.start and accounts.setup_token_start" },
+                    { "name": "accounts.vendor_budget.set", "description": "Set or clear a vendor monthly budget (Admin)" },
+                    { "name": "accounts.refresh_models", "description": "Refresh per-account model catalogues" },
                     { "name": "accounts.update_budget", "description": "Update account monthly budget" },
                     { "name": "accounts.remove", "description": "Remove one configured account and its stored credential (Admin)" },
                     { "name": "system.version", "description": "Version info" },

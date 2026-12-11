@@ -10,6 +10,7 @@ import { mockWsClient } from '@/test/mocks';
 import { SidebarProvider } from '@/components/mds';
 import { CreateAgentPage } from './CreateAgentPage';
 import { useAgentsStore } from '@/stores/agents-store';
+import * as availableModels from '@/hooks/useAvailableModels';
 
 function renderPage() {
   return render(
@@ -35,8 +36,8 @@ beforeEach(() => {
     roles: [],
     departments: [],
     models: [
-      { id: 'opus', label: 'Opus', type: 'cloud', provider: 'anthropic' },
-      { id: 'grok-4.6', label: 'Grok 4.6', type: 'cloud', provider: 'xai' },
+      { id: 'opus', label: 'Opus', type: 'cloud', provider: 'anthropic', vendor: 'anthropic', has_account: true, account_count: 1, tier: { id: 'high', label: 'High' }, within_cap: true },
+      { id: 'grok-4.6', label: 'Grok 4.6', type: 'cloud', provider: 'xai', vendor: 'xai', has_account: true, account_count: 1, tier: { id: 'high', label: 'High' }, within_cap: true },
     ],
   });
   useAgentsStore.setState({
@@ -99,6 +100,31 @@ describe('CreateAgentPage', () => {
         expect.objectContaining({ name: 'coder', model_preferred: 'opus' }),
       ),
     );
+  });
+
+  it('allows creating an employee without accounts through explicit model entry', async () => {
+    const models = vi.spyOn(availableModels, 'useAvailableModels').mockReturnValue({
+      models: [{ id: 'opus', label: 'Opus', type: 'cloud', provider: 'anthropic', vendor: 'anthropic',
+        has_account: false, account_count: 0, tier: { id: 'high', label: 'High' }, within_cap: true }],
+      loading: false, error: null, discoveredAt: null, refreshing: false,
+      refresh: vi.fn().mockResolvedValue(undefined),
+    });
+    try {
+      renderPage();
+      await waitFor(() => expect(screen.getByText('Basics')).toBeInTheDocument());
+      const user = userEvent.setup();
+      await user.type(screen.getByPlaceholderText('coder'), 'coder');
+      await user.type(screen.getByPlaceholderText('Coder'), 'Coder');
+      expect(screen.queryByRole('option', { name: 'Opus' })).not.toBeInTheDocument();
+      await user.selectOptions(screen.getByLabelText('Model'), '__custom__');
+      await user.type(screen.getByLabelText('Model'), 'opus');
+      await user.click(screen.getByRole('button', { name: 'Create Agent' }));
+      await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith(
+        'agents.create', expect.objectContaining({ name: 'coder', model_preferred: 'opus' }),
+      ));
+    } finally {
+      models.mockRestore();
+    }
   });
 
   it('sends the optional persona as soul_md on the blank path (RM-146)', async () => {
@@ -167,7 +193,7 @@ describe('CreateAgentPage', () => {
       return Promise.resolve({
         roles: [],
         departments: [],
-        models: [{ id: 'opus', label: 'Opus', type: 'cloud', provider: 'anthropic' }],
+        models: [{ id: 'opus', label: 'Opus', type: 'cloud', provider: 'anthropic', vendor: 'anthropic', has_account: true, account_count: 1, tier: { id: 'high', label: 'High' }, within_cap: true }],
       });
     });
     renderPage();
@@ -207,7 +233,7 @@ describe('CreateAgentPage', () => {
     const message = '建立員工失敗：服務帳號缺少執行權限';
     mockWsClient.call.mockImplementation((method) => {
       if (method === 'agents.create') return Promise.reject(message);
-      return Promise.resolve({ roles: [], departments: [], models: [{ id: 'opus', label: 'Opus', type: 'cloud', provider: 'anthropic' }] });
+      return Promise.resolve({ roles: [], departments: [], models: [{ id: 'opus', label: 'Opus', type: 'cloud', provider: 'anthropic', vendor: 'anthropic', has_account: true, account_count: 1, tier: { id: 'high', label: 'High' }, within_cap: true }] });
     });
     render(
       <IntlProvider messages={zhTW} locale="zh-TW" defaultLocale="zh-TW">

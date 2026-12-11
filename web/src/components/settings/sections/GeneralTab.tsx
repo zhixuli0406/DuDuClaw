@@ -54,6 +54,8 @@ export function GeneralTab() {
   const [taskEntries, setTaskEntries] = useState(false);
   const [ownChannelHistory, setOwnChannelHistory] = useState(true);
   const [persistProcess, setPersistProcess] = useState(true);
+  const [streamReply, setStreamReply] = useState(false);
+  const [streamReplyInvalid, setStreamReplyInvalid] = useState(false);
   const [taskWriteback, setTaskWriteback] = useState(true);
   const [legacyEmployeeTasks, setLegacyEmployeeTasks] = useState(false);
   const publicUrlValid = isValidPublicUrl(publicUrl);
@@ -99,6 +101,11 @@ export function GeneralTab() {
         const ownChannelHistoryValue = tomlBool(tables, 'people', 'own_channel_history', true);
         const persistProcessValue = tomlBool(tables, 'thinking', 'persist', true);
         const taskWritebackValue = tomlBool(tables, 'dashboard', 'task_webchat_writeback', true);
+        const streamValue = tables.webchat?.stream_reply;
+        const streamInvalid = streamValue !== undefined && typeof streamValue !== 'boolean';
+        const streamReplyValue = streamValue === undefined || streamValue === true;
+        setStreamReplyInvalid(streamInvalid);
+        setStreamReply(streamReplyValue && !streamInvalid);
         setTaskEntries(taskEntriesValue);
         setLegacyEmployeeTasks(legacyEmployeeTasksValue);
         setOwnChannelHistory(ownChannelHistoryValue);
@@ -114,6 +121,7 @@ export function GeneralTab() {
           'dashboard.public_url': publicUrlValue, 'dashboard.task_entries': taskEntriesValue,
           'people.own_channel_history': ownChannelHistoryValue, 'thinking.persist': persistProcessValue,
           'dashboard.task_webchat_writeback': taskWritebackValue,
+          ...(!streamInvalid ? { 'webchat.stream_reply': streamReplyValue } : {}),
         };
       }
     }).catch((e) => {
@@ -159,6 +167,7 @@ export function GeneralTab() {
         'dashboard.task_entries': taskEntries,
         'people.own_channel_history': ownChannelHistory,
         'thinking.persist': persistProcess,
+        ...(!streamReplyInvalid ? { 'webchat.stream_reply': streamReply } : {}),
         'dashboard.task_webchat_writeback': taskWriteback,
       } : {}),
     };
@@ -195,6 +204,7 @@ export function GeneralTab() {
       savedTimerRef.current = setTimeout(() => setSaved(false), 2000);
     } catch (e) {
       console.warn("[api]", e);
+      setStreamReply(initialRef.current['webchat.stream_reply'] === true);
       setTaskEntries(initialRef.current['dashboard.task_entries'] as boolean);
       setOwnChannelHistory(initialRef.current['people.own_channel_history'] as boolean);
       setPersistProcess(initialRef.current['thinking.persist'] as boolean);
@@ -339,6 +349,16 @@ export function GeneralTab() {
                   {intl.formatMessage({ id: 'settings.general.ownChannelHistory.risk' })}
                 </div>
               )}
+              <RowSwitch
+                label={intl.formatMessage({ id: 'settings.general.streamReply' })}
+                description={<>
+                  {intl.formatMessage({ id: 'settings.general.streamReply.help' })}
+                  {(loadError != null || streamReplyInvalid) && <span role={streamReplyInvalid ? "alert" : undefined} className="mt-1 block text-destructive">{intl.formatMessage({ id: 'settings.general.streamReply.unavailable' })}</span>}
+                </>}
+                disabled={configDisabled || saving || streamReplyInvalid}
+                checked={!configDisabled && streamReply}
+                onChange={setStreamReply}
+              />
               <RowSwitch
                 label={intl.formatMessage({ id: 'settings.general.persistProcess' })}
                 description={intl.formatMessage({ id: 'settings.general.persistProcess.help' })}

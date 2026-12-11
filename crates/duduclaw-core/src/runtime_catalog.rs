@@ -341,6 +341,14 @@ pub struct AuthSpec {
     pub login_hint: Option<LocaleText>,
 }
 
+/// Answer streaming supported by the generic print-mode adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerStreamMode {
+    None,
+    /// Each complete JSONL assistant message is one answer block.
+    MessageLevel,
+}
+
 /// One runtime's complete description.
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeSpec {
@@ -348,6 +356,8 @@ pub struct RuntimeSpec {
     /// `agent.toml [runtime] provider` value, and the `runtime.detect` /
     /// `runtime.install` RPC key.
     pub id: &'static str,
+    /// Billing vendor; API-only compat accounts use their configured preset instead.
+    pub vendor: &'static str,
     /// Vendor's product name, for UI. Not translated (product names aren't).
     pub display_name: &'static str,
     /// Primary binary name on PATH.
@@ -361,6 +371,7 @@ pub struct RuntimeSpec {
     pub binary_aliases: &'static [&'static str],
     pub install: InstallChannel,
     pub headless: HeadlessSpec,
+    pub answer_stream: AnswerStreamMode,
     pub auth: AuthSpec,
     /// Native MCP server support (the CLI can be handed a `duduclaw` MCP
     /// server definition and will call its tools).
@@ -425,6 +436,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     // ── Claude Code ──────────────────────────────────────────────────────
     RuntimeSpec {
         id: "claude",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "anthropic",
         display_name: "Claude Code",
         binary: "claude",
         // No `claude-code` alias on purpose: that is the npm package's tail,
@@ -486,6 +499,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     // ── OpenAI Codex ─────────────────────────────────────────────────────
     RuntimeSpec {
         id: "codex",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "openai",
         display_name: "OpenAI Codex CLI",
         binary: "codex",
         aliases: &[],
@@ -525,12 +540,19 @@ pub const CATALOG: &[RuntimeSpec] = &[
         mcp: true,
         model_prefixes: &["gpt-", "o1", "o3", "codex"],
         fallback_models: &[
+            ("gpt-6.2-sol", "GPT-6.2 Sol"),
+            ("gpt-6.2-astra", "GPT-6.2 Astra"),
+            ("gpt-6.1-terra", "GPT-6.1 Terra"),
+            ("gpt-6.1-sol", "GPT-6.1 Sol"),
+            ("gpt-6-astra", "GPT-6 Astra"),
+            ("gpt-6-sol", "GPT-6 Sol"),
+            ("gpt-6-luna", "GPT-6 Luna"),
             ("gpt-5.6-sol", "GPT-5.6 Sol"),
             ("gpt-5.6-terra", "GPT-5.6 Terra"),
             ("gpt-5.6-luna", "GPT-5.6 Luna"),
             ("gpt-5.5", "GPT-5.5"),
             ("gpt-5.4", "GPT-5.4"),
-            ("gpt-5.4-mini", "GPT-5.4 mini"),
+            ("gpt-5.4-mini", "GPT-5.4 Mini"),
             ("gpt-5.3-codex-spark", "GPT-5.3 Codex Spark"),
         ],
         vendor_url: "https://github.com/openai/codex",
@@ -540,6 +562,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     // ── xAI Grok Build ───────────────────────────────────────────────────
     RuntimeSpec {
         id: "grok",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "xai",
         display_name: "Grok Build",
         binary: "grok",
         aliases: &["grok-cli"],
@@ -609,6 +633,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     in-CLI `/auth` dialog is explicitly unsupported headless.
     RuntimeSpec {
         id: "qwen",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "qwen",
         display_name: "Qwen Code",
         binary: "qwen",
         aliases: &["qwen-code"],
@@ -677,6 +703,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     product, whose `--print` flag does not exist here.
     RuntimeSpec {
         id: "kimi",
+        answer_stream: AnswerStreamMode::MessageLevel,
+        vendor: "moonshot",
         display_name: "Kimi Code",
         binary: "kimi",
         aliases: &["kimi-code"],
@@ -735,6 +763,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     REMOVED with no deprecation period — do not reach for it.
     RuntimeSpec {
         id: "copilot",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "copilot",
         display_name: "GitHub Copilot CLI",
         binary: "copilot",
         aliases: &["github-copilot"],
@@ -805,6 +835,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     `None` and the runtime reports that rather than pretending.
     RuntimeSpec {
         id: "kiro",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "kiro",
         display_name: "Kiro CLI",
         binary: "kiro-cli",
         aliases: &["kiro-cli", "amazon-q"],
@@ -871,6 +903,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //   * `--model <id>` (space-separated).
     RuntimeSpec {
         id: "cursor",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "cursor",
         display_name: "Cursor CLI",
         binary: "cursor-agent",
         aliases: &["cursor-agent"],
@@ -939,6 +973,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     directory's project settings are silently ignored.
     RuntimeSpec {
         id: "vibe",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "mistral",
         display_name: "Mistral Vibe",
         binary: "vibe",
         aliases: &["mistral-vibe"],
@@ -1005,6 +1041,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     //     aliases and are deliberately not used.)
     RuntimeSpec {
         id: "opencode",
+        answer_stream: AnswerStreamMode::MessageLevel,
+        vendor: "opencode",
         display_name: "OpenCode",
         binary: "opencode",
         aliases: &[],
@@ -1056,6 +1094,8 @@ pub const CATALOG: &[RuntimeSpec] = &[
     // ── OpenAI-compatible HTTP (no CLI) ──────────────────────────────────
     RuntimeSpec {
         id: "openai_compat",
+        answer_stream: AnswerStreamMode::None,
+        vendor: "compat",
         display_name: "OpenAI-compatible endpoint",
         // Not a CLI: `runtime/openai_compat.rs` speaks HTTP. The binary name
         // is never probed (see `which_runtime`, which short-circuits on an
@@ -1123,6 +1163,16 @@ pub fn spec_for(id: &str) -> Option<&'static RuntimeSpec> {
     CATALOG
         .iter()
         .find(|s| s.id == key || s.aliases.contains(&key.as_str()))
+}
+
+/// Billing vendor for an exact runtime id or a documented alias.
+pub fn vendor_for_runtime(runtime: &str) -> Option<&'static str> {
+    spec_for(runtime).map(|spec| spec.vendor)
+}
+
+/// All runtimes billed by a vendor (not the model's original publisher).
+pub fn runtimes_for_vendor(vendor: &str) -> impl Iterator<Item = &'static RuntimeSpec> + '_ {
+    CATALOG.iter().filter(move |spec| spec.vendor == vendor)
 }
 
 /// Every runtime id, in catalog order.
@@ -1204,6 +1254,21 @@ pub fn runtime_for_model(model: &str) -> Option<&'static RuntimeSpec> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vendor_map_covers_every_runtime_and_alias() {
+        for (runtime, vendor) in [("claude", "anthropic"), ("codex", "openai"), ("grok", "xai"),
+            ("qwen", "qwen"), ("kimi", "moonshot"), ("copilot", "copilot"), ("kiro", "kiro"),
+            ("cursor", "cursor"), ("vibe", "mistral"), ("opencode", "opencode"), ("openai_compat", "compat")] {
+            assert_eq!(super::vendor_for_runtime(runtime), Some(vendor));
+            assert!(super::runtimes_for_vendor(vendor).any(|spec| spec.id == runtime));
+            for alias in super::spec_for(runtime).unwrap().aliases {
+                assert_eq!(super::vendor_for_runtime(alias), Some(vendor));
+            }
+        }
+        assert_eq!(super::vendor_for_runtime("codex.evil"), None);
+        assert_eq!(super::vendor_for_runtime("gemini"), None);
+    }
+
     use super::*;
     use std::collections::HashSet;
 

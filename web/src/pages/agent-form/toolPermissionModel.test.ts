@@ -40,6 +40,13 @@ describe('entryMatches (mirror of tool_entry_matches)', () => {
 });
 
 describe('rowState', () => {
+  it('locks only integrations with missing flags in a partial company state', () => {
+    const partial = lists({ companyState: { google_workspace: true } });
+    expect(rowState(mcp('gmail_search', 'google'), partial)).toMatchObject({ allowed: true, allowLocked: false });
+    expect(rowState(mcp('github_issue', 'github'), partial)).toMatchObject({ allowed: false, allowLocked: true });
+    expect(rowState(READ, partial)).toMatchObject({ allowed: true, allowLocked: false });
+  });
+
   it('everything is allowed with empty lists', () => {
     for (const t of TOOLS) expect(rowState(t, lists())).toMatchObject({ allowed: true, approval: false });
   });
@@ -170,5 +177,21 @@ describe('summarize', () => {
     const s = summarize(TOOLS, l, d);
     expect(s).toMatchObject({ addedAllowed: 1, removedAllowed: 1, approvalChanged: 2 });
     expect(s.items).toHaveLength(4);
+  });
+});
+
+
+describe('built-in company state', () => {
+  it('locks Google and GitHub without changing capability lists', () => {
+    const companyTools = [mcp('gmail_search', 'google'), mcp('github_issue', 'github')];
+    const baseline = lists({ companyState: { google_workspace: false, github: false } });
+    for (const tool of companyTools) {
+      expect(rowState(tool, baseline)).toMatchObject({ allowed: false, allowLocked: true });
+    }
+    const desired = new Map(companyTools.map((tool) => [tool.qualified, { allowed: true, approval: true }]));
+    expect(computeNextLists(companyTools, baseline, desired)).toEqual({
+      allowed_tools: [], denied_tools: [], approval_required_tools: [],
+    });
+    expect(rowState(READ, baseline).allowed).toBe(true);
   });
 });

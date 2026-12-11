@@ -511,6 +511,18 @@ pub async fn deliver_scheduled(home: &Path, agent: &str, target: &str, name: &st
     Box::pin(deliver_record(home, agent, target, &body, Some("scheduled_result"), None, || {})).await
 }
 
+/// Owner questions use the same generation/ACL-leased delivery as cron results.
+/// A question is data: never interpret deliverable markers in its text.
+pub(crate) async fn deliver_owner_question(home: &Path, agent: &str, target: &str,
+    ask: &crate::owner_ask::store::Ask, text: &str) -> Result<(), String> {
+    verify_delivery(home, agent, target)?;
+    let (_, text) = redact_notice(home, agent, target, "", text);
+    let body = crate::session_notice::format_notice(crate::session_notice::NoticeKind::OwnerQuestion,
+        "cron", "", agent, &chrono::Utc::now().to_rfc3339(), &text);
+    let card = crate::session::StoredCardRef { kind: crate::webchat::CardKind::OwnerAsk, id: ask.id.clone() };
+    Box::pin(deliver_record_with_card(home, agent, target, &body, Some("owner_question"), None, Some(&card), || {})).await
+}
+
 /// Reminders have no schedule name; bound and escape their payload with the
 /// same envelope and persistence path as scheduled results.
 pub async fn deliver_reminder(home: &Path, agent: &str, target: &str, result: &str) -> Result<(), String> {
@@ -611,6 +623,14 @@ async fn deliver_record(
     home: &Path, agent: &str, target: &str, body: &str,
     notice_kind: Option<&str>, goal: Option<(&crate::task_store::TaskRow, &str)>, after_append: impl FnOnce(),
 ) -> Result<(), String> {
+    Box::pin(deliver_record_with_card(home, agent, target, body, notice_kind, goal, None, after_append)).await
+}
+
+async fn deliver_record_with_card(
+    home: &Path, agent: &str, target: &str, body: &str, notice_kind: Option<&str>,
+    goal: Option<(&crate::task_store::TaskRow, &str)>, card: Option<&crate::session::StoredCardRef>,
+    after_append: impl FnOnce(),
+) -> Result<(), String> {
     let generation = crate::trigger_route::access::read_generation(home)
         .ok_or("授權狀態無法讀取，已停止傳送")?;
     let (owner, edition) = verify_delivery_leased(home, agent, target)?;
@@ -651,9 +671,9 @@ async fn deliver_record(
         crate::conversation_ledger::append_webchat_goal(&tx, home, session, task, event, &body, &now)?;
     } else {
         tx.execute(
-            "INSERT INTO session_messages(session_id,role,content,tokens,timestamp,notice_kind)
-             VALUES (?1,'assistant',?2,0,?3,?4)",
-            params![session, body, now, notice_kind],
+            "INSERT INTO session_messages(session_id,role,content,tokens,timestamp,notice_kind,card_ref)
+             VALUES (?1,'assistant',?2,0,?3,?4,?5)",
+            params![session, body, now, notice_kind, card.map(serde_json::to_string).transpose().map_err(|e| e.to_string())?],
         ).map_err(|_| "對話紀錄無法寫入".to_string())?;
         tx.execute(
             &format!("UPDATE sessions SET last_active=?2, {} WHERE id=?1", crate::session::UNARCHIVE_ON_ACTIVITY),

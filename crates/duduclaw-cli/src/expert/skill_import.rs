@@ -41,6 +41,7 @@ pub(super) async fn install(
     }
 
     let slug = ctx.claim_slug(&name)?;
+    ctx.ensure_quota(0).await?;
     ctx.begin_writes()?;
 
     // OpenClaw provenance → import as standard skill, flag automation as P1.
@@ -80,7 +81,7 @@ pub(super) async fn install(
 
     // The scan + copy + record all happen in the shared primitive (which uses
     // the directory name for the SKILL.md lookup, so pass the resolved `name`).
-    install_skill_global(ctx, dir, &name, report, &mut record);
+    install_skill_global(ctx, dir, &name, report, &mut record)?;
 
     Ok(record)
 }

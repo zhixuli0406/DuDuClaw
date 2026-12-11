@@ -43,6 +43,7 @@ mod capabilities_apply;
 mod os_watch_apply;
 mod gates;
 mod doctor_util;
+mod grok_leftovers_rpc;
 mod autopilot_util;
 mod runtime_apply;
 mod wiki_scope_util;
@@ -131,6 +132,8 @@ mod compliance_rpc;
 mod distributor_rpc;
 mod cli_login_rpc;
 mod setup_token_rpc;
+#[path = "outage_status_rpc.rs"]
+mod outage_status;
 mod system_status;
 // RM-166 round 2: manual identity-token grace (Admin + step-up + audit).
 mod identity_grace_rpc;
@@ -157,6 +160,7 @@ mod evolution_rpc;
 mod playbook_rpc;
 mod channel_util;
 mod runtime_models_rpc;
+mod model_tiers_rpc;
 mod system_update_config;
 mod delegation_rpc;
 mod org_chart_rpc;
@@ -193,6 +197,9 @@ mod marketplace_rpc;
 mod mcp_manifest;
 mod mcp_import;
 mod mcp_rpc;
+mod company_tools_rpc;
+mod tools_third_party_rows;
+mod me_tools_rpc;
 mod mcp_oauth;
 mod mcp_ecosystem_rpc;
 pub use mcp_ecosystem_rpc::{finish_remote_sign_in, install_remote_entry_for_callback};
@@ -234,6 +241,8 @@ mod activity_timeline_rpc;
 mod runs_rpc;
 mod runs_live;
 mod chat_sessions_rpc;
+mod chat_threads_rpc;
+mod owner_asks_rpc;
 mod bound_history_rpc;
 mod bound_runs_rpc;
 mod bound_search_rpc;
@@ -245,6 +254,7 @@ mod approvals_decide;
 pub(crate) mod approval_decider;
 mod growth_rpc;
 mod autopilot_rpc;
+mod drive_watch_rpc;
 mod autopilot_department_rpc;
 mod autopilot_affecting_rpc;
 mod ticks_rpc;
@@ -527,8 +537,20 @@ impl MethodHandler {
         // employees (unscoped listings hide them).
         let pre_auth = conn.pre_auth;
         Box::pin(crate::personal_visibility::with_break_glass_scope(async move {
-            let frame = self.dispatch(method, params, ctx, conn).await;
-            if pre_auth { frame } else { self.personal_hide_rows(method, ctx, frame).await }
+            let frame = if pre_auth {
+                self.dispatch(method, params, ctx, conn).await
+            } else {
+                let agent = params.get("agent_id").and_then(Value::as_str).map(str::to_owned);
+                crate::model_tier::disclosure::scope(&self.home_dir, ctx, agent.as_deref(),
+                    self.dispatch(method, params, ctx, conn)).await
+            };
+            let frame = if pre_auth { frame } else { self.personal_hide_rows(method, ctx, frame).await };
+            if method == "drive_watch.list" {
+                if drive_watch_rpc::audit_list_response(&self.home_dir, ctx, &frame).is_err() {
+                    return WsFrame::error_response("", "audit unavailable");
+                }
+            }
+            frame
         }))
         .await
     }
@@ -649,6 +671,10 @@ impl MethodHandler {
             return frame;
         }
 
+        if method.split('.').next() == Some("owner_asks") {
+            return boxed_frame(|| self.handle_owner_asks(method, params, ctx)).await;
+        }
+
         // Migration review is gateway-owned; plugins cannot replace its gates.
         if method.split('.').take(2).eq(["migration", "confirmations"]) {
             if let Err(error) = acl::require_role(ctx, UserRole::Admin) {
@@ -673,6 +699,11 @@ impl MethodHandler {
         // handler applies the per-method role (self-service or Admin + step-up).
         if isolation_employee_rpc::owns(method) {
             return boxed_frame(|| self.handle_isolation_employee(method, params, ctx)).await;
+        }
+
+        // Tier policy is gateway-owned; unregistered methods never reach extensions.
+        if method.split('.').next() == Some("model_tiers") || method == "me.model_cap" {
+            return boxed_frame(|| self.handle_model_tiers_rpc(method, params, ctx)).await;
         }
 
         // Session administration cannot be replaced by an extension. The
@@ -701,6 +732,12 @@ impl MethodHandler {
                 }
                 return WsFrame::error_response("", &e);
             }
+            return boxed_frame(|| self.dispatch_org(method, params, ctx, conn)).await;
+        }
+
+        // Company tool definitions can contain credentials. Reserve the whole
+        // namespace before extension dispatch, including unknown methods.
+        if method.split('.').next() == Some("company_tools") || method.split('.').take(2).eq(["me", "tools"]) {
             return boxed_frame(|| self.dispatch_org(method, params, ctx, conn)).await;
         }
 
@@ -804,6 +841,11 @@ impl MethodHandler {
             return boxed_frame(|| self.dispatch_org(method, params, ctx, conn)).await;
         }
 
+        // Watches are gateway-owned; extensions cannot replace the role gate.
+        if method.split('.').next() == Some("drive_watch") {
+            return boxed_frame(|| self.handle_drive_watch_rpc(method, params, ctx)).await;
+        }
+
         // Website passwords belong only to the gateway. Route before plugin
         // dispatch so no extension receives a clone of credential values.
         if method.split('.').next() == Some("website_credentials") {
@@ -863,6 +905,17 @@ impl MethodHandler {
             if let Err(e) = acl::require_role(ctx, role) {
                 return WsFrame::error_response("", &e);
             }
+        }
+
+        // Thread ownership and binding checks are gateway-owned; extensions
+        // cannot intercept either registered methods or future namespace members.
+        if method.split('.').take(2).eq(["chat", "threads"]) {
+            return boxed_frame(|| self.dispatch_org(method, params, ctx, conn)).await;
+        }
+
+        // Cleanup is gateway-owned, including unknown namespace members.
+        if grok_leftovers_rpc::owns(method) {
+            return boxed_frame(|| self.handle_grok_leftovers(method, params, ctx)).await;
         }
 
         // Diagnostic inputs stay in core dispatch, never in extension hooks.

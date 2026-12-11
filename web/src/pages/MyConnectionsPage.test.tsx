@@ -12,7 +12,7 @@ const status: PersonalGoogleStatus = {
   drive_write: { connected: false, status: null, account_email: null, granted_scopes: [] }, enabled_by_admin: false, connection: { owner_id: 'alice', account_email: 'other@gmail.com', granted_scopes: ['https://www.googleapis.com/auth/gmail.readonly'], local_purposes: ['base'], status: 'connected', connected_at: '2026-10-23T00:00:00Z' }, login_email: 'alice@example.com', client_configured: true, integration_enabled: false, requires_login: false,
   requests: [{ agent_id: 'helper', allowed: null, requesters: 'bound_people', bound_people: [{ user_id:'bob', name:'Bob', email:'bob@example.com' }], channels: ['line'], public_visitors_allowed:false }], delegated: [], recent_usage: [] };
 
-beforeEach(() => { useAuthStore.setState({ user: null }); vi.restoreAllMocks(); vi.spyOn(api.standingSend, 'list').mockResolvedValue({ enabled: false, readable: true, grants: [] }); vi.spyOn(api.chatLink, 'list').mockResolvedValue({ can_link: false, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [] }); vi.spyOn(api.myOdoo, 'status').mockResolvedValue({ member_credentials_enabled: false, connected: false, state: null, login: null, odoo_name: null, server: null, database: null, verified_at: null, last_used_at: null }); vi.spyOn(api.personalGoogle,'status').mockResolvedValue(status); vi.spyOn(api.personalGoogle, 'writeConfirmations').mockResolvedValue({ requests: [] }); });
+beforeEach(() => { useAuthStore.setState({ user: null }); vi.restoreAllMocks(); vi.spyOn(api.me.tools, 'list').mockResolvedValue({ connections: [] }); vi.spyOn(api.standingSend, 'list').mockResolvedValue({ enabled: false, readable: true, grants: [] }); vi.spyOn(api.chatLink, 'list').mockResolvedValue({ can_link: false, member_self_linking: { enabled: false, revision: 0 }, identities: [], handshakes: [] }); vi.spyOn(api.myOdoo, 'status').mockResolvedValue({ member_credentials_enabled: false, connected: false, state: null, login: null, odoo_name: null, server: null, database: null, verified_at: null, last_used_at: null }); vi.spyOn(api.personalGoogle,'status').mockResolvedValue(status); vi.spyOn(api.personalGoogle, 'writeConfirmations').mockResolvedValue({ requests: [] }); });
 
 describe('MyConnectionsPage', () => {
   it('renders only the escaped Chat confirmation display text', async () => {
@@ -226,4 +226,10 @@ describe('P26 my mail authorizations', () => {
     expect(screen.getByRole('heading', { name: 'My mail authorizations' })).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Revoke all' })).not.toBeInTheDocument();
   });
+});
+
+it('explains that Drive reading also covers Google Chat DM attachments', async () => {
+  renderWithProviders(<MyConnectionsPage />);
+  expect(await screen.findByText('Also used to read files you attach in Google Chat direct messages.')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Enable employee Drive tools' })).toBeDisabled();
 });

@@ -17,7 +17,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::sync::{Arc, OnceLock};
-mod namespace;
+pub(crate) mod namespace;
 use namespace::{Namespace, INTENT, RESOURCE, EPOCH};
 use fs2::FileExt;
 
@@ -25,8 +25,9 @@ use fs2::FileExt;
 /// it splits lock identity, rolls back epochs and loses private Windows DACLs.
 /// Ignore Win32 aliases too, even when the copy or restore runs on Unix.
 pub fn is_authority_namespace(name: &str) -> bool {
-    name.split(':').next().unwrap_or(name)
-        .trim_end_matches(['.', ' ']).to_uppercase().to_lowercase() == namespace::DIRECTORY
+    matches!(name.split(':').next().unwrap_or(name)
+        .trim_end_matches(['.', ' ']).to_uppercase().to_lowercase().as_str(),
+        ".google-authority" | ".company-tools-authority")
 }
 
 #[derive(Clone)]

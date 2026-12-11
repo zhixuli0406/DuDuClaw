@@ -409,6 +409,38 @@ impl MethodHandler {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn manager_with_schedules_grant() {
+        let f = crate::dept_grants::tests::fixture().await;
+        f.h.set_cron_store(Arc::new(CronStore::open(&f.home).unwrap())).await;
+        f.db.set_dept_grants(
+            &f.admin.user_id, &f.mgr_a.user_id, "sales",
+            &[GrantGroup::Schedules], true,
+        ).unwrap();
+        let params = json!({
+            "name": "Subordinate daily report", "agent_id": "a1",
+            "cron": "0 9 * * *", "task": "Prepare the daily report"
+        });
+
+        let created = f.h.handle_scoped_cron("cron.add", params.clone(), &f.mgr_a).await;
+        let created = match created {
+            WsFrame::Response { ok: true, payload: Some(payload), .. } => payload,
+            other => panic!("manager with the schedules grant should create a subordinate schedule: {other:?}"),
+        };
+        let id = created["task"]["id"].as_str().expect("created cron id");
+        let store = CronStore::open(&f.home).unwrap();
+        let row = store.get(id).await.unwrap().expect("created subordinate cron row");
+        assert_eq!(row.agent_id, "a1");
+        assert_eq!(row.created_by_user_id.as_deref(), Some(f.mgr_a.user_id.as_str()));
+        assert_eq!(row.on_behalf_of.as_deref(), Some(format!("user:{}", f.mgr_a.user_id).as_str()));
+
+        assert!(matches!(
+            f.h.handle_scoped_cron("cron.add", params, &f.mgr_b).await,
+            WsFrame::Response { ok: false, error: Some(_), .. }
+        ), "manager without the schedules grant should be refused");
+        assert_eq!(store.list_all().await.unwrap().len(), 1, "refused schedule must not be persisted");
+    }
+
     async fn assert_member_default(company: &str, expected: &str, source: company_timezone::ZoneSource) {
         use chrono::TimeZone;
         let home = tempfile::tempdir().unwrap();

@@ -776,9 +776,14 @@ impl McpDispatcher {
         remote: Option<&crate::mcp::RemoteAccess>,
         human: Option<&str>,
     ) -> Value {
+        // Retain the cross-process lease across both the pause check and every
+        // execution path below, including external namespaces and ask aliases.
+        let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
+        crate::mcp::ask_owner::with_dispatch_barrier(&self.home_dir, &self.default_agent, tool,
         crate::mcp::approval::with_odoo_approval_call(Box::pin(
             self.dispatch_admitted_in_approval_scope(principal, ns_ctx, params, id, remote, human),
-        )).await
+        ))).await.unwrap_or_else(|()| jsonrpc_error(id, -32003,
+            "無法確認輪次派送狀態；請結束本輪。不得繼續呼叫工具。"))
     }
 
     async fn dispatch_admitted_in_approval_scope(
@@ -812,8 +817,12 @@ impl McpDispatcher {
         ) {
             return jsonrpc_error(id, -32602, &message);
         }
-        if crate::mcp::goal_ask::round_paused(&self.home_dir).await {
-            return jsonrpc_error(id, -32003, "任務正在等候回答，請結束本輪。不得繼續呼叫工具。");
+        if crate::mcp::ask_owner::round_paused(&self.home_dir, &self.default_agent).await
+            || crate::mcp::goal_ask::round_paused(&self.home_dir).await {
+            return jsonrpc_error(id, -32003, "本輪正在等候回答，或無法確認輪次狀態；請結束本輪。不得繼續呼叫工具。");
+        }
+        if tool_name == "ask_owner" && !crate::mcp::ask_owner::allowed(&self.home_dir, &self.default_agent).await {
+            return jsonrpc_error(id, -32003, "這裡無法暫停詢問，請直接在回覆中提問。");
         }
         if tool_name == "goal_ask" && !crate::mcp::goal_ask::allowed(&self.home_dir, &self.default_agent).await {
             return jsonrpc_error(id, -32003, "goal_ask requires your own active goal round");
@@ -5963,8 +5972,9 @@ effect = "forbid"
         "task_status",
         "tasks_block",
         "tasks_claim",
-        // Drafts a question and pauses the caller's own goal; Admin scope and the
-        // active-round gate apply, without a separate [permissions] flag.
+        // Questions use Admin scope and live-turn / own-goal gates, without
+        // a separate [permissions] flag.
+        "ask_owner",
         "goal_ask",
         "tasks_complete",
         "tasks_list",
@@ -6030,7 +6040,7 @@ effect = "forbid"
             .collect();
         assert_eq!(
             names.len(),
-            287,
+            288,
             "tool count changed — classify the new tool here"
         );
         let all: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();

@@ -133,9 +133,8 @@ export function McpPage() {
   const { agentConfigs, catalog, loading, error, fetchAll, oauthProviders, fetchOAuthProviders } =
     useMcpStore();
   const { agents, fetchAgents } = useAgentsStore();
-  // P11 (state-as-URL). This page renders inside IntegrationsPage's `?tab=`
-  // shell, so every param here is namespaced `mcp_*` — two components sharing
-  // one query string must not fight over the same key.
+  // P11 (state-as-URL): retain the `mcp_*` namespace so embedded MCP
+  // components do not conflict with a host page's `?tab=` parameter.
   const [activeTab, setActiveTab] = useUrlState('mcp_tab', 'agents', { allowed: TABS });
   const [selectedAgentId, setSelectedAgentId] = useUrlStateNullable('mcp_agent');
   // `null` = closed. One dialog for every install / edit entry point.
@@ -710,7 +709,7 @@ const IMPORT_SEVERITY_COLORS: Record<string, string> = {
   info: 'text-muted-foreground',
 };
 
-function ImportFromUrlDialog({
+export function ImportFromUrlDialog({
   agents,
   onClose,
   onInstalled,

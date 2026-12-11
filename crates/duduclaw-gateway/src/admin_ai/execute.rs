@@ -246,29 +246,33 @@ fn field_param(field: AdminAiField) -> &'static str {
     match field {
         DisplayName => "display_name", Icon => "icon", Trigger => "trigger", Status => "status",
         ReplyLanguage => "reply_language", Model => "preferred", FallbackModel => "fallback",
-        Effort => "model.effort", TimeoutSecs => "runtime.timeout_secs", MaxTurns => "runtime.max_turns",
+        EffortByRuntime => "model.effort_by_runtime", Effort => "model.effort", TimeoutSecs => "runtime.timeout_secs", MaxTurns => "runtime.max_turns",
         IdleTimeoutSecs => "runtime.idle_timeout_secs", HeartbeatEnabled => "heartbeat_enabled",
         HeartbeatCron => "heartbeat_cron", HeartbeatInterval => "heartbeat_interval",
         HeartbeatCronTimezone => "heartbeat_cron_timezone",
     }
 }
-fn frame_result(frame: WsFrame) -> Result<(), &'static str> {
+fn frame_result(frame: WsFrame) -> Result<(), String> {
     match frame {
-        WsFrame::Response { error: Some(error), .. } if error.as_str() == Some(STALE) => Err(STALE_MESSAGE),
+        WsFrame::Response { error: Some(error), .. } if error.as_str() == Some(STALE) => Err(STALE_MESSAGE.into()),
+        WsFrame::Response { ok: false, error: Some(error), .. }
+            if error.get("tier_refusal").and_then(Value::as_str)
+                .and_then(crate::model_tier::save::SaveRefusal::decode).is_some() =>
+            Err(error["tier_refusal"].as_str().unwrap().to_owned()),
         WsFrame::Response { ok: true, payload, .. } => {
             if payload.as_ref().and_then(|v| v["results"].as_array())
                 .is_some_and(|rows| rows.iter().any(|v| v["ok"] != true)) {
-                Err("技能設定未能儲存，請到儀表板檢查。")
+                Err("技能設定未能儲存，請到儀表板檢查。".into())
             } else { Ok(()) }
         }
         WsFrame::Response { error, .. } if error.as_ref().is_some_and(|e|
             e.as_str() == Some(duduclaw_core::admin_ai_settings::DIFF_REFUSED)) =>
-            Err("這項修改會連帶改到未核准的設定，已停止。"),
-        _ => Err("設定未能完成，請到儀表板檢查；已儲存的部分不會自動還原。"),
+            Err("這項修改會連帶改到未核准的設定，已停止。".into()),
+        _ => Err("設定未能完成，請到儀表板檢查；已儲存的部分不會自動還原。".into()),
     }
 }
 async fn execute_item(handler: &MethodHandler, ctx: &UserContext, item: Item,
-    hashes: &mut BTreeMap<String, String>) -> Result<(), &'static str> {
+    hashes: &mut BTreeMap<String, String>) -> Result<(), String> {
     let frame = match item {
         Item::Skill { agent_id, skill, enabled } => {
             let key = format!("skills:{agent_id}");
@@ -303,7 +307,7 @@ async fn execute_item(handler: &MethodHandler, ctx: &UserContext, item: Item,
             };
             handler.handle_admin_ai_cron(method, params, ctx, expected.as_deref()).await
         }
-        Item::AgentField { .. } => return Err("設定項目無法辨識，已停止。"),
+        Item::AgentField { .. } => return Err("設定項目無法辨識，已停止。".into()),
     };
     frame_result(frame)
 }
@@ -391,7 +395,7 @@ async fn execute_once_inner(home: &Path, handler: &MethodHandler, broker: &Appro
                     }
                 }
             }
-            if !updated_agents.insert(agent_id.clone()) { Err("同一員工的設定順序不一致，已停止。") }
+            if !updated_agents.insert(agent_id.clone()) { Err("同一員工的設定順序不一致，已停止。".into()) }
             else { frame_result(handler.agents_update_inner(params, Some(&ctx), Some(&ctx),
                 UpdateOrigin::AdminAi { approval_id: rec.id.to_string(),
                     expected_snapshot: write_hashes.get(&format!("agent:{agent_id}"))
@@ -409,7 +413,9 @@ async fn execute_once_inner(home: &Path, handler: &MethodHandler, broker: &Appro
                 // One grouped employee write is atomic. Remaining fields in
                 // that call also failed; no later handler is invoked.
                 for report in &mut reports[index..end] {
-                    report["result"] = json!("failed"); report["error"] = json!(safe(error));
+                    report["result"] = json!("failed");
+                    report["error"] = crate::model_tier::save::SaveRefusal::decode(&error)
+                        .map(|refusal| refusal.payload()).unwrap_or_else(|| json!(safe(&error)));
                 }
                 failed = Some((index + 1, end - index, error));
                 break;
@@ -428,7 +434,9 @@ async fn execute_once_inner(home: &Path, handler: &MethodHandler, broker: &Appro
     let remaining = reports.iter().filter(|v| v["result"] == "not_executed").count();
     result["not_executed"] = json!(remaining);
     result["message"] = json!(match failed {
-        Some((seq, count, error)) => format!("已完成 {completed} 項；第 {seq} 項失敗：{error}{}；其餘 {remaining} 項沒有執行。",
+        Some((seq, count, error)) => format!("已完成 {completed} 項；第 {seq} 項失敗：{}{}；其餘 {remaining} 項沒有執行。",
+            crate::model_tier::save::SaveRefusal::decode(&error)
+                .map(|refusal| refusal.payload()["message"].as_str().unwrap().to_owned()).unwrap_or(error),
             if count > 1 { format!("同位員工合併的 {count} 項均未完成") } else { String::new() }),
         None => format!("已完成 {completed} 項設定變更。"),
     });
@@ -439,3 +447,17 @@ async fn execute_once_inner(home: &Path, handler: &MethodHandler, broker: &Appro
 #[cfg(test)]
 #[path = "execute_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+
+    #[test]
+    fn admin_ai_result_preserves_closed_tier_refusal() {
+        let refusal = crate::model_tier::save::SaveRefusal {
+            field: "model.preferred".into(), refusal: crate::model_tier::TierRefusal::CapsUnreadable,
+        };
+        let result = frame_result(WsFrame::error_response("", &refusal.encode())).unwrap_err();
+        assert_eq!(crate::model_tier::save::SaveRefusal::decode(&result).unwrap().payload(), refusal.payload());
+    }
+}

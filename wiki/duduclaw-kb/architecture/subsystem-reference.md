@@ -1,3 +1,15 @@
+## v1.88 帳號模型探測（035-P3，實作待驗證）
+
+- `core/runtime_catalog.rs` 新增 `RuntimeSpec.vendor`、`vendor_for_runtime`、`runtimes_for_vendor`；`product_policy` 沿用原先只針對 Claude／Codex／Grok 靜態替代模型檢查廠商的範圍。
+- `gateway/account_models/{mod,http,cli,store}.rs` 負責逐帳號探測與 `account_models.json`。官方 HTTP 端點固定、禁轉址及環境代理、10 秒、2 MiB、四個並行；只接受 200 JSON，錯誤不帶回應內容或金鑰。`base_url` 不在本包啟用；含該欄位的帳號直接標記 `unsupported_endpoint`。
+- `[[accounts]].probe_models` 預設 true；false 只用同廠商價目表。沿用既有 SecretRef 金鑰解析，不更動帳號結構、預算或時區。來源與成功時間保留，失敗另記 `attempted_at`／`error`／`http_status`，不呼叫 rotator 健康或花費 mutation。
+- `runtime_models::spawn_periodic_refresh` 同一迴圈啟動及每 12 小時更新；`accounts.add/update` 排入單帳號更新；管理員 `accounts.refresh_models` 支援選填 `account_id`。`accounts.list/budget_summary` 附帶探測資訊，CLI／環境帳號回唯讀列。`models.list` 合併及 UI 過濾留給 035-P7。
+- 未驗證：依交辦沒有執行 build、cargo fmt 或測試；Claude 執行 `--lib account_models`、core `--lib runtime_catalog`、gateway `--lib product_policy`。另新增 `account_models_opt_out_round_trips_without_reformatting_accounts` 與 `account_models_refresh_requires_admin`。真實廠商及跨平台尚未驗證，Daybreak 安全審查由 Claude 安排。
+- 新增測試名稱：`parse_vendor_responses`、`probe_respects_size_and_timeout`、`probe_no_cross_host_redirect`、`account_key_is_in_header_only_and_status_is_sanitized`、`official_endpoints_only`、`echoed_key_is_not_a_model_or_label`、`store_has_no_secrets`、`probe_models_false_uses_price_table`、`auth_error_recorded_not_applied_to_rotator`、`account_own_keys_and_opt_out_are_isolated`、`custom_url_never_receives_or_resolves_key`、`malformed_opt_out_fails_closed_and_vendor_aliases_match`、`single_account_refresh_preserves_other_cached_results`、`missing_config_refuses_discovery`、`vendor_map_covers_every_runtime_and_alias`、`vendor_map_matches_policy_attribution`、`account_models_opt_out_round_trips_without_reformatting_accounts`、`account_models_refresh_requires_admin`。
+- 修改檔案：agent `account_rotator/{load,mod}.rs`；core `runtime_catalog.rs`；gateway 新 `account_models/{mod,http,cli,store}.rs`、`lib.rs`、`product_policy.rs`、`runtime_models.rs`、`runtime_models/codex_catalog.rs`、`runtime/generic_cli.rs`、`handlers/{accounts_add_rpc,accounts_basic,dashboard_scope,dispatch_core,tools_catalog}.rs`、`handlers/tests/accounts_add_tests.rs`；`CHANGELOG.md`、`docs/README.md`、三語 `07-account-rotation.md`／新 `81-ai-accounts-and-model-tiers.md`、本檔。
+- 實際指令：`cat`／`sed`／`rg` 讀取交辦規則與必要程式；`git status --short --branch` 確認既有工作分支；以 Python／shell 寫入上述檔案；`git diff --check` 通過。沒有 commit、push、測試或真實憑證請求。新頁暫用當前下一個空號 81，後續合併若撞號由合併者調整。
+
+
 ## 我的任務（060-P12，實作待驗證）
 
 - `web/src/pages/MyTasksPage.tsx`：`/my-tasks`，三個分頁列出本人交辦的未封存目標任務；沿用 `tasks.list_page { on_behalf_of: "me", goal_mode: true }`，讀完後端分頁後分類，畫面每次顯示 20 筆。`task_entries` 必須明確為 `true`，否則轉 `/chat`；一般、同仁、個人版導覽都有 `newIn: '1.87.0'`。
@@ -502,3 +514,12 @@ Wave-5 integration unifies 060-P6 task write-back on S-P2's `StoredCardRef` (`{k
 - `tasks.goal_decide` 的 `answer` 必帶 `expected_updated_at`；原子轉移只接受未逾期的 `awaiting_reply`，清除問題並排回 `pending`。回答最多 2000 個 Unicode 字元，先遮罩再逸出，下一輪明示 `<human_answer>` 是資料，沒有授權效果。稽核不存完整回答。
 - `ChatTaskCard.tsx` 顯示問題、選項與自由回答框。Telegram、Discord、Slack、LINE、HTTP Google Chat 提供選項按鈕；自由回答依既有 transport 的可信引用訊息能力。無按鈕通道與 Google Chat Pub/Sub 導回網頁；人工接手期間延後的通知維持純通知，不接受回答。
 - 本包依交辦限制未執行 gateway／CLI 編譯、Rust 單元測試或 vitest；B7 安全審查及通道活體驗收留待審查者執行。
+
+## 成員對話串與摘要接續（v1.88；實作待驗證）
+
+- 資料與權限：`member_thread/{mod,link,store,rpc,context,live}.rs`。`sessions.db` 的 `m188_member_threads_v1` 遷移建立 `member_threads`、`member_thread_links`、`member_presence`；每位成員與員工只有一個工作台 anchor，通道連結沿用已驗證的本人私訊綁定與生效時間。每次讀取／合併／即時通知重驗，改綁、解除或來源變動會使舊連結失效。群組與背景任務不加入，其他網頁對話不自動合併。
+- 設定：共用 `member_thread::configured`；有效可讀的一般 `config.toml` 未填 `[people] member_threads` 時為 true。檔案遺失、讀不到、symlink、非一般檔案、TOML／型別錯誤，或 `own_channel_history=false` 都停用。所有串讀取、前文合併、presence 與通知沿用此閘門。`system_update_config_v168::apply_v168_keys` 支援巢狀／點號布林參數、管理員提交、protected-change 稽核、即時生效；raw editor 的布林驗證、敏感鍵稽核與 org guard 已包含此鍵。
+- API：`chat.threads.list/open/history` 為本人專用，管理員也不能跨成員讀串，成員金鑰不開放。開啟需 WebChat 目標權限；開啟／讀取需持久稽核。socket 推送 owner-addressed `thread.updated`，消費前再重驗。串只合併符合截止的可見完整輪次，沿用 48 KiB 前文預算；回覆只送目前通道。
+- 一次接續：`chat.sessions.continue` 另開獨立網頁對話；`carry=summary` 使用去識別化輸入、工具類模型、30 秒逾時與 4,000 字輸出上限，失敗回錯誤，不自動改逐則。整合分支目前省略 `carry` 採 summary，逐則接受 `transcript`／`verbatim`；與原設計「省略為 transcript」有差異，待審查者確認。只關閉 member_threads 不停用這個獨立流程，own_channel_history 仍是必要條件。
+- 測試：`member_thread/matrix_tests.rs` 以 Admin／Manager／Employee／實際本人金鑰 × 網頁 anchor／已驗證私訊／群組／背景來源 × list／read／continue／live delivery，再覆蓋本人與他人資料（128 格）。list/read 的允許是「該來源可被揭露」，空清單／空歷史不算揭露；continue 指獨立的一次接續。另測關閉與錯誤設定阻擋串與即時送出；既有設定提交測試加入此鍵。依交辦未執行 cargo build/test 或 cargo fmt，由 Claude 驗證。
+- 公開文件：三語 `docs/features/80-channel-conversation-record.md`、`docs/guides/dashboard-settings.md`、`docs/README.md`、CHANGELOG Added。console 手冊不在本工作樹，未更新。

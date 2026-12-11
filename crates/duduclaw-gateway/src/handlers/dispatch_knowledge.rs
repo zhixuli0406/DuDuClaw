@@ -416,10 +416,21 @@ impl MethodHandler {
             // Read-only preview (fetch + security scan, no mutation): any
             // authenticated user may scan a skill before requesting install.
             "skills.vet" => boxed_frame(|| self.handle_skills_vet(params)).await,
-            // Direct install stays admin-only; non-admins file an install request.
             "skills.install" => {
-                require_admin!();
-                boxed_frame(|| self.handle_skills_install(params)).await
+                use crate::dept_grants::{department_grant_allows, record_grant_use, DeptGrantView, GrantAction, GrantGroup};
+                let scope = params.get("scope").and_then(Value::as_str).unwrap_or("").to_owned();
+                let delegated = ctx.role != UserRole::Admin;
+                if delegated {
+                    let view = DeptGrantView::load(self, ctx).await;
+                    if !department_grant_allows(&view, &scope, GrantGroup::SkillsInstall, GrantAction::Create) {
+                        return WsFrame::error_response("", "需要管理員或目標部門的直接安裝技能授權。");
+                    }
+                }
+                let result = boxed_frame(|| self.handle_skills_install(params)).await;
+                if delegated && matches!(&result, WsFrame::Response { ok: true, .. }) {
+                    record_grant_use(self, ctx, &scope, GrantGroup::SkillsInstall, GrantAction::Create, "skills.install").await;
+                }
+                result
             }
             "skills.install_request" => boxed_frame(|| self.handle_skills_install_request(params, ctx)).await,
 
@@ -501,6 +512,10 @@ impl MethodHandler {
             // ── System (admin only for config changes) ───────
             // Every role may read it; per-employee isolation readiness labels
             // (F3) only for the same Admin check `require_admin!` applies.
+            "system.outage_status" => {
+                require_admin!();
+                boxed_frame(|| self.handle_outage_status(ctx)).await
+            }
             "system.status" => {
                 let admin = acl::require_role(ctx, UserRole::Admin).is_ok();
                 boxed_frame(|| self.handle_system_status(admin)).await

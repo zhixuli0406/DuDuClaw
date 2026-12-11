@@ -202,8 +202,8 @@ mod tests {
                     super::super::PreparedNoticeText::prepare(home.path(), Some(&agent), "spaces/A").await.unwrap()
                         .send(&text).await.unwrap();
                 } else {
-                    let sender = GoogleChatSender { home_dir: home.path().into(), space: "spaces/A".into(),
-                        user_id: "users/123".into(), agent: Some(agent.clone()) };
+                    let sender = GoogleChatSender { home_dir: home.path().into(), space: "spaces/A".into(), thread: None, file_creds: None,
+                        user_id: "users/123".into(), agent: Some(agent.clone()), delivery_agent: Some(agent.clone()) };
                     sender.send_text(&text).await.unwrap();
                 }
                 Ok::<_, ()>(text.clone())

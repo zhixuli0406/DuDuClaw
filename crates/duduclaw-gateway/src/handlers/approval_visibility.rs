@@ -264,7 +264,7 @@ mod tests {
         let record = broker.get(&id).await.unwrap().unwrap();
         assert!(ApprovalVisibility::load(&f.home, &record, &f.bob).may_read(&record, &f.bob, None));
         duduclaw_core::preset::install_system_operator_preset(&f.home, false).unwrap();
-        duduclaw_core::preset::bind(&f.home, "sales", &f.home.join("agents/sales"),
+        crate::model_tier::save::bindings::fixture_bind(&f.home, "sales", &f.home.join("agents/sales"),
             "system-operator", "test", "test").unwrap();
         let line = serde_json::to_string(&WsFrame::event("approval.created", json!({"id":id.as_str()}))).unwrap();
         let shared = Arc::new(crate::handlers::push_filter::PreparedPush::prepare(f.home.clone(), line.clone()).await.unwrap());
@@ -303,7 +303,7 @@ mod tests {
         let record = broker.get(&id).await.unwrap().unwrap();
         assert!(ApprovalVisibility::load(&f.home, &record, &f.alice).may_read(&record, &f.alice, None));
         duduclaw_core::preset::install_system_operator_preset(&f.home, false).unwrap();
-        duduclaw_core::preset::bind(&f.home, "sales", &f.home.join("agents/sales"),
+        crate::model_tier::save::bindings::fixture_bind(&f.home, "sales", &f.home.join("agents/sales"),
             "system-operator", "test", "test").unwrap();
         assert!(!ApprovalVisibility::load(&f.home, &record, &f.alice).may_read(&record, &f.alice, None));
         assert!(ApprovalVisibility::load(&f.home, &record, &root).may_read(&record, &root, None));

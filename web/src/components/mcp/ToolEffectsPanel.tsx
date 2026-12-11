@@ -18,7 +18,7 @@ const VERDICT_CLASS: Record<string, string> = {
  * session saw through DuDuClaw's proxy or remote bridge; class and verdict
  * are recomputed from the current `[capabilities]` settings.
  */
-export function ToolEffectsPanel({ agents }: { agents: ReadonlyArray<AgentLite> }) {
+export function ToolEffectsPanel({ agents, server }: { agents: ReadonlyArray<AgentLite>; server?: string }) {
   const intl = useIntl();
   useCompanyTimeZone();
   const [agentId, setAgentId] = useState(agents[0]?.name ?? '');
@@ -36,13 +36,13 @@ export function ToolEffectsPanel({ agents }: { agents: ReadonlyArray<AgentLite> 
     setError(null);
     try {
       const res = await api.mcp.toolEffects(agentId);
-      setServers(res.servers ?? []);
+      setServers((res.servers ?? []).filter(s => !server || s.server === server));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
-  }, [agentId]);
+  }, [agentId, server]);
 
   useEffect(() => {
     void load();
@@ -89,8 +89,9 @@ export function ToolEffectsPanel({ agents }: { agents: ReadonlyArray<AgentLite> 
               {srv.tools.map((t) => (
                 <li key={t.name} className="flex flex-wrap items-center gap-2 px-4 py-2" data-testid="tool-effect-row">
                   <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground" title={t.description}>
-                    {t.name}
+                    {t.name}<span className="mt-1 block font-sans text-muted-foreground">{t.description}</span>
                   </span>
+                  {t.annotations?.readOnlyHint && <Badge variant="secondary">{intl.formatMessage({ id: 'companyTools.upstreamReadOnly' })}</Badge>}
                   <Badge variant="secondary">{intl.formatMessage({ id: `agents.actionRules.effect.${t.effect}` })}</Badge>
                   <Badge variant="secondary" className={VERDICT_CLASS[t.verdict]}>
                     {intl.formatMessage({ id: `agents.actionRules.verdict.${t.verdict}` })}

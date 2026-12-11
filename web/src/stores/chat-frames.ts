@@ -8,7 +8,7 @@ import { browserWatchReturn } from '@/lib/browser-watch-return';
 
 /** Host-issued references only; card contents must be read through an authorized RPC. */
 export interface CardRef {
-  readonly kind: 'approval' | 'task';
+  readonly kind: 'approval' | 'task' | 'owner_ask';
   readonly id: string;
   readonly at: string;
 }
@@ -17,7 +17,7 @@ export interface CardRef {
 export function parseCardRef(raw: unknown): CardRef | undefined {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return;
   const { kind, id, at } = raw as Record<string, unknown>;
-  if (kind !== 'approval' && kind !== 'task') return;
+  if (kind !== 'approval' && kind !== 'task' && kind !== 'owner_ask') return;
   if (typeof id !== 'string' || !id.trim() || id.length > 128) return;
   if (typeof at !== 'string' || at.length > 64
     || !/^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/.test(at)
@@ -62,6 +62,7 @@ export function frameBelongsToConversation(frameConv: unknown, currentConvId: st
  *  confirms the user message is persisted (sessions-list refresh). */
 export const IN_TURN_FRAME_TYPES: ReadonlySet<string> = new Set([
   'assistant_chunk',
+  'assistant_stream_reset',
   'step',
   'progress',
   'thinking',

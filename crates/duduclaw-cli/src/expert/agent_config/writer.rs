@@ -507,7 +507,7 @@ async fn install_agent(
     let d = &plan.draft;
     let id = &d.id_hint;
     if !ctx.dry_run {
-        ctx.note_agent(id);
+        ctx.note_agent(id)?;
         crate::scaffold_planned_agent_dir(&ctx.home, &plan.scaffold, &plan.files).await?;
     }
     if let Some(doc) = &d.soul {

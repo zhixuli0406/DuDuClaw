@@ -302,7 +302,7 @@ fn rm173_import_refuses_v181_sessions_with_planted_objects() {
         assert_eq!((refusal.store, refusal.closest, refusal.closest_extension), (Store::Sessions, SchemaVersion::V181, false), "{sql}");
         assert_eq!(refusal.differences.len(), 1, "{sql}: {:?}", refusal.differences);
         let message = refusal.to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.85, v1.87, v1.87 wave-5, v1.87 wave-6)") && message.contains("closest (v1.81)"), "{message}");
+        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.85, v1.87, v1.87 wave-5, v1.87 wave-6, v1.88)") && message.contains("closest (v1.81)"), "{message}");
     }
     let file = store(SESSION_V181, "CREATE INDEX planted_idx ON sessions(user_cleared_at);");
     assert_eq!(import(&request(SourceKind::SessionsSqlite, "sessions.db"), source(&file), None, Vec::new()), Err(Error::Schema));
@@ -576,7 +576,9 @@ fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
         SESSION_V187_W5, SESSION_V187_W5_UPGRADED, SESSION_V187_W5_FROM_V185,
         SESSION_V187_W5_FROM_V181, SESSION_V187_W5_FROM_V181_UPGRADED,
         SESSION_V187_W6, SESSION_V187_W6_UPGRADED, SESSION_V187_W6_FROM_V185,
-        SESSION_V187_W6_FROM_V181, SESSION_V187_W6_FROM_V181_UPGRADED] {
+        SESSION_V187_W6_FROM_V181, SESSION_V187_W6_FROM_V181_UPGRADED,
+        SESSION_V188, SESSION_V188_UPGRADED, SESSION_V188_FROM_V185,
+        SESSION_V188_FROM_V181, SESSION_V188_FROM_V181_UPGRADED] {
         assert_eq!(detected(schema, Store::Sessions, None).version, SchemaVersion::V181);
         let file=store(schema, "INSERT INTO sessions(id,agent_id,last_active,created_at)
             VALUES('s','sales','now','now');
@@ -593,6 +595,13 @@ fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
                 VALUES('GOAL-RECEIPT-CANARY','completed','SOURCE-REVISION-CANARY','s',1);
                 PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         }
+        if schema.contains("CREATE TABLE member_threads") {
+            Connection::open(file.path()).unwrap().execute_batch(
+                "INSERT INTO member_threads VALUES('THREAD-CANARY','OWNER-CANARY','sales','s','now');
+                 INSERT INTO member_thread_links VALUES('s','THREAD-CANARY','CHANNEL-CANARY','now','now','now');
+                 INSERT INTO member_presence VALUES('OWNER-CANARY','sales','s','PRESENCE-CANARY','now');
+                 PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
         let mut out=Vec::new();
         assert_eq!(import(&request(SourceKind::SessionsSqlite,"sessions.db"),source(&file),None,&mut out),Ok(1));
         let record: serde_json::Value=serde_json::from_slice(&out).unwrap();
@@ -606,6 +615,10 @@ fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
         assert!(!encoded.contains("GOAL-RECEIPT-CANARY"));
         assert!(!encoded.contains("SOURCE-REVISION-CANARY"));
         assert!(!encoded.contains("goal_webchat_receipts"));
+        assert!(!encoded.contains("THREAD-CANARY"));
+        assert!(!encoded.contains("OWNER-CANARY"));
+        assert!(!encoded.contains("CHANNEL-CANARY"));
+        assert!(!encoded.contains("PRESENCE-CANARY"));
         let conn=Connection::open(file.path()).unwrap();
         conn.execute_batch("CREATE TRIGGER unexpected AFTER INSERT ON session_messages BEGIN SELECT 1; END;").unwrap();
         // This import supplies only the main file, so include the planted
@@ -640,7 +653,7 @@ fn migration_v187_chat_link_catalog_matches_auth_migration() {
 
 #[test]
 fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
-    for schema in [include_str!("users-v187.sql"), USERS_V187_SECURITY] {
+    for schema in [include_str!("users-v187.sql"), USERS_V187_SECURITY, USERS_V188] {
     assert_eq!(detected(schema,Store::Users,None).version,SchemaVersion::V1793);
     let file=store(schema,"INSERT INTO users(id,email,display_name,password_hash,role,created_at,updated_at)
         VALUES('owner','owner@example.com','Owner','PASSWORD-CANARY','admin','now','now');
@@ -653,15 +666,22 @@ fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
         INSERT INTO chat_link_handshakes(id,user_id,channel,code_digest,session_hash,status,expires_at,created_at)
         VALUES('HANDSHAKE-CANARY','owner','telegram',X'0102','SESSION-CANARY','waiting',100,1);
         INSERT INTO chat_link_attempts VALUES(X'0304',1,1,0);");
-    if schema == USERS_V187_SECURITY {
+    if schema == USERS_V187_SECURITY || schema == USERS_V188 {
         Connection::open(file.path()).unwrap().execute_batch("INSERT INTO channel_identities
             (user_id,channel,channel_user_id,verified,created_at,proof_id)
             VALUES('owner','telegram','123',1,'now','PROOF-CANARY');").unwrap();
     }
+    if schema == USERS_V188 {
+        Connection::open(file.path()).unwrap().execute_batch(
+            "INSERT INTO model_tier_caps VALUES('user','owner','TIER-CANARY','owner','now');
+             UPDATE model_tier_authority SET incarnation='abcdef0123456789abcdef0123456789' WHERE singleton=1;
+             PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    }
     let proposals=extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).unwrap();
-    assert_eq!(proposals.len(), if schema == USERS_V187_SECURITY { 2 } else { 1 });
+    assert_eq!(proposals.len(), if schema == USERS_V187_SECURITY || schema == USERS_V188 { 2 } else { 1 });
     assert_eq!(proposals[0].category,C::User);
     assert!(!serde_json::to_string(&proposals).unwrap().contains("CANARY"));
+    assert!(!serde_json::to_string(&proposals).unwrap().contains("abcdef0123456789abcdef0123456789"));
     let conn=Connection::open(file.path()).unwrap();
     conn.execute_batch("CREATE TABLE unknown_grants(value TEXT);").unwrap();
     assert!(extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).is_err());

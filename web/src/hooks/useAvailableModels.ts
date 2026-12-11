@@ -1,15 +1,22 @@
 import { useAuthStore } from '@/stores/auth-store';
 import { hasMinRole } from '@/lib/roles';
 import { useProductPolicy } from '@/lib/product-policy';
-import { useCallback, useEffect, useState } from 'react';
-import { api } from '@/lib/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, type BrainCatalog } from '@/lib/api';
 
 export interface AvailableModel {
   id: string;
   label: string;
   type: 'cloud' | 'local';
   provider?: string;
-  /** Discovery source: live_api / cli_probe / help_parse / pty_probe / fallback. */
+  runtime?: string;
+  reasoning_levels?: string[];
+  vendor?: string;
+  has_account?: boolean;
+  account_count?: number;
+  tier?: { id: string; label: string } | null;
+  within_cap?: boolean;
+  /** Discovery source: live_api / cli_catalog / cli_bundled / cli_probe / help_parse / pty_probe / fallback. */
   source?: string;
   /** RFC3339 timestamp of the last probe for this provider. */
   fetched_at?: string;
@@ -18,6 +25,7 @@ export interface AvailableModel {
 }
 
 export interface AvailableModelsResult {
+  brainCatalog?: BrainCatalog;
   models: AvailableModel[];
   loading: boolean;
   /** Non-null when the model list could not be fetched — UI must degrade to
@@ -32,46 +40,51 @@ export interface AvailableModelsResult {
 }
 
 interface Snapshot {
+  brainCatalog?: BrainCatalog;
   models: AvailableModel[];
   discoveredAt: string | null;
 }
 
 const TTL_MS = 60_000;
-let cache: { at: number; snapshot: Snapshot } | null = null;
-let inflight: Promise<Snapshot> | null = null;
+const caches = new Map<string, { at: number; snapshot: Snapshot }>();
+const inflights = new Map<string, Promise<Snapshot>>();
 
-function isFresh(): boolean {
-  return cache !== null && Date.now() - cache.at < TTL_MS;
+function isFresh(key: string): boolean {
+  const cache = caches.get(key);
+  return !!cache && Date.now() - cache.at < TTL_MS;
 }
 
-function fetchModels(): Promise<Snapshot> {
-  if (isFresh()) return Promise.resolve(cache!.snapshot);
-  if (inflight) return inflight;
-  inflight = api.models
-    .list()
+function fetchModels(key: string, agentId?: string): Promise<Snapshot> {
+  if (isFresh(key)) return Promise.resolve(caches.get(key)!.snapshot);
+  if (inflights.has(key)) return inflights.get(key)!;
+  const inflight = api.models
+    .list(agentId)
     .then((res) => {
       const snapshot: Snapshot = {
         models: res?.models ?? [],
+        brainCatalog: res?.brain_catalog,
         discoveredAt: res?.discovered_at ?? null,
       };
-      cache = { at: Date.now(), snapshot };
+      caches.set(key, { at: Date.now(), snapshot });
       return snapshot;
     })
     .finally(() => {
-      inflight = null;
+      inflights.delete(key);
     });
+  inflights.set(key, inflight);
   return inflight;
 }
 
 /** Force a live re-probe: invalidate the cache and call `models.refresh`. */
-function refreshModels(): Promise<Snapshot> {
-  cache = null;
-  return api.models.refresh().then((res) => {
+function refreshModels(key: string, agentId?: string): Promise<Snapshot> {
+  caches.delete(key);
+  return api.models.refresh().then(res => agentId ? api.models.list(agentId) : res).then((res) => {
     const snapshot: Snapshot = {
       models: res?.models ?? [],
+      brainCatalog: res?.brain_catalog,
       discoveredAt: res?.discovered_at ?? null,
     };
-    cache = { at: Date.now(), snapshot };
+    caches.set(key, { at: Date.now(), snapshot });
     return snapshot;
   });
 }
@@ -82,31 +95,42 @@ function refreshModels(): Promise<Snapshot> {
  * `error` string so the UI can fall back to manual model entry. `refresh()`
  * triggers a server-side live re-probe (`models.refresh`).
  */
-export function useAvailableModels(): AvailableModelsResult {
+export function useAvailableModels(agentId?: string): AvailableModelsResult {
+  const user = useAuthStore(s => s.user);
+  const key = `${user?.id}:${user?.role}:${agentId ?? ''}`;
+  const [loadedKey, setLoadedKey] = useState(key);
+  const activeKey = useRef(key);
+  activeKey.current = key;
   const policy = useProductPolicy();
+  const [brainCatalog, setBrainCatalog] = useState<BrainCatalog | undefined>(() => isFresh(key) ? caches.get(key)!.snapshot.brainCatalog : undefined);
   const [models, setModels] = useState<AvailableModel[]>(() =>
-    isFresh() ? cache!.snapshot.models : []
+    isFresh(key) ? caches.get(key)!.snapshot.models : []
   );
   const [discoveredAt, setDiscoveredAt] = useState<string | null>(() =>
-    isFresh() ? cache!.snapshot.discoveredAt : null
+    isFresh(key) ? caches.get(key)!.snapshot.discoveredAt : null
   );
-  const [loading, setLoading] = useState(!isFresh());
+  const [loading, setLoading] = useState(!isFresh(key));
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
     setLoading(true);
-    fetchModels()
+    setRefreshing(false);
+    fetchModels(key, agentId)
       .then((snap) => {
         if (!alive) return;
+        setLoadedKey(key);
         setModels(snap.models);
+        setBrainCatalog(snap.brainCatalog);
         setDiscoveredAt(snap.discoveredAt);
         setError(null);
       })
       .catch((e: unknown) => {
         if (!alive) return;
+        setLoadedKey(key);
         setModels([]);
+        setBrainCatalog(undefined);
         setError(e instanceof Error ? e.message : String(e));
       })
       .finally(() => {
@@ -115,22 +139,26 @@ export function useAvailableModels(): AvailableModelsResult {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [key, agentId]);
 
   const refresh = useCallback(async () => {
     if (!hasMinRole(useAuthStore.getState().user?.role, 'manager')) return;
     setRefreshing(true);
     try {
-      const snap = await refreshModels();
+      const snap = await refreshModels(key, agentId);
+      if (activeKey.current !== key || useAuthStore.getState().user?.id !== user?.id) return;
+      setLoadedKey(key);
       setModels(snap.models);
+      setBrainCatalog(snap.brainCatalog);
       setDiscoveredAt(snap.discoveredAt);
       setError(null);
     } catch (e: unknown) {
+      if (activeKey.current !== key) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setRefreshing(false);
+      if (activeKey.current === key) setRefreshing(false);
     }
-  }, []);
+  }, [key, agentId, user?.id]);
 
-  return { models: models.filter(m => m.type === 'local' || policy.allows('providers', m.provider ?? '')), loading, error, discoveredAt, refreshing, refresh };
+  return { brainCatalog, models: (loadedKey === key ? models : []).filter(m => m.type === 'local' || policy.allows('providers', m.provider ?? '')), loading: loading || loadedKey !== key, error, discoveredAt, refreshing, refresh };
 }

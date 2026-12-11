@@ -29,6 +29,12 @@ impl AgentRuntime for ClaudeRuntime {
         prompt: &crate::session_notice::PreparedPrompt,
         context: &RuntimeContext,
     ) -> Result<RuntimeResponse, String> {
+        let tier_permit = crate::model_tier::require(&context.home_dir,
+            crate::model_tier::agent(context.agent_dir.as_deref(), &context.agent_id), &context.model,
+            crate::model_tier::TierSite::Primary).map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+        tier_permit.scope(async {
+
         if crate::runtime_dispatch::in_utility_call() {
             let content = crate::channel_reply::call_claude_cli_public(
                 prompt, &context.model, &context.system_prompt, &self.home_dir, context.agent_dir.as_deref(),
@@ -89,6 +95,7 @@ impl AgentRuntime for ClaudeRuntime {
             model_used: context.model.clone(),
             runtime_name: "claude".to_string(),
         })
+        }).await
     }
 
     async fn is_available(&self) -> bool {
@@ -122,6 +129,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let history = vec![turn("user", "第一輪：請記住代號是藍鯨"), turn("assistant", "好的，代號是藍鯨。")];
         let context = RuntimeContext {
+            native: None,
             agent_dir: None,
             system_prompt: String::new(),
             model: "claude-sonnet-4-6".into(),
@@ -132,7 +140,7 @@ mod tests {
             conversation_history: history.clone(),
             capabilities: None,
             account_pool: vec![],
-            effort: None,
+            effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
             allow_cross_family_failover: true,
         };
         let captured = Arc::new(Mutex::new(None));

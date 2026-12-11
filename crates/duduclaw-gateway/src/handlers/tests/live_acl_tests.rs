@@ -963,7 +963,7 @@ async fn preset_change_reaches_cached_connection_without_generation_change() {
     assert!(f.handler.live_context(&ctx).await.unwrap().agent_access.contains_key("sales"));
     let generation = f.db.acl_generation().unwrap();
     duduclaw_core::preset::install_system_operator_preset(f.home.path(), false).unwrap();
-    duduclaw_core::preset::bind(f.home.path(), "sales", &f.home.path().join("agents/sales"),
+    crate::model_tier::save::bindings::fixture_bind(f.home.path(), "sales", &f.home.path().join("agents/sales"),
         "system-operator", "test", "test").unwrap();
     assert_eq!(f.db.acl_generation().unwrap(), generation);
     let live = f.handler.live_context(&ctx).await.unwrap();

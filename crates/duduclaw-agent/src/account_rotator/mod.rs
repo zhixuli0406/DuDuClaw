@@ -33,6 +33,8 @@ pub fn account_log_id(id: &str) -> String {
 
 // ── Types ───────────────────────────────────────────────────
 
+mod month;
+pub mod vendor;
 mod health;
 mod load;
 mod probe;
@@ -47,6 +49,8 @@ pub struct AccountRotator {
     inherit_host_credentials: AtomicBool,
     /// Digest of resolved credential material, published only after a successful load.
     loaded_credential_fingerprint: std::sync::RwLock<Option<[u8; 32]>>,
+    rejected_timezone: AtomicBool,
+    month: tokio::sync::Mutex<month::MonthState>,
     strategy: RotationStrategy,
     round_robin_index: Arc<RwLock<usize>>,
     cooldown_seconds: u64,
@@ -56,7 +60,8 @@ pub struct AccountRotator {
     probe_base_url: String,
 }
 
-pub use load::{create_from_config, known_subscription_providers};
+pub use load::{create_from_config, known_subscription_providers, resolve_api_key, host_credentials_policy, validate_account_config};
+pub use month::{configured_timezone, BudgetMonth, SpendReader};
 pub use probe::CredentialReport;
 pub use types::{
     Account, AccountEnv, AccountStatus, AuthFailureKind, AuthMethod, CredentialState,
@@ -68,8 +73,7 @@ pub(crate) use types::{auth_dead_backoff, probe_backoff};
 
 use load::{
     OAUTH_TOKEN_ENC_FIELDS, build_account_env, detect_default_oauth_session,
-    doubled_cooldown, env_fallback_account_env, has_nonempty_field, resolve_api_key,
-    host_credentials_policy,
+    doubled_cooldown, env_fallback_account_env, has_nonempty_field,
     resolve_oauth_credentials, resolve_oauth_token, should_autodetect_anthropic_oauth,
 };
 use types::{AUTH_DEAD_BASE_MINUTES, AUTH_DEAD_CAP_MINUTES};
@@ -105,3 +109,8 @@ mod wp8a_secret_ref_consolidation_tests;
 mod wpa_load_from_config_provider_tests;
 #[cfg(test)]
 mod host_inheritance_tests;
+
+#[cfg(test)]
+mod month_tests;
+
+pub use load::validate_cli_use_config;

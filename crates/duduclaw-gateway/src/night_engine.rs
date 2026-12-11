@@ -1427,7 +1427,7 @@ mod tests {
         impl NightLlm for PauseAfterFirst {
             async fn infer(&self, _: &str, _: &str) -> Result<NightInference, String> {
                 self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                duduclaw_core::autonomy_handoff::admit().await?.handed_off();
+                duduclaw_core::autonomy_handoff::admit_autonomy().await?.handed_off();
                 let paused = tokio::time::timeout(std::time::Duration::from_secs(1),
                     duduclaw_core::autonomy_gate::mutate_async(&self.home, Some("a"), Some(
                         duduclaw_core::autonomy_gate::PauseEntry {

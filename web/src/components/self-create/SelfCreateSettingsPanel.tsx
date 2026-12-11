@@ -52,6 +52,7 @@ export function SelfCreateSettingsPanel() {
     finally { setBusy(false); }
   };
   return <div className="space-y-5">
+    <p className="text-sm text-muted-foreground">{intl.formatMessage({ id: 'model.cap.selfCreateHelp' })} <Link className="text-brand underline" to="/manage/model-tiers">{intl.formatMessage({ id: 'model.cap.configure' })}</Link></p>
     {state.loading && <p role="status" className="text-sm">{t('loading')}</p>}
     {(state.error || (!state.loading && !settingsReady)) && <p role="alert" className="text-sm text-destructive">{t('readError')}</p>}
     {protectedMode && <p className="text-sm text-muted-foreground">{t('protected')}</p>}

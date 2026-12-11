@@ -9,6 +9,9 @@ fn employee(mcp_json: Option<&str>) -> (tempfile::TempDir, PathBuf) {
     std::fs::create_dir_all(&dir).unwrap();
     if let Some(body) = mcp_json {
         std::fs::write(dir.join(".mcp.json"), body).unwrap();
+        if let Ok(config) = serde_json::from_str(body) {
+            crate::company_tools_gate::fixtures::register_config(home.path(), "trader", &config, &duduclaw_core::resolve_duduclaw_bin());
+        }
     }
     (home, dir)
 }
@@ -495,6 +498,7 @@ async fn the_explore_lane_is_refused_before_anything_is_written() {
     use crate::runtime::AgentRuntime;
     let (home, dir) = employee(Some(broker_mcp_json().as_str()));
     let ctx = crate::runtime::RuntimeContext {
+        native: None,
         agent_dir: Some(dir.clone()),
         system_prompt: String::new(),
         model: String::new(),
@@ -505,7 +509,7 @@ async fn the_explore_lane_is_refused_before_anything_is_written() {
         conversation_history: Vec::new(),
         capabilities: None,
         account_pool: Vec::new(),
-        effort: None,
+        effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
         allow_cross_family_failover: false,
     };
     let rt = crate::runtime::grok::GrokRuntime::new();
@@ -811,4 +815,29 @@ async fn pl0_grok_canonicalizes_borrowed_root_builtin_slot() {
     assert_eq!(effective["mcp_servers"]["duduclaw"]["command"].as_str(),
         Some(duduclaw_core::resolve_duduclaw_bin().to_str().unwrap()));
     assert_eq!(effective["mcp_servers"]["duduclaw"]["args"][0].as_str(), Some("mcp-server"));
+}
+
+#[tokio::test]
+async fn grok_run_credential_reaches_bridge_placeholders_without_persistence() {
+    use duduclaw_core::run_credential::{ENV_RUN_CREDENTIAL, ENV_IDENTITY_ENDPOINT, ENV_IDENTITY_SERVER};
+    let exe = duduclaw_core::resolve_duduclaw_bin();
+    let body = json!({"mcpServers":{"bridge":{"command":exe,
+        "args":["mcp-remote-bridge","--agent","trader","--server","bridge"]}}}).to_string();
+    let (home, dir) = employee(Some(&body));
+    let _prepared = prepare_for(&dir, home.path()).await.unwrap();
+    let (raw, config) = config(&dir);
+    let mut command = tokio::process::Command::new("grok-fixture");
+    let lease = crate::run_identity::bridge_test_lease("grok");
+    lease.apply(&mut command);
+    let env: std::collections::HashMap<_, _> = command.as_std().get_envs()
+        .filter_map(|(k, v)| v.map(|v| (k.to_str().unwrap().to_owned(), v.to_str().unwrap().to_owned()))).collect();
+    let mut child = std::collections::HashMap::new();
+    for key in [ENV_RUN_CREDENTIAL, ENV_IDENTITY_ENDPOINT, ENV_IDENTITY_SERVER] {
+        let placeholder = format!("${{{key}:-}}");
+        assert_eq!(config["mcp_servers"]["bridge"]["env"][key].as_str(), Some(placeholder.as_str()));
+        child.insert(key, env[key].clone());
+    }
+    assert!(crate::remote_mcp::member_credential::BridgeCredential::from_values(
+        child[ENV_RUN_CREDENTIAL].clone(), child[ENV_IDENTITY_ENDPOINT].clone(), child[ENV_IDENTITY_SERVER].clone()).is_some());
+    assert!(!raw.contains(&env[ENV_RUN_CREDENTIAL]));
 }

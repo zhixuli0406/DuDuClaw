@@ -545,12 +545,17 @@ function InstallDialog({ skill, onClose }: { skill: SkillIndexEntry; onClose: ()
   const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
   const departmentGrants = useAuthStore(s => s.deptGrants);
   const { data: departmentAccess } = useDepartmentAgents('skills');
+  const { data: installAccess } = useDepartmentAgents('skills_install');
+  const departmentAgents = useMemo(() => [...departmentAccess.agents,
+    ...installAccess.agents.filter(a => !departmentAccess.agents.some(b => b.id === a.id))],
+  [departmentAccess.agents, installAccess.agents]);
   const requestAgents = useMemo(() => [...selectableAgents,
-    ...departmentAccess.agents.filter(a => !selectableAgents.some(b => b.name === a.id))
-      .map(a => ({ name: a.id, display_name: a.display_name }))], [selectableAgents, departmentAccess.agents]);
+    ...departmentAgents.filter(a => !selectableAgents.some(b => b.name === a.id))
+      .map(a => ({ name: a.id, display_name: a.display_name }))], [selectableAgents, departmentAgents]);
   const [scope, setScope] = useState<string | null>(isAdmin ? 'global' : null);
   const agentScope = scope !== null && scope !== 'global' && !scope.startsWith('department:');
-  const validScope = scope !== null && (isAdmin ? (!agentScope || canSelectAgent(scope)) : agentScope && (departmentAccess.agents.some(a => a.id === scope) || canSelectAgent(scope)));
+  const validScope = scope !== null && (isAdmin ? (!agentScope || canSelectAgent(scope)) : agentScope && (departmentAgents.some(a => a.id === scope) || canSelectAgent(scope)));
+  const canInstallDirectly = isAdmin || (agentScope && installAccess.agents.some(a => a.id === scope));
   useEffect(() => {
     if (agentScope && !requestAgents.some(a => a.name === scope)) setScope(null);
   }, [agentScope, scope, requestAgents]);
@@ -584,7 +589,7 @@ function InstallDialog({ skill, onClose }: { skill: SkillIndexEntry; onClose: ()
     if (!scanResult?.passed || !skill.url || !scope || !validScope) return;
     // Recheck live grants at submission: a store revocation can precede React's render.
     if (agentScope && !canSelectAgent(scope)
-      && !(departmentAccess.agents.some(a => a.id === scope)
+      && !(departmentAgents.some(a => a.id === scope)
         && useAuthStore.getState().deptGrants === departmentGrants)) {
       setScope(null);
       return;
@@ -592,7 +597,8 @@ function InstallDialog({ skill, onClose }: { skill: SkillIndexEntry; onClose: ()
     setInstalling(true);
     setError(null);
     try {
-      if (isAdmin) {
+      if (canInstallDirectly) {
+        if (!isAdmin && useAuthStore.getState().deptGrants !== departmentGrants) return;
         await api.skills.install(skill.url, scope, scanResult.content);
         setInstalled(true);
       } else {
@@ -605,7 +611,7 @@ function InstallDialog({ skill, onClose }: { skill: SkillIndexEntry; onClose: ()
     } finally {
       setInstalling(false);
     }
-  }, [scanResult, skill.url, scope, isAdmin, validScope, agentScope, departmentAccess.agents, departmentGrants]);
+  }, [scanResult, skill.url, scope, isAdmin, canInstallDirectly, validScope, agentScope, departmentAgents, departmentGrants]);
 
   const scanPassed = scanResult?.passed === true;
   const scanFailed = scanResult !== null && !scanResult.passed;
@@ -729,7 +735,7 @@ function InstallDialog({ skill, onClose }: { skill: SkillIndexEntry; onClose: ()
             <div className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</div>
           )}
 
-          {!isAdmin && scanPassed && !requested && (
+          {!canInstallDirectly && scanPassed && !requested && (
             <p className="text-xs text-muted-foreground">
               {intl.formatMessage({ id: 'install.request.nonAdminNotice' })}
             </p>
@@ -772,8 +778,8 @@ function InstallDialog({ skill, onClose }: { skill: SkillIndexEntry; onClose: ()
             >
               {installing ? <Loader2 className="animate-spin" /> : <Download />}
               {installing
-                ? intl.formatMessage({ id: isAdmin ? 'skills.install.installing' : 'install.request.submitting' })
-                : intl.formatMessage({ id: isAdmin ? 'skills.install.installBtn' : 'skills.install.requestAction' })}
+                ? intl.formatMessage({ id: canInstallDirectly ? 'skills.install.installing' : 'install.request.submitting' })
+                : intl.formatMessage({ id: canInstallDirectly ? 'skills.install.installBtn' : 'skills.install.requestAction' })}
             </Button>
           )}
         </DialogFooter>

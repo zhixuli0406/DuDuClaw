@@ -3,6 +3,8 @@
 //!
 //! - [`store`]: per-(employee, server) records, secrets encrypted with the
 //!   per-machine keyfile, file 0600 under a cross-process lock.
+//! - [`company_store`] / [`member_store`]: server definitions and per-person
+//!   OAuth grants, using the same key with authenticated record identities.
 //! - [`oauth`]: RFC 9728 / RFC 8414 discovery, RFC 7591 registration,
 //!   authorization code + PKCE S256 with RFC 8707 `resource`, refresh with
 //!   rotation.
@@ -20,9 +22,16 @@
 
 pub mod bridge;
 pub mod bridge_def;
+pub mod company_store;
+pub(crate) mod company_connect;
 pub mod connect;
 pub mod http;
+pub mod member_store;
+pub(crate) mod member_credential;
+mod bridge_relay;
+mod scoped_auth;
 pub mod oauth;
+mod scoped_store;
 pub mod store;
 pub mod url_policy;
 

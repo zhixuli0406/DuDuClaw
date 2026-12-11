@@ -11,9 +11,9 @@
 //!
 //! Inbound attachments: files uploaded to Chat are downloaded through the
 //! media API (`GET /v1/media/{resourceName}?alt=media`, service-account
-//! token) and saved under the agent's `attachments/`; linked Drive files are
-//! skipped explicitly (the `chat.bot` scope cannot read Drive content) with a
-//! text note. Attachment failures degrade — they never block the message.
+//! token) and saved under the agent's `attachments/`. Verified HTTP DMs may
+//! read attached Drive files through the sender's consented personal connection;
+//! all other cases keep a text note. Attachment failures never block the message.
 //!
 //! UX: Google Chat has no typing indicator API, so the channel posts a
 //! placeholder message ("思考中…") right away and PATCHes it in place with
@@ -1045,6 +1045,27 @@ pub(crate) async fn resolve_conversation(
     crate::googlechat_conversation::GoogleChatConversation::from_event(event, is_dm, always)
 }
 
+/// Minted only from the trusted inbound attachment metadata, never tool args.
+pub(crate) struct SenderAttachment<'a> {
+    sender: &'a str,
+    agent: Option<&'a str>,
+    file_id: &'a str,
+    is_dm: bool,
+    verified_http: bool,
+    index: usize,
+}
+
+impl<'a> SenderAttachment<'a> {
+    pub(crate) fn parts(&self) -> (&str, Option<&str>, &str, bool, bool, usize) {
+        (self.sender, self.agent, self.file_id, self.is_dm, self.verified_http, self.index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(sender: &'a str, agent: &'a str, file_id: &'a str, is_dm: bool, verified_http: bool, index: usize) -> Self {
+        Self { sender, agent: Some(agent), file_id, is_dm, verified_http, index }
+    }
+}
+
 async fn handle_message(
     state: &Arc<GoogleChatState>, event: &serde_json::Value,
     conversation: &crate::googlechat_conversation::GoogleChatConversation, verified_http: bool,
@@ -1055,6 +1076,16 @@ async fn handle_message(
     let principal = event.pointer("/message/sender/name").and_then(serde_json::Value::as_str).unwrap_or("");
     let context = crate::approval::DecisionContext { channel: "googlechat".into(),
         account_id: state.creds.client_email().into(), conversation_id: conversation.space().into(), principal_id: principal.into() };
+    if verified_http && is_human_message(&event["message"])
+        && !crate::googlechat_space_kind::carried_spaces_conflict(conversation.space(), &event["message"], event) {
+        if let Some(result) = crate::owner_ask::channel::text_reply(&state.ctx, &context, &origin,
+            crate::decision_notify::DecisionAccessScope { channel_id: (!conversation.is_dm()).then_some(conversation.space()),
+                guild_id: None, session_id: None },
+            event.pointer("/message/text").and_then(serde_json::Value::as_str).unwrap_or("")).await {
+            let _ = post_message(&state.creds, conversation.space(), None, &result.unwrap_or_else(|e| e)).await;
+            return;
+        }
+    }
     if crate::goal_notify::reply::recognizes(&state.ctx.home_dir, &context, &origin) {
         if !verified_http || !is_human_message(&event["message"])
             || crate::googlechat_space_kind::carried_spaces_conflict(conversation.space(), &event["message"], event)
@@ -1181,12 +1212,16 @@ async fn handle_message(
 
     // ── Inbound attachments (WP1.3 parity with the other 8 channels) ──
     // Uploaded-to-Chat files are fetched through the media API with the
-    // service-account token and saved under the agent's `attachments/`; Drive
-    // links need a Drive scope the `chat.bot` token does not carry, so they
-    // degrade to an explicit skip note. Every failure degrades to a text
-    // reference — attachment problems never block the message itself.
+    // service-account token and saved under the agent's `attachments/`.
+    // Drive files have a separate sender-only reader. An unresolved employee
+    // cannot receive personal content through later fallback/trigger routing.
     let mut attachment_lines: Vec<String> = Vec::new();
     if !attachments.is_empty() {
+        let sender_db = if attachments.iter().any(|att| matches!(&att.reference, GchatAttachmentRef::Drive { .. })) {
+            crate::decision_notify::open_user_db(&state.ctx.home_dir).ok().flatten()
+        } else { None };
+        let mut drive_index = 0;
+        let mut prepared_drive = Vec::new();
         let attach_base =
             crate::channel_reply::resolve_attachment_base(state.ctx.as_ref(), routed_agent.as_deref())
                 .await;
@@ -1222,8 +1257,36 @@ async fn handle_message(
                     }
                 }
                 GchatAttachmentRef::Drive { file_id } => {
-                    attachment_lines.push(drive_attachment_note(&filename, file_id));
+                    let request = SenderAttachment {
+                        sender: &sender_id, agent: routed_agent.as_deref(), file_id,
+                        is_dm, verified_http, index: drive_index,
+                    };
+                    drive_index += 1;
+                    let result = match sender_db.as_ref() {
+                        Some(db) => crate::google_personal::attachment_read::resolve_attachment_read(
+                            &state.ctx.home_dir, db, &request,
+                        ).await,
+                        None => Err("identity_unavailable"),
+                    };
+                    match result {
+                        Ok(prepared) => {
+                            prepared_drive.push((attachment_lines.len(), filename, file_id, prepared));
+                            attachment_lines.push(String::new());
+                        }
+                        Err(code) => attachment_lines.push(format!("{}\n{}",
+                            drive_attachment_note(&filename, file_id),
+                            crate::google_personal::attachment_read::next_step(code))),
+                    }
                 }
+            }
+        }
+        if let Some(db) = sender_db.as_ref() {
+            for (index, filename, file_id, prepared) in prepared_drive {
+                attachment_lines[index] = match prepared.into_prompt(&state.ctx.home_dir, db) {
+                    Ok(block) => block,
+                    Err(code) => format!("{}\n{}", drive_attachment_note(&filename, file_id),
+                        crate::google_personal::attachment_read::next_step(code)),
+                };
             }
         }
     }
@@ -1466,21 +1529,21 @@ async fn handle_message(
         return;
     }
 
-    // WP1.3: 📎DELIVER: — Google Chat attachment upload is not wired, so the
-    // sender's default `send_document` degrades to a text notice (→ dashboard
-    // Files panel); the marker is stripped from the reply.
+    // Deliver generated files as configured Drive links or explicit notices,
+    // preserving the authenticated conversation thread.
     let reply = {
-        let doc_sender = crate::channel_sender::create_googlechat_sender_for(
-            state.ctx.home_dir.clone(),
-            space.clone(),
-            sender_id.clone(),
-            state.agent.clone(),
-        );
+        let delivery_agent = guarded.answered_by.as_ref().map(|who| who.id.as_str())
+            .or(routed_agent.as_deref());
+        let doc_sender = crate::channel_sender::GoogleChatSender {
+            home_dir: state.ctx.home_dir.clone(), space: space.clone(),
+            thread: thread.clone(), file_creds: Some(state.creds.clone()), user_id: sender_id.clone(), agent: state.agent.clone(),
+            delivery_agent: delivery_agent.map(str::to_owned),
+        };
         crate::channel_reply::deliver_documents_for_reply_guarded(
             state.ctx.as_ref(),
-            state.agent.as_deref(),
+            delivery_agent,
             guarded.text.clone(),
-            doc_sender.as_ref(),
+            &doc_sender,
             Some(&guarded),
         )
         .await
@@ -1892,6 +1955,38 @@ impl PreparedNoticeText {
         Ok(prepared)
     }
 
+    /// Files use the same dedicated/shared app selection as ordinary sends.
+    /// Pin it once so DM proof checks and the posted link use the same app.
+    pub(crate) async fn prepare_file(home: &Path, agent: Option<&str>, space: &str) -> Result<Self, GoogleChatSendError> {
+        crate::product_policy::require_channel(home, "googlechat").map_err(GoogleChatSendError::Configuration)?;
+        if !crate::google_workspace::chat_read::valid_space(space) { return Err(GoogleChatSendError::InvalidTarget); }
+        let (creds, member) = sending_creds(home, agent, space).await.map_err(GoogleChatSendError::Configuration)?;
+        if matches!(&creds.source, CredSource::Candidate) { return Err(GoogleChatSendError::InvalidTarget); }
+        Ok(Self { home: home.to_owned(), space: space.to_owned(), creds, member })
+    }
+
+    /// An already authenticated turn retains its outbound credential for error
+    /// notices. File policy is still read fail-closed before any Drive upload.
+    pub(crate) fn from_file_turn(home: &Path, space: &str, creds: Arc<GoogleChatCreds>) -> Result<Self, GoogleChatSendError> {
+        if !crate::google_workspace::chat_read::valid_space(space) || matches!(&creds.source, CredSource::Candidate) {
+            return Err(GoogleChatSendError::InvalidTarget);
+        }
+        Ok(Self { home: home.to_owned(), space: space.to_owned(), creds, member: None })
+    }
+
+    pub(crate) async fn file_app_unchanged(&self) -> bool {
+        self.creds.current_service_account_json().await
+            .and_then(|raw| GoogleChatCreds::parse_service_account_json(&raw))
+            .is_some_and(|(email, _, _)| email == self.creds.client_email())
+    }
+
+    pub(crate) fn account_email(&self) -> &str { self.creds.client_email() }
+
+    pub(crate) async fn send_file_text(&self, thread: Option<&str>, text: &str) -> Result<(), GoogleChatSendError> {
+        send_text_with_creds_in_thread(&self.home, &self.creds, self.member.as_deref(), &self.space, thread, text)
+            .await.map(|_| ())
+    }
+
     pub(crate) fn sender_agent(&self) -> Option<&str> {
         match &self.creds.source {
             CredSource::Agent(agent) => Some(agent),
@@ -1908,10 +2003,17 @@ impl PreparedNoticeText {
 async fn send_text_with_creds(
     home_dir: &Path, creds: &GoogleChatCreds, member: Option<&str>, space: &str, markdown: &str,
 ) -> Result<Vec<String>, GoogleChatSendError> {
+    send_text_with_creds_in_thread(home_dir, creds, member, space, None, markdown).await
+}
+
+async fn send_text_with_creds_in_thread(
+    home_dir: &Path, creds: &GoogleChatCreds, member: Option<&str>, space: &str,
+    thread: Option<&str>, markdown: &str,
+) -> Result<Vec<String>, GoogleChatSendError> {
     let formatted = crate::markdown_render::to_googlechat_text(markdown);
     let mut ids = Vec::new();
     for chunk in crate::channel_format::split_text(&formatted, GCHAT_TEXT_CHUNK) {
-        let status = match post_message(creds, space, None, &chunk).await {
+        let status = match post_message(creds, space, thread, &chunk).await {
             Ok(name) => {
                 if let Some(name) = name.filter(|name| quote::same_space(name, space)) {
                     let id = quote::receipt_id(creds, &name);
@@ -2080,6 +2182,21 @@ pub(crate) async fn send_card_to_space_as(
     cards_v2: serde_json::Value,
 ) -> Result<(), GoogleChatSendError> {
     send_card_to_space_as_with_id(home_dir, agent, space, markdown, cards_v2).await.map(|_| ())
+}
+
+/// Question cards preserve the originating thread and keep all model text as data.
+pub(crate) async fn send_owner_question(home: &Path, agent: &str, space: &str, thread: Option<&str>,
+    text: &str, markup: Option<serde_json::Value>) -> Result<Option<String>, GoogleChatSendError> {
+    if !crate::google_workspace::chat_read::valid_space(space)
+        || thread.is_some_and(|t| crate::googlechat_conversation::permission_session(&format!("googlechat:{space}:thread:{t}")).is_none()) {
+        return Err(GoogleChatSendError::InvalidTarget);
+    }
+    let (creds, _) = sending_creds(home, Some(agent), space).await.map_err(GoogleChatSendError::Configuration)?;
+    let mut body = serde_json::json!({"text": crate::goal_state::xml_escape(text)});
+    if let Some(markup) = markup { body["cardsV2"] = markup; }
+    post_message_json(&creds, space, thread, body, None).await.map_err(|status| match status {
+        Some(status) => GoogleChatSendError::Http { status }, None => GoogleChatSendError::Transport,
+    })
 }
 
 pub(crate) async fn send_card_to_space_as_with_id(

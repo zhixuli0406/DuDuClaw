@@ -33,7 +33,7 @@ export const setupItems: readonly SetupItem[] = [
   { id: 'company', label: 'setup.companyName', to: '/app/system/settings/company', section: 'company', check: d => d.company == null ? d.company : d.company.trim().length > 0 },
   { id: 'knowledge', label: 'setup.knowledge', to: '/knowledge-base', section: 'company', check: d => positive(d.knowledge) },
   { id: 'accounts', label: 'setup.accounts', to: '/app/system/accounts', section: 'company', check: d => d.accounts === undefined || d.accounts === null ? null : d.accounts > 0 },
-  { id: 'google', label: 'setup.google', to: '/manage/integrations?tab=google', section: 'company', optional: true, check: d => d.google },
+  { id: 'google', label: 'setup.google', to: '/manage/tools?tab=google', section: 'company', optional: true, check: d => d.google },
   { id: 'odoo', label: 'setup.odoo', to: '/odoo', section: 'company', optional: true, check: d => d.odoo },
   { id: 'agents', label: 'setup.agents', to: '/agents', section: 'people', check: d => positive(d.agents) },
   { id: 'users', label: 'setup.users', to: '/manage/users', section: 'people', check: d => d.users == null ? d.users : d.users.filter(u => u.status === 'active').length >= 2 },

@@ -73,6 +73,41 @@ pub(crate) fn chat_effort(agent_dir: Option<&Path>) -> Option<duduclaw_core::eff
     }
 }
 
+fn chat_effort_map(agent_dir: Option<&Path>) -> std::collections::BTreeMap<RuntimeType, duduclaw_core::effort::Effort> {
+    let doc = match chat_turn_config(agent_dir) {
+        Some(turn) => turn.document.clone(),
+        None => match agent_dir.and_then(|dir| std::fs::read_to_string(dir.join("agent.toml")).ok())
+            .and_then(|raw| raw.parse::<toml::Value>().ok()) {
+                Some(doc) => doc,
+                None => return Default::default(),
+            },
+    };
+    duduclaw_core::effort::read_effort_by_runtime(&doc)
+}
+
+pub(crate) fn chat_effort_for(agent_dir: Option<&Path>, runtime: RuntimeType) -> Option<duduclaw_core::effort::Effort> {
+    resolve_effort(runtime, None, chat_effort(agent_dir), &chat_effort_map(agent_dir))
+}
+
+fn resolve_effort(
+    runtime: RuntimeType, explicit: Option<duduclaw_core::effort::Effort>,
+    default: Option<duduclaw_core::effort::Effort>,
+    overrides: &std::collections::BTreeMap<RuntimeType, duduclaw_core::effort::Effort>,
+) -> Option<duduclaw_core::effort::Effort> {
+    if !duduclaw_core::effort::Effort::is_supported_by(runtime) {
+        if explicit.is_some() || default.is_some() || overrides.contains_key(&runtime) {
+            tracing::debug!(?runtime, "runtime has no effort knob — ignoring");
+        }
+        return None;
+    }
+    explicit.or_else(|| overrides.get(&runtime).copied()).or(default).map(|e| e.clamp_for(runtime))
+}
+
+pub(crate) fn context_effort_for(context: &RuntimeContext, runtime: RuntimeType) -> Option<duduclaw_core::effort::Effort> {
+    resolve_effort(runtime, context.explicit_effort.then_some(context.default_effort.or(context.effort)).flatten(),
+        context.default_effort, &context.effort_by_runtime)
+}
+
 pub(crate) fn chat_fallback_model(agent_dir: &Path) -> Option<String> {
     match chat_turn_config(Some(agent_dir)) {
         Some(turn) => turn.sections.model.fallback.as_deref()
@@ -229,6 +264,20 @@ pub async fn invalidate_all_registries() {
 /// one rebuild per [`REGISTRY_REPROBE_INTERVAL`] per home. Returns the
 /// registry to use for this call (the fresh one, or `current` when the
 /// window has not elapsed).
+fn first_missing_runtime(provider: RuntimeType, fallbacks: &[RuntimeType], mut registered: impl FnMut(&RuntimeType) -> bool) -> Option<RuntimeType> {
+    std::iter::once(provider).chain(fallbacks.iter().copied()).find(|rt| !registered(rt))
+}
+
+#[cfg(test)]
+#[test]
+fn reprobe_checks_every_hop() {
+    let chain = [RuntimeType::Codex, RuntimeType::Grok, RuntimeType::Qwen];
+    for missing in chain {
+        assert_eq!(first_missing_runtime(RuntimeType::Claude, &chain, |rt| *rt != missing), Some(missing));
+    }
+    assert_eq!(first_missing_runtime(RuntimeType::Claude, &chain, |_| true), None);
+}
+
 async fn reprobe_for_missing_runtime(
     home_dir: &Path,
     current: std::sync::Arc<RuntimeRegistry>,
@@ -387,9 +436,10 @@ pub(crate) async fn record_claude_runtime_success(home: &Path) {
 pub(crate) async fn run_claude_runtime_fallback<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(
     req: AgentPrompt<'_, P>, error: &str,
 ) -> Option<Result<RuntimeResponse, RuntimeDispatchFailure>> {
-    let fallback = req.runtime_settings.map(|s| s.fallback)
-        .unwrap_or_else(|| req.agent_dir.and_then(crate::runtime_config::agent_runtime_fallback));
-    if !crate::failover::claude_runtime_fallback_eligible(error, fallback.as_ref()) {
+    let fallbacks = req.runtime_settings.map(|s| s.fallbacks.clone())
+        .unwrap_or_else(|| req.agent_dir.map(crate::runtime_config::load_runtime_settings)
+            .map(|settings| settings.fallbacks).unwrap_or_default());
+    if !crate::failover::claude_runtime_fallback_eligible(error, &fallbacks) {
         return None;
     }
     Some(CLAUDE_FALLBACK_SPAWN.scope((), run_agent_prompt_scoped(req, Some(error))).await)
@@ -410,19 +460,27 @@ async fn run_agent_prompt_scoped<P: duduclaw_core::prepared_prompt::PromptInput 
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
-    let run = Box::pin(crate::process_group::with_class(crate::process_group::request_class(req.request_type),
+    // Box the dispatch body before the task-local layers. An unoptimised poll
+    // copies each wrapped future; the tier/failover state no longer sits in
+    // those frames (the isolated judge test runs on a 2 MiB thread).
+    // `req` moves into the boxed body; copy the fields the outer layers need first.
+    let request_type = req.request_type;
+    let home_dir = req.home_dir;
+    let agent_id = req.agent_id;
+    let inner = Box::pin(run_agent_prompt_inner(req, primary_error));
+    let run = Box::pin(crate::process_group::with_class(crate::process_group::request_class(request_type),
     crate::autonomous_runtime::request_scope(
-        req.home_dir,
+        home_dir,
         &owner,
-        req.request_type != RequestType::Chat
+        request_type != RequestType::Chat
             && !(in_utility_call()
-                && crate::autonomous_runtime::is_human_interactive(req.home_dir)),
+                && crate::autonomous_runtime::is_human_interactive(home_dir)),
         crate::computer_use_sessions::attended_call::runtime_scope(
-            req.request_type == RequestType::Chat,
+            request_type == RequestType::Chat,
             crate::on_behalf_of::context::scope(
-                req.home_dir,
-                req.agent_id,
-                crate::runtime_turn::scope(req.agent_id, run_agent_prompt_inner(req, primary_error)),
+                home_dir,
+                agent_id,
+                crate::runtime_turn::scope(agent_id, inner),
             ),
         ),
     )));
@@ -444,6 +502,13 @@ pub async fn run_agent_prompt<P: duduclaw_core::prepared_prompt::PromptInput + ?
 }
 
 async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(
+    req: AgentPrompt<'_, P>, primary_error: Option<&str>,
+) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
+    crate::cost_telemetry::with_usage_account(Default::default(),
+        Box::pin(run_agent_prompt_inner_accounted(req, primary_error))).await
+}
+
+async fn run_agent_prompt_inner_accounted<P: duduclaw_core::prepared_prompt::PromptInput + ?Sized>(
     req: AgentPrompt<'_, P>, primary_error: Option<&str>,
 ) -> Result<RuntimeResponse, RuntimeDispatchFailure> {
     // Every runtime (Codex, Grok, OpenAI-compatible, generic CLIs, Claude via
@@ -505,6 +570,10 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
     // v1.84.0: a bare Claude alias saved on a prefixed non-Claude engine runs
     // with that engine's catalog default (warned once per agent) instead of
     // being refused; every other mismatch keeps the refusal below.
+    crate::model_tier::require(req.home_dir, crate::model_tier::agent(req.agent_dir, req.agent_id),
+        req.model, crate::model_tier::TierSite::Primary).and_then(|permit| permit.revalidate())
+        .map_err(|error| RuntimeDispatchFailure::preflight(Some(provider), req.model,
+            RuntimePreflightKind::Policy, error.into_error()))?;
     let runnable_model = crate::runtime_config::runnable_model(req.agent_id, req.model, provider);
     let model: &str = &runnable_model;
     crate::runtime_config::ensure_model_provider(model, provider).map_err(|error|
@@ -513,7 +582,7 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
                 crate::entry_gate::background_refusal(&crate::entry_gate::EntryRefusal::ModelProviderMismatch {
                     model: model.to_owned(), provider,
                 })
-            } else { crate::runtime_config::alignment_refusal_with_fallback(error, settings.fallback) }))?;
+            } else { crate::runtime_config::alignment_refusal_with_fallback(error, settings.first_fallback()) }))?;
     crate::product_policy::require_runtime(req.home_dir, provider.as_str()).map_err(|error|RuntimeDispatchFailure::preflight(Some(provider),model,RuntimePreflightKind::Policy,error))?;
     // F5: only a catalog default DuDuClaw substituted is attributed to its
     // runtime's vendor; every other model keeps the v1.83.0 selector rule
@@ -523,28 +592,35 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
             .and_then(|policy| crate::product_policy::require_substituted_catalog_model(policy, provider, model))
             .map_err(|error|RuntimeDispatchFailure::preflight(Some(provider),model,RuntimePreflightKind::Policy,error))?;
     }
+    let tier_permit = crate::model_tier::require(req.home_dir,
+        crate::model_tier::agent(req.agent_dir, req.agent_id), model, crate::model_tier::TierSite::Primary)
+        .map_err(|error| RuntimeDispatchFailure::preflight(
+            Some(provider), model, RuntimePreflightKind::Policy, error.into_error()))?;
     if in_utility_call() && !crate::runtime_config::utility_profile_supported(provider) {
         return Err(RuntimeDispatchFailure::preflight(Some(provider), model,
             RuntimePreflightKind::Config, crate::runtime_config::utility_profile_refusal(provider)));
     }
-    let fallback = if in_utility_call() { None } else { settings.fallback };
+    let fallbacks = if in_utility_call() { &[][..] } else { settings.fallbacks.as_slice() };
 
     // Budget circuit breaker (cost *enforcement*, not just observation). Blocks
     // a new LLM call when the agent's rolling spend has hit its hard cap. Inert
     // when no `[budget]` cap is set or `hard_stop = false`; unavailable data
     // follows the employee policy. Calls without an employee are exempt.
-    crate::budget::gate_before_spawn(req.home_dir, req.agent_dir, req.agent_id, "runtime_dispatch")
+    Box::pin(crate::budget::gate_before_spawn(req.home_dir, req.agent_dir, req.agent_id, "runtime_dispatch"))
         .await.map_err(|e| RuntimeDispatchFailure::preflight(Some(provider), model, RuntimePreflightKind::Budget, e.to_string()))?;
 
-    let mut reg = registry(req.home_dir).await;
+    let mut reg = Box::pin(registry(req.home_dir)).await;
     // RM-181: a runtime this employee is configured to use (primary or
     // fallback) may have been installed after the registry was built.
-    let missing = std::iter::once(provider).chain(fallback).find(|rt| reg.get(rt).is_none());
+    let missing = first_missing_runtime(provider, if in_utility_call() { &[] } else { &settings.fallbacks }, |rt| reg.get(rt).is_some());
     if let Some(missing) = missing {
-        reg = reprobe_for_missing_runtime(req.home_dir, reg, missing).await;
+        reg = Box::pin(reprobe_for_missing_runtime(req.home_dir, reg, missing)).await;
     }
 
-    let ctx = RuntimeContext {
+    let effort_by_runtime = chat_effort_map(req.agent_dir);
+    let default_effort = req.effort.or_else(|| chat_effort(req.agent_dir));
+    let mut ctx = RuntimeContext {
+        native: None,
         agent_dir: req.agent_dir.map(PathBuf::from),
         system_prompt: req.system_prompt.to_string(),
         model: model.to_string(),
@@ -572,9 +648,12 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
         // team role spec) wins; otherwise fall back to the agent's own
         // `agent.toml [model] effort`. Both absent ⇒ `None`, and every runtime
         // builds a byte-identical argv.
-        effort: req.effort.or_else(|| chat_effort(req.agent_dir)),
+        effort: resolve_effort(provider, req.effort, default_effort, &effort_by_runtime),
+        effort_by_runtime, explicit_effort: req.effort.is_some(), default_effort,
         allow_cross_family_failover: req.allow_cross_family_failover && !in_utility_call(),
     };
+    ctx.native = crate::native_sessions::chat::take(&ctx, &req.prompt.prompt_fragment(),
+        req.request_type == RequestType::Chat && req.purpose == SpawnPurpose::EmployeeTurn);
 
     // The singular fallback precedes the cross-provider chain. Runtime failover uses
     // it to pick a model the *fallback* runtime actually serves instead of
@@ -590,25 +669,34 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
 
     // RFC-25 R1: route through the FailoverManager so provider health is tracked
     // (3 consecutive failures → cooldown) and a failing primary auto-falls back to
-    // the explicitly configured fallback (None means no extra runtime hop)
+    // the ordered configured fallbacks (an empty chain means no extra hop)
     // instead of the old one-shot `select().execute()` with no health memory.
     // Set by a producer that had to estimate this call's usage.
     let usage_estimated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let resp = crate::cost_telemetry::USAGE_ESTIMATED
+    // Keep the dispatch decision across budget/registry awaits and every
+    // attempt. Runtime-specific permits additionally check the selected model.
+    // The failover state machine (tier permit, per-hop attempt, native resume)
+    // stays on the heap. The task-local wrappers only hold this box.
+    let failover_attempt = Box::pin(async {
+        if let Some(error) = primary_error {
+            Box::pin(failover(req.home_dir).after_claude_failure(&reg, fallbacks, req.prompt,
+                &ctx, &model_fallbacks, error)).await
+        } else {
+            Box::pin(failover(req.home_dir).execute_with_failover_detailed(&reg, &provider,
+                fallbacks, req.prompt, &ctx, &model_fallbacks)).await
+        }
+    });
+    let resp = tier_permit.scope(crate::cost_telemetry::USAGE_ESTIMATED
         .scope(
             usage_estimated.clone(),
-            RUNTIME_USAGE_REQUEST_TYPE.scope(req.request_type, async {
-                if let Some(error) = primary_error {
-                    failover(req.home_dir).after_claude_failure(&reg, fallback.as_ref(), req.prompt,
-                        &ctx, &model_fallbacks, error).await
-                } else {
-                    failover(req.home_dir).execute_with_failover_detailed(&reg, &provider,
-                        fallback.as_ref(), req.prompt, &ctx, &model_fallbacks).await
-                }
-            }),
-        )
-        .await?;
+            RUNTIME_USAGE_REQUEST_TYPE.scope(req.request_type, failover_attempt),
+        ))
+        .await;
+    if let Some(native) = &ctx.native { native.record(); }
+    let resp = resp?;
     let usage_estimated = usage_estimated.load(std::sync::atomic::Ordering::Relaxed);
+    let account = crate::cost_telemetry::answering_account(&resp.runtime_name);
+    crate::cost_telemetry::set_usage_account(account.clone());
     // OTel: record the provider that actually answered (post-failover) and
     // usage on the `chat` span (see `crate::otel`). `gen_ai.request.model`
     // stays the *requested* model per semconv; `resp.model_used` may differ
@@ -647,7 +735,7 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
             // A team round can finish and tear down its isolated home as soon
             // as this call returns. Persist role usage before that happens so
             // P2b and the per-role ledger cannot lose the measured cost.
-            record_usage(
+            Box::pin(record_usage(
                 home,
                 agent_id,
                 request_type,
@@ -655,7 +743,7 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
                 usage,
                 role_attribution,
                 usage_estimated,
-            )
+            ))
             .await;
         } else {
             // A1-3 ledger: task-locals do not cross `tokio::spawn`, so carry
@@ -663,8 +751,8 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
             let goal_round = crate::runtime::GOAL_ROUND_ATTRIBUTION
                 .try_with(Clone::clone)
                 .ok();
-            tokio::spawn(async move {
-                let write = record_usage(
+            tokio::spawn(crate::cost_telemetry::with_usage_account(account, Box::pin(async move {
+                let write = Box::pin(record_usage(
                     home,
                     agent_id,
                     request_type,
@@ -672,12 +760,12 @@ async fn run_agent_prompt_inner<P: duduclaw_core::prepared_prompt::PromptInput +
                     usage,
                     None,
                     usage_estimated,
-                );
+                ));
                 match goal_round {
                     Some(g) => crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(g, write).await,
                     None => write.await,
                 }
-            });
+            })));
         }
     }
     Ok(resp)
@@ -772,6 +860,42 @@ pub(crate) fn allows_partial_reply() -> bool {
     !in_utility_call() && CHANNEL_REPLY_PARTIAL.try_with(|_| ()).is_ok()
 }
 
+/// Common execution boundary for runtime legs, including every hop of a
+/// fallback chain. Call only after preflight accepts the candidate; `retry`
+/// means this leg replaces an earlier answer attempt (including Claude CLI).
+/// Await on the caller's task so THINKING_SINK and the reply identity survive.
+pub(crate) async fn execute_runtime_attempt(
+    runtime: &dyn crate::runtime::AgentRuntime,
+    prompt: &crate::session_notice::PreparedPrompt,
+    context: &RuntimeContext,
+    retry: bool,
+) -> Result<RuntimeResponse, String> {
+    if let Some(kind) = RuntimeType::parse(runtime.name()) {
+        Box::pin(crate::vendor_budget::gate_runtime(kind, context)).await?;
+    }
+    if retry {
+        crate::thinking::answer_stream::attempt_started("runtime");
+    }
+    // Claude's adapters also serve legacy callers and prepare their own inventory.
+    if matches!(runtime.name(), "codex" | "gemini" | "antigravity" | "grok") {
+        let mut guided = context.clone();
+        guided.system_prompt = Box::pin(crate::prompt_identity::with_owner_ask_for_cli(
+            &context.system_prompt, &context.home_dir, &context.agent_id,
+            context.capabilities.as_ref(),
+        )).await;
+        let layout = crate::runtime::prompt_budget::current_layout(&context.system_prompt)
+            .and_then(|layout| {
+                let mut layout = (*layout).clone();
+                layout.mark(crate::runtime::prompt_budget::PromptSection::Instruction, &guided.system_prompt);
+                layout.finish(&guided.system_prompt)
+            });
+        return Box::pin(crate::runtime::prompt_budget::with_layout(
+            layout, runtime.execute_prepared(prompt, &guided),
+        )).await;
+    }
+    Box::pin(runtime.execute_prepared(prompt, context)).await
+}
+
 /// Persist before returning the error or starting a fallback. Accepted partials
 /// are recorded by the ordinary success path instead, so each leg is charged once.
 pub(crate) async fn record_discarded_runtime_usage(context: &RuntimeContext, response: &RuntimeResponse) {
@@ -784,11 +908,13 @@ pub(crate) async fn record_discarded_runtime_usage(context: &RuntimeContext, res
     let role = crate::runtime::ROLE_COST_ATTRIBUTION.try_with(Clone::clone).ok();
     let estimated = crate::cost_telemetry::USAGE_ESTIMATED
         .try_with(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false);
-    record_usage(context.home_dir.clone(), context.agent_id.clone(), request_type,
+    crate::cost_telemetry::with_usage_account(
+        crate::cost_telemetry::answering_account(&response.runtime_name),
+        record_usage(context.home_dir.clone(), context.agent_id.clone(), request_type,
         response.model_used.clone(), TokenUsage {
             input_tokens: response.input_tokens, output_tokens: response.output_tokens,
             cache_read_tokens: response.cache_read_tokens, cache_creation_tokens: 0,
-        }, role, estimated).await;
+        }, role, estimated)).await;
 }
 
 pub(crate) async fn validate_runtime_response(
@@ -1126,10 +1252,11 @@ mod reported_model_tests {
         // The failover manager validates each response with that leg's context.
         for requested in ["gpt-5.6-sol", "claude-opus-4-6"] {
             let context = RuntimeContext {
+                native: None,
                 agent_dir: None, system_prompt: String::new(), model: requested.into(),
                 max_tokens: 16, home_dir: home.path().to_owned(), agent_id: "test".into(),
                 preferred_provider: None, conversation_history: vec![], capabilities: None,
-                account_pool: vec![], effort: None, allow_cross_family_failover: true,
+                account_pool: vec![], effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None, allow_cross_family_failover: true,
             };
             let response = RuntimeResponse {
                 content: "answer".into(), model_used: "<img src=x>\n".into(),
@@ -1254,13 +1381,52 @@ pub async fn run_utility_prompt_with_hint(
     hint: Option<&UtilityModelHint>,
 ) -> Result<String, String> {
     let prepared = crate::session_notice::PreparedPrompt::data(prompt);
-    run_prepared_utility_prompt_with_hint(
+    Box::pin(run_prepared_utility_prompt_with_hint(
         home_dir, agent_dir, agent_id, system_prompt, &prepared, max_tokens, hint,
-    ).await
+    )).await
 }
 
 // Only the typed entry above may reach provider routing. Raw text has already
 // crossed the shared encoder, including Claude and Codex's utility stdin lane.
+
+// Build each provider future in its own frame. An if/else in
+// `dispatch_utility_prompt` would reserve the non-Claude failover state
+// machine on the Claude judge's stack and overflow the worker.
+#[inline(never)]
+fn box_claude_utility<'a>(
+    prompt: &'a crate::session_notice::PreparedPrompt,
+    model: &'a str,
+    system_prompt: &'a str,
+    home_dir: &'a Path,
+    agent_dir: Option<&'a Path>,
+    agent_id: String,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+    // Box before the two task-local layers. The judge child constructs this
+    // future on a default test thread; the CLI body must not be copied there.
+    let call = Box::pin(crate::channel_reply::call_claude_cli_public(
+        prompt, model, system_prompt, home_dir, agent_dir,
+    ));
+    Box::pin(UTILITY_CALL.scope((), CLAUDE_UTILITY_AGENT_ID.scope(agent_id, call)))
+}
+
+#[inline(never)]
+fn box_non_claude_utility<'a, P>(
+    req: AgentPrompt<'a, P>,
+    schema: Option<serde_json::Value>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
+where
+    P: duduclaw_core::prepared_prompt::PromptInput + ?Sized,
+{
+    let fut = Box::pin(run_agent_prompt_text(req));
+    let fut = UTILITY_CALL.scope((), fut);
+    Box::pin(async move {
+        match schema {
+            Some(schema) => OUTPUT_SCHEMA.scope(std::sync::Arc::new(schema), fut).await,
+            None => fut.await,
+        }
+    })
+}
+
 async fn dispatch_utility_prompt(
     home_dir: &Path,
     agent_dir: Option<&Path>,
@@ -1270,7 +1436,7 @@ async fn dispatch_utility_prompt(
     max_tokens: u32,
     hint: Option<&UtilityModelHint>,
 ) -> Result<String, String> {
-    crate::autonomous_runtime::require_utility_context(home_dir).await?;
+    Box::pin(crate::autonomous_runtime::require_utility_context(home_dir)).await?;
     #[cfg(test)]
     crate::model_call_probe::record("run_utility_prompt");
     let employee_id = utility_employee_id(agent_dir, agent_id);
@@ -1296,6 +1462,17 @@ async fn dispatch_utility_prompt(
     } else {
         crate::product_policy::require_model(policy, &spec.model)?;
     }
+    let remote_permit = Box::pin(crate::model_tier::remote::authorize(home_dir, &spec.model)).await
+        .map_err(|error| {
+            tracing::warn!(code = error.code(), agent = agent_id, "Gateway refused MCP utility model tier");
+            error.into_error()
+        })?;
+    let mut tier_permit = crate::model_tier::require(home_dir, agent_dir.map(|_| agent_id),
+        &spec.model, crate::model_tier::TierSite::Utility)
+        .map_err(|error| { tracing::warn!(code = error.code(), agent = agent_id, "Utility model tier refused"); error.into_error() })?;
+    if let Some(remote) = remote_permit { tier_permit.retain(remote); }
+    tier_permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     #[cfg(test)]
     if utility_policy_tests::DENY_EXECUTION.try_with(|_| ()).is_ok() {
         return Err("test forbids utility execution".into());
@@ -1322,15 +1499,15 @@ async fn dispatch_utility_prompt(
             crate::runtime_config::ensure_model_provider(&spec.model, spec.provider)?;
         }
         let budget_kind = if spec.provider == RuntimeType::Claude { "claude_utility" } else { "runtime_dispatch" };
-        crate::budget::gate_before_spawn(home_dir, agent_dir, agent_id, budget_kind)
+        Box::pin(crate::budget::gate_before_spawn(home_dir, agent_dir, agent_id, budget_kind))
             .await.map_err(|e| e.legacy_message())?;
-        return crate::isolation_egress::run_utility(crate::isolation_egress::UtilityRequest {
+        return Box::pin(crate::isolation_egress::run_utility(crate::isolation_egress::UtilityRequest {
             home: home_dir, agent_dir, agent: agent_id, system_prompt, prompt, max_tokens, hint,
             provider: spec.provider, model: &spec.model,
-        }).await.unwrap_or_else(|| Err("isolated utility context unavailable".into()));
+        })).await.unwrap_or_else(|| Err("isolated utility context unavailable".into()));
     }
     if spec.provider == RuntimeType::Claude {
-        crate::budget::gate_before_spawn(home_dir, agent_dir, agent_id, "claude_utility")
+        Box::pin(crate::budget::gate_before_spawn(home_dir, agent_dir, agent_id, "claude_utility"))
             .await.map_err(|e| e.legacy_message())?;
         // Mechanical metadata calls deliberately retain the lightweight
         // lane's fixed medium effort; hints cannot widen it.
@@ -1343,11 +1520,9 @@ async fn dispatch_utility_prompt(
                  uses the fixed medium effort required by the lightweight lane"
             );
         }
-        UTILITY_CALL.scope((), CLAUDE_UTILITY_AGENT_ID.scope(agent_id.to_owned(),
-            crate::channel_reply::call_claude_cli_public(prompt, &spec.model, system_prompt, home_dir, agent_dir)))
-            .await
+        box_claude_utility(prompt, &spec.model, system_prompt, home_dir, agent_dir, agent_id.to_owned()).await
     } else {
-        let fut = run_agent_prompt_text(AgentPrompt {
+        box_non_claude_utility(AgentPrompt {
             agent_dir,
             home_dir,
             agent_id,
@@ -1362,13 +1537,9 @@ async fn dispatch_utility_prompt(
             effort: hint.and_then(|h| h.effort),
             allow_cross_family_failover,
             purpose: SpawnPurpose::Utility,
-        });
-        let fut = UTILITY_CALL.scope((), fut);
-        match schema {
-            Some(schema) => OUTPUT_SCHEMA.scope(std::sync::Arc::new(schema), fut).await,
-            None => fut.await,
-        }
+        }, schema).await
     }
+    }).await
 }
 
 /// Hints identify operator-selected judge calls. Unsupported hinted providers
@@ -1446,7 +1617,10 @@ mod hint_tests {
                     .with_home_dir(home.clone())
                     .with_evaluator(Arc::new(LlmPreEvaluator::new(GoalAcceptanceCaller { home_dir: home.clone() })
                         .with_reply_contract_home(home.clone())));
-                engine.tick_once().await.unwrap();
+                let tick = engine.tick_once();
+                assert!(std::mem::size_of_val(&tick) <= 64 * 1024,
+                    "goal review must not inline the entire runtime state machine");
+                Box::pin(tick).await.unwrap();
                 assert_eq!(store.get_task(&task.id).await.unwrap().unwrap().status, "done");
                 let conn = rusqlite::Connection::open(home.join("cost_telemetry.db")).unwrap();
                 let rows: Vec<(String, String, String, i64, Option<String>, String, i64, i64, i64)> = conn
@@ -2793,5 +2967,62 @@ mod background_strict_tests {
             assert_eq!(crate::model_call_probe::calls(), before);
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duduclaw_core::effort::Effort;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn effort_by_runtime_overrides_default() {
+        let map = BTreeMap::from([(RuntimeType::Codex, Effort::XHigh)]);
+        assert_eq!(resolve_effort(RuntimeType::Codex, None, Some(Effort::Low), &map), Some(Effort::XHigh));
+        assert_eq!(resolve_effort(RuntimeType::Claude, None, Some(Effort::Max), &map), Some(Effort::Max));
+        assert_eq!(resolve_effort(RuntimeType::Grok, None, Some(Effort::Max), &map), Some(Effort::High));
+        assert_eq!(resolve_effort(RuntimeType::OpenAiCompat, None, Some(Effort::XHigh), &map), Some(Effort::High));
+    }
+
+    #[test]
+    fn explicit_effort_beats_runtime_map() {
+        let map = BTreeMap::from([(RuntimeType::Codex, Effort::High)]);
+        assert_eq!(resolve_effort(RuntimeType::Codex, Some(Effort::Low), Some(Effort::Medium), &map), Some(Effort::Low));
+    }
+
+    #[test]
+    fn generic_cli_ignores_effort_map() {
+        for runtime in RuntimeType::ALL.iter().copied().filter(|rt| !Effort::is_supported_by(*rt)) {
+            let map = BTreeMap::from([(runtime, Effort::Max)]);
+            assert_eq!(resolve_effort(runtime, Some(Effort::High), Some(Effort::Low), &map), None);
+        }
+    }
+
+    #[test]
+    fn effort_unset_preserves_no_flag_for_every_runtime() {
+        for runtime in RuntimeType::ALL {
+            assert_eq!(resolve_effort(*runtime, None, None, &BTreeMap::new()), None);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn effort_runtime_map_uses_admitted_snapshot() {
+        let (home, ctx, registry_guard, _) = crate::channel_reply::entry_gate_test_helpers::owned_channel(RuntimeType::Codex).await;
+        let dir = home.path().join("agents/worker");
+        let path = dir.join("agent.toml");
+        let mut raw = std::fs::read_to_string(&path).unwrap();
+        raw.push_str("\n[model.effort_by_runtime]\ncodex='xhigh'\nclaude='max'\n");
+        std::fs::write(&path, raw).unwrap();
+        let snapshot = {
+            let registry = ctx.registry.read().await;
+            crate::entry_gate::resolve_and_check(home.path(), &registry, "worker").unwrap()
+        };
+        drop(registry_guard);
+        std::fs::write(&path, "[model.effort_by_runtime]\ncodex='low'").unwrap();
+        with_chat_turn_config(std::sync::Arc::new(snapshot), async {
+            assert_eq!(chat_effort_for(Some(&dir), RuntimeType::Codex), Some(Effort::XHigh));
+            assert_eq!(chat_effort_for(Some(&dir), RuntimeType::Claude), Some(Effort::Max));
+        }).await;
     }
 }

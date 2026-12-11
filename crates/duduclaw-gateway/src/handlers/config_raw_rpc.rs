@@ -538,6 +538,7 @@ fn mark_permissions_if_edited(new_text: &str, stored: &str) -> Result<String, St
 /// Validate a `config.toml` with the section validators the gateway itself
 /// applies when it reads each section.
 pub(crate) fn validate_config_table(table: &toml::Table) -> Result<(), String> {
+    duduclaw_agent::account_rotator::configured_timezone(table)?;
     if let Some(security) = table.get("security") {
         let security = security.as_table().ok_or("[security] must be a table")?;
         if security.get("mail_requester_approval").is_some_and(|v| !v.is_bool()) {
@@ -549,7 +550,7 @@ pub(crate) fn validate_config_table(table: &toml::Table) -> Result<(), String> {
         if people.get("manager_team_history").is_some_and(|v|!v.is_bool()) {return Err("people.manager_team_history must be a boolean".into());}
         if people.get("bound_history_privacy").is_some_and(|v|!v.is_bool()) {return Err("people.bound_history_privacy must be a boolean".into());}
     }
-    for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"),
+    for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"), ("people", "member_threads"),
         ("dashboard", "task_webchat_writeback")] {
         if let Some(value) = table.get(section) {
             let values = value.as_table().ok_or_else(|| format!("[{section}] must be a table"))?;
@@ -705,14 +706,17 @@ fn validate_raw_with_stored(file: &RawFile, text: &str, stored: Option<&toml::Ta
 }
 
 /// Keys that name a command, a binary or an outbound path. Changing any of
-/// them is audited as `config_protected_key_changed`; the two operator-only
-/// executables are refused here outright (terminal only).
-const RAW_REFUSED_KEYS: &[&str] = &["dispatch.judge_command", "evolution.eval_binary"];
+/// them is audited as `config_protected_key_changed`. Operator executables
+/// and the gateway-owned registry marker cannot be changed in the raw editor.
+const RAW_REFUSED_KEYS: &[&str] = &[
+    "dispatch.judge_command", "evolution.eval_binary", "company_tools.registry_initialized",
+];
 const RAW_CONFIG_SENSITIVE_KEYS: &[&str] = &[
     "knowledge.owner_self_add",
     "people.manager_team_history",
     "people.bound_history_privacy",
     "people.own_channel_history",
+    "people.member_threads",
     "thinking.persist",
     "dashboard.task_webchat_writeback",
     // RM-173: conversation retention (purge deletes content irreversibly).
@@ -751,6 +755,9 @@ pub(crate) fn sensitive_key_changes(
         RawFile::Config => {
             for key in RAW_REFUSED_KEYS {
                 if toml_at_json(before, key) != toml_at_json(after, key) {
+                    if *key == "company_tools.registry_initialized" {
+                        return Err("公司工具初始化標記由系統管理，不能從原始設定編輯器修改。".into());
+                    }
                     return Err(format!(
                         "`{key}` names an executable and can only be changed from the operator terminal (edit config.toml directly)"
                     ));
@@ -1523,7 +1530,20 @@ impl MethodHandler {
         match kind {
             RawFile::Config => {
                 for s in CONFIG_BOOT_SECTIONS {
-                    if has(s) {
+                    // These channel settings are read at send time. Removing
+                    // only these keys must leave boot-time settings identical.
+                    let send_time_only = if *s == "channels" && has("channels") {
+                        let mut b = before.get("channels").and_then(toml::Value::as_table).cloned().unwrap_or_default();
+                        let mut a = after.get("channels").and_then(toml::Value::as_table).cloned().unwrap_or_default();
+                        for key in ["telegram_table_format", "googlechat_file_delivery", "googlechat_file_folder_id", "googlechat_file_share_with_requester"] {
+                            b.remove(key);
+                            a.remove(key);
+                        }
+                        b == a
+                    } else {
+                        false
+                    };
+                    if has(s) && !send_time_only {
                         restart.push((*s).to_string());
                     }
                 }
@@ -1547,7 +1567,7 @@ impl MethodHandler {
                 if key_changed(before, after, "knowledge.max_source_bytes") {
                     restart.push("knowledge.max_source_bytes".into());
                 }
-                if has("rotation") || has("accounts") || has("account_loading") || has("api") {
+                if has("rotation") || has("accounts") || has("account_loading") || has("account_budget") || has("api") {
                     crate::claude_runner::invalidate_rotator_cache().await;
                     hot.push("rotation".into());
                 }
@@ -1621,6 +1641,23 @@ impl MethodHandler {
 mod tests {
     use super::*;
 
+    #[test]
+    fn raw_editor_refuses_company_tools_registry_initialized_changes() {
+        let parse = |text: &str| text.parse::<toml::Table>().unwrap();
+        let empty = parse("");
+        let initialized = parse("[company_tools]\nregistry_initialized = true");
+        let dotted = parse("company_tools.registry_initialized = true");
+        for after in ["", "[company_tools]\nregistry_initialized = false",
+            "company_tools.registry_initialized = false", "company_tools = {}",
+            "company_tools = 'invalid'", "[company_tools]\nregistry_initialized = 'true'"] {
+            assert!(sensitive_key_changes(&RawFile::Config, &initialized, &parse(after)).is_err());
+        }
+        assert!(sensitive_key_changes(&RawFile::Config, &empty, &initialized).is_err());
+        assert!(sensitive_key_changes(&RawFile::Config, &initialized, &dotted).is_ok());
+        let unrelated = parse("[company_tools]\nregistry_initialized = true\nnew_server_default = 'ask'");
+        assert!(sensitive_key_changes(&RawFile::Config, &initialized, &unrelated).is_ok());
+    }
+
     #[tokio::test]
     async fn employee_tasks_raw_write_audits_deprecation() {
         let home = tempfile::tempdir().unwrap();
@@ -1644,9 +1681,24 @@ mod tests {
     }
 
     #[test]
+    fn account_budget_timezone_raw_validation() {
+        for settings in ["", "[account_budget]", "[account_budget]\ntimezone = 'Asia/Taipei'", "[account_budget]\ntimezone = 'America/New_York'"] {
+            let text = format!("{settings}\n[[accounts]]\nid = 'existing'\nprovider = 'openai'\n");
+            let table = validate_raw(&RawFile::Config, &text).unwrap();
+            assert!(table["accounts"].is_array());
+        }
+        for text in ["account_budget = 42", "[[account_budget]]\ntimezone = 'Asia/Taipei'",
+            "[account_budget]\ntimezone = 'Mars/Olympus'", "[account_budget]\ntimezone = 42",
+            "[account_budget]\ntimezone = true", "[account_budget]\ntimezone = []"] {
+            assert!(validate_raw(&RawFile::Config, text).is_err(), "{text}");
+            assert!(validate_config_table(&text.parse().unwrap()).is_err(), "{text}");
+        }
+    }
+
+    #[test]
     fn dashboard_relaxations_raw_editor_validates_and_audits() {
         let empty = toml::Table::new();
-        for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"),
+        for (section, key) in [("thinking", "persist"), ("people", "own_channel_history"), ("people", "member_threads"),
             ("dashboard", "task_webchat_writeback")] {
             for value in ["true", "false"] {
                 let table = format!("[{section}]\n{key}={value}\n").parse::<toml::Table>().unwrap();

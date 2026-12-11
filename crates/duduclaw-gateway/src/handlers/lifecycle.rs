@@ -85,7 +85,7 @@ impl MethodHandler {
             }
         }
         let home_dir_for_registry = home_dir.clone();
-        Self {
+        let handler = Self {
             workflow_store: tokio::sync::OnceCell::new(),
             workflow_service: tokio::sync::OnceCell::new(),
             registry: Arc::new(RwLock::new(registry)),
@@ -133,7 +133,9 @@ impl MethodHandler {
             tick_hub: RwLock::new(None),
             tick_runtime: tokio::sync::Mutex::new(None),
             live_ctx_cache: Arc::new(live_context::LiveContextCache::default()),
-        }
+        };
+        handler.recover_team_creations().await;
+        handler
     }
 
     /// Inject the explicit edition form-factor override (called once after

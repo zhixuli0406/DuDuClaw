@@ -600,7 +600,7 @@ macro_reflection = false
         let f = fixture().await;
         set_scope(&f, "company");
         duduclaw_core::preset::install_system_operator_preset(f.home.path(), false).unwrap();
-        duduclaw_core::preset::bind(f.home.path(), "root", &f.home.path().join("agents/root"),
+        crate::model_tier::save::bindings::fixture_bind(f.home.path(), "root", &f.home.path().join("agents/root"),
             "system-operator", "test", "test").unwrap();
         for who in ["employee", "manager", "admin"] {
             let value = payload(f.handler.handle("org.chart", json!({}), &context(&f, who)).await);

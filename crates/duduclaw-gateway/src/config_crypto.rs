@@ -216,6 +216,14 @@ fn load_or_create_keyfile(home_dir: &Path) -> Option<[u8; 32]> {
                 Err(e) => return Err(e),
             }
         }
+        // Never replace a lost key while remote MCP credentials still exist.
+        for name in ["servers.json", "company_servers.json", "member_servers.json"] {
+            match std::fs::symlink_metadata(home_dir.join("remote_mcp").join(name)) {
+                Ok(_) => return Err(std::io::Error::other("machine key missing for existing remote MCP secrets")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         let key = duduclaw_security::crypto::CryptoEngine::generate_key()
             .map_err(|_| std::io::Error::other("machine key generation failed"))?;
         let mut options = std::fs::OpenOptions::new();
@@ -238,6 +246,21 @@ fn load_or_create_keyfile(home_dir: &Path) -> Option<[u8; 32]> {
             None
         }
     }
+}
+
+/// Context-bound remote MCP stores share the legacy machine key and wire
+/// cipher. Only writes may initialize a key; reads never repair key loss.
+pub(crate) fn remote_mcp_crypto(
+    home: &Path,
+    create: bool,
+) -> Result<duduclaw_security::crypto::CryptoEngine, String> {
+    let key = zeroize::Zeroizing::new(if create {
+        load_or_create_keyfile(home)
+    } else {
+        load_keyfile(home)
+    }.ok_or("remote MCP encryption key unavailable")?);
+    duduclaw_security::crypto::CryptoEngine::new(&key)
+        .map_err(|_| "remote MCP encryption key unavailable".into())
 }
 
 /// Decrypt a base64-encoded encrypted value using the per-machine keyfile.

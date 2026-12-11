@@ -56,13 +56,37 @@ Personal channel list rows always use a generic channel title, including when al
 
 Member API keys cannot list or read personal channels. Manager team views keep their existing masking and time windows. Full-mode access, search, runs and exports are unchanged by this backend change. See [direct-binding privacy](68-manager-team-history.md) and [identity resolution](25-identity-resolution.md).
 
+## Member threads (v1.88)
+
+In conversation history, open your verified Telegram, LINE, Slack or Google Chat one-to-one conversation and choose **Continue in the workbench**. One member and one AI employee share one thread. The thread view combines that thread's workbench messages with eligible private-channel messages and shows where each message came from. Other WebChat conversations remain separate.
+
+Write in the workbench to receive the reply there. Write in the messaging app to receive the reply in that app. Both sides use the thread's available context; workbench messages are never posted into the messaging app. Channel messages are read-only in the thread view; existing edit/hide controls apply only to workbench messages. While connected, the view refreshes when linked conversations change; after disconnecting, reopen it to load current history.
+
+Only your own currently verified private-message bindings qualify. Messages before verification, hidden or undone rows, group conversations and background tasks are excluded. Discord and WhatsApp DMs are not supported by this feature. Bindings and their effective times are rechecked on each read and context merge; removing or reassigning a binding invalidates its link. Admins and managers have no exception for another member's thread. Member API keys cannot list, open, read or receive live updates for threads. Opening a thread also requires permission to chat with the employee. If identity, ownership, configuration or required audit cannot be confirmed, access is refused.
+
+`[people] member_threads` is a boolean, default `true` in a valid readable configuration. Admins can set it through the audited settings update or advanced configuration editor. `false`, an unreadable/missing/non-regular configuration file, malformed TOML, an invalid value or `own_channel_history=false` disables threads and their live updates. An absent key in a valid configuration uses the default. Changes apply at the next operation without restarting. Turning off threads does not turn off the separate one-time continuation feature while personal channel history is enabled. See [settings](../guides/dashboard-settings.md#member-threads-v188).
+
+For API clients:
+
+| Method | Request | Result |
+|---|---|---|
+| `chat.threads.list` | `{}` | The caller's threads: `thread_id`, `agent_id`, `surfaces: [{channel, history_from}]`, `last_active` |
+| `chat.threads.open` | `{agent_id}` | Own thread ID, workbench `session_id`, and surfaces |
+| `chat.threads.history` | `{thread_id, before?, limit?}` | Merged `messages`, surfaces and `next_before`; default/maximum limit 50 |
+
+Each message includes `surface`, `read_only` and `notice_kind`. Pass `next_before` as `before` to load earlier messages. Owner-addressed sockets receive `thread.updated {thread_id}` invalidations and fetch history again; ownership is checked before delivery. Successful open/history reads require `member_thread_opened` / `member_thread_viewed` audit writes. The shared model context retains recent whole turns within the existing 48 KiB budget, so it may not contain the entire visible history.
+
 ## Continue in a new WebChat
+
+In the dashboard, choose **Key summary** (default) or **Message by message** when continuing in a new conversation. API clients may pass `carry: "summary"` or `carry: "transcript"` (`"verbatim"` is also accepted); this release's handler uses summary when `carry` is omitted. The source is first redacted, then summarized with the employee's utility model, with a 30-second timeout and a 4,000-character output limit. The result is redacted again and stored as `<continued_context ... kind="summary">`. Empty output, timeout or failure returns `summary unavailable; retry with carry=verbatim`; the dialog lets you explicitly choose message-by-message instead. No transcript is substituted automatically. Unknown carry values are rejected. This creates a separate conversation with copied context; use the member thread for ongoing shared context.
+
+
 
 `chat.sessions.continue` accepts `{session_id}` using a source handle or raw ID. Only the active, verified owner of that private channel conversation may call it, including Admin and Owner readers. The caller must also pass the employee's WebChat resume authorization and personal-employee ownership gate. Groups, other people's conversations, member API keys, disabled personal history and unavailable authority are refused with `session not found`. Binding changes during the request return `history authority changed; refresh`.
 
 The response is `{session_id, agent_id, continued_from: {session_id, channel}}`. The outer ID is a fresh resumable WebChat; the nested ID is an opaque source handle, never a raw messaging-session ID. Each call opens a distinct conversation and shares the personal-history read quota: 20 calls per minute and 120 per hour, including those history reads. A quota refusal returns `history rate limited`.
 
-The new conversation belongs to the caller and starts with one visible `continued_from` notice. It contains the last 20 visible user/AI rows at or after the binding cutoff, even for Full readers. Each row passes through the outbound-notice redaction policy in the new conversation's scope, then the shared encoder trims and frames it as `<continued_context>` data. Redaction failure stores a fixed withheld-content notice instead of the original text. Hidden/deleted conversation rows, tools and earlier content are excluded; the display reader's failure notices remain data. No message is written to the messaging conversation, and subsequent WebChat replies do not appear there.
+The new conversation belongs to the caller and starts with one visible `continued_from` notice. With message-by-message carry, it contains the last 20 visible user/AI rows at or after the binding cutoff, even for Full readers. Each row passes through the outbound-notice redaction policy in the new conversation's scope, then the shared encoder trims and frames it as `<continued_context>` data. Redaction failure stores a fixed withheld-content notice instead of the original text. Hidden/deleted conversation rows, tools and earlier content are excluded; the display reader's failure notices remain data. No message is written to the messaging conversation, and subsequent WebChat replies do not appear there.
 
 Creating the session, recording its server-only `continued_from` source ID and inserting the first notice are one transaction. Source changes, revoked authority or a failed mandatory `own_channel_continued` audit prevent commit. Audit records contain viewer, employee and source/new-session digests, without transcript text. Reading the new WebChat reissues its source handle while the reader still owns the verified source; revoked or unavailable source ownership does not grant source access. The dashboard provides **Continue on the web**, with context and a source-conversation link in the new conversation.
 

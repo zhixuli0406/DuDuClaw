@@ -65,9 +65,14 @@ impl Timeline {
     /// Called under the inbox lock: record and assign seq before any eviction.
     pub(super) fn record(&mut self, event: &ProgressEvent) -> Option<u64> {
         if !matches!(event, ProgressEvent::Narration(_) | ProgressEvent::Step(_)
-            | ProgressEvent::Thinking(_) | ProgressEvent::TodoUpdate { .. }) { return None; }
+            | ProgressEvent::Thinking(_) | ProgressEvent::TodoUpdate { .. }
+            | ProgressEvent::AnswerDelta(_) | ProgressEvent::AnswerReset { .. }) { return None; }
         self.next_seq = self.next_seq.saturating_add(1);
         let seq = self.next_seq;
+        // Answer frames share wire order, but never enter persisted process data.
+        if matches!(event, ProgressEvent::AnswerDelta(_) | ProgressEvent::AnswerReset { .. }) {
+            return Some(seq);
+        }
         match event {
             ProgressEvent::Narration(n) => {
                 let index = self.upsert(seq, "narration", &n.id, n.ts_ms);

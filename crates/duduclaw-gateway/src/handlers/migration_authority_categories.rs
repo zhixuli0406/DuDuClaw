@@ -20,7 +20,7 @@ pub(super) fn mcp_plan(home:&Path,item:&ConfirmationItem)->Result<McpPlan> {
     // Re-entering env-based credentials requires the normal encrypted MCP form.
     // The old environment is never silently inherited by the migrated process.
     if item.fields.iter().any(|f|f.name=="env") && text(item,"env")?!="{}" {return Err(Error::Denied);}
-    let definition=McpServerDef {command:text(item,"command")?.into(),args,env:Default::default()};
+    let definition=McpServerDef {cwd: None,command:text(item,"command")?.into(),args,env:Default::default()};
     if !crate::mcp_scan::scan_mcp_server_def(name,&definition).passed {return Err(Error::Denied);}
     if crate::remote_mcp::bridge_def::is_bridge_def(&definition) {return Err(Error::Denied);}
     let before=read_optional(&home.join("agents").join(agent).join(".mcp.json"))?;

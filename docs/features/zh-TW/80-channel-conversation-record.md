@@ -48,13 +48,37 @@ Admin 與直接綁定 Owner 的對話清單、全文讀取範圍維持原樣。�
 
 成員 API 金鑰不能列出或讀取本人通道。主管團隊檢視維持既有的遮蔽與時間範圍。這次後端變更不改 Full 模式、搜尋、執行紀錄或匯出的權限。另見[直接綁定的歷史隱私](68-manager-team-history.md)與[身分解析](25-identity-resolution.md)。
 
+## 成員對話串（v1.88）
+
+在對話紀錄開啟本人已驗證的 Telegram、LINE、Slack 或 Google Chat 一對一對話，點「在工作台接著聊」。每位同仁與每位 AI 員工共用一個對話串，畫面會合併這個串的工作台訊息與符合條件的通道私訊，並標示每則訊息的來源。其他網頁對話仍各自獨立。
+
+在工作台發問，回覆就留在工作台；回通訊軟體發問，回覆就留在該通訊軟體。兩邊都能帶入串內可用的前文，工作台訊息不會代發到通訊軟體。通道訊息在串內只能閱讀，既有的編輯與隱藏操作只適用於工作台訊息。連線中有新內容會更新畫面；離線期間的內容，下次開啟時再載入。
+
+只有本人目前已驗證綁定的私訊能加入。驗證前、已隱藏或撤回的訊息、群組對話與背景任務都不包含在內；Discord 與 WhatsApp 私訊也不支援。每次讀取與合併前文都會重查綁定與生效時間，移除或改綁後原連結立即失效。管理員與主管也不能藉此讀取他人的對話串。成員 API 金鑰不能列出、開啟、讀取或接收串的即時更新；開啟時還須具備與該 AI 員工聊天的權限。無法確認身分、擁有權、設定或必要稽核時，會拒絕存取。
+
+`[people] member_threads` 為布林值，有效且可讀的設定檔中預設為 `true`。管理員可透過有稽核的設定更新或進階設定編輯器修改。設為 `false`、設定檔遺失／無法讀取／不是一般檔案、TOML 格式錯誤、值型別錯誤，或 `own_channel_history=false`，都會停用對話串與即時更新。有效設定未填此鍵則採預設值。修改後下次操作即生效，不必重啟。只關閉對話串時，只要本人通道歷史仍開啟，仍可另開新對話、一次帶入前情。詳見[設定說明](../../guides/dashboard-settings.md#member-threads-v188)。
+
+API 用法：
+
+| 方法 | 請求 | 回應 |
+|---|---|---|
+| `chat.threads.list` | `{}` | 本人的串：`thread_id`、`agent_id`、`surfaces: [{channel, history_from}]`、`last_active` |
+| `chat.threads.open` | `{agent_id}` | 本人的串 ID、工作台 `session_id` 與來源清單 |
+| `chat.threads.history` | `{thread_id, before?, limit?}` | 合併後的 `messages`、來源清單與 `next_before`；筆數預設／上限皆為 50 |
+
+每則訊息含 `surface`、`read_only`、`notice_kind`。將 `next_before` 當成 `before` 可讀取更早的訊息。本人 socket 收到 `thread.updated {thread_id}` 後重新讀取歷史，送出更新前會重查擁有權。開啟與歷史讀取成功前，必須寫入 `member_thread_opened`／`member_thread_viewed` 稽核。模型前文沿用 48 KiB 上限，從最近內容保留完整輪次，因此不保證包含畫面上全部歷史。
+
 ## 在新的網頁對話接著聊
+
+在儀表板另開新對話接續時，可選「重點摘要」（預設）或「逐則帶入」。API 可傳 `carry: "summary"` 或 `carry: "transcript"`，也接受 `"verbatim"`；本版處理器省略 `carry` 時採摘要。來源先去識別化，再交由該員工的工具類模型摘要，等待上限 30 秒、輸出上限 4,000 字；結果再次遮蔽後，以 `<continued_context ... kind="summary">` 保存。空白結果、逾時或失敗會回 `summary unavailable; retry with carry=verbatim`，對話框可明確改選逐則帶入，不會自動換成全文。未知的 `carry` 值會拒絕。此方式會複製前情、另開獨立對話；需要持續共用前文時，請使用成員對話串。
+
+
 
 `chat.sessions.continue` 接受 `{session_id}`，可使用來源 handle 或原始識別碼。只有啟用中、已驗證綁定該私訊的本人可以接續，Admin 與 Owner 也相同；還須通過該員工的 WebChat resume 權限與個人員工擁有者檢查。群組、他人對話、成員 API 金鑰、設定關閉或無法確認權限，一律回 `session not found`。請求期間綁定變更則回 `history authority changed; refresh`。
 
 回應為 `{session_id, agent_id, continued_from: {session_id, channel}}`。外層是可由 socket resume 的新網頁對話，內層是來源的不透明 handle，不回傳來源通道的原始識別碼。每次呼叫各開一段新對話，與本人歷史讀取共用每分鐘 20 次、每小時 120 次的額度；超過時回 `history rate limited`。
 
-新對話歸呼叫者所有，第一則是可見的 `continued_from` 前情通知，取綁定截止後最後 20 則可見使用者／AI 訊息，Full 讀者也套用截止。每則先以新對話為範圍套用通知重新遮蔽政策，再由共用編碼器截短、跳脫並包成 `<continued_context>` 資料區塊。遮蔽失敗只保存固定的內容未載入提示。隱藏、撤回、工具訊息與截止前內容不帶入；歷史畫面可見的失敗通知仍視為資料。原通道對話完全不寫入，Telegram 等通訊軟體看不到後續網頁內容。
+新對話歸呼叫者所有，第一則是可見的 `continued_from` 前情通知。選擇逐則帶入時，取綁定截止後最後 20 則可見使用者／AI 訊息，Full 讀者也套用截止。每則先以新對話為範圍套用通知重新遮蔽政策，再由共用編碼器截短、跳脫並包成 `<continued_context>` 資料區塊。遮蔽失敗只保存固定的內容未載入提示。隱藏、撤回、工具訊息與截止前內容不帶入；歷史畫面可見的失敗通知仍視為資料。原通道對話完全不寫入，Telegram 等通訊軟體看不到後續網頁內容。
 
 新 session、僅供伺服器使用的 `continued_from` 原始來源欄位與首則通知同交易寫入；來源變動、授權撤回或必要的 `own_channel_continued` 稽核失敗都不提交。稽核只含呼叫者、員工及來源／新對話 digest，不含本文。讀取新對話歷史時，仍有來源本人綁定才重新簽發來源 handle；失去綁定不會因此取得來源權限。儀表板提供「在網頁接著聊」，新對話可查看接續前情與原對話連結。
 

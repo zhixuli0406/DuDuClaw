@@ -239,14 +239,14 @@ pub(crate) fn classify_primary_failure(failure: PrimaryFailure<'_>) -> FallbackD
 
 /// RM-204: a prompt-too-large refusal may hand over only to an engine without
 /// the single-argument limit (Claude, Codex, the API runtime). When the
-/// configured fallback has the same limit, it would refuse the same way.
+/// chain has no such engine, refuse the chain; otherwise skip limited hops.
 pub(crate) fn apply_fallback_engine_limits(
     decision: FallbackDecision,
-    fallback: Option<&crate::runtime::RuntimeType>,
+    fallbacks: &[crate::runtime::RuntimeType],
 ) -> FallbackDecision {
     match decision {
         FallbackDecision::Eligible(FallbackTrigger::PromptTooLarge)
-            if fallback.is_none_or(|fb| crate::runtime::prompt_budget::runtime_has_single_argument_limit(*fb)) =>
+            if fallbacks.iter().take(3).all(|fb| crate::runtime::prompt_budget::runtime_has_single_argument_limit(*fb)) =>
         {
             FallbackDecision::Refused(FallbackRefusal::PromptTooLarge)
         }
@@ -605,13 +605,13 @@ mod tests {
         let decision = err(&error);
         assert_eq!(decision, Eligible(FallbackTrigger::PromptTooLarge));
         for fallback in [RuntimeType::Claude, RuntimeType::Codex, RuntimeType::OpenAiCompat] {
-            assert_eq!(apply_fallback_engine_limits(decision, Some(&fallback)), decision, "{fallback:?}");
+            assert_eq!(apply_fallback_engine_limits(decision, &[fallback]), decision, "{fallback:?}");
         }
-        assert_eq!(apply_fallback_engine_limits(decision, Some(&RuntimeType::Grok)), Refused(FallbackRefusal::PromptTooLarge));
-        assert_eq!(apply_fallback_engine_limits(decision, None), Refused(FallbackRefusal::PromptTooLarge));
+        assert_eq!(apply_fallback_engine_limits(decision, &[RuntimeType::Grok]), Refused(FallbackRefusal::PromptTooLarge));
+        assert_eq!(apply_fallback_engine_limits(decision, &[]), Refused(FallbackRefusal::PromptTooLarge));
         // Any other decision passes through unchanged.
         let other = Eligible(FallbackTrigger::ProcessError);
-        assert_eq!(apply_fallback_engine_limits(other, Some(&RuntimeType::Grok)), other);
+        assert_eq!(apply_fallback_engine_limits(other, &[RuntimeType::Grok]), other);
         // An ordinary engine-local refusal is not mistaken for it.
         let engine_local = duduclaw_agent::mcp_spawn_gate::engine_local_spawn_gate_error("Codex 外部設定 x");
         assert_eq!(err(&engine_local), Eligible(FallbackTrigger::EngineLocalConfig));

@@ -81,3 +81,23 @@ describe('ActivityFeed partial-load notice (L2)', () => {
     expect(screen.queryByText(PARTIAL_NOTICE)).toBeNull();
   });
 });
+
+describe('ActivityFeed AI service outages', () => {
+  it('shows all outage transitions as localized headlines without raw provider details or folding', () => {
+    useTasksStore.setState({
+      activities: [
+        ev('q', 'quota_outage', 'bot', 'secret quota detail'),
+        ev('qr', 'quota_outage_recovered', 'bot', 'secret recovered detail'),
+        ev('a', 'auth_outage', 'bot', 'secret auth detail'),
+        ev('ar', 'auth_outage_recovered', 'bot', 'secret auth recovered detail'),
+      ],
+      activitiesPartialError: null,
+    });
+    renderWithProviders(<ActivityFeed />);
+    expect(screen.getByText('AI service usage limit reached')).toBeInTheDocument();
+    expect(screen.getByText('AI service sign-in is no longer valid')).toBeInTheDocument();
+    expect(screen.getAllByText('AI service has recovered')).toHaveLength(2);
+    expect(screen.queryByText(/secret/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/consecutive updates/i)).not.toBeInTheDocument();
+  });
+});

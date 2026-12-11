@@ -143,11 +143,11 @@ pub fn require_substituted_catalog_model(
 /// The provider id (as the pricing table names it) of the vendor whose models
 /// a catalog runtime's own entries are; `None` for multi-vendor runtimes.
 fn runtime_vendor(runtime: duduclaw_core::types::RuntimeType) -> Option<&'static str> {
+    // Preserve this gate's original scope: other CLI catalogs may proxy models
+    // from multiple publishers. Billing attribution must not widen that gate.
     match runtime.as_str() {
-        "claude" => Some("anthropic"),
-        "codex" => Some("openai"),
-        "grok" => Some("xai"),
-        "gemini" => Some("gemini"),
+        "claude" | "codex" | "grok" =>
+            duduclaw_core::runtime_catalog::vendor_for_runtime(runtime.as_str()),
         _ => None,
     }
 }
@@ -171,6 +171,18 @@ pub fn validate_write(home: &Path, file: &Path, before: &str, after: &str) -> Re
     } else if new.contains_key("product") && old.get("product") != new.get("product") {
         return Err("Product profile may only be configured by the installation".into());
     }
+    // All generic configuration adapters share this final-artifact check too.
+    if file.file_name().and_then(|n| n.to_str()) == Some("agent.toml") {
+        let agent = file.parent().and_then(|dir| dir.file_name()).and_then(|n| n.to_str())
+            .ok_or_else(|| crate::model_tier::save::SaveRefusal {
+                field: "agent.toml".into(), refusal: crate::model_tier::TierRefusal::CapsUnreadable,
+            }.encode())?;
+        crate::model_tier::save::check_text(home, agent, before, after)
+            .and_then(|permit| permit.revalidate()).map_err(|error| error.encode())?;
+    } else if file.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
+        crate::model_tier::save::check_global_text(home, before, after)
+            .and_then(|permit| permit.revalidate()).map_err(|error| error.encode())?;
+    }
     validate_table(load(home)?, &new)
 }
 
@@ -184,6 +196,18 @@ pub fn payload(home: &Path) -> Result<serde_json::Value, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vendor_map_matches_policy_attribution() {
+        use duduclaw_core::{runtime_catalog::vendor_for_runtime, types::RuntimeType};
+        for runtime in RuntimeType::ALL {
+            let expected = match runtime.as_str() {
+                "claude" => Some("anthropic"), "codex" => Some("openai"), "grok" => Some("xai"), _ => None,
+            };
+            assert_eq!(super::runtime_vendor(*runtime), expected);
+            if let Some(expected) = expected { assert_eq!(vendor_for_runtime(runtime.as_str()), Some(expected)); }
+        }
+    }
+
     use super::*;
     #[test]
     fn raw_editor_cannot_remove_or_replace_installation_profile() {

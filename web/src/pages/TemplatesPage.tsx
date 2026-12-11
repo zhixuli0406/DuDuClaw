@@ -1,3 +1,4 @@
+import { TeamCreationResult } from '@/components/shared/TeamCreationResult';
 import { TemplateSelfCreate } from '@/components/self-create/TemplateSelfCreate';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useIntl } from 'react-intl';
@@ -75,7 +76,7 @@ export function TemplatesPage() {
     setCopyPreview(null);
     return () => { reviewRequest.current++; };
   }, [mode, name, description, agent, detail, members, skills, allowed, denied, displayName, department, boundUsers]);
-  const [result, setResult] = useState<{ success: boolean; agents: string[]; warning?: string; error?: string | null; seat_limit?: unknown } | null>(null);
+  const [result, setResult] = useState<Awaited<ReturnType<typeof templateLibrary.apply>> | null>(null);
 
   const load = useCallback(async () => {
     if (!isAdmin) return;
@@ -174,7 +175,7 @@ export function TemplatesPage() {
           department, bound_users: boundUsers, reviewed: true,
         });
         setResult(applied);
-        // A partial team has committed employees. Never retry the whole batch.
+        // Keep final results visible; retrying would create a new batch.
         if (applied.warning) toast.info(t(applied.warning === 'template_changed' ? 'templates.templateChanged' : applied.warning === 'binding_failed' ? 'templates.bindingFailed' : applied.warning === 'seat_limit' ? 'agents.seatLimit.title' : 'templates.creationFailed'));
         void fetchAgents().catch(() => {});
         return;
@@ -284,12 +285,13 @@ export function TemplatesPage() {
         <DialogContent className="max-h-[90svh] overflow-y-auto sm:max-w-2xl" showClose={!busy}>
           <DialogHeader><DialogTitle>{t(`templates.${mode ?? 'edit'}`)}</DialogTitle><DialogDescription>{t(mode === 'apply' ? 'templates.applyHelp' : 'templates.copyHelp')}</DialogDescription></DialogHeader>
           {result ? (
-            <div className="space-y-4" role="status">
-              {!(result.warning === 'seat_limit' && result.agents.length === 0) && <p>{t(result.success ? 'templates.applied' : 'templates.partial')}</p>}
+            <div className="space-y-4" role={result.steps?.length ? undefined : 'status'}>
+              {!result.steps?.length && !(result.warning === 'seat_limit' && result.agents.length === 0) && <p>{t(result.success ? 'templates.applied' : 'templates.partial')}</p>}
               {seatLimitOf(result.seat_limit) ? <SeatLimitNotice info={seatLimitOf(result.seat_limit)!} />
-                : result.error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{result.error}</p>}
+                : !result.steps?.length && result.error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{result.error}</p>}
               {result.warning === 'template_changed' && <p role="alert">{t('templates.templateChanged')}</p>}
-              <ul className="space-y-2">{result.agents.map((id) => <li key={id}><Link className="inline-flex items-center gap-2 text-brand underline" to={`/agents/${encodeURIComponent(id)}`}><ActorAvatar actorType="agent" name={id} />{id}</Link></li>)}</ul>
+              <TeamCreationResult result={result} />
+              <ul className="space-y-2">{(!result.steps?.length ? result.agents : []).map((id) => <li key={id}><Link className="inline-flex items-center gap-2 text-brand underline" to={`/agents/${encodeURIComponent(id)}`}><ActorAvatar actorType="agent" name={id} />{id}</Link></li>)}</ul>
             </div>
           ) : review ? (
             <div className="space-y-4">

@@ -450,14 +450,16 @@ impl MethodHandler {
         };
         let decider = format!("{}:{}", ctx.role, ctx.user_id);
         let decider_dept = self.user_department(&ctx.user_id).await;
+        let grants = crate::dept_grants::DeptGrantView::load(self, ctx).await;
         let outcome = match store
-            .decide(
+            .decide_with_skill_grant(
                 &id,
                 &decider,
                 &ctx.role.to_string(),
                 decider_dept.as_deref(),
                 approve,
                 &reason,
+                Some(&grants),
             )
             .await
         {
@@ -505,7 +507,8 @@ impl MethodHandler {
                     json!({ "status": "pending", "stage": "awaiting_admin" }),
                 )
             }
-            crate::install_requests::DecideOutcome::ReadyToExecute => {
+            crate::install_requests::DecideOutcome::ReadyToExecute
+            | crate::install_requests::DecideOutcome::ApprovedByManager => {
                 let req = match store.get(&id).await {
                     Ok(Some(r)) => r,
                     _ => {
@@ -515,6 +518,12 @@ impl MethodHandler {
                         );
                     }
                 };
+                if outcome == crate::install_requests::DecideOutcome::ApprovedByManager {
+                    crate::dept_grants::record_grant_use(self, ctx,
+                        req.payload.get("scope").and_then(Value::as_str).unwrap_or(""),
+                        crate::dept_grants::GrantGroup::SkillsInstall,
+                        crate::dept_grants::GrantAction::Decide, "install_requests.decide").await;
+                }
                 let exec = self.execute_approved_install(&req, &ctx.user_id).await;
                 let ok = exec.is_ok();
                 let _ = store
@@ -561,6 +570,12 @@ impl MethodHandler {
         req: &crate::install_requests::InstallRequest,
         decider: &str,
     ) -> Result<Value, String> {
+        if req.status != crate::install_requests::RequestStatus::Approved
+            || (req.admin_by.is_none() && req.manager_by.is_none())
+        {
+            return Err("Install request requires final Admin or authorized manager approval".into());
+        }
+        req.recheck_manager_install(&self.home_dir, decider)?;
         // SR5 item 1: a Personal employee's install runs only for its owner's
         // request, audited as a config write (protected mode; fail closed).
         if let Some(employee) = super::skills_install_target::request_employee(req) {
@@ -621,7 +636,7 @@ impl MethodHandler {
                 Ok(json!({ "skill_name": installed, "scope": scope }))
             }
             "mcp" => {
-                use duduclaw_agent::mcp_template::{McpServerDef, add_server_to_config};
+                use duduclaw_agent::mcp_template::{McpServerDef};
                 let agent_id = req
                     .payload
                     .get("agent_id")
@@ -651,17 +666,18 @@ impl MethodHandler {
                     ));
                 }
                 // SR5 item 1: live employee only (F6h gate + lifecycle read).
-                let agent_dir = super::skills_install_target::live_employee_dir(&self.home_dir, agent_id)
+                let _agent_dir = super::skills_install_target::live_employee_dir(&self.home_dir, agent_id)
                     .map_err(|e| format!("agent '{agent_id}': {e}"))?;
-                let ad = agent_dir.clone();
                 let sn = server_name.to_string();
                 let d = def.clone();
                 let home = self.home_dir.clone();
                 let aid = agent_id.to_string();
+                let actor = decider.to_owned();
                 tokio::task::spawn_blocking(move || {
                     let (installed, _) =
                         crate::remote_mcp::bridge_def::prepare_for_install(&home, &aid, &sn, &d)?;
-                    add_server_to_config(&ad, &sn, &installed)
+                    crate::company_tools_install::install_to_agent(&home, &aid, &sn, &installed, &actor,
+                        duduclaw_core::company_tools::Origin::Import)
                 })
                 .await
                 .map_err(|e| format!("join: {e}"))??;
@@ -750,5 +766,74 @@ impl MethodHandler {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn execute_approved_install_requires_live_final_approval() {
+        use crate::install_requests::{InstallRequestStore, RequestStatus};
+
+        let f = crate::dept_grants::tests::fixture().await;
+        crate::team_edition::record(&f.home, duduclaw_core::EditionProfile::Enterprise);
+        let store = InstallRequestStore::open(&f.home).unwrap();
+        let content = |name: &str| format!(
+            "name: {name}\ndescription: A helpful guide\n\n# Guide\n\nHelpful, harmless steps.\n"
+        );
+        let id = store.create(
+            "skill", "test", "test", &f.emp.user_id, "emp@example.test", "employee",
+            Some("sales"), "Low", &json!([]),
+            &json!({"scope": "a1", "content": content("dashboard-admin-final")}), 3600,
+        ).await.unwrap();
+        let mut request = store.get(&id).await.unwrap().unwrap();
+        request.status = RequestStatus::Approved;
+        request.admin_by = Some(format!("admin:{}", f.admin.user_id));
+        let result = f.h.execute_approved_install(&request, &f.admin.user_id).await;
+        assert!(result.is_ok(), "Admin final approval: {result:?}");
+        assert!(f.home.join("agents/a1/SKILLS/dashboard-admin-final.md").is_file());
+
+        request.admin_by = None;
+        request.manager_by = Some(format!("manager:{}", f.mgr_a.user_id));
+        request.payload = json!({"scope": "a2", "content": content("dashboard-manager-final")});
+        let result = f.h.execute_approved_install(&request, &f.mgr_a.user_id).await;
+        assert!(result.is_ok(), "Manager final approval with live grant: {result:?}");
+        assert!(f.home.join("agents/a2/SKILLS/dashboard-manager-final.md").is_file());
+
+        let approval_error = "Install request requires final Admin or authorized manager approval";
+        let manager_error = "主管的直接安裝技能授權已失效，未安裝。";
+        request.payload = json!({"scope": "a1", "content": content("dashboard-refused-final")});
+        // Every non-approved status refuses, even with an Admin signature.
+        for status in [RequestStatus::Pending, RequestStatus::Denied, RequestStatus::Expired] {
+            request.status = status;
+            for admin_by in [None, Some(format!("admin:{}", f.admin.user_id))] {
+                request.admin_by = admin_by;
+                assert_eq!(
+                    f.h.execute_approved_install(&request, &f.mgr_a.user_id).await,
+                    Err(approval_error.into()),
+                );
+            }
+        }
+        request.status = RequestStatus::Approved;
+        request.admin_by = None;
+        request.manager_by = None;
+        assert_eq!(
+            f.h.execute_approved_install(&request, &f.mgr_a.user_id).await,
+            Err(approval_error.into()),
+        );
+        request.manager_by = Some(format!("manager:{}", f.mgr_a.user_id));
+        assert_eq!(
+            f.h.execute_approved_install(&request, &f.mgr_b.user_id).await,
+            Err(manager_error.into()),
+        );
+        // The same final approval stops authorizing execution after revocation.
+        f.db.set_dept_grants(&f.admin.user_id, &f.mgr_a.user_id, "sales", &[], true).unwrap();
+        assert_eq!(
+            f.h.execute_approved_install(&request, &f.mgr_a.user_id).await,
+            Err(manager_error.into()),
+        );
+        assert!(!f.home.join("agents/a1/SKILLS/dashboard-refused-final.md").exists());
     }
 }

@@ -1,5 +1,6 @@
+import { useSystemStore } from './system-store';
 import { create } from 'zustand';
-import { api, type ContinuedConversation, type ChatSessionHistory, type ChatSessionSummary } from '@/lib/api';
+import { api, type ConversationCarry, type MemberThread, type ThreadHistory, type ContinuedConversation, type ChatSessionHistory, type ChatSessionSummary } from '@/lib/api';
 import { client } from '@/lib/ws-client';
 import { isConversationSession, sessionChannel } from '@/lib/session-channel';
 import { hasMinRole } from '@/lib/roles';
@@ -23,14 +24,29 @@ interface ConversationsState {
   readonly continueError: boolean;
   readonly viewIssue: 'missing' | 'changed' | null;
   readonly continuedFrom: ContinuedConversation | null;
-  continueOnWeb: () => Promise<boolean>;
+  readonly threads: readonly MemberThread[];
+  readonly threadsAvailable: boolean;
+  readonly activeThreadId: string | null;
+  readonly threadHistory: ThreadHistory | null;
+  readonly threadStatus: ConversationsStatus;
+  readonly threadIssue: 'disabled' | 'unavailable' | null;
+  readonly threadLoadingMore: boolean;
+  readonly threadBindingsChanged: boolean;
+  fetchThreads: () => Promise<void>;
+  openThread: (agentId: string) => Promise<boolean>;
+  loadThread: (threadId: string, older?: boolean) => Promise<void>;
+  leaveThread: () => void;
+  cancelContinue: () => void;
+  continueOnWeb: (carry?: ConversationCarry) => Promise<boolean>;
   fetch: () => Promise<void>;
-  resume: (session: ChatSessionSummary) => Promise<boolean>;
+  resume: (session: ChatSessionSummary, preserveThread?: boolean) => Promise<boolean>;
   refreshView: () => Promise<void>;
   refreshReconnected: () => Promise<void>;
   refreshUnanswered: (isCurrent: () => boolean) => Promise<void>;
   startNew: () => void;
 }
+let threadEpoch = 0;
+let threadListEpoch = 0;
 let fetchEpoch = 0;
 let resumeEpoch = 0;
 const inFlight = new Map<string, Promise<void>>();
@@ -80,12 +96,88 @@ function storedUserIndex(local: ChatMessage, rows: readonly { id?: number; role:
   return match;
 }
 
+export function threadConversationRows(threads: readonly MemberThread[]): ChatSessionSummary[] {
+  return threads.map(thread => ({ ...thread, session_id: thread.thread_id, title: '', turns: 0, tokens: 0 }));
+}
+const emptyThread = { activeThreadId: null, threadHistory: null, threadStatus: 'idle', threadIssue: null, threadLoadingMore: false, threadBindingsChanged: false } as const;
 const emptyView = { viewOnly: false, viewLoading: false, viewError: false, readOnlyView: null, continuing: false, continueError: false, viewIssue: null, continuedFrom: null } as const;
 export const useConversationsStore = create<ConversationsState>((set, get) => {
   client.subscribe('chat.sessions.updated', () => { void get().fetch(); });
+  client.subscribe('thread.updated', (payload) => {
+    const id = (payload as { thread_id?: string })?.thread_id;
+    void get().fetchThreads();
+    if (id && id === get().activeThreadId) void get().loadThread(id);
+  });
   return {
-    sessions: [], status: 'idle', ...emptyView,
+    sessions: [], status: 'idle', ...emptyView, ...emptyThread, threads: [], threadsAvailable: false,
+    fetchThreads: async () => {
+      const ticket = ++threadListEpoch;
+      const identity = conversationIdentityKey();
+      if (useSystemStore.getState().status?.edition_profile !== 'enterprise') {
+        set({ threads: [], threadsAvailable: false }); return;
+      }
+      try {
+        const threads = await api.chatThreads.list();
+        if (ticket !== threadListEpoch || identity !== conversationIdentityKey()) return;
+        if (!Array.isArray(threads)) throw new Error('invalid threads');
+        set({ threads, threadsAvailable: true });
+      } catch {
+        if (ticket === threadListEpoch && identity === conversationIdentityKey()) set({ threads: [], threadsAvailable: false });
+      }
+    },
+    leaveThread: () => { ++threadEpoch; set({ ...emptyThread }); },
+    openThread: async (agentId) => {
+      const ticket = ++threadEpoch;
+      const identity = conversationIdentityKey();
+      set({ ...emptyThread, threadStatus: 'loading' });
+      try {
+        const opened = await api.chatThreads.open(agentId);
+        if (ticket !== threadEpoch || identity !== conversationIdentityKey()) return false;
+        if (opened.agent_id !== agentId || !opened.session_id.startsWith('webchat:')) throw new Error('invalid thread');
+        const resumed = await get().resume({ session_id: opened.session_id, agent_id: agentId, title: '', last_active: '', turns: 0, tokens: 0, channel: 'webchat' }, true);
+        if (!resumed || ticket !== threadEpoch || identity !== conversationIdentityKey()) return false;
+        set({ activeThreadId: opened.thread_id, threadStatus: 'loading' });
+        await get().loadThread(opened.thread_id);
+        return identity === conversationIdentityKey() && get().activeThreadId === opened.thread_id && get().threadStatus === 'ready';
+      } catch {
+        if (ticket === threadEpoch && identity === conversationIdentityKey()) set({ ...emptyThread, threadStatus: 'error', threadIssue: 'unavailable' });
+        return false;
+      }
+    },
+    loadThread: async (threadId, older = false) => {
+      if (useSystemStore.getState().status?.edition_profile === 'personal') {
+        ++threadEpoch;
+        set({ ...emptyThread, activeThreadId: threadId, threadStatus: 'error', threadIssue: 'disabled' }); return;
+      }
+      if (older && (get().threadLoadingMore || !get().threadHistory?.next_before)) return;
+      const ticket = ++threadEpoch;
+      const identity = conversationIdentityKey();
+      const previous = get().threadHistory;
+      const before = older ? previous?.next_before ?? undefined : undefined;
+      set({ activeThreadId: threadId, threadStatus: previous?.thread_id === threadId ? 'ready' : 'loading', threadLoadingMore: older, threadIssue: null,
+        ...(previous?.thread_id === threadId ? {} : { threadHistory: null }) });
+      try {
+        const history = await api.chatThreads.history(threadId, before);
+        if (ticket !== threadEpoch || identity !== conversationIdentityKey() || get().activeThreadId !== threadId) return;
+        if (history.thread_id !== threadId || !history.session_id.startsWith('webchat:') || !Array.isArray(history.messages)
+          || history.messages.some(row => !Number.isInteger(row.id) || (row.surface !== 'webchat' && row.read_only !== true))) throw new Error('invalid thread');
+        if (!older && (useChatStore.getState().sessionId !== history.session_id || get().viewOnly || !useChatStore.getState().resumedExplicitly)) {
+          const resumed = await get().resume({ session_id: history.session_id, agent_id: history.agent_id, title: '', last_active: '', turns: 0, tokens: 0, channel: 'webchat' }, true);
+          if (!resumed || ticket !== threadEpoch || identity !== conversationIdentityKey()) return;
+        }
+        set({ activeThreadId: threadId, threadHistory: { ...history, messages: older && previous
+          ? [...history.messages, ...previous.messages.filter(row => !history.messages.some(old => old.id === row.id)
+            && history.surfaces.some(surface => surface.channel === row.surface && Date.parse(row.timestamp) >= Date.parse(surface.history_from)))] : history.messages }, threadStatus: 'ready', threadLoadingMore: false,
+          threadBindingsChanged: !!previous && previous.thread_id === threadId && previous.surfaces.some(surface => surface.channel !== 'webchat'
+            && !history.surfaces.some(next => next.channel === surface.channel && next.history_from === surface.history_from)) });
+      } catch (error) {
+        if (ticket !== threadEpoch || identity !== conversationIdentityKey()) return;
+        set({ threadHistory: null, threadStatus: 'error', threadLoadingMore: false,
+          threadIssue: error instanceof Error && error.message === 'member threads disabled' ? 'disabled' : 'unavailable' });
+      }
+    },
     fetch: () => {
+      void get().fetchThreads();
       const key = scopeKey();
       const existing = inFlight.get(key);
       if (existing) return existing;
@@ -106,7 +198,8 @@ export const useConversationsStore = create<ConversationsState>((set, get) => {
       inFlight.set(key, request);
       return request;
     },
-    resume: async (session) => {
+    resume: async (session, preserveThread = false) => {
+      if (!preserveThread) get().leaveThread();
       const ticket = ++resumeEpoch;
       const key = scopeKey();
       lastTarget = session;
@@ -165,7 +258,12 @@ export const useConversationsStore = create<ConversationsState>((set, get) => {
         return false;
       }
     },
-    continueOnWeb: async () => {
+    cancelContinue: () => {
+      if (!get().continuing) return;
+      ++resumeEpoch;
+      set({ continuing: false, continueError: false });
+    },
+    continueOnWeb: async (carry = 'transcript') => {
       const source = get().readOnlyView;
       if (!source?.continue_available || get().continuing || source.privacy_mode === 'masked') return false;
       const ticket = resumeEpoch;
@@ -173,7 +271,7 @@ export const useConversationsStore = create<ConversationsState>((set, get) => {
       const previousTarget = lastTarget;
       set({ continuing: true, continueError: false });
       try {
-        const result = await api.chatSessions.continue(source.session_id);
+        const result = await api.chatSessions.continue(source.session_id, carry);
         if (ticket !== resumeEpoch || key !== scopeKey()) return false;
         if (result.agent_id !== source.agent_id || !result.session_id.startsWith('webchat:')) throw new Error('invalid continuation');
         const opened = await get().resume({ session_id: result.session_id, agent_id: result.agent_id,
@@ -267,6 +365,7 @@ export const useConversationsStore = create<ConversationsState>((set, get) => {
     },
     refreshView: async () => { if (lastTarget) await get().resume(lastTarget); },
     startNew: () => {
+      get().leaveThread();
       ++resumeEpoch; lastTarget = null;
       if (get().viewOnly) useChatStore.getState().discardHistory();
       set({ ...emptyView });
@@ -291,11 +390,11 @@ export const useConversationsStore = create<ConversationsState>((set, get) => {
 });
 
 function invalidateViews() {
-  ++fetchEpoch; ++resumeEpoch; lastTarget = null;
+  ++threadEpoch; ++threadListEpoch; ++fetchEpoch; ++resumeEpoch; lastTarget = null;
   // An earlier promise must not collapse a new request after a privilege or
   // account transition back to the same scope string.
   inFlight.clear();
-  useConversationsStore.setState({ sessions: [], status: 'idle', ...emptyView });
+  useConversationsStore.setState({ sessions: [], threads: [], threadsAvailable: false, status: 'idle', ...emptyView, ...emptyThread });
 }
 useAuthStore.subscribe((next, previous) => {
   const identityChanged = next.user?.id !== previous.user?.id || (!!previous.jwt && !next.jwt);
@@ -314,4 +413,11 @@ useChatStore.subscribe((next, previous) => {
     || (next.historyReplyRevision !== previous.historyReplyRevision && !next.isStreaming
       && next.messages.at(-1)?.role !== 'user')) void useConversationsStore.getState().refreshReconnected();
   if ((next.selectedAgentId !== previous.selectedAgentId || next.resolvedAgent?.id !== previous.resolvedAgent?.id) && !selectingForResume) invalidateViews();
+});
+
+useSystemStore.subscribe((next, previous) => {
+  if (next.status?.edition_profile !== previous.status?.edition_profile) {
+    void useConversationsStore.getState().fetchThreads();
+    if (next.status?.edition_profile !== 'enterprise') useConversationsStore.getState().leaveThread();
+  }
 });

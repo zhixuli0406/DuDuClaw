@@ -417,6 +417,9 @@ pub async fn run_forget_steps(
             plan.status
         ));
     }
+    // Also revoke native context when this plan has no external message steps.
+    // An offline CLI persists the request for the sole gateway writer.
+    crate::native_sessions::sweep::remove_session(home, &plan.document.selector.session)?;
     let steps = engine
         .forget_steps(plan_id)
         .await

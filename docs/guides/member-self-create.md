@@ -8,10 +8,12 @@ Enterprise members and managers can use **Create my AI employee** (`/me/self-cre
 
 1. Choose an opened company template. Each card shows its description, skill names and disabled capabilities. Only the reviewed summary is shown.
 2. Enter a display name of 1–64 characters without control characters.
-3. Review the template and name. The employee belongs to you and is your responsibility. Your avatar can assign work to it; it cannot initiate assignments to other AI employees.
+3. Review the template and name. For a regular employee template, the employee belongs to you and is your responsibility. Your avatar can assign work to it; it cannot initiate assignments to other AI employees.
 4. Confirm creation. On success, choose **Start chatting** or **Back to list**.
 
 A full personal quota disables creation and keeps your own employee list visible. Delete one employee or ask the administrator to adjust your limit. A full company quota requires administrator action. The page does not list other people's employees. If no templates are opened, ask your administrator. If a template changes, reload and select it again. Rate-limited creation asks you to wait 60 minutes; an invalid name can be corrected in the name field.
+
+The server treats the company template configured as your AI avatar as avatar creation: if you have no avatar, it creates your Personal avatar without consuming a company seat or your self-created employee quota. If you already have an avatar, creation is refused. The avatar keeps the existing avatar permissions and does not appear in the self-created employee list. All other templates still consume a company seat and count toward your quota. Only the administrator-configured avatar template qualifies; request flags cannot make an ordinary employee seat-free.
 
 ## Delete an employee
 

@@ -45,6 +45,7 @@ impl MethodHandler {
             let paths = duduclaw_redaction::ManagerPaths::under_home(&home);
             duduclaw_redaction::vault::key::subject_path(&subject, &paths.key_dir)
                 .map_err(|_| "金鑰對象無效。")?;
+            let mut rotation_authorized = false;
             let rotated = duduclaw_redaction::VaultStore::open(&paths.vault_db, &paths.key_dir)
                 .and_then(|vault| vault.rotate_key_authorized(&subject, || {
                     use duduclaw_redaction::error::RedactionError;
@@ -59,8 +60,16 @@ impl MethodHandler {
                     // ciphertext or the CSRF proof, including in error responses.
                     db.log_action(Some(&ctx.user_id), "redaction.keys.rotate_requested", Some(&subject), None, None)
                         .map_err(|_| refused())?;
+                    rotation_authorized = true;
+                    crate::native_sessions::sweep::wipe_all(&home).map_err(|_| refused())?;
                     Ok(())
                 }));
+            // Fence calls admitted during the key transaction too, including
+            // recovery from a partially completed rotation.
+            if rotation_authorized {
+                crate::native_sessions::sweep::wipe_all(&home)
+                    .map_err(|_| "原生對話紀錄清理尚未完成，請確認狀態後再操作。")?;
+            }
             match rotated {
                 Ok(generation) => {
                     db.log_action(Some(&ctx.user_id), METHOD, Some(&subject),

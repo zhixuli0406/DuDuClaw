@@ -53,6 +53,10 @@ impl MethodHandler {
             "ping" => WsFrame::ok_response("", json!({ "pong": true })),
             "hello-ok" => self.handle_hello_ok(params),
             "tools.catalog" => self.handle_tools_catalog(params),
+            "tools.third_party_rows" => {
+                require_admin!();
+                boxed_frame(|| self.handle_tools_third_party_rows(params, ctx)).await
+            }
             "tools.builtin_catalog" => {
                 // Non-sensitive static catalog for the capability editor picker;
                 // any authenticated user (same tier as `agents.list`) may read it.
@@ -619,9 +623,17 @@ impl MethodHandler {
                 boxed_frame(|| self.handle_license_sync()).await
             }
 
+            "accounts.refresh_models" => {
+                require_admin!();
+                boxed_frame(|| self.handle_accounts_refresh_models(params)).await
+            }
             "accounts.list" => {
                 require_admin!();
                 boxed_frame(|| self.handle_accounts_list()).await
+            }
+            "accounts.vendor_budget.set" => {
+                require_admin!();
+                boxed_frame(|| self.handle_vendor_budget_set(params, ctx, conn)).await
             }
             "accounts.budget_summary" => {
                 require_manager!();

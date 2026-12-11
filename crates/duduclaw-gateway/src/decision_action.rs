@@ -50,6 +50,8 @@
 /// subsystem filed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecisionSource {
+    /// An owner question; answers never authorize an action.
+    OwnerAsk,
     /// A goal-loop task parked awaiting a human (`TaskStore`).
     Goal,
     /// A goal-loop kickoff gate — an `ApprovalBroker` row that must clear
@@ -71,12 +73,17 @@ pub enum DecisionSource {
     /// for it, so no button is ever rendered or accepted. It exists as a
     /// source so the card rides `notify_push` and its quiet-hours deferral.
     FolderAccess,
+    /// RM235-P7: a license binding, grace or rebind notice pushed to admins
+    /// (`license_notice`). A notice, not a decision — no act is valid, so no
+    /// button is rendered or accepted. Quiet hours apply through `notify_push`.
+    LicenseNotice,
 }
 
 impl DecisionSource {
     /// The short wire token.
     pub fn token(self) -> &'static str {
         match self {
+            Self::OwnerAsk => "ask",
             Self::Goal => "goal",
             Self::Kickoff => "kick",
             Self::Approval => "apv",
@@ -84,11 +91,13 @@ impl DecisionSource {
             Self::Autopilot => "auto",
             Self::Digest => "dig",
             Self::FolderAccess => "tcc",
+            Self::LicenseNotice => "lic",
         }
     }
 
     pub(crate) fn from_token(s: &str) -> Option<Self> {
         match s {
+            "ask" => Some(Self::OwnerAsk),
             "goal" => Some(Self::Goal),
             "kick" => Some(Self::Kickoff),
             "apv" => Some(Self::Approval),
@@ -96,6 +105,7 @@ impl DecisionSource {
             "auto" => Some(Self::Autopilot),
             "dig" => Some(Self::Digest),
             "tcc" => Some(Self::FolderAccess),
+            "lic" => Some(Self::LicenseNotice),
             _ => None,
         }
     }
@@ -106,6 +116,7 @@ impl DecisionSource {
     /// "tidied up" to match the wire tokens.
     pub fn namespace(self) -> &'static str {
         match self {
+            Self::OwnerAsk => "owner_ask",
             Self::Goal => "goal_task",
             Self::Kickoff => "goal_kickoff",
             Self::Approval => "approval",
@@ -113,6 +124,7 @@ impl DecisionSource {
             Self::Autopilot => "autopilot_circuit",
             Self::Digest => "digest_feedback",
             Self::FolderAccess => "macos_folder_access",
+            Self::LicenseNotice => "license_notice",
         }
     }
 }
@@ -188,6 +200,7 @@ impl DecisionAct {
     /// routing gates fail closed).
     pub fn valid_for(self, source: DecisionSource) -> bool {
         match source {
+            DecisionSource::OwnerAsk => self == Self::Reply,
             DecisionSource::Goal => {
                 matches!(
                     self,
@@ -199,8 +212,8 @@ impl DecisionAct {
             }
             DecisionSource::Autopilot => matches!(self, Self::Pause),
             DecisionSource::Digest => matches!(self, Self::Up | Self::Down | Self::Changes),
-            // A notice: nothing to press.
-            DecisionSource::FolderAccess => false,
+            // Notices: nothing to press.
+            DecisionSource::FolderAccess | DecisionSource::LicenseNotice => false,
         }
     }
 }
@@ -342,7 +355,8 @@ fn parse_legacy(data: &str) -> Option<DecisionAction> {
 mod tests {
     use super::*;
 
-    const ALL_SOURCES: [DecisionSource; 7] = [
+    const ALL_SOURCES: [DecisionSource; 9] = [
+        DecisionSource::OwnerAsk,
         DecisionSource::Goal,
         DecisionSource::Kickoff,
         DecisionSource::Approval,
@@ -350,6 +364,7 @@ mod tests {
         DecisionSource::Autopilot,
         DecisionSource::Digest,
         DecisionSource::FolderAccess,
+        DecisionSource::LicenseNotice,
     ];
 
     #[test]
@@ -359,6 +374,15 @@ mod tests {
             assert_eq!(parse(&encode(DecisionSource::FolderAccess, act, "x")), None);
         }
         assert_eq!(DecisionSource::from_token("tcc"), Some(DecisionSource::FolderAccess));
+    }
+
+    #[test]
+    fn license_notice_accepts_no_act() {
+        for act in ALL_ACTS {
+            assert!(!act.valid_for(DecisionSource::LicenseNotice));
+            assert_eq!(parse(&encode(DecisionSource::LicenseNotice, act, "x")), None);
+        }
+        assert_eq!(DecisionSource::from_token("lic"), Some(DecisionSource::LicenseNotice));
     }
     const ALL_ACTS: [DecisionAct; 11] = [
         DecisionAct::Retry,

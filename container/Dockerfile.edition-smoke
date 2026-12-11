@@ -17,6 +17,7 @@ COPY templates/ templates/
 # duduclaw-gateway embeds synthetic fixtures via include_str!.
 COPY fixtures/ fixtures/
 COPY tests/fixtures/license_response_v2.json tests/fixtures/license_response_v2.json
+COPY tests/fixtures/fingerprint_migration_v1.json tests/fixtures/fingerprint_migration_v1.json
 COPY docs/README.md docs/README.md
 # duduclaw-cli embeds scripts/googlechat/bootstrap.sh via include_str! for
 # `duduclaw channels googlechat bootstrap`, since v1.79.3.

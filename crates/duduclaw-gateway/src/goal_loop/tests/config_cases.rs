@@ -107,9 +107,13 @@ async fn the_freeze_backfill_never_touches_a_later_round_or_an_existing_spec() {
     assert!(later.team_spec_json.is_none(), "round 2 never freezes");
 
     let mut already = goal_task("g-has", "alice");
-    already.team_spec_json = Some("{\"already\":true}".into());
+    store.insert_task(&already).await.unwrap();
+    assert!(matches!(crate::team_composer::freeze_for_task(home, &store, &already.id, &already.assigned_to).await,
+        crate::team_composer::FreezeOutcome::Frozen(_)));
+    already.team_spec_json = store.get_task(&already.id).await.unwrap().unwrap().team_spec_json;
+    let frozen = already.team_spec_json.clone().unwrap();
     d.ensure_frozen_team_spec(&mut already).await.unwrap();
-    assert_eq!(already.team_spec_json.as_deref(), Some("{\"already\":true}"));
+    assert_eq!(already.team_spec_json.as_deref(), Some(frozen.as_str()));
 }
 
 #[tokio::test]

@@ -34,7 +34,9 @@ import { OdooPermissionsEditor } from '@/components/odoo/OdooPermissionsEditor';
 import { OdooPermissionSummary } from '@/components/odoo/OdooPermissionSummary';
 import { ChipEditor } from '@/components/shared/ChipEditor';
 import { AccountPoolSelect } from '@/components/shared/AccountPoolSelect';
-import { SubscriptionRiskNote } from '@/components/SubscriptionRiskDisclosure';
+import { ModelSettingsSection } from '@/components/brain/ModelSettingsSection';
+import { AnswerStreamSettings } from '@/components/brain/AnswerStreamSettings';
+import { EngineSettingsSection } from '@/components/brain/EngineSettingsSection';
 import { ToolCatalogPicker } from '@/components/shared/ToolCatalogPicker';
 import { CapabilityToggles } from '@/components/shared/CapabilityToggles';
 import {
@@ -396,7 +398,8 @@ function EditAgentPageContent() {
     discoveredAt: modelsDiscoveredAt,
     refreshing: modelsRefreshing,
     refresh: modelsRefresh,
-  } = useAvailableModels();
+    brainCatalog,
+  } = useAvailableModels(id);
 
   // Local form state — initialized from agent once the detail loads. Every
   // section below is prefilled from the one `agents.inspect` payload; a field
@@ -487,6 +490,9 @@ function EditAgentPageContent() {
   // can_modify_own_soul): the gateway refuses and audits them for anyone
   // else, so the page disables them and never sends them for a non-admin.
   const isAdmin = useAuthStore((st) => st.user?.role === 'admin');
+  const ownsModel = useAuthStore(st => (st.bindings ?? []).some(b => b.agent_name === id && b.access_level === 'owner'));
+  const canEditModel = isAdmin || ownsModel;
+
   const [odooAccessBusy, setOdooAccessBusy] = useState(false);
   const [odooAccessError, setOdooAccessError] = useState<string | null>(null);
   const [odooAccessPending, setOdooAccessPending] = useState<Partial<Pick<import('@/lib/api').OdooAgentAccessSet, 'permission_override' | 'act_as_requester'>> | null>(null);
@@ -712,7 +718,9 @@ function EditAgentPageContent() {
     setSavedRuntimeTimeout(savedRuntimeTimeoutRef.current);
     setRuntime({
       provider: (rt?.provider as RuntimeProvider) ?? DEFAULT_RUNTIME.provider,
-      fallback: rt?.fallback ?? DEFAULT_RUNTIME.fallback,
+      native_resume: (agent.settings?.runtime?.native_resume ?? rt?.native_resume) === true,
+      fallback: agent.settings?.runtime?.fallback ?? rt?.fallback ?? DEFAULT_RUNTIME.fallback,
+      fallbacks: agent.settings?.runtime?.fallbacks ?? rt?.fallbacks ?? [],
       utility_provider: rt?.utility_provider ?? DEFAULT_RUNTIME.utility_provider,
       max_turns: rt?.max_turns ?? null,
       idle_timeout_secs: rt?.idle_timeout_secs ?? null,
@@ -769,9 +777,11 @@ function EditAgentPageContent() {
       return { runtime: r?.runtime ?? '', model: r?.model ?? '', effort: r?.effort ?? '' };
     };
     const g = agent.guardrails;
-    const effort = agent.model?.effort ?? '';
+    const effort = agent.settings?.model?.effort ?? agent.model?.effort ?? '';
     setV168({
       daily_cap_cents: agent.budget?.daily_cap_cents ?? DEFAULT_V168.daily_cap_cents,
+      stream_reply: (agent.settings?.model?.stream_reply ?? agent.model?.stream_reply) !== false,
+      effort_by_runtime: agent.settings?.model?.effort_by_runtime ?? agent.model?.effort_by_runtime ?? {},
       effort: ((EFFORT_LEVELS as readonly string[]).includes(effort) ? effort : '') as AgentEffort,
       minimal_context: agent.runtime?.minimal_context ?? DEFAULT_V168.minimal_context,
       fork_enabled: agent.fork?.enabled ?? DEFAULT_V168.fork_enabled,
@@ -1286,17 +1296,22 @@ function EditAgentPageContent() {
     raw: code,
   }));
   const providerOptions: SelectOption[] = RUNTIME_PROVIDERS.filter(p => policy.allows('runtimes', p)).map((p) => ({ value: p, label: intl.formatMessage({ id: `agents.runtime.provider.${p}` }), raw: p }));
-  const usesCoarseTools = COARSE_TOOL_RUNTIMES.has(runtime.provider) || COARSE_TOOL_RUNTIMES.has(runtime.fallback);
+  const fallbackChain = [runtime.fallback, ...runtime.fallbacks].filter(Boolean);
+  const usesCoarseTools = [runtime.provider, ...fallbackChain].some(p => COARSE_TOOL_RUNTIMES.has(p));
+  const updateFallbackChain = (chain: string[]) => {
+    if (!isAdmin) return;
+    markDirty('runtime.fallback');
+    markDirty('runtime.fallbacks');
+    setRuntime(prev => ({ ...prev, fallback: chain[0] ?? '', fallbacks: chain.slice(1) }));
+  };
+  const brainError = saveError && ['runtime.native_resume', 'runtime.fallback', 'runtime.fallbacks', 'v.effort', 'v.effort_by_runtime'].some(path => dirtyRef.current.has(path))
+    ? settingsRefusal(saveError, intl.formatMessage({ id: 'brain.saveError' })) : undefined;
   // Show an old saved runtime for migration without offering it as a new choice.
   const withSavedRemoved = (opts: SelectOption[], saved: string | undefined): SelectOption[] =>
     saved && isRemovedRuntime(saved) && !opts.some((o) => o.value === saved)
       ? [...opts, { value: saved, label: `${intl.formatMessage({ id: `agents.runtime.provider.${saved}` })} (${intl.formatMessage({ id: 'common.removed' })})`, raw: saved }]
       : opts;
   const providerPickerOptions = withSavedRemoved(providerOptions, runtime.provider);
-  const fallbackProviderOptions: SelectOption[] = withSavedRemoved([
-    { value: '', label: intl.formatMessage({ id: 'agents.runtime.fallback.none' }), raw: '' },
-    ...providerOptions,
-  ], runtime.fallback);
   // RM-205: background work (key facts, summaries, titles). Only engines with a
   // utility lane can take it; '' = 不使用其他服務.
   const utilityProviderOptions: SelectOption[] = [
@@ -1485,6 +1500,7 @@ function EditAgentPageContent() {
               </TabsList>
               <TabsPanel value="matrix" className="pt-3">
                 <ToolPermissionMatrix
+                  agentId={agent.name}
                   agentName={agent.display_name || agent.name}
                   allowedTools={caps.allowed_tools}
                   deniedTools={caps.denied_tools}
@@ -1492,6 +1508,7 @@ function EditAgentPageContent() {
                   actionRules={caps.action_rules}
                   isAdmin={isAdmin}
                   onApply={(next) => {
+                    if (next.action_rules) updateCap('action_rules', next.action_rules);
                     if (next.allowed_tools) updateCap('allowed_tools', next.allowed_tools);
                     if (next.denied_tools) updateCap('denied_tools', next.denied_tools);
                     if (next.approval_required_tools) updateCap('approval_required_tools', next.approval_required_tools);
@@ -2057,23 +2074,26 @@ function EditAgentPageContent() {
             in the order an operator answers it — model → engine → local
             inference → accounts → helper model → how it is actually run. */}
         <SettingsTab value="brain" title={t('agentForm.brain.nav')} description={t('agentForm.brain.desc')}>
-          <SettingsSection title={t('agentForm.brain.section.model')} description={t('agentForm.brain.section.model.desc')}>
-            <FieldBlock label={t('agents.edit.preferredModel')} description={t('agents.edit.preferredModel.help')}>
-              <ModelSelect value={form.preferred ?? ''} onChange={(v) => updateField('preferred', v)} models={availableModels} loading={modelsLoading} error={modelsError} discoveredAt={modelsDiscoveredAt} refreshing={modelsRefreshing} onRefresh={modelsRefresh} ariaLabel={t('agents.edit.preferredModel')} />
-            </FieldBlock>
-            <FieldBlock label={t('agents.edit.fallbackModel')} description={t('agents.edit.fallbackModel.help')}>
-              <ModelSelect value={form.fallback ?? ''} onChange={(v) => updateField('fallback', v)} models={availableModels} loading={modelsLoading} error={modelsError} discoveredAt={modelsDiscoveredAt} refreshing={modelsRefreshing} onRefresh={modelsRefresh} ariaLabel={t('agents.edit.fallbackModel')} />
-            </FieldBlock>
-            <SettingsCard>
-              <RowSelect label={t('agents.edit.apiMode')} description={(form.api_mode ?? 'cli') === 'cli' ? (<><span>{t('agents.edit.apiMode.help')}</span><SubscriptionRiskNote className="mt-1" /></>) : t('agents.edit.apiMode.help')} value={form.api_mode ?? 'cli'} onChange={(v) => updateField('api_mode', v as 'cli' | 'direct' | 'auto')} options={apiModeOptions} />
-              <RowSelect label={t('agents.v168.effort')} description={t('agents.v168.effort.help')} value={v168.effort} onChange={(v) => updateV('effort', v as AgentEffort)} options={effortOptions} />
-            </SettingsCard>
-          </SettingsSection>
+          <ModelSettingsSection preferred={form.preferred ?? ''} fallback={form.fallback ?? ''}
+            apiMode={form.api_mode ?? 'cli'} apiModeOptions={apiModeOptions}
+            onPreferredChange={v => { if (canEditModel) updateField('preferred', v); }} onFallbackChange={v => { if (canEditModel) updateField('fallback', v); }}
+            onApiModeChange={v => updateField('api_mode', v as 'cli' | 'direct' | 'auto')}
+            readOnly={!canEditModel}
+            error={saveError && ['form.preferred', 'form.fallback'].some(path => dirtyRef.current.has(path)) ? settingsRefusal(saveError, errorText(saveError)) : undefined}
+            modelPicker={{ disabled: !canEditModel, models: availableModels, loading: modelsLoading, error: modelsError, discoveredAt: modelsDiscoveredAt, refreshing: modelsRefreshing, onRefresh: modelsRefresh }}
+            effort={{ value: v168.effort, overrides: v168.effort_by_runtime, primary: runtime.provider, chain: fallbackChain, catalog: brainCatalog,
+              models: availableModels, preferred: form.preferred ?? '', onChange: v => updateV('effort', v), onOverridesChange: v => updateV('effort_by_runtime', v), error: brainError }} />
 
-          <SettingsSection title={t('agentForm.brain.section.engine')} description={t('agentForm.brain.section.engine.desc')}>
-            <SettingsCard>
-              <RowSelect label={t('agents.runtime.provider')} description={t('agents.runtime.provider.hint')} value={runtime.provider} disabled={locked('runtime.provider')} onChange={(v) => updateRuntime('provider', v as RuntimeProvider)} options={providerPickerOptions} />
-              <RowSelect label={t('agents.runtime.fallback')} description={t('agents.runtime.fallback.hint')} value={runtime.fallback} disabled={locked('runtime.fallback')} onChange={(v) => updateRuntime('fallback', v)} options={fallbackProviderOptions} />
+          <EngineSettingsSection primary={runtime.provider} providerOptions={providerPickerOptions} disabled={locked('runtime.provider')}
+            onPrimaryChange={v => {
+              updateRuntime('provider', v as RuntimeProvider);
+              if (fallbackChain.includes(v)) updateFallbackChain(fallbackChain.filter(p => p !== v));
+            }}
+            nativeResume={{ primary: runtime.provider, enabled: runtime.native_resume, readOnly: !isAdmin,
+              status: agent.native_resume, onChange: value => updateRuntime('native_resume', value) }}
+            fallback={{ primary: runtime.provider, chain: fallbackChain, providers: providerOptions, catalog: brainCatalog,
+              readOnly: !isAdmin, onChange: updateFallbackChain, error: brainError }}
+            footer={usesCoarseTools && <p className="rounded-md bg-warning/10 px-3 py-2 text-xs text-warning">{t('agents.v168.genericCli.note')}</p>}>
               {utilityRouteText && (
                 <p className="px-3 py-2 text-xs text-muted-foreground" data-testid="utility-route">{utilityRouteText}</p>
               )}
@@ -2099,11 +2119,11 @@ function EditAgentPageContent() {
               </SettingsRow>
               {runtimeTimeoutError && <p role="alert" className="px-3 py-2 text-xs text-destructive">{intl.formatMessage({ id: 'agents.runtime.timeout.overCeiling' }, { ceiling: Math.min(savedRuntimeTimeout, runtimeMaxTimeout) })}</p>}
               <RowSwitch label={t('agents.v168.minimalContext')} description={t('agents.v168.minimalContext.help')} checked={v168.minimal_context} onChange={(v) => updateV('minimal_context', v)} />
-            </SettingsCard>
-            {usesCoarseTools && (
-              <p className="rounded-md bg-warning/10 px-3 py-2 text-xs text-warning">{t('agents.v168.genericCli.note')}</p>
-            )}
-          </SettingsSection>
+          </EngineSettingsSection>
+
+          <AnswerStreamSettings value={v168.stream_reply} companyEnabled={agent.webchat_stream_reply}
+            onChange={value => updateV('stream_reply', value)}
+            error={saveError && dirtyRef.current.has('v.stream_reply') ? errorText(saveError) : undefined} />
 
           {/* v1.68 W1 — 一員工四角色 ([team] enabled + [team.roles.*]). */}
           <SettingsSection title={t('agents.v168.team.title')} description={t('agents.v168.team.desc')}>
@@ -2148,7 +2168,7 @@ function EditAgentPageContent() {
 
           <SettingsSection title={t('agentForm.brain.section.utility')} description={t('agentForm.brain.section.utility.desc')}>
             <FieldBlock label={t('agents.adv.utility')} description={t('agents.adv.utility.hint')}>
-              <ModelSelect value={adv.utility} onChange={(v) => updateAdv('utility', v)} models={availableModels} loading={modelsLoading} error={modelsError} discoveredAt={modelsDiscoveredAt} refreshing={modelsRefreshing} onRefresh={modelsRefresh} ariaLabel={t('agents.adv.utility')} />
+              <ModelSelect disabled={!canEditModel} value={adv.utility} onChange={(v) => updateAdv('utility', v)} models={availableModels} loading={modelsLoading} error={modelsError} discoveredAt={modelsDiscoveredAt} refreshing={modelsRefreshing} onRefresh={modelsRefresh} ariaLabel={t('agents.adv.utility')} />
             </FieldBlock>
             {utilityModelMismatchesRuntime(runtime.provider, adv.utility) && (
               <p role="alert" className="rounded-md bg-warning/10 px-3 py-2 text-xs text-warning">{t('agents.adv.utility.mismatch')}</p>

@@ -156,7 +156,7 @@ fn field_section(field: AdminAiField) -> Section {
     use AdminAiField::*;
     match field {
         DisplayName | Icon | Trigger | Status | ReplyLanguage => Section::Profile,
-        Model | FallbackModel | Effort => Section::Model,
+        Model | FallbackModel | Effort | EffortByRuntime => Section::Model,
         TimeoutSecs | MaxTurns | IdleTimeoutSecs => Section::Limits,
         HeartbeatEnabled | HeartbeatCron | HeartbeatInterval | HeartbeatCronTimezone => Section::Heartbeat,
     }
@@ -215,7 +215,10 @@ fn fields(table: &toml::Value, sections: Option<&[Section]>) -> Result<Value, &'
         let value = value.map(serde_json::to_value).transpose().map_err(|_| "admin_ai_settings_unavailable")?
             .unwrap_or(Value::Null);
         // A malformed table/array at a leaf must not smuggle arbitrary keys.
-        if value.is_object() || value.is_array() { return Err("admin_ai_settings_unavailable"); }
+        if field == AdminAiField::EffortByRuntime && !value.is_null() {
+            duduclaw_core::effort::validate_effort_by_runtime(&value)
+                .map_err(|_| "admin_ai_settings_unavailable")?;
+        } else if value.is_object() || value.is_array() { return Err("admin_ai_settings_unavailable"); }
         fields.insert(field.tool_name().into(), json!({"label": field.label("zh-TW"), "value": value}));
     }
     Ok(Value::Object(fields))

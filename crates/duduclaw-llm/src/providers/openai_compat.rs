@@ -119,6 +119,7 @@ pub struct OpenAiCompatProvider {
     client: Option<reqwest::Client>,
     /// Per-request override that preserves the client's connection policy.
     request_timeout: Option<std::time::Duration>,
+    guarded_endpoint: Option<bool>,
 }
 
 impl OpenAiCompatProvider {
@@ -144,6 +145,7 @@ impl OpenAiCompatProvider {
             verbatim_model_id: false,
             client: None,
             request_timeout: None,
+            guarded_endpoint: None,
         }
     }
 
@@ -197,6 +199,12 @@ impl OpenAiCompatProvider {
     /// without replacing the shared client's connection timeout or pool.
     pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.request_timeout = Some(timeout);
+        self
+    }
+
+    /// Enforce the account endpoint policy before every round and stream.
+    pub fn with_endpoint_policy(mut self, allow_private_network: bool) -> Self {
+        self.guarded_endpoint = Some(allow_private_network);
         self
     }
 
@@ -630,6 +638,7 @@ impl CompatSse {
             .unwrap_or(&Vec::new())
         {
             let index = self.tool_call_index(tc);
+            if index >= 128 { continue; }
             while self.tool_calls.len() <= index {
                 self.tool_calls
                     .push((String::new(), String::new(), String::new()));
@@ -746,27 +755,37 @@ impl SseParser for CompatSse {
 impl OpenAiCompatProvider {
     async fn send(&self, req: &ChatRequest, stream: bool) -> Result<reqwest::Response, LlmError> {
         let body = build_request_body_with(req, stream, self.verbatim_model_id);
-        let mut http = self.http_request()
-            .header("content-type", "application/json");
+        let mut http = if let Some(allow) = self.guarded_endpoint {
+            duduclaw_core::base_url_policy::guarded_request(&self.base_url, allow,
+                duduclaw_core::base_url_policy::Resource::ChatCompletions,
+                self.request_timeout.unwrap_or(std::time::Duration::from_secs(120))).await
+                .map_err(|e| LlmError::InvalidRequest(e.into()))?
+        } else { self.http_request() };
+        http = http.header("content-type", "application/json");
         if !self.auth.api_key.is_empty() {
             http = http.bearer_auth(&self.auth.api_key);
         }
         for (name, value) in &self.extra_headers {
             http = http.header(name, value);
         }
-        let mut admission = duduclaw_core::autonomy_handoff::admit().await
+        let admission = duduclaw_core::autonomy_handoff::admit().await
             .map_err(LlmError::InvalidRequest)?;
-        admission.request_started();
-        let response = http
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| classify_transport(&e))?;
-        admission.handed_off();
+        let response = super::send_model_request(http.json(&body), admission).await
+            .map_err(|error| match error {
+                // Guarded endpoints must not expose URLs or credentials in
+                // transport errors; preserve capability refusals unchanged.
+                LlmError::Network(_) if self.guarded_endpoint.is_some() =>
+                    LlmError::Network("endpoint transport failed".into()),
+                error => error,
+            })?;
 
         let status = response.status();
         if !status.is_success() {
             let retry_after = retry_after_of(response.headers());
+            if self.guarded_endpoint.is_some() {
+                // Do not expose server-controlled error bodies (they can echo secrets).
+                return Err(classify_http(status.as_u16(), "", retry_after));
+            }
             let text = response.text().await.unwrap_or_default();
             return Err(classify_http(status.as_u16(), &text, retry_after));
         }
@@ -791,11 +810,24 @@ impl OpenAiCompatProvider {
         req: &ChatRequest,
     ) -> Result<(ChatResponse, Option<ChoiceLogprobs>), LlmError> {
         let response = self.send(req, false).await?;
-        let text = response.text().await.map_err(|e| classify_transport(&e))?;
+        let text = if self.guarded_endpoint.is_some() {
+            let bytes = duduclaw_core::base_url_policy::bounded_body(response).await
+                .map_err(|e| match e {
+                    duduclaw_core::base_url_policy::BodyError::TooLarge => LlmError::Parse("response too large".into()),
+                    duduclaw_core::base_url_policy::BodyError::Read(e) if e.is_timeout() => LlmError::Timeout,
+                    duduclaw_core::base_url_policy::BodyError::Read(_) => LlmError::Network("response read failed".into()),
+                })?;
+            String::from_utf8(bytes).map_err(|_| LlmError::Parse("invalid response encoding".into()))?
+        } else { response.text().await.map_err(|e| classify_transport(&e))? };
         let body: Value =
-            serde_json::from_str(&text).map_err(|e| LlmError::Parse(snippet(&e.to_string())))?;
+            serde_json::from_str(&text).map_err(|e| LlmError::Parse(if self.guarded_endpoint.is_some() {
+                "invalid completion response".into()
+            } else { snippet(&e.to_string()) }))?;
         let logprobs = parse_logprobs(&body);
-        Ok((parse_response(&body, &self.id)?, logprobs))
+        let parsed = parse_response(&body, &self.id).map_err(|e| if self.guarded_endpoint.is_some() {
+            LlmError::Parse("invalid completion response".into())
+        } else { e })?;
+        Ok((parsed, logprobs))
     }
 }
 
@@ -815,7 +847,9 @@ impl ChatProvider for OpenAiCompatProvider {
         req: &ChatRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
         let response = self.send(req, true).await?;
-        Ok(drive_sse(response, CompatSse::new(&self.id)))
+        if self.guarded_endpoint.is_some() {
+            Ok(crate::sse::drive_sse_bounded(response, CompatSse::new(&self.id)))
+        } else { Ok(drive_sse(response, CompatSse::new(&self.id))) }
     }
 }
 
@@ -827,6 +861,23 @@ impl ChatProvider for OpenAiCompatProvider {
 mod tests {
     use super::*;
     use crate::types::{ChatMessage, SystemBlock, ToolDef};
+
+    #[tokio::test]
+    async fn detached_provider_without_capture_restore_is_refused_before_http() {
+        // SAFETY: isolated host fixture; deliberately do not restore its scope
+        // inside the spawned task. Failure must precede any HTTP attempt.
+        let host = unsafe { duduclaw_core::model_handoff::HostCallPermit::at_trusted_host_boundary(
+            std::sync::Arc::new(|| Ok(()))) };
+        host.scope(async {
+            tokio::spawn(async {
+                let provider = OpenAiCompatProvider::new("local", ApiAuth::new(""), "http://127.0.0.1:9");
+                let mut request = ChatRequest::new("fake");
+                request.messages.push(ChatMessage::user("hello"));
+                let error = provider.complete(&request).await.unwrap_err();
+                assert!(matches!(error, LlmError::InvalidRequest(ref reason) if reason == "model_call_scope_missing"));
+            }).await.unwrap();
+        }).await;
+    }
 
     tokio::task_local! {
         static ADMISSION_HOME: std::path::PathBuf;
@@ -901,7 +952,10 @@ mod tests {
         let notice = std::sync::Arc::new(tokio::sync::Notify::new());
         let call_home = home.path().to_path_buf();
         let call_notice = notice.clone();
-        let call = tokio::spawn(ADMISSION_HOME.scope(call_home,
+        // SAFETY: isolated fixture for the fake local HTTP server.
+        let host_permit = unsafe { duduclaw_core::model_handoff::HostCallPermit::at_trusted_host_boundary(
+            std::sync::Arc::new(|| Ok(()))) };
+        let call = tokio::spawn(host_permit.scope(ADMISSION_HOME.scope(call_home,
             HANDOFF_NOTICE.scope(call_notice, duduclaw_core::autonomy_handoff::scope(
                 test_admission, test_handoff, async move {
                     let provider = OpenAiCompatProvider::new("local", ApiAuth::new(""), url);
@@ -912,7 +966,7 @@ mod tests {
                     assert_eq!(tools.0.load(std::sync::atomic::Ordering::SeqCst), 1);
                 },
             )),
-        ));
+        )));
         tokio::time::timeout(Duration::from_secs(2), notice.notified()).await.unwrap();
         let paused = tokio::time::timeout(Duration::from_secs(2),
             duduclaw_core::autonomy_gate::mutate_async(home.path(), Some("alice"), Some(

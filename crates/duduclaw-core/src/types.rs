@@ -1149,7 +1149,7 @@ macro_rules! runtime_types {
         /// [runtime] provider`. Defaults to [`RuntimeType::Claude`].
         /// Per-runtime facts live in [`crate::runtime_catalog::CATALOG`];
         /// reach them with [`RuntimeType::spec`].
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
         pub enum RuntimeType {
             $(
                 $(#[$meta])*
@@ -4291,6 +4291,9 @@ pub struct RuntimeSection {
     #[serde(deserialize_with = "crate::lenient::opt")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    /// Additional ordered runtime hops after the legacy singular fallback.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
     /// Per-run CLI or per-request OpenAI-compatible API limit in seconds.
     /// Applies to Claude and other runtimes. Missing or wrong-typed values use
     /// the runtime/global default; resolution clamps to the global ceiling.
@@ -4318,9 +4321,29 @@ pub struct RuntimeSection {
     #[serde(deserialize_with = "crate::lenient::opt")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimal_context: Option<bool>,
+    /// Admin-only opt-in to native conversation resume. Effective only for
+    /// Codex/Grok with a sandbox; a malformed value always disables it.
+    #[serde(deserialize_with = "crate::lenient::or_default")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub native_resume: bool,
 }
 
 impl RuntimeSection {
+    /// Validate the entire ordered chain before publishing a configuration.
+    pub fn validate_fallbacks(&self) -> Result<(), String> {
+        let primary = self.provider.as_deref().map(|v| RuntimeType::parse(v)
+            .ok_or_else(|| format!("unknown runtime.provider: {v}"))).transpose()?.unwrap_or_default();
+        let mut seen = Vec::new();
+        for value in self.fallback.iter().chain(&self.fallbacks) {
+            let runtime = RuntimeType::parse(value).ok_or_else(|| format!("unknown runtime fallback: {value}"))?;
+            if runtime == primary { return Err("runtime fallback repeats primary".into()); }
+            if seen.contains(&runtime) { return Err("duplicate runtime fallback".into()); }
+            seen.push(runtime);
+        }
+        if seen.len() > 3 { return Err("runtime fallback chain allows at most 3 hops".into()); }
+        Ok(())
+    }
+
     /// True when nothing was written — lets `AgentConfig` skip serializing the
     /// whole section so an absent `[runtime]` stays absent on rewrite.
     pub fn is_empty(&self) -> bool {
@@ -6828,6 +6851,30 @@ mod runtime_timeout_tests {
             let parsed: RuntimeSection = toml::from_str(&format!("provider = \"codex\"\ntimeout_secs = {value}\n")).unwrap();
             assert_eq!(parsed.timeout_secs, None);
             assert_eq!(parsed.provider.as_deref(), Some("codex"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod runtime_native_resume_tests {
+    use super::RuntimeSection;
+
+    #[test]
+    fn native_resume_defaults_off() {
+        let cfg: RuntimeSection = toml::from_str("").unwrap();
+        assert!(!cfg.native_resume);
+        assert!(!toml::to_string(&cfg).unwrap().contains("native_resume"));
+        let on: RuntimeSection = toml::from_str("native_resume = true").unwrap();
+        assert!(on.native_resume);
+        let back: RuntimeSection = toml::from_str(&toml::to_string(&on).unwrap()).unwrap();
+        assert!(back.native_resume);
+    }
+
+    #[test]
+    fn native_resume_wrong_type_is_off() {
+        for value in ["42", "1.5", "[]", "{}", "\"true\""] {
+            let cfg: RuntimeSection = toml::from_str(&format!("native_resume = {value}")).unwrap();
+            assert!(!cfg.native_resume, "{value}");
         }
     }
 }

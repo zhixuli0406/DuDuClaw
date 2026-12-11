@@ -111,10 +111,14 @@ pub(crate) async fn spawn_claude(agent_dir: &std::path::Path, prompt: &str, syst
         }.map_err(|_| refusal())?;
         (authorization, Some(guard))
     };
+    let tier_permit = crate::model_tier::require(&authorization.home, Some(&authorization.agent), model,
+        crate::model_tier::TierSite::Isolation).map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     let class = crate::process_group::execution_class(ExecutionClass::EmployeeMain);
     let plan = super::boot::claude_plan(authorization.home.clone(), authorization.agent.clone(), class,
         prompt.as_bytes().to_vec(), system_prompt.as_bytes().to_vec(), model.into()).await.map_err(|_| refusal())?;
     spawn_plan(authorization, plan, class, RuntimeKind::Claude, prompt.as_bytes().to_vec(), principal_context).await
+    }).await
 }
 
 async fn spawn_plan(authorization: RuntimeAuthorization, plan: duduclaw_isolation::execution::SpawnPolicy,
@@ -133,7 +137,10 @@ async fn spawn_plan(authorization: RuntimeAuthorization, plan: duduclaw_isolatio
     let mut child = duduclaw_execution::command::with_context(launch,
         duduclaw_execution::command::with_runtime(runtime,
             crate::process_group::spawn_model_bound(&mut marker, class, None))).await
-        .map_err(|_| refusal())?;
+        .map_err(|error| {
+            let message = error.to_string();
+            if crate::entry_gate::background_refusal_code(&message).is_some() { message } else { refusal() }
+        })?;
     crate::autonomous_runtime::mark_handoff();
     drop(admission);
     let stdin = child.child().stdin.take().ok_or_else(refusal)?;
@@ -177,7 +184,7 @@ pub(crate) async fn execute_registered_cli(id: &str, prompt: &str, context: &cra
     let deadline = Duration::from_secs(crate::runtime_config::call_timeout_secs(Some(agent_dir)));
     let out = collect_plan(authorization, plan, class, runtime, bytes, deadline).await?;
     let stdout = std::str::from_utf8(&out).map_err(|_| refusal())?;
-    let content = crate::runtime::generic_cli::parse_output(stdout, format).ok_or_else(refusal)?;
+    let content = crate::runtime::generic_cli::parse_output_with_runtime(stdout, format, id).ok_or_else(refusal)?;
     Ok(crate::runtime::RuntimeResponse { partial_timeout_secs: None,
         input_tokens: crate::prompt_compression::estimate_tokens(&crate::runtime::generic_cli::build_prompt(context, prompt, id)),
         output_tokens: crate::prompt_compression::estimate_tokens(&content), content,
@@ -236,6 +243,9 @@ pub(crate) async fn execute_native(runtime: RuntimeKind, prompt: String, context
     crate::product_policy::require_runtime(&context.home_dir, name).map_err(|_| refusal())?;
     crate::product_policy::require_model(crate::product_policy::load(&context.home_dir).map_err(|_| refusal())?,
         &context.model).map_err(|_| refusal())?;
+    let tier_permit = crate::model_tier::require(&context.home_dir, Some(&context.agent_id),
+        &context.model, crate::model_tier::TierSite::Isolation).map_err(crate::model_tier::TierRefusal::into_error)?;
+    tier_permit.scope(async {
     if crate::ccr_runtime::for_agent(&context.home_dir, &context.agent_id).is_some()
         || crate::redaction_proxy::try_build_interceptor(&context.home_dir, &context.agent_id,
             &crate::redaction_proxy::current_session_id()).map_err(|_| refusal())?.is_some() { return Err(refusal()); }
@@ -247,6 +257,7 @@ pub(crate) async fn execute_native(runtime: RuntimeKind, prompt: String, context
     let deadline = Duration::from_secs(crate::runtime_config::call_timeout_secs(Some(agent_dir)));
     if runtime != RuntimeKind::Grok { return collect_plan(authorization, plan, class, runtime, bytes, deadline).await; }
     collect_native_pty(authorization, plan, class, deadline).await
+    }).await
 }
 
 async fn collect_native_pty(authorization: RuntimeAuthorization, plan: duduclaw_isolation::execution::SpawnPolicy,
@@ -258,13 +269,17 @@ async fn collect_native_pty(authorization: RuntimeAuthorization, plan: duduclaw_
     if !duduclaw_core::execution_gate::isolation_required() { return Err(refusal()); }
     let marker = portable_pty::CommandBuilder::new("root-selected-runtime");
     let admission = crate::autonomous_runtime::admit_current().await?;
+    duduclaw_core::model_handoff::revalidate()?;
     // I1e supplies protected PTY delivery and resize through this existing A API.
     // Never create a host PTY or retry this one-shot authorization locally.
     let mut child = duduclaw_execution::command::with_context(launch,
         duduclaw_execution::command::with_runtime(RuntimeKind::Grok,
             duduclaw_execution::command::spawn_pty(marker,
                 duduclaw_isolation::execution::PtySize { rows: 40, columns: 120 }, class, true)))
-        .await.map_err(|_| refusal())?;
+        .await.map_err(|error| {
+            let message = error.to_string();
+            if crate::entry_gate::background_refusal_code(&message).is_some() { message } else { refusal() }
+        })?;
     crate::autonomous_runtime::mark_handoff();
     drop(admission);
     // The adapter reads sealed fd 4, not terminal input. No JSON is echoed into
@@ -324,10 +339,11 @@ mod tests {
             origin: WaitOrigin::Gateway, caller: None, turn: None, authenticated_epoch: None }
     }
     fn context() -> crate::runtime::RuntimeContext {
-        crate::runtime::RuntimeContext { agent_dir: Some("/trusted-home/agents/alice".into()),
+        crate::runtime::RuntimeContext {
+            native: None, agent_dir: Some("/trusted-home/agents/alice".into()),
             system_prompt: "system".into(), model: "model".into(), max_tokens: 100,
             home_dir: "/trusted-home".into(), agent_id: "alice".into(), preferred_provider: None,
-            conversation_history: vec![], capabilities: None, account_pool: vec![], effort: None,
+            conversation_history: vec![], capabilities: None, account_pool: vec![], effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
             allow_cross_family_failover: true }
     }
     #[tokio::test]

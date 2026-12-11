@@ -151,9 +151,9 @@ impl MethodHandler {
     /// literal for every name in the item's `required_env`.
     /// Looks the item up in the built-in catalog plus the optional
     /// user-contributed `~/.duduclaw/marketplace.json`, then reuses the
-    /// same `add_server_to_config` path as `mcp.update`.
+    /// same company install wrapper as `mcp.update`.
     pub(crate) async fn handle_marketplace_install(&self, params: Value) -> WsFrame {
-        use duduclaw_agent::mcp_template::{McpCatalogItem, add_server_to_config, apply_required_env};
+        use duduclaw_agent::mcp_template::{McpCatalogItem, apply_required_env};
 
         let id = match params.get("id").and_then(|v| v.as_str()) {
             Some(s) if !s.is_empty() => s.to_string(),
@@ -247,8 +247,11 @@ impl MethodHandler {
                 ),
             );
         }
+        let home = self.home_dir.clone();
+        let aid = agent_id.clone();
         match tokio::task::spawn_blocking(move || {
-            add_server_to_config(&agent_dir, &server_name, &def)
+            crate::company_tools_install::install_to_agent(&home, &aid, &server_name, &def, "admin:marketplace.install",
+                duduclaw_core::company_tools::Origin::Catalog)
         })
         .await
         {

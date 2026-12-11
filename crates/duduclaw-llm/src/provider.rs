@@ -97,9 +97,10 @@ pub trait ChatProvider: Send + Sync {
     async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError>;
 
     /// Streaming completion. Yields deltas and terminates with exactly one
-    /// [`StreamEvent::Done`]. Providers without native SSE support in v1
-    /// (OpenAI Responses, Gemini — documented per module) implement this as
-    /// `complete()` followed by a single `Done` event.
+    /// [`StreamEvent::Done`]. Anthropic Messages, OpenAI Responses, Gemini,
+    /// and OpenAI-compatible providers parse native SSE text/reasoning deltas.
+    /// A buffered implementation may emit only `Done`; consumers must not
+    /// assume that every provider emits text deltas.
     async fn stream(
         &self,
         req: &ChatRequest,

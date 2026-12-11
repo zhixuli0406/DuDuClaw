@@ -4,6 +4,7 @@ use std::sync::Mutex;
 fn summary_policy() -> ThinkingPolicy {
     ThinkingPolicy {
         narration_allowed: false,
+        answer_stream: false,
         level: SinkLevel::Summary,
         max_chars: policy::DEFAULT_MAX_CHARS,
         anthropic_display: duduclaw_llm::ThinkingDisplay::Summarized,
@@ -542,16 +543,18 @@ async fn poisoned_display_installs_status_only_and_drops_all_process_text() {
         crate::redaction_sources::set_current(home.path(), crate::redaction_sources::RedactionState::Poisoned);
         let (cb, got) = capture();
         let (inner, sink) = install_for_display(Some(ThinkingPolicy {
-            narration_allowed: true, ..summary_policy()
+            narration_allowed: true, answer_stream: true, ..summary_policy()
         }), Some(cb), sink_ctx(home.path()));
         let sink = sink.unwrap();
         assert_eq!(sink.policy().level, SinkLevel::Status);
         assert!(!sink.policy().wants_text());
         assert!(!sink.policy().shows_narration());
+        assert!(!sink.policy().wants_answer_stream());
         scope_turn(Some(sink), async {
             set_step_tools(["Read", "TodoWrite"]);
             Recorder::new("test").oneshot(ThinkingKind::Summary, Some("PRIVATE-THINKING"), Some(42));
             emit_narration("PRIVATE-NARRATION", "test");
+            emit_answer_delta("PRIVATE-ANSWER。 ", 0, "test");
             emit_step(crate::channel_reply::StepEvent {
                 phase: crate::channel_reply::StepPhase::Start, tool: "Read".into(),
                 summary: Some("PRIVATE-STEP".into()), depth: 0, ts_ms: 1,

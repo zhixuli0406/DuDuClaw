@@ -129,3 +129,17 @@ describe('DeptGrantsDialog', () => {
     expect(screen.getAllByRole('checkbox').every(box => box.getAttribute('aria-checked') === 'false')).toBe(true);
   });
 });
+
+it('requires acknowledgement before granting direct skill installation', async () => {
+  const user = await edit();
+  await user.click(screen.getByRole('checkbox', { name: 'Install skills directly' }));
+  await user.click(screen.getByRole('button', { name: 'Save grant' }));
+  const dialog = screen.getByRole('dialog', { name: /Allow Chen/ });
+  expect(within(dialog).getByText(/Skill content becomes instructions for the AI/)).toBeInTheDocument();
+  expect(within(dialog).getByRole('button', { name: 'Grant' })).toBeDisabled();
+  expect(mockWsClient.call.mock.calls.some(([method]) => method === 'users.dept_grants.set')).toBe(false);
+  await confirmRisk(user);
+  await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('users.dept_grants.set', {
+    user_id: manager.id, department: 'Sales', groups: ['schedules', 'skills', 'skills_install'], acknowledged: true,
+  }));
+});

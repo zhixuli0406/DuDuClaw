@@ -1,5 +1,18 @@
 # Deprecations and removals
 
+## Owner-question MCP tool
+
+| Deprecated name | Replacement | Deprecated since | Removal target |
+|---|---|---|---|
+| `goal_ask` | `ask_owner` | v1.88.0 | v1.90.0 |
+
+`goal_ask` remains listed and callable under its existing goal-round gates
+through v1.89.x, with a `[deprecated → ask_owner]` description prefix. Calls
+with 2–4 options forward to `ask_owner`, with option 0 as the default and
+`ttl_secs` rounded up to minutes before gateway bounds apply. Calls with 0–1
+options retain the legacy flow. New callers should supply the explicit
+`default_option` required by `ask_owner`. See [MCP tools](mcp-tools.md).
+
 ## Legacy employee memory file
 
 `MEMORY.md` is a legacy employee file. The interactive agent runner and the

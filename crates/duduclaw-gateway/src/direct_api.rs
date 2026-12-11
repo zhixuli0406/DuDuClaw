@@ -382,6 +382,7 @@ async fn call_direct_api_inner(
         request = request.timeout(timeout);
     }
     let admission = crate::autonomous_runtime::admit_current().await?;
+    duduclaw_core::model_handoff::revalidate()?;
     crate::autonomous_runtime::mark_handoff();
     let response = request
         .header("x-api-key", api_key)
@@ -590,26 +591,56 @@ pub fn moa_member_providers(spec: &duduclaw_llm::MoaSpec) -> Vec<String> {
 pub(crate) async fn resolve_provider_api_key(
     home: &std::path::Path, provider: &str, pool: &[String],
 ) -> Result<Option<String>, String> {
+    // Missing or malformed account config is reported before the vendor cap.
+    // An unreadable budget still refuses a metered account after the config loads.
+    let rotator = crate::claude_runner::get_rotator_cached(home).await;
+    if rotator.is_err() {
+        return Err(crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned());
+    }
+    crate::vendor_budget::gate(home, provider, true).await?;
     provider_api_key_with_host_lookup(
-        crate::claude_runner::get_rotator_cached(home).await,
-        provider, pool, || duduclaw_core::provider_env::resolve_env_key(provider),
+        rotator, provider, pool, || duduclaw_core::provider_env::resolve_env_key(provider),
     ).await
+}
+
+struct ProviderCredential {
+    key: String,
+    account: crate::cost_telemetry::AccountAttribution,
+    charge: Option<(std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String)>,
 }
 
 async fn provider_api_key_with_host_lookup(
     rotator: Result<std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String>,
     provider: &str, pool: &[String], host_key: impl FnOnce() -> Option<String>,
 ) -> Result<Option<String>, String> {
+    Ok(provider_credential_with_host_lookup(rotator, provider, pool, host_key).await?
+        .map(|credential| credential.key))
+}
+
+async fn provider_credential_with_host_lookup(
+    rotator: Result<std::sync::Arc<duduclaw_agent::account_rotator::AccountRotator>, String>,
+    provider: &str, pool: &[String], host_key: impl FnOnce() -> Option<String>,
+) -> Result<Option<ProviderCredential>, String> {
     let rotator = rotator
         .map_err(|_| crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned())?;
-    if let Some(key) = rotator.select_for_provider_with_pool(provider, pool).await
-        .and_then(|account| account.raw_key).filter(|key| !key.trim().is_empty()) {
-        return Ok(Some(key));
+    if let Some(account) = rotator.select_for_provider_with_pool(provider, pool).await {
+        if let Some(key) = account.raw_key.filter(|key| !key.trim().is_empty()) {
+            let attribution = crate::cost_telemetry::AccountAttribution::managed(
+                &account.id, provider, &account.auth_method, if provider == "anthropic" { "claude" } else { "openai_compat" });
+            return Ok(Some(ProviderCredential { key, account: attribution,
+                charge: Some((rotator, account.id)) }));
+        }
+    }
+    if rotator.vendor_budget_refused(provider).await { return Err(crate::vendor_budget::REFUSAL.into()); }
+    if rotator.budget_refused(provider).await {
+        return Err("no_usable_account: account budget reached or spend ledger unavailable".into());
     }
     if !rotator.allows_host_credentials() {
         return Err("no_usable_account: host credential fallback is disabled".into());
     }
-    Ok(host_key())
+    Ok(host_key().map(|key| ProviderCredential { key,
+        account: crate::cost_telemetry::AccountAttribution::host(if provider == "anthropic" { "claude" } else { "openai_compat" }, provider, true),
+        charge: None }))
 }
 
 /// Execute a `moa:<name>` virtual model through the duduclaw-llm MoA
@@ -654,6 +685,10 @@ pub async fn call_moa_model(
     use std::sync::Arc;
 
     crate::isolation_readiness::check_execution()?;
+    let permit = crate::model_tier::require(home_dir, Some(agent_id), model_id, crate::model_tier::TierSite::DirectApi)
+        .map_err(crate::model_tier::TierRefusal::into_error)?;
+    permit.scope(async {
+
     let name = duduclaw_llm::moa_name(model_id)
         .ok_or_else(|| format!("`{model_id}` 不是 MoA 模型 id（格式應為 `moa:<name>`）"))?;
     let registry = crate::cost_telemetry::model_registry();
@@ -664,16 +699,24 @@ pub async fn call_moa_model(
     })?;
 
     // Resolve every member through the same fail-closed credential gate.
+    // Account configuration is checked once, before any vendor cap.
+    let rotator = match crate::claude_runner::get_rotator_cached(home_dir).await {
+        Ok(rotator) => rotator,
+        Err(_) => return Err(crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE.to_owned()),
+    };
     let mut providers: std::collections::HashMap<String, Arc<dyn duduclaw_llm::ChatProvider>> =
         std::collections::HashMap::new();
     for provider_id in moa_member_providers(spec) {
-        let key = resolve_provider_api_key(home_dir, &provider_id, &[]).await?;
-        let Some(key) = key else {
+        crate::vendor_budget::gate(home_dir, &provider_id, true).await?;
+        let credential = provider_credential_with_host_lookup(
+            Ok(rotator.clone()), &provider_id, &[],
+            || duduclaw_core::provider_env::resolve_env_key(&provider_id)).await?;
+        let Some(credential) = credential else {
             debug!(provider = %provider_id, "MoA member provider has no API key — member will fail closed");
             continue;
         };
         if let Some(client) =
-            duduclaw_llm::providers::build_provider(&provider_id, duduclaw_llm::ApiAuth::new(key))
+            duduclaw_llm::providers::build_provider(&provider_id, duduclaw_llm::ApiAuth::new(credential.key))
         {
             // Telemetry wrapper: bills each member round-trip under the
             // calling agent, model = the member model actually used.
@@ -681,9 +724,10 @@ pub async fn call_moa_model(
                 provider_id,
                 Arc::new(crate::claude_runner::RecordingProvider::new(
                     client,
+                    home_dir,
                     agent_id,
                     request_type,
-                )),
+                ).with_account(credential.account, credential.charge)),
             );
         }
     }
@@ -734,7 +778,10 @@ pub async fn call_moa_model(
     })
     .await
     .map_err(|e| format!("MoA 執行緒失敗：{e}"))?
-    .map_err(|e| format!("MoA ensemble `{name}` 執行失敗：{e}"))?;
+    .map_err(|e| match &e {
+        duduclaw_llm::LlmError::InvalidRequest(message) if crate::entry_gate::background_refusal_code(message).is_some() => message.clone(),
+        _ => format!("MoA ensemble `{name}` 執行失敗：{e}"),
+    })?;
 
     if moa.degraded {
         for (member, err) in &moa.proposer_errors {
@@ -750,6 +797,7 @@ pub async fn call_moa_model(
         "MoA ensemble completed"
     );
     Ok(moa.response.text())
+    }).await
 }
 
 /// The MoA future is not Send, but its factory is. Reinstall the host-owned
@@ -761,9 +809,13 @@ where
     T: Send + 'static,
 {
     let snapshot = crate::autonomous_runtime::capture();
+    let owners = crate::model_tier::owner_subjects();
+    let tier = duduclaw_core::model_handoff::capture();
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        handle.block_on(crate::autonomous_runtime::restore(snapshot, make_future()))
+        handle.block_on(crate::model_tier::restore_owners(owners,
+            duduclaw_core::model_handoff::restore(tier,
+                crate::autonomous_runtime::restore(snapshot, make_future()))))
     }).await
 }
 
@@ -844,6 +896,48 @@ fn normalize_system_prompt(prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_api_charges_rotator() {
+        use duduclaw_llm::{ChatProvider, ChatRequest, ChatResponse, LlmError};
+        struct FixtureProvider;
+        #[async_trait::async_trait]
+        impl ChatProvider for FixtureProvider {
+            fn id(&self) -> &str { "openai" }
+            async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
+                Ok(ChatResponse {
+                    parts: vec![duduclaw_llm::ContentPart::Text("answer".into())],
+                    stop: duduclaw_llm::StopReason::EndTurn,
+                    usage: duduclaw_llm::NormalizedUsage { input_tokens: 1_000_000, ..Default::default() },
+                    model_used: req.model.clone(), provider: "openai".into(),
+                })
+            }
+            async fn stream(&self, _: &ChatRequest) -> Result<
+                futures_util::stream::BoxStream<'static, Result<duduclaw_llm::StreamEvent, LlmError>>, LlmError,
+            > { unreachable!("fixture only completes") }
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"),
+            "[account_loading]\ninherit_host_credentials=false\n[[accounts]]\nid='bill-me'\nprovider='openai'\napi_key='fixture'\n").unwrap();
+        let rotator = std::sync::Arc::new(duduclaw_agent::account_rotator::AccountRotator::new(
+            duduclaw_agent::account_rotator::RotationStrategy::Priority, 120));
+        rotator.load_from_config(home.path()).await.unwrap();
+        let credential = provider_credential_with_host_lookup(Ok(rotator.clone()), "openai", &[],
+            || panic!("managed key must be selected")).await.unwrap().unwrap();
+        assert_eq!(credential.account.billing, "metered");
+        let provider = crate::claude_runner::RecordingProvider::new(Box::new(FixtureProvider), home.path(), "worker",
+            crate::cost_telemetry::RequestType::Chat).with_account(credential.account, credential.charge);
+        let req = ChatRequest::new("gpt-5.4");
+        provider.complete(&req).await.unwrap();
+        provider.complete(&req).await.unwrap();
+        let status = rotator.status().await;
+        let billed = status.iter().find(|a| a.id == "bill-me").unwrap();
+        let expected = crate::cost_telemetry::cost_for("gpt-5.4",
+            &TokenUsage { input_tokens: 1_000_000, ..Default::default() });
+        assert!(expected > 0);
+        assert_eq!(billed.spent_this_month, expected * 2);
+        assert_eq!(billed.total_requests, 2);
+    }
 
     #[tokio::test]
     async fn provider_key_refusals_never_read_host_credentials() {
@@ -948,7 +1042,9 @@ mod tests {
         });
         let worker_provider = provider.clone();
         crate::autonomous_runtime::scope(home.path(), "worker", &["caller".into()], async {
-            let result = run_moa_blocking(move || async move {
+            let permit = crate::model_tier::require(home.path(), Some("worker"), "moa:pause",
+                crate::model_tier::TierSite::DirectApi).unwrap();
+            let result = permit.scope(run_moa_blocking(move || async move {
                 let spec = duduclaw_llm::MoaSpec {
                     name: "pause".into(), proposers: vec!["fake/first".into(), "fake/second".into()],
                     aggregator: "fake/final".into(), max_parallel: 1, proposer_max_tokens: 16,
@@ -956,7 +1052,7 @@ mod tests {
                 let req = ChatRequest::new("moa:pause");
                 let lookup = move |_: &str| Some(worker_provider.clone() as Arc<dyn ChatProvider>);
                 duduclaw_llm::complete_moa(&spec, &req, &lookup).await
-            }).await.unwrap();
+            })).await.unwrap();
             assert!(result.unwrap_err().to_string().contains("AUTONOMY_PAUSED"));
             assert!(crate::autonomous_runtime::was_handed_off());
             assert!(crate::autonomous_runtime::was_denied());

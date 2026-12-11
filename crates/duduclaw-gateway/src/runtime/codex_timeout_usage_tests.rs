@@ -75,7 +75,7 @@ async fn measured_attempts(home: &Path, fallback: bool) {
     runtimes.insert(RuntimeType::Claude, Box::new(MeasuredRuntime { partial: false, calls: fallback_calls.clone() }));
     let _registry = runtime_dispatch::testing::RegistryGuard::install(home, RuntimeRegistry::with_runtimes(runtimes)).await;
     let settings = RuntimeSettings { provider: RuntimeType::Codex,
-        fallback: fallback.then_some(RuntimeType::Claude), ..Default::default() };
+        fallbacks: if fallback { vec![RuntimeType::Claude] } else { vec![] }, ..Default::default() };
     let result = crate::runtime::GOAL_ROUND_ATTRIBUTION.scope(
         GoalRoundAttribution { episode_id: "timeout-task".into(), round: Some(7) },
         crate::runtime::ROLE_COST_ATTRIBUTION.scope(

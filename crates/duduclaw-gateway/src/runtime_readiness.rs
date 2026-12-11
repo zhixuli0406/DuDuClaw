@@ -139,7 +139,7 @@ pub(crate) fn configured_checks(home: &Path) -> Vec<serde_json::Value> {
         }
         let settings = crate::runtime_config::load_runtime_settings(&dir);
         providers.push(settings.provider);
-        providers.extend(settings.fallback);
+        providers.extend(settings.fallbacks.iter().copied());
     }
     providers.sort_by_key(|runtime| runtime.as_str());
     providers.dedup();

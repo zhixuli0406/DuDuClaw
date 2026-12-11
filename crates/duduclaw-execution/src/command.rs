@@ -381,7 +381,9 @@ pub async fn spawn_pty_bound(command: portable_pty::CommandBuilder, size: PtySiz
     let run = backend.reserve(EmployeeId([0; 16])).await.map_err(error)?;
     backend.register_binding(run, binding.clone()).map_err(error)?;
     backend.register_pty(run, command, size).map_err(error)?;
-    backend.spawn(local_policy(run, class, true)).await.map_err(error)?;
+    if let Err(reason) = backend.spawn(local_policy(run, class, true)).await {
+        return Err(backend.take_spawn_error(run).unwrap_or_else(|| error(reason)));
+    }
     let streams = backend.take_pty(run).await.map_err(error)?;
     let pid = backend.local_pid(run);
     Ok(PtyChild { input: Some(writer(streams.input)), output: Some(reader(streams.output)),
@@ -477,6 +479,10 @@ async fn protected(native: NativeCommandSnapshot, class: ExecutionClass, pty: bo
     }
     prepared.mcp = policy.capabilities.mcp_bridge;
     prepared.io_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(policy.timeouts.queue_ms.saturating_add(policy.timeouts.startup_ms));
+    if let Err(reason) = crate::model_handoff::revalidate_inherited_model() {
+        rollback(&backend, run, lifecycle.as_ref()).await;
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+    }
     if let Err(reason) = backend.spawn(policy).await {
         rollback(&backend, run, lifecycle.as_ref()).await;
         return Err(error(reason));

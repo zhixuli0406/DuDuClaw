@@ -4,14 +4,14 @@
 //!
 //! What the CLI gives us:
 //!
-//! - With `--include-partial-messages` (added only when the turn's viewer
-//!   reads thinking text live, see [`extra_args`]): `stream_event` lines
+//! - With `--include-partial-messages` (added when the turn's viewer reads
+//!   thinking or answer text live, see [`extra_args`]): `stream_event` lines
 //!   carrying the raw Messages API stream — `content_block_start{thinking}`,
 //!   `thinking_delta`s, a `signature_delta`, `content_block_stop`. These
 //!   lines are consumed here and never reach the caller's other collectors
-//!   (foresight, step tracker, operator capture), and their `text_delta`s are
-//!   never added to the answer (the full `assistant` message still carries
-//!   the text, exactly as without the flag).
+//!   (foresight, step tracker, operator capture). Main-thread `text_delta`s
+//!   enter the answer-stream gate, separately from the final answer collected
+//!   from full `assistant` messages.
 //! - `system` / `thinking_tokens` progress frames with `estimated_tokens`
 //!   (newer CLIs) — a running estimate, available even when no text is.
 //! - The complete `assistant` message: a `thinking` block (its text is often
@@ -50,23 +50,32 @@ pub(crate) fn mark_thinking_display_unsupported(path: &str) {
 /// Only match an option-rejection diagnostic naming this exact option.
 /// Keep this matcher small so live stderr samples can refine it independently.
 pub(crate) fn unknown_thinking_display_option(stderr: &str) -> bool {
+    unknown_option(stderr, THINKING_DISPLAY_FLAG)
+}
+
+pub(crate) fn unknown_partial_messages_option(stderr: &str) -> bool {
+    unknown_option(stderr, PARTIAL_MESSAGES_FLAG)
+}
+
+fn unknown_option(stderr: &str, flag: &str) -> bool {
     stderr.lines().any(|line| {
         let lower = line.trim().to_ascii_lowercase();
         let diagnostic = lower.strip_prefix("error:").unwrap_or(&lower).trim_start();
         let Some(option) = diagnostic.strip_prefix("unknown option") else { return false; };
         let option = option.trim_start_matches(':').trim();
-        option == THINKING_DISPLAY_FLAG
+        option == flag
             || ["'", "\"", "`"].iter().any(|quote| {
-                option == format!("{quote}{THINKING_DISPLAY_FLAG}{quote}")
+                option == format!("{quote}{flag}{quote}")
             })
     })
 }
 
-/// Extra argv for one spawn. No sink, channel signal and status-only viewers
+/// Extra argv for one spawn. Viewers with neither live answers nor thinking
 /// keep their original argv. Unknown versions optimistically try summaries;
 /// the channel spawn retries locally if the CLI rejects the option.
 pub fn extra_args(policy: &ThinkingPolicy, claude_path: &str) -> Vec<&'static str> {
-    if !policy.wants_live() && !policy.wants_text() {
+    if duduclaw_core::execution_gate::isolation_required()
+        || (!policy.wants_live() && !policy.wants_text() && !policy.wants_answer_stream()) {
         return Vec::new();
     }
     let unsupported = unsupported_paths().lock()
@@ -92,13 +101,34 @@ pub(crate) async fn warm_version_cache(policy: &ThinkingPolicy, claude_path: &st
     let _ = tokio::task::spawn_blocking(move || duduclaw_core::claude_cli_version(&path)).await;
 }
 
+/// Protected mode streams answer text only when the active signed plan carries
+/// `--include-partial-messages`. An unreadable or disagreeing plan stays final-answer only.
+/// Outside protected mode the viewer policy decides, and the signed bit is ignored.
+pub(crate) fn answer_stream_enabled(isolation: bool, signed_partial: Option<bool>, wants: bool) -> bool {
+    wants && (!isolation || signed_partial == Some(true))
+}
+
+fn signed_partial_messages() -> Option<bool> {
+    if !duduclaw_core::execution_gate::isolation_required() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return crate::isolation_mcp::signed_claude_partial_messages();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 fn extra_args_for_version(
     policy: &ThinkingPolicy,
     version: Option<(u64, u64, u64)>,
     unsupported: bool,
 ) -> Vec<&'static str> {
     let mut args = Vec::new();
-    if policy.wants_live() {
+    if policy.wants_live() || policy.wants_answer_stream() {
         args.push(PARTIAL_MESSAGES_FLAG);
     }
     if policy.wants_text() && !unsupported && version.is_none_or(|v| v >= THINKING_DISPLAY_MIN_CLI) {
@@ -174,6 +204,10 @@ pub struct ClaudeStreamThinking {
     /// Content-block index of the thinking block being streamed.
     open_index: Option<u64>,
     open_has_text: bool,
+    /// Text indices are message-local; answer block numbers span the attempt.
+    text_index: Option<u64>,
+    answer_block: usize,
+    answer_stream: bool,
     /// Thinking blocks of the current streamed message already reported from
     /// `stream_event`s — used for an `assistant` repeat that carries no
     /// message id; reset at every new message.
@@ -191,7 +225,8 @@ impl Drop for ClaudeStreamThinking {
     /// An early return (stream error, timeout, a dropped future) still closes
     /// an open block with the right kind.
     fn drop(&mut self) {
-        self.finish();
+        // An aborted attempt must not flush its unfinished answer on drop.
+        self.finish_thinking();
     }
 }
 
@@ -212,6 +247,13 @@ impl ClaudeStreamThinking {
             rec,
             open_index: None,
             open_has_text: false,
+            text_index: None,
+            answer_block: 0,
+            answer_stream: answer_stream_enabled(
+                duduclaw_core::execution_gate::isolation_required(),
+                signed_partial_messages(),
+                super::policy().wants_answer_stream(),
+            ),
             streamed_blocks: 0,
             streamed_messages: std::collections::HashSet::new(),
             current_message: None,
@@ -223,20 +265,17 @@ impl ClaudeStreamThinking {
     pub fn observe(&mut self, event: &Value) -> Flow {
         // A subagent's lines (Task tool, `parent_tool_use_id` set) belong to
         // another conversation thread: never mix them into the main blocks.
-        let subagent = event
-            .get("parent_tool_use_id")
-            .is_some_and(|v| !v.is_null());
+        if event.get("parent_tool_use_id").is_some_and(|v| !v.is_null()) {
+            return if is_stream_event(event) { Flow::Consumed } else { Flow::Continue };
+        }
         match event.get("type").and_then(Value::as_str) {
             Some("stream_event") => {
-                if !subagent {
-                    self.streaming = true;
-                    if let Some(inner) = event.get("event") {
-                        self.on_stream_event(inner);
-                    }
+                self.streaming = true;
+                if let Some(inner) = event.get("event") {
+                    self.on_stream_event(inner);
                 }
                 Flow::Consumed
             }
-            Some("assistant") if subagent => Flow::Continue,
             Some("system")
                 if event.get("subtype").and_then(Value::as_str) == Some("thinking_tokens") =>
             {
@@ -250,6 +289,7 @@ impl ClaudeStreamThinking {
                 Flow::Continue
             }
             Some("assistant") => {
+                self.finish_answer_block();
                 let id = event.pointer("/message/id").and_then(Value::as_str);
                 // Streamed live already (matched by message id): skip.
                 if id.is_some_and(|id| self.streamed_messages.contains(id)) {
@@ -265,6 +305,7 @@ impl ClaudeStreamThinking {
                 Flow::Continue
             }
             Some("result") => {
+                self.finish_answer_block();
                 if let Some(n) = event
                     .pointer("/usage/output_tokens_details/thinking_tokens")
                     .and_then(Value::as_u64)
@@ -280,6 +321,18 @@ impl ClaudeStreamThinking {
 
     /// End of the stream: close a block that never got its stop event.
     pub fn finish(&mut self) {
+        self.finish_answer_block();
+        self.finish_thinking();
+    }
+
+    fn finish_answer_block(&mut self) {
+        if self.text_index.take().is_some() {
+            super::flush_answer_block();
+            self.answer_block = self.answer_block.saturating_add(1);
+        }
+    }
+
+    fn finish_thinking(&mut self) {
         if self.rec.is_open() {
             let kind = if self.open_has_text {
                 ThinkingKind::Summary
@@ -305,7 +358,17 @@ impl ClaudeStreamThinking {
                     .map(str::to_string);
             }
             Some("content_block_start") => {
+                // A tool (or any next block) closes text even if its stop was lost.
+                self.finish_answer_block();
                 match ev.pointer("/content_block/type").and_then(Value::as_str) {
+                    Some("text") if self.answer_stream => {
+                        self.text_index = index;
+                        if index.is_some() {
+                            if let Some(text) = ev.pointer("/content_block/text").and_then(Value::as_str) {
+                                super::emit_answer_delta(text, self.answer_block, "claude_cli");
+                            }
+                        }
+                    }
                     Some("thinking") => {
                         self.rec.start(ThinkingKind::Summary);
                         self.open_index = index;
@@ -328,7 +391,7 @@ impl ClaudeStreamThinking {
                 }
             }
             Some("content_block_delta") if index.is_some() && index == self.open_index => {
-                // `signature_delta` and `text_delta` are ignored on purpose.
+                // Signatures and mismatched delta types are never displayed.
                 if ev.pointer("/delta/type").and_then(Value::as_str) == Some("thinking_delta") {
                     if let Some(t) = ev
                         .pointer("/delta/thinking")
@@ -340,9 +403,20 @@ impl ClaudeStreamThinking {
                     }
                 }
             }
-            Some("content_block_stop") if index.is_some() && index == self.open_index => {
-                self.finish();
+            Some("content_block_delta") if index.is_some() && index == self.text_index => {
+                if ev.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") {
+                    if let Some(text) = ev.pointer("/delta/text").and_then(Value::as_str) {
+                        super::emit_answer_delta(text, self.answer_block, "claude_cli");
+                    }
+                }
             }
+            Some("content_block_stop") if index.is_some() && index == self.open_index => {
+                self.finish_thinking();
+            }
+            Some("content_block_stop") if index.is_some() && index == self.text_index => {
+                self.finish_answer_block();
+            }
+            Some("message_stop") => self.finish(),
             _ => {}
         }
     }

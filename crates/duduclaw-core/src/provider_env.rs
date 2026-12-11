@@ -37,6 +37,7 @@ pub const KNOWN_PROVIDER_IDS: &[&str] = &[
     "openrouter",
     "xai",
     "qwen",
+    "compat",
 ];
 
 /// Known env var name(s) for a provider's API key, in preference order (the
@@ -94,7 +95,7 @@ mod tests {
         for provider in KNOWN_PROVIDER_IDS {
             let names = provider_env_key_names(provider);
             assert!(
-                !names.is_empty(),
+                !names.is_empty() || *provider == "compat",
                 "provider `{provider}` listed in KNOWN_PROVIDER_IDS but has no env names"
             );
         }

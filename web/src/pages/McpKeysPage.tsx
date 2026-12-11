@@ -62,7 +62,7 @@ const KEY_COLUMNS =
 const NAME_MAX_CHARS = 60;
 
 /**
- * McpKeysPage — MCP API keys tab of `/manage/integrations` (MDS surface).
+ * McpKeysPage — MCP API keys tab of `/manage/tools` (MDS surface).
  *
  * RM-134 (v1.82): keys live in the hashed key store and are managed by id —
  * name, creator, created, expires, last used and status per row; rename,

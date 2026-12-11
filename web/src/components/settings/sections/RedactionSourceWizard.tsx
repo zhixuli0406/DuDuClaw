@@ -427,7 +427,7 @@ export function RedactionSourceWizard({
                   <div className="mt-2">
                     <CrossLink
                       label={t('redaction.systems.odoo.goToIntegrations')}
-                      onClick={() => { onClose(); navigate('/manage/integrations?tab=odoo'); }}
+                      onClick={() => { onClose(); navigate('/manage/tools?tab=odoo'); }}
                     />
                   </div>
                 </div>

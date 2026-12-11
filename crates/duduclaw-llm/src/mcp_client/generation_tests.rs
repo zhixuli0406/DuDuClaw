@@ -19,6 +19,7 @@ pub(super) async fn ready_python_client(python: &str, args: &[String]) -> McpCli
     McpClient {
         transport: McpTransport::Stdio { child, stdin, stdout },
         run_identity: None,
+        request_boundary: None,
         next_id: AtomicI64::new(1), timeout: Duration::from_secs(60),
         label: python.into(), workflow_version: None,
         builtin_tool_timeouts: false, protocol_version: protocol::MODERN,
@@ -33,6 +34,88 @@ struct Mock {
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Mock { fn drop(&mut self) { self.task.abort(); } }
+
+#[tokio::test]
+async fn persistent_http_transport_rechecks_registry_before_each_send() {
+    use duduclaw_core::company_tools::*;
+    struct RequestLease { _registry: authority::RegistryLease }
+    impl ClientCallLease for RequestLease {
+        fn dispatched(&self) {}
+        fn terminal_response(&self) {}
+    }
+    struct RequestBoundary { home: std::path::PathBuf, fingerprint: String }
+    #[async_trait]
+    impl ClientCallBoundary for RequestBoundary {
+        fn begin_transport_request(&self) -> Result<Option<Box<dyn ClientCallLease>>, String> {
+            let lease = CompanyTools::load(&self.home).and_then(|registry|
+                registry.lease_for_source("fixture", "alice", &self.fingerprint)).map_err(|e| e.to_string())?;
+            Ok(Some(Box::new(RequestLease { _registry: lease })))
+        }
+        // Deliberately permit call-level admission to isolate the HTTP fence.
+        async fn before_call(&self, _: &str, _: &Value) -> Result<(), String> { Ok(()) }
+        async fn after_success(&self, _: &str) -> Result<(), String> { Ok(()) }
+    }
+    let server = mock(protocol::MODERN, None).await;
+    let home = tempfile::tempdir().unwrap();
+    duduclaw_core::identity_token::ensure_key(home.path()).unwrap();
+    let fp = fingerprint::of_external(home.path(), "fixture",
+        &json!({"url":server.url,"headers":{"X-Key":"fixture-secret"},"bearer_token":"fixture-bearer"})).unwrap();
+    let at = "2026-12-09T00:00:00Z";
+    store::migrate(home.path(), false, |writer, _| {
+        writer.upsert_source(&ToolSource {
+            server: "fixture".into(), kind: SourceKind::External, display_name: None, enabled: true,
+            auth_mode: AuthMode::Company, default_policy: DefaultPolicy::Legacy, origin: Origin::Migrated,
+            added_at: at.into(), added_by: "fixture".into(), updated_at: at.into(), updated_by: "fixture".into(),
+        })?;
+        writer.approve_fingerprint("fixture", &fp, at, "fixture")?;
+        writer.assign("fixture", "alice", at, "fixture")?;
+        writer.set_snapshot("fixture", at, "fixture", &json!([{"name":"echo", "description":"Echo"}]))?;
+        writer.set_meta("migrated_at", at)
+    }).unwrap();
+    // Match the core fixtures: durably record success before acknowledging it
+    // and publishing readiness through the real authority APIs.
+    let (generation, recorded) = authority::success_audit_state(home.path()).unwrap();
+    if !recorded {
+        use std::io::Write;
+        let path = home.path().join("migration-success.fixture");
+        duduclaw_core::with_file_lock(&path, || {
+            let mut file = std::fs::File::create(&path)?;
+            writeln!(file, "company_tools_migrated:{generation}")?;
+            file.sync_all()
+        }).unwrap();
+        authority::record_success_audit(home.path(), generation).unwrap();
+    }
+    authority::complete_migration(home.path()).unwrap();
+    authority::require_migration_ready(home.path()).unwrap();
+    // Verify the seed admits transport before installing the HTTP fence.
+    drop(CompanyTools::load(home.path()).unwrap()
+        .lease_for_source("fixture", "alice", &fp).unwrap());
+    let headers = vec![("X-Key".into(), "fixture-secret".into()),
+        ("Authorization".into(), "Bearer fixture-bearer".into())];
+    let client = McpClient::connect_http(&server.url, &headers, Duration::from_secs(5)).await.unwrap();
+    let boundary: Arc<dyn ClientCallBoundary> = Arc::new(RequestBoundary { home: home.path().into(), fingerprint: fp });
+    let registry = ToolRegistry::from_client_slots_named_with_boundaries(
+        vec![("fixture".into(), RegistryClient::Persistent(client))], vec![],
+        [(0, boundary)].into(),
+    ).await.unwrap();
+    assert!(!registry.call("echo", json!({})).await.unwrap().is_error);
+    {
+        let seen = server.seen.lock().unwrap();
+        assert!(seen.iter().any(|(frame, headers)| frame["method"] == "tools/call"
+            && headers.get("x-key").map(String::as_str) == Some("fixture-secret")
+            && headers.get("authorization").map(String::as_str) == Some("Bearer fixture-bearer")));
+    }
+    store::write(home.path(), |writer| writer.unassign("fixture", "alice")).unwrap();
+    let before = server.seen.lock().unwrap().len();
+    // Transport admission returns an error before an upstream ToolOutcome exists.
+    let error = registry.call("echo", json!({})).await.unwrap_err();
+    assert!(error.contains("MCP registration no longer permits transport"));
+    let mut slot = registry.clients[0].lock().await;
+    let RegistryClient::Persistent(client) = &mut *slot else { panic!("persistent fixture") };
+    assert!(client.list_tools().await.is_err());
+    assert!(client.http_notify(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await.is_err());
+    assert_eq!(server.seen.lock().unwrap().len(), before, "revoked requests must not deliver credentials");
+}
 
 async fn mock(version: &'static str, discover_error: Option<i64>) -> Mock {
     mock_with_principals(version, discover_error, false).await
@@ -371,6 +454,7 @@ async fn oversized_stdio_without_newline_closes_client() {
     let mut client = McpClient {
         transport: McpTransport::Stdio { child, stdin, stdout },
         run_identity: None,
+        request_boundary: None,
         next_id: AtomicI64::new(1), timeout: Duration::from_secs(10),
         label: "oversized-stdio-fixture".into(), workflow_version: None,
         builtin_tool_timeouts: false, protocol_version: protocol::MODERN,

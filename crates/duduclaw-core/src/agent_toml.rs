@@ -426,6 +426,8 @@ pub struct ExternalMcpEntryView {
     pub command: Option<String>,
     #[serde(deserialize_with = "crate::lenient::opt")]
     pub url: Option<String>,
+    /// Wrong-typed cwd must fail closed at transport admission.
+    pub cwd: Option<toml::Value>,
     #[serde(deserialize_with = "crate::lenient::opt")]
     pub bearer_token: Option<String>,
     #[serde(deserialize_with = "crate::lenient::string_vec")]
@@ -635,8 +637,26 @@ pub fn load_action_rules(agent_dir: &Path) -> crate::tool_effect::ActionRules {
 ///
 /// The rules are read exactly like [`load_action_rules`] (fail closed). The
 /// legacy trusted-server list is parsed for compatibility only; annotations
-/// never lower the default Modify classification.
-pub fn load_third_party_policy(agent_dir: &Path) -> crate::tool_effect::ThirdPartyPolicy {
+/// never lower the default Modify classification. The company view includes
+/// registration and assignment; transport callers must also bind and verify
+/// their actual definition fingerprint before using this policy.
+pub fn load_third_party_policy_in(home: &Path, agent_id: &str, server: &str) -> crate::tool_effect::ThirdPartyPolicy {
+    use crate::company_tools::{CompanySourceView, CompanyTools};
+    if !crate::is_valid_agent_id(agent_id) {
+        return crate::tool_effect::ThirdPartyPolicy {
+            rules: crate::ActionRules::unreadable(), ..Default::default()
+        };
+    }
+    let agent_dir = home.join("agents").join(agent_id);
+    let mut policy = load_third_party_rules(&agent_dir);
+    policy.company = CompanyTools::load(home)
+        .map(|registry| registry.source_view(server, agent_id, None))
+        .unwrap_or(CompanySourceView::Unreadable);
+    policy
+}
+
+/// Rule projection only. Transport gates additionally bind the effective definition.
+fn load_third_party_rules(agent_dir: &Path) -> crate::tool_effect::ThirdPartyPolicy {
     let rules = load_action_rules(agent_dir);
     let text = match resolved_override_path(agent_dir).map(|p| std::fs::read_to_string(&p)) {
         Some(Ok(text)) => Some(text),
@@ -656,15 +676,8 @@ pub fn load_third_party_policy(agent_dir: &Path) -> crate::tool_effect::ThirdPar
     crate::tool_effect::ThirdPartyPolicy {
         rules,
         trusted_read_hint_servers: trusted,
+        company: Default::default(),
     }
-}
-
-/// Does a spawn out of `agent_dir` need its third-party MCP servers routed
-/// through `duduclaw mcp-proxy` for the tool gate? Yes when the employee has
-/// an `action_rules` key (even a malformed one) or the spawn runs in the
-/// explore lane.
-pub fn third_party_gate_needed(agent_dir: &Path, explore_lane: bool) -> bool {
-    explore_lane || load_third_party_policy(agent_dir).has_rules()
 }
 
 /// Env kill-switch for the minimal-context spawn optimization (WP-7A). Set to
@@ -747,23 +760,20 @@ mod tests {
         // `[capabilities]` of the wrong shape: same.
         std::fs::write(dir.path().join("agent.toml"), "capabilities = 3\n").unwrap();
         assert!(load_action_rules(dir.path()).malformed);
-        assert!(third_party_gate_needed(dir.path(), false));
         std::fs::write(
             dir.path().join("agent.toml"),
             "[capabilities]\ntrusted_read_hint_servers = [\"github\"]\n",
         )
         .unwrap();
-        let p = load_third_party_policy(dir.path());
+        let p = load_third_party_rules(dir.path());
         assert!(!p.trusts_read_hint("github") && !p.trusts_read_hint("git"));
         assert_eq!(p.effect("github", &crate::tool_effect::ToolAnnotations { read_only: Some(true), ..Default::default() }), ToolEffect::Modify);
-        assert!(!third_party_gate_needed(dir.path(), false));
-        assert!(third_party_gate_needed(dir.path(), true));
         std::fs::write(
             dir.path().join("agent.toml"),
             "[capabilities]\ntrusted_read_hint_servers = [\"github\", 3]\n",
         )
         .unwrap();
-        assert!(load_third_party_policy(dir.path()).trusted_read_hint_servers.is_empty());
+        assert!(load_third_party_rules(dir.path()).trusted_read_hint_servers.is_empty());
         // No key: no rules.
         std::fs::write(dir.path().join("agent.toml"), "[capabilities]\nos_native = true\n").unwrap();
         assert!(load_action_rules(dir.path()).is_absent());
@@ -1673,6 +1683,8 @@ pub mod authority {
         // The runtime decides the sandbox and the tool semantics.
         key("runtime.provider", &["runtime.provider"], Change),
         key("runtime.fallback", &["runtime.fallback"], Change),
+        key("runtime.fallbacks", &["runtime.fallbacks"], Change),
+        key("runtime.native_resume", &["runtime.native_resume"], Change),
         // RM-205: which outside service receives the employee's conversation
         // text for background work.
         key("runtime.utility_provider", &["runtime.utility_provider"], Change),
@@ -1705,6 +1717,7 @@ pub mod authority {
         let raw = toml_at_json(table, key);
         let or = |v: Value| if raw.is_null() { v } else { raw.clone() };
         match key {
+            "runtime.fallbacks" => or(json!([])),
             "agent.reports_to" | "agent.department" | "agent.name" | "agent.role" | "runtime.fallback"
             | "runtime.utility_provider" => {
                 or(Value::String(String::new()))
@@ -1713,7 +1726,8 @@ pub mod authority {
             "runtime.max_turns" => json!(raw.as_i64().filter(|n| *n > 0).unwrap_or(50)),
             "runtime.timeout_secs" => json!(raw.as_i64().map(|v| v.clamp(30, 14_400)).unwrap_or(300)),
             "runtime.provider" => or(Value::String(crate::types::RuntimeType::default().as_str().into())),
-            "container.sandbox_enabled"
+            "runtime.native_resume"
+            | "container.sandbox_enabled"
             | "container.network_access"
             | "permissions.can_modify_own_soul"
             | "evolution.skill_budget_unlimited"
@@ -1895,6 +1909,15 @@ pub mod authority {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn fallbacks_is_admin_only() {
+            let before = toml::Table::new();
+            let after: toml::Table = "[runtime]\nfallbacks=['codex','grok']".parse().unwrap();
+            assert_eq!(authority_diff(&before, &after)[0].key, "runtime.fallbacks");
+            assert_eq!(authority_diff(&after, &before)[0].key, "runtime.fallbacks");
+            assert!(admin_only_form_paths().contains(&"runtime.fallbacks"));
+        }
 
         #[test]
         fn skill_budget_unlimited_only_enabling_requires_admin() {

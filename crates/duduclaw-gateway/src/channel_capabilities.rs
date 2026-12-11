@@ -95,6 +95,16 @@ pub struct ChannelCapabilities {
 }
 
 impl ChannelCapabilities {
+    /// Native support stays a boolean; configured Drive delivery is explicitly
+    /// degraded_link, never advertised as a native Chat attachment upload.
+    pub fn delivery_status(&self, home: &std::path::Path, cap: Capability) -> &'static str {
+        if self.channel == "googlechat" && matches!(cap, Capability::FileUpload | Capability::PhotoUpload)
+            && crate::channel_sender::googlechat_files::FileSettings::read(home)
+                .is_ok_and(|settings| settings.drive_link()) {
+            "degraded_link"
+        } else if self.supports(cap) { "native" } else { "unsupported" }
+    }
+
     pub fn supports(&self, cap: Capability) -> bool {
         match cap {
             Capability::FileUpload => self.file_upload,
@@ -219,10 +229,10 @@ const TABLE: &[ChannelCapabilities] = &[
     },
     ChannelCapabilities {
         channel: "googlechat",
-        // send_document has no Google Chat override — default text fallback.
+        // Native uploads remain unavailable; delivery_status reads the per-send
+        // Drive-link policy and reports degraded_link when configured.
         file_upload: false,
-        // send_photo is a hand-rolled fallback that always sends a text
-        // notice — no image-upload call exists.
+        // Images follow the same Drive-link policy as documents.
         photo_upload: false,
         // Goal decision cards (`cardsV2`, `decision_markup` goal arm) with the
         // `CARD_CLICKED` handler. Runtime exception kept at send time in

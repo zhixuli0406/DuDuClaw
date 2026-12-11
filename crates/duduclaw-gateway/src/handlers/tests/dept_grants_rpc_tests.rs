@@ -156,7 +156,7 @@ async fn department_mine_scopes_agents_groups_and_mirror_drift() {
     ]));
     assert_eq!(mine["needs_sync"], json!([]));
     let all = payload(rpc(&f, METHODS[3], json!({}), &f.mgr_a).await);
-    let all_groups = json!(["schedules", "automation", "skills", "cost", "egress_review"]);
+    let all_groups = json!(["schedules", "automation", "skills", "skills_install", "cost", "egress_review"]);
     assert_eq!(all["grants"], json!([{"department": "sales", "groups": all_groups}]));
     for agent in all["agents"].as_array().unwrap() {
         assert_eq!(agent["groups"], all_groups);

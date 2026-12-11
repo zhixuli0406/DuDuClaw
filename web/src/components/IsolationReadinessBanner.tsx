@@ -20,9 +20,9 @@ const PROVIDER_FAMILIES: Record<string, string> = {
 // Admin next step per reason: an existing settings page and a short hint.
 const NEXT_STEPS: Record<IsolationReasonCode, { hint: string; to: string }> = {
   binding_evidence_missing: { hint: 'isolationReadiness.hint.binding', to: '/app/system/migration' },
-  connector_setup_required: { hint: 'isolationReadiness.hint.connector', to: '/manage/integrations' },
+  connector_setup_required: { hint: 'isolationReadiness.hint.connector', to: '/manage/tools' },
   personal_binding_conflict: { hint: 'isolationReadiness.hint.personal', to: '/manage/users' },
-  revoked: { hint: 'isolationReadiness.hint.revoked', to: '/manage/integrations' },
+  revoked: { hint: 'isolationReadiness.hint.revoked', to: '/manage/tools' },
   service_unavailable: { hint: 'isolationReadiness.hint.temporary', to: '/app/system/security' },
   workspace_broker_unavailable: { hint: 'isolationReadiness.hint.temporary', to: '/app/system/security' },
   helper_launcher_unavailable: { hint: 'isolationReadiness.hint.temporary', to: '/app/system/security' },

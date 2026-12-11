@@ -47,7 +47,7 @@ pub(crate) fn confirmed_sink_completion(tool: &str, response: &Value) -> bool {
         | "gtasks_create" | "gtasks_list" | "sheets_append" | "sheets_read" | "slides_read"
         | "mail_send" | "wiki_write" | "wiki_share" | "shared_skill_share"
         | "tasks_create" | "update_cron_task" | "create_reminder"
-        | "send_to_agent" | "spawn_agent" | "team_handoff" | "responsibility_ask" | "goal_ask"
+        | "send_to_agent" | "spawn_agent" | "team_handoff" | "responsibility_ask" | "ask_owner" | "goal_ask"
         | "skill_hub_install" | "knowledge_add_source" | "computer_navigate" | "computer_type" | "computer_login" | "os_notify"
     );
     terminal_contract && response.get("error").is_none()

@@ -126,10 +126,14 @@ impl Transport<'_, '_> {
     async fn send(
         &mut self,
         step: program::NativeStep<'_>,
+        document_download: bool,
     ) -> Result<(u16, Vec<u8>), GoogleApiError> {
         #[cfg(test)]
         let step = step.with_test_drive_request();
         self.at("before_builder")?;
+        if document_download && !step.is_drive_document_download() { return Err(self.fail()); }
+        let response_limit = if document_download { crate::google_workspace::drive_document::MAX_BYTES } else { RESPONSE_LIMIT };
+        let aggregate_limit = if document_download { RESPONSE_LIMIT + response_limit } else { AGGREGATE_LIMIT };
         if !std::ptr::eq(step.template(), self.template)
             || self.requests >= MAX_REQUESTS
             || self.view.material.access.as_str().is_empty()
@@ -200,8 +204,12 @@ impl Transport<'_, '_> {
         let status = response.status().as_u16();
         if response
             .content_length()
-            .is_some_and(|n| n > RESPONSE_LIMIT as u64)
+            .is_some_and(|n| n > response_limit as u64)
         {
+            if document_download {
+                return Err(GoogleApiError::Forbidden(crate::google_workspace::drive_document::message(
+                    crate::google_workspace::drive_document::Notice::Oversize, crate::trigger_route::texts::Lang::En).into()));
+            }
             return Err(self.fail());
         }
         let mut bytes = Vec::new();
@@ -218,7 +226,11 @@ impl Transport<'_, '_> {
                         Some(n) => n,
                         None => return Err(self.fail()),
                     };
-                    if n > RESPONSE_LIMIT || total > AGGREGATE_LIMIT {
+                    if document_download && n > response_limit {
+                        return Err(GoogleApiError::Forbidden(crate::google_workspace::drive_document::message(
+                            crate::google_workspace::drive_document::Notice::Oversize, crate::trigger_route::texts::Lang::En).into()));
+                    }
+                    if n > response_limit || total > aggregate_limit {
                         return Err(self.fail());
                     }
                     bytes.extend_from_slice(&chunk);
@@ -276,7 +288,7 @@ impl Transport<'_, '_> {
 #[async_trait::async_trait]
 impl program::LocalIo for Transport<'_, '_> {
     async fn json(&mut self, step: program::NativeStep<'_>) -> Result<Value, GoogleApiError> {
-        let (status, bytes) = self.send(step).await?;
+        let (status, bytes) = self.send(step, false).await?;
         if !(200..300).contains(&status) {
             let error = self.status_error(status, &bytes);
             self.at("after_decode")?;
@@ -294,7 +306,7 @@ impl program::LocalIo for Transport<'_, '_> {
         }
     }
     async fn text(&mut self, step: program::NativeStep<'_>) -> Result<String, GoogleApiError> {
-        let (status, bytes) = self.send(step).await?;
+        let (status, bytes) = self.send(step, false).await?;
         if !(200..300).contains(&status) {
             let error = self.status_error(status, &bytes);
             self.at("after_decode")?;
@@ -303,6 +315,17 @@ impl program::LocalIo for Transport<'_, '_> {
         let decoded = String::from_utf8_lossy(&bytes).into_owned();
         self.at("after_decode")?;
         Ok(decoded)
+    }
+    fn supports_drive_documents(&self) -> bool { true }
+    async fn bytes(&mut self, step: program::NativeStep<'_>) -> Result<Vec<u8>, GoogleApiError> {
+        let (status, bytes) = self.send(step, true).await?;
+        if !(200..300).contains(&status) {
+            let error = self.status_error(status, &bytes);
+            self.at("after_decode")?;
+            return Err(error);
+        }
+        self.at("after_decode")?;
+        Ok(bytes)
     }
     fn checkpoint(&mut self) -> Result<(), GoogleApiError> {
         self.check()

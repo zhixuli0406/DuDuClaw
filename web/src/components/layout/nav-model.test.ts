@@ -13,10 +13,12 @@ import {
   manageEntry,
   personalAdvancedGroup,
   navGroupsForEdition,
+  navItemLabel,
   primaryItemsForEdition,
 } from './nav-model';
 import { filterVisible, isVisible } from '@/lib/nav-visibility';
 import { crumbsFor } from './nav-model';
+import appSource from '../../App.tsx?raw';
 
 describe('machine console visibility', () => {
   it('shows the machine entry only to administrators in both editions', () => {
@@ -804,5 +806,44 @@ describe('RM-216 member self-creation navigation', () => {
     expect(navGroups.find(group => group.label === 'navGroup.my')?.items).toContain(entry);
     expect(personalPrimaryItems.some(item => item.to === entry.to)).toBe(false);
     expect(navGroupsForEdition(true).flatMap(group => group.items).some(item => item.to === entry.to)).toBe(false);
+  });
+});
+
+describe('model tier management navigation', () => {
+  it('is an enterprise admin destination next to departments, tagged for 1.88.0', () => {
+    const index = manageAdvancedNav.findIndex(item => item.to === '/manage/model-tiers');
+    expect(index).toBeGreaterThan(0);
+    const item = manageAdvancedNav[index];
+    expect(manageAdvancedNav[index - 1].to).toBe('/manage/departments');
+    expect(item).toMatchObject({ minRole: 'admin', enterprise: true, newIn: '1.88.0' });
+    expect(isVisible(item, 'admin', false)).toBe(true);
+    expect(isVisible(item, 'manager', false)).toBe(false);
+    expect(isVisible(item, 'employee', false)).toBe(false);
+    expect(isVisible(item, 'admin', true)).toBe(false);
+  });
+
+  it('is absent from the separate Personal navigation lists', () => {
+    const items = [...personalPrimaryItems, ...personalAdvancedGroup.items,
+      ...navGroupsForEdition(true).flatMap(group => group.items), ...manageNav];
+    expect(items.some(item => item.to === '/manage/model-tiers')).toBe(false);
+  });
+});
+
+describe('company tools management navigation', () => {
+  it('points to the real canonical route with the 1.88.0 badge in both editions', () => {
+    const entry = manageNav.find(item => item.to === '/manage/tools');
+    expect(entry).toMatchObject({ label: 'manage.tools', personalLabel: 'companyTools.personalTitle', desc: 'manage.tools.desc', minRole: 'admin', newIn: '1.88.0' });
+    expect(navItemLabel(entry!, false)).toBe('manage.tools');
+    expect(navItemLabel(entry!, true)).toBe('companyTools.personalTitle');
+    expect(appSource).toMatch(/<Route path="tools" element=\{<CompanyToolsPage \/>\} \/>/);
+    expect(crumbsFor('/manage/tools').at(-1)?.labelId).toBe('manage.tools');
+    expect(crumbsFor('/manage/tools', true).at(-1)?.labelId).toBe('companyTools.personalTitle');
+    for (const personal of [false, true]) {
+      expect(isVisible(entry!, 'admin', personal)).toBe(true);
+      expect(isVisible(entry!, 'manager', personal)).toBe(false);
+      expect(isVisible(entry!, 'employee', personal)).toBe(false);
+      const items = [...primaryItemsForEdition(personal), ...navGroupsForEdition(personal).flatMap(group => group.items), ...manageNav];
+      expect(items.some(item => item.to === ['', 'manage', 'integrations'].join('/'))).toBe(false);
+    }
   });
 });

@@ -1,3 +1,4 @@
+import { TeamCreationResult } from '@/components/shared/TeamCreationResult';
 import { useEffect, useState } from 'react';
 import { useIntl, type IntlShape } from 'react-intl';
 import type { ExpertImportItem, ExpertImportReport, ExpertReimport } from '@/lib/api';
@@ -129,7 +130,8 @@ export function ImportReportDialog({
     if (!open) setConfirmingEdits(false);
   }, [open]);
   const failureCode = shownFailure?.code;
-  const hideItems = failureCode === 'import.already_imported' || confirmingEdits;
+  const hideItems = failureCode === 'import.already_imported' || confirmingEdits
+    || (phase === 'done' && failed && Boolean(report?.details?.steps?.length));
   const conflictOnly =
     failureCode === 'import.nothing_imported' &&
     Array.isArray(shownFailure?.params?.agents) &&
@@ -156,6 +158,8 @@ export function ImportReportDialog({
               : t(phase === 'plan' ? 'experts.report.planDesc' : 'experts.report.doneDesc', { format: formatLabel })}
           </DialogDescription>
         </DialogHeader>
+
+        {phase === 'done' && <TeamCreationResult result={{ success: !failed, steps: report?.details?.steps }} />}
 
         {phase === 'plan' && !failed && (profilePreview || profilePlan) && (
           <AgentProfilePreview

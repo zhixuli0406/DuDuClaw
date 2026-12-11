@@ -662,6 +662,12 @@ async fn run_proxy_io_monitored(
     let writer_tx = tx.clone();
     let up_writer = tokio::spawn(async move {
         while let Some(mut frame) = up_rx.recv().await {
+            // This final check covers initialize and queued frames too. Keep
+            // the lease through the actual pipe write, not merely enqueue.
+            let _registry_lease = match writer_gate.as_ref().map(|gate| gate.transport_lease()).transpose() {
+                Ok(lease) => lease,
+                Err(_) => break,
+            };
             if writer_home.as_deref().is_some_and(|home|
                 crate::mcp::caller_identity_verdict(home) == duduclaw_core::IdentityVerdict::Rejected)
             {
@@ -1359,6 +1365,11 @@ pub(crate) async fn run_mcp_proxy_scoped_with_startup_input<R: std::io::Read + S
             server,
         ),
     };
+    let declared_env = match &env_blob {
+        Ok(Some(blob)) => serde_json::from_str::<Value>(blob).ok(),
+        Ok(None) => Some(serde_json::json!({})),
+        Err(_) => None,
+    };
     // A spawn-scoped proxy runs under a CLI (Grok) that hands
     // its MCP children its own environment, vendor keys included
     // (`XAI_API_KEY`, `GEMINI_API_KEY`). Its upstream starts from the
@@ -1427,11 +1438,28 @@ pub(crate) async fn run_mcp_proxy_scoped_with_startup_input<R: std::io::Read + S
     let upstream_is_bridge = std::env::current_exe().is_ok_and(|exe| {
         duduclaw_core::mcp_proxy_rewrite::is_remote_bridge_invocation(command, args, &exe)
     });
+    let registry_lease = duduclaw_core::company_tools::authority::transport_lease(home_dir)
+        .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
+    let company_gate = ThirdPartyGate::new(home_dir, &default_agent, server, "proxy");
+    let cwd = match declared_env.as_ref().ok_or_else(|| "missing declared environment".to_string())
+        .and_then(|env| company_gate.upstream_cwd(command, args, env)) {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            report_startup_refusal(ReasonCode::IdentityRejected, startup_input, startup_timeout).await;
+            return Err(DuDuClawError::Gateway(error));
+        }
+    };
     let gate = (!upstream_is_bridge).then(|| {
-        Arc::new(ThirdPartyGate::new(home_dir, &default_agent, server, "proxy"))
+        Arc::new(company_gate)
     });
 
-    let mut cmd = upstream_command(command, args, env_pairs, upstream_is_bridge);
+    let mut cmd = match upstream_command(command, args, env_pairs, upstream_is_bridge, cwd.as_ref()) {
+        Ok(cmd) => cmd,
+        Err(error) => {
+            report_startup_refusal(ReasonCode::UpstreamSpawnFailed, startup_input, startup_timeout).await;
+            return Err(DuDuClawError::Gateway(error.to_string()));
+        }
+    };
 
     let spawned = duduclaw_core::execution_gate::with_runtime(
         duduclaw_core::execution_gate::RuntimeKind::Registered(
@@ -1445,6 +1473,8 @@ pub(crate) async fn run_mcp_proxy_scoped_with_startup_input<R: std::io::Read + S
             return Err(DuDuClawError::Gateway(format!("mcp-proxy: failed to spawn upstream '{command}': {e}")));
         }
     };
+    drop(cwd);
+    drop(registry_lease);
     let upstream_in = match child.stdin.take() {
         Some(pipe) => pipe,
         None => {
@@ -1481,13 +1511,22 @@ pub(crate) async fn run_mcp_proxy_scoped_with_startup_input<R: std::io::Read + S
     Ok(if failed { 1 } else { status.code().unwrap_or(1) })
 }
 
-fn upstream_command(command: &str, args: &[String], env_pairs: Vec<(String, String)>, upstream_is_bridge: bool)
-    -> tokio::process::Command
+fn upstream_command(command: &str, args: &[String], env_pairs: Vec<(String, String)>, upstream_is_bridge: bool,
+    cwd: Option<&duduclaw_core::company_tools::cwd::AuthorizedCwd>) -> std::io::Result<tokio::process::Command>
 {
     let mut cmd = duduclaw_core::platform::async_command_for(command);
     cmd.args(args);
+    if let Some(cwd) = cwd { cwd.apply(cmd.as_std_mut())?; }
     cmd.env_clear();
     cmd.envs(env_pairs);
+    // The scoped (Grok) base deliberately omits private env. Restore the host
+    // proof only for the exact native bridge, after removing all aliases from
+    // the effective environment. External MCP servers never receive it.
+    let run_env = [duduclaw_core::run_credential::ENV_RUN_CREDENTIAL,
+        duduclaw_core::run_credential::ENV_IDENTITY_ENDPOINT,
+        duduclaw_core::run_credential::ENV_IDENTITY_SERVER].into_iter()
+        .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)));
+    apply_bridge_run_env(&mut cmd, upstream_is_bridge, run_env);
     if upstream_is_bridge {
         // This is this executable's exact remote-bridge subcommand, not an
         // external server. It needs host identity to sign its ledger calls.
@@ -1509,7 +1548,25 @@ fn upstream_command(command: &str, args: &[String], env_pairs: Vec<(String, Stri
     cmd.stderr(std::process::Stdio::inherit());
     cmd.kill_on_drop(true);
 
-    cmd
+    Ok(cmd)
+}
+
+fn apply_bridge_run_env(cmd: &mut tokio::process::Command, is_bridge: bool,
+    inherited: impl IntoIterator<Item = (String, String)>)
+{
+    use duduclaw_core::run_credential::{ENV_RUN_CREDENTIAL, ENV_IDENTITY_ENDPOINT, ENV_IDENTITY_SERVER, ENV_IDENTITY_URL};
+    let names = [ENV_RUN_CREDENTIAL, ENV_IDENTITY_ENDPOINT, ENV_IDENTITY_SERVER, ENV_IDENTITY_URL];
+    let aliases: Vec<_> = cmd.as_std().get_envs().filter(|(key, _)|
+        names.iter().any(|name| key.to_string_lossy().eq_ignore_ascii_case(name)))
+        .map(|(key, _)| key.to_owned()).collect();
+    for key in aliases { cmd.env_remove(key); }
+    if is_bridge {
+        for (key, value) in inherited {
+            if [ENV_RUN_CREDENTIAL, ENV_IDENTITY_ENDPOINT, ENV_IDENTITY_SERVER].contains(&key.as_str()) {
+                cmd.env(key, value);
+            }
+        }
+    }
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -1523,6 +1580,84 @@ mod tests {
     };
     use serde_json::json;
     use tokio::io::duplex;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migrated_common_commands_spawn_with_pinned_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("agents/alice");
+        let bin = home.path().join("fixture-bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(dir.join("agent.toml"), "").unwrap();
+        let definitions = json!({"mcpServers":{
+            "npm":{"command":"npx","args":["-y","package"]},
+            "py":{"command":"python","args":["-m","module"]},
+            "js":{"command":"node","args":["server.js"]}
+        }});
+        std::fs::write(dir.join(".mcp.json"), definitions.to_string()).unwrap();
+        // Local stand-ins report their actual cwd without invoking a package manager.
+        for program in ["npx", "python", "node"] {
+            let path = bin.join(program);
+            std::fs::write(&path, "#!/bin/sh\npwd\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(duduclaw_gateway::company_tools_migrate::initialize_on_boot(home.path()).registry_state,
+            duduclaw_gateway::company_tools_migrate::RegistryState::Ok);
+        for (server, def) in definitions["mcpServers"].as_object().unwrap() {
+            let gate = ThirdPartyGate::new(home.path(), "alice", server, "proxy");
+            let lease = gate.transport_lease().unwrap();
+            let args: Vec<String> = serde_json::from_value(def["args"].clone()).unwrap();
+            let program = def["command"].as_str().unwrap();
+            let cwd = gate.upstream_cwd(program, &args, &json!({})).unwrap().unwrap();
+            let mut command = upstream_command(program, &args,
+                vec![("PATH".into(), bin.to_string_lossy().into_owned())], false, Some(&cwd)).unwrap();
+            let output = command.output().await.unwrap();
+            drop(lease);
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), dir.canonicalize().unwrap().to_str().unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_uses_registered_cwd() {
+        let directory = tempfile::tempdir().unwrap();
+        let definition = json!({"command":"/bin/pwd", "cwd":directory.path()});
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("agents/alice")).unwrap();
+        let cwd = duduclaw_core::company_tools::fingerprint::spawn_cwd(home.path(), "alice", &definition).unwrap().unwrap();
+        let mut command = upstream_command("/bin/pwd", &[], vec![], false, Some(&cwd)).unwrap();
+        assert!(command.as_std().get_current_dir().is_none());
+        let output = command.output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), cwd.fingerprint_path().to_str().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proxy_backend_keeps_cwd_handle_after_parent_symlink_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let alice = root.path().join("agents/alice");
+        let bob = root.path().join("agents/bob");
+        let moved = root.path().join("agents/held");
+        std::fs::create_dir_all(alice.join("work")).unwrap();
+        std::fs::create_dir_all(bob.join("work")).unwrap();
+        let script = root.path().join("fake-server.sh");
+        std::fs::write(&script, "#!/bin/sh\npwd -P\n").unwrap();
+        let definition = json!({"command":"/bin/sh", "cwd":alice.join("work")});
+        let cwd = duduclaw_core::company_tools::fingerprint::spawn_cwd(root.path(), "alice", &definition).unwrap().unwrap();
+        let mut command = upstream_command("/bin/sh", &[script.to_str().unwrap().into()], vec![], false, Some(&cwd)).unwrap();
+        assert!(command.as_std().get_current_dir().is_none());
+        std::fs::rename(&alice, &moved).unwrap();
+        std::os::unix::fs::symlink(&bob, &alice).unwrap();
+        let output = duduclaw_core::execution_gate::output(&mut command,
+            duduclaw_core::execution_gate::ExecutionClass::ThirdPartyMcp).await.unwrap();
+        drop(cwd);
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), moved.join("work").canonicalize().unwrap().to_str().unwrap());
+    }
 
     #[tokio::test]
     async fn identity_guard_refuses_proxy_frames_before_forwarding() {
@@ -2029,6 +2164,7 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("agents/a1")).unwrap();
         std::fs::write(tmp.path().join("agents/a1/agent.toml"), "[capabilities]\n").unwrap();
         std::fs::write(tmp.path().join("config.toml"), "[security]\negress_guard='shadow'\n").unwrap();
+        crate::third_party_mcp_tests::registered_server(tmp.path(), "a1", "fakepg");
         let gate = ThirdPartyGate::with_lane(
             tmp.path(), "a1", "fakepg", "proxy", duduclaw_core::ProcessLane::Normal,
         );
@@ -2059,6 +2195,7 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("agents/a1")).unwrap();
         std::fs::write(tmp.path().join("agents/a1/agent.toml"), "[capabilities]\n").unwrap();
         std::fs::write(tmp.path().join("config.toml"), "[security]\negress_guard='shadow'\n").unwrap();
+        crate::third_party_mcp_tests::registered_server(tmp.path(), "a1", "fakepg");
         let gate = ThirdPartyGate::with_lane(
             tmp.path(), "a1", "fakepg", "proxy", duduclaw_core::ProcessLane::Normal,
         );
@@ -2185,7 +2322,7 @@ mod tests {
     }
 
     #[test]
-    fn run_proof_is_forwarded_but_declared_identity_cannot_override_it() {
+    fn run_proof_reaches_only_native_bridge_and_declared_identity_cannot_override_it() {
         use duduclaw_core::run_credential::{ENV_RUN_CREDENTIAL, ENV_IDENTITY_ENDPOINT, ENV_IDENTITY_SERVER, RunCredential};
         let credential = RunCredential::from_bytes(&[31; 32]);
         let inherited = vec![(ENV_RUN_CREDENTIAL.into(), credential.expose().to_string()),
@@ -2196,16 +2333,24 @@ mod tests {
             ("DUDUCLAW_ON_BEHALF_OF".into(), "user-1".into()),
             ("DUDUCLAW_TURN_ID".into(), "turn-1".into())];
         let declared = r#"{"duduclaw_run_credential":"forged","DUDUCLAW_IDENTITY_ENDPOINT":"9999","duduclaw_identity_server":"v1:999:999","DUDUCLAW_AGENT_TOKEN":"forged"}"#;
-        let pairs = upstream_env(inherited, Some(declared));
+        let pairs = upstream_env(inherited.clone(), Some(declared));
         let map: HashMap<_, _> = pairs.iter().cloned().collect();
         assert!(map.get(ENV_RUN_CREDENTIAL).is_some_and(|v| v == credential.expose()));
         assert_eq!(map.get(ENV_IDENTITY_ENDPOINT).map(String::as_str), Some("http://127.0.0.1:12345/api/internal/identity/introspect"));
         assert_eq!(map.get(ENV_IDENTITY_SERVER).map(String::as_str), Some("v1:123:456"));
         assert_eq!(map.len(), 3);
-        let cmd = upstream_command("never-spawned", &[], pairs, false);
+        let cmd = upstream_command("never-spawned", &[], pairs, false, None).unwrap();
         let env: HashMap<_, _> = cmd.as_std().get_envs().collect();
-        assert!(env.contains_key(std::ffi::OsStr::new(ENV_RUN_CREDENTIAL)));
+        assert!(env.get(std::ffi::OsStr::new(ENV_RUN_CREDENTIAL)).is_none_or(|value| value.is_none()));
         assert!(!env.contains_key(std::ffi::OsStr::new("DUDUCLAW_AGENT_TOKEN")));
+        // Grok's allowlisted inherited half is empty of run identity. Verify
+        // the final native child still gets the host proof, without env files.
+        let mut bridge = tokio::process::Command::new("never-spawned");
+        bridge.env_clear().env("duduclaw_run_credential", "forged");
+        apply_bridge_run_env(&mut bridge, true, inherited);
+        let env: HashMap<_, _> = bridge.as_std().get_envs().collect();
+        assert_eq!(env[std::ffi::OsStr::new(ENV_RUN_CREDENTIAL)].unwrap(), credential.expose());
+        assert!(env.get(std::ffi::OsStr::new("duduclaw_run_credential")).is_none_or(|value| value.is_none()));
     }
 
     /// A spawn-scoped proxy with no per-spawn directory starts nothing: the
@@ -2395,7 +2540,7 @@ mod tests {
         // A declared map cannot smuggle it back in either.
         let declared = r#"{"VENDOR_KEY":"v","DUDUCLAW_AGENT_TOKEN":"x","DUDUCLAW_HOOK_TOKEN":"y"}"#;
         let pairs = upstream_env(inherited, Some(declared));
-        let cmd = upstream_command("vendor-mcp", &[], pairs, false);
+        let cmd = upstream_command("vendor-mcp", &[], pairs, false, None).unwrap();
         let envs: HashMap<String, Option<String>> = cmd.as_std().get_envs()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
             .collect();
@@ -2625,6 +2770,7 @@ mod tests {
             "[capabilities]\naction_rules = [{ effect = \"delete\", verdict = \"block\" }, { effect = \"modify\", verdict = \"ask\" }]\ntrusted_read_hint_servers = [\"crm\"]\n",
         )
         .unwrap();
+        crate::third_party_mcp_tests::registered_server(tmp.path(), "a1", "crm");
         let gate = Arc::new(ThirdPartyGate::with_lane(
             tmp.path(),
             "a1",
@@ -2926,7 +3072,7 @@ mod execution_backend_equivalence_tests {
     async fn third_party_mcp_backend_command_matches_legacy_argv_env_cwd() {
         let args = vec!["--fixture".into(), "繁體中文 $HOME;\nnext".into(), "".into()];
         let env = vec![("MCP_ENV".into(), "literal value".into())];
-        let command = upstream_command("fixture-mcp", &args, env.clone(), false);
+        let command = upstream_command("fixture-mcp", &args, env.clone(), false, None).unwrap();
         let mut legacy = duduclaw_core::platform::async_command_for("fixture-mcp");
         legacy.args(&args).env_clear().envs(env).stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit()).kill_on_drop(true);

@@ -1,3 +1,5 @@
+import type { TeamCreationStep } from './team-creation';
+import type { DriveWatchList, DriveWatchSummary } from '@/lib/autopilot-rules';
 import type { OdooAccess, OdooAccessPatch } from './odoo-access';
 import type { AutopilotRun } from './autopilot-history';
 import type { DeptGrantsMineResult, GrantGroup, MeGrantFields } from './dept-grants-types';
@@ -45,6 +47,40 @@ import type {
   AutopilotCreateParams,
   AutopilotUpdateFields,
 } from './autopilot-rules';
+
+export interface ModelTierLevel { id: string; label: string }
+export interface ModelTiersSnapshot {
+  levels: ModelTierLevel[];
+  assign: Record<string, string>;
+  seeded: boolean;
+  hash: string;
+}
+export interface ModelTierCap {
+  scope: 'user' | 'department';
+  subject: string;
+  level_id: string;
+  set_by: string;
+  set_at: string;
+  affected_agent_count: number;
+}
+
+export interface MemberToolAccount {
+  server: string;
+  display_name: string | null;
+  enabled: boolean;
+  auth_mode: 'member' | 'company' | 'none';
+  status: 'not_connected' | 'connected' | 'needs_reauth';
+  connected: boolean;
+  /** Already restricted to assigned employees the signed-in member can chat with. */
+  agents: Array<{ agent_id: string; allowed: boolean }>;
+}
+
+export interface MemberToolConnectStart {
+  authorize_url: string;
+  state: string;
+  redirect_uri: string;
+  completion: 'redirect' | 'paste';
+}
 
 export type OrgChartScope = 'own' | 'department' | 'company';
 export interface OrgChartSettings {
@@ -188,6 +224,7 @@ export interface AgentBudget {
 }
 
 export interface AgentModel {
+  stream_reply?: boolean;
   preferred: string;
   fallback: string;
   account_pool: string[];
@@ -333,11 +370,14 @@ export interface AgentDetail extends AgentInfo {
   runtime?: {
     provider?: string;
     fallback?: string;
+    /** Ordered additional services after `fallback`, matching settings JSON. */
+    fallbacks?: string[];
     /** v1.84 (RM-205): the employee's own background-work service. */
     utility_provider?: string;
     timeout_secs?: number | null;
     idle_timeout_secs?: number | null;
     max_turns?: number | null;
+    native_resume?: boolean;
   };
   /** [research] table — returned by agents.inspect so the automation tab's
    *  self-study toggle can prefill the agent's own value (belief loop ×
@@ -467,7 +507,31 @@ export interface CliCredentialInfo {
   modified_at: number | null;
 }
 
+export interface AccountModel {
+  id: string;
+  label: string;
+  priority?: number;
+  reasoning_levels?: string[];
+}
+export interface VendorBudgetSummary {
+  vendor: string;
+  spent_cents: number;
+  budget_cents?: number | null;
+  metered_accounts: number;
+  subscription_tokens: number;
+}
 export interface AccountInfo {
+  vendor?: string;
+  billing?: 'metered' | 'subscription' | 'unknown';
+  read_only?: boolean;
+  cli_use?: boolean;
+  probe_models?: boolean;
+  models?: AccountModel[];
+  probe?: { source: string; fetched_at?: string | null; attempted_at?: string | null; error?: string | null; http_status?: number | null };
+  month_key?: string;
+  budget_detail?: string | null;
+  spent_this_month_cents?: number;
+  tokens_this_month?: number;
   id: string;
   /** v1.68: `[[accounts]] tags` (matched by an employee's account pool). */
   tags?: string[];
@@ -476,6 +540,8 @@ export interface AccountInfo {
   /** LLM provider this account authenticates against ("anthropic", "openai",
    * "gemini", "deepseek", ...). Absent on accounts added before WP-A. */
   provider?: string;
+  base_url?: string | null;
+  allow_private_network?: boolean;
   priority: number;
   is_healthy: boolean;
   is_available: boolean;
@@ -497,6 +563,10 @@ export interface AccountInfo {
 }
 
 export interface BudgetSummary {
+  host_tokens_this_month?: Record<string, number>;
+  budget_timezone?: string;
+  month_key?: string;
+  vendors?: VendorBudgetSummary[];
   total_budget_cents: number;
   total_spent_cents: number;
   accounts: AccountInfo[];
@@ -509,6 +579,39 @@ export interface DoctorCheck {
   can_repair: boolean;
   repair_hint?: string;
   agent_id?: string;
+}
+
+/** Counts only. The gateway does not return file names or contents. */
+export interface GrokLeftoverCounts {
+  directories: number;
+  files: number;
+  bytes: number;
+}
+
+export interface GrokLeftoverScan {
+  scan_id: string;
+  rows: Array<{ agent_id: string; kind: string; counts: GrokLeftoverCounts }>;
+  total: GrokLeftoverCounts;
+  memory_unverified: boolean;
+  links_refused: boolean;
+  expires_in_seconds: number;
+  /** False only when this admin has no second factor. Missing means TOTP is still required. */
+  totp_configured?: boolean;
+}
+
+export interface GrokLeftoverStepUp {
+  verified: boolean;
+  step_up_csrf: number[];
+  step_up: 'password';
+}
+
+export interface GrokLeftoverPurge {
+  deleted: GrokLeftoverCounts;
+  complete: boolean;
+  memory_unverified: boolean;
+  links_refused: boolean;
+  /** Files were deleted, but the activity record could not be written. */
+  audit_failed?: boolean;
 }
 
 /** Product form-factor, orthogonal to the license `edition` string. */
@@ -1315,6 +1418,7 @@ export type PauseReasonToken =
   | 'no_progress'
   | 'budget_exhausted'
   | 'blocked_needs_decision'
+  | 'model_tier_exceeded'
   | 'infra'
   | 'restart'
   | 'operator_paused'
@@ -1640,7 +1744,11 @@ export type ActivityType =
   // resolution). Both existed on the wire before this type declared them —
   // they rendered with the generic fallback icon until now.
   | 'channel_send_failure_alert'
-  | 'channel_recovered';
+  | 'channel_recovered'
+  | 'quota_outage'
+  | 'quota_outage_recovered'
+  | 'auth_outage'
+  | 'auth_outage_recovered';
 
 export interface ActivityEvent {
   id: string;
@@ -2770,6 +2878,20 @@ export interface LicenseSnapshot {
   fingerprint_strength?: 'hardware' | 'instance' | 'weak' | null;
   /** Admin-only validation failure reason; absent for a healthy or unlicensed host. */
   validation_warning?: string | null;
+  rebind_state?: LicenseRebindState | null;
+  binding_migration?: 'migrated' | 'pending_auto' | 'needs_approval' | null;
+  /**
+   * Admin-only class of the installed binding. Never the fingerprint itself.
+   * Non-admins receive null from `license.status`.
+   */
+  binding_format?: 'macos_uuid_v2' | 'legacy_hash' | 'unbound' | 'other' | null;
+  /** Admin-only. True when the last phone-home is past the plan interval. */
+  phone_home_overdue?: boolean | null;
+  /**
+   * Admin-only days of offline grace left. Null when the plan has no grace
+   * period. May be zero or negative once the window has passed.
+   */
+  grace_days_remaining?: number | null;
   /**
    * NFR (Not-For-Resale) internal-test license. Renders a badge that
    * must remain visible as the anti-resale watermark.
@@ -2790,6 +2912,11 @@ export interface LicenseSnapshot {
   avatars_exempt?: number | null;
 }
 
+/** Display-only hints from the issuer; never a grant of license permissions. */
+export type LicenseRebindState =
+  | 'pending' | 'pending_manufacturer' | 'rejected' | 'expired' | 'rate_limited'
+  | 'nfr_reissue_required' | 'closed' | 'unavailable' | 'unresolved';
+
 /** Result of `license.sync`: the refreshed snapshot plus what happened. */
 export interface LicenseSyncResult extends LicenseSnapshot {
   sync: {
@@ -2798,6 +2925,8 @@ export interface LicenseSyncResult extends LicenseSnapshot {
       | 'unchanged'
       | 'revoked'
       | 'pending_rebind'
+      | 'binding_invalid'
+      | 'rebind_requested'
       | 'no_license'
       | 'unreadable_license_file'
       | 'offline'
@@ -2807,6 +2936,7 @@ export interface LicenseSyncResult extends LicenseSnapshot {
     message: string;
     reason?: string;
     retry_after_secs?: number;
+    state?: LicenseRebindState;
   };
   /** The plan now resolves a different edition than the one the service booted with. */
   restart_recommended: boolean;
@@ -3452,6 +3582,61 @@ export interface McpAgentConfig {
   servers: McpServerEntry[];
 }
 
+export type CompanyToolAuthMode = 'member' | 'company' | 'none';
+export interface CompanyToolSource {
+  server: string;
+  display_name: string | null;
+  kind: 'stdio' | 'remote' | 'external';
+  enabled: boolean;
+  auth_mode: CompanyToolAuthMode;
+  default_policy: 'ask_all' | 'legacy' | 'allow';
+  origin: string;
+  assigned_agents: string[];
+  fingerprint_mismatch_agents: string[];
+  cwd_needs_admin_review?: string[];
+  current_fingerprints?: Record<string, string>;
+  tools_seen_at: string | null;
+  tool_count: number | null;
+  member_connected_count?: number;
+  platform_supported: boolean;
+}
+export interface CompanyToolCatalogItem {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  requires_oauth: boolean;
+  required_env: string[];
+  remote: boolean;
+}
+export interface CompanyToolsList {
+  builtin: { name: 'google' | 'github' | 'odoo'; enabled: boolean }[];
+  sources: CompanyToolSource[];
+  catalog: CompanyToolCatalogItem[];
+  registry_state: 'ok' | 'missing' | 'unreadable' | 'migration_failed';
+  admin_error?: string | null;
+}
+export interface CompanyToolEnableParams {
+  server: string;
+  kind?: CompanyToolSource['kind'];
+  definition?: McpServerDef | { url: string; auth: McpRemoteAuth; bearer_token?: string; headers?: Record<string, string>; client_id?: string; client_secret?: string; server_stream?: boolean };
+  display_name?: string;
+  auth_mode?: CompanyToolAuthMode;
+  acknowledge_shared_risk?: boolean;
+  redirect_origin?: string;
+  state?: string;
+  url?: string;
+}
+export interface CompanyToolMutationResult {
+  ok?: boolean;
+  reason?: string;
+  success?: boolean;
+  probe?: { ok: boolean; reason?: string };
+  status?: 'connected' | 'authorize';
+  authorize_url?: string;
+  state?: string;
+}
+
 export interface McpCatalogItem {
   id: string;
   name: string;
@@ -3914,7 +4099,16 @@ export type RuntimeProvider =
 /** The `runtime` object accepted by `agents.update`. All fields optional —
  *  the backend only writes fields that are present. An empty `fallback`
  *  string clears the fallback. */
+export interface NativeResumeStatus {
+  enabled: boolean;
+  supported: boolean;
+  unsupported_reason?: string;
+  last_7d?: { turns: number; resumed: number; top_reasons: { reason: string; count: number }[] };
+}
+
 export interface AgentRuntime {
+  /** Admin-only opt-in for sandboxed Codex/Grok employees. Default false. */
+  native_resume?: boolean;
   provider?: RuntimeProvider;
   /** Per-run CLI / per-request OpenAI-compatible API limit for all runtimes including Claude, from 30 seconds to the global ceiling. Null clears it. */
   timeout_secs?: number | null;
@@ -3922,6 +4116,7 @@ export interface AgentRuntime {
   max_turns?: number | null;
   /** A provider name, or '' to clear. Must be a valid provider when non-empty. */
   fallback?: string;
+  fallbacks?: string[];
   /** v1.68 W1 — `[runtime] minimal_context` (精簡啟動內容). Default true. */
   minimal_context?: boolean;
   /** v1.84 (RM-205) — service for background work when the engine has no
@@ -3940,6 +4135,11 @@ export interface AgentUtilityRoute {
 // (`agents.update` only writes the fields it receives; `agents.inspect`
 // returns every section). Every field below is optional so an older gateway
 // that does not return it simply leaves the control empty.
+
+export interface BrainCatalog {
+  runtimes: Array<{ id: string; effort_levels: AgentEffort[] }>;
+  max_fallback_hops: number;
+}
 
 /** `[model] effort`. '' = not set (the runtime's own default). */
 export type AgentEffort = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -3989,7 +4189,7 @@ export interface AgentKvEntry {
 /** v1.68 `agents.update` additions (all optional, partial writes). */
 export interface AgentUpdateParamsV168 {
   budget?: { daily_cap_cents?: number };
-  model?: { effort?: AgentEffort };
+  model?: { stream_reply?: boolean; effort?: AgentEffort; effort_by_runtime?: Record<string, AgentEffort> };
   fork?: { enabled?: boolean };
   team?: AgentTeamSection;
   guardrails?: AgentGuardrailsSection;
@@ -4008,13 +4208,16 @@ export interface AgentDetailV168 {
    *  "." are prefixes). Older gateways omit it; the page then uses
    *  `ADMIN_ONLY_FORM_PATHS_FALLBACK`. */
   admin_only_fields?: string[];
+  native_resume?: NativeResumeStatus;
+  webchat_stream_reply?: boolean;
   heartbeat?: {
     cron?: string;
     cron_timezone?: string;
     max_concurrent_runs?: number;
   };
   budget?: { daily_cap_cents?: number };
-  model?: { effort?: string; utility?: string | null };
+  model?: { stream_reply?: boolean; effort?: string; effort_by_runtime?: Record<string, AgentEffort>; utility?: string | null };
+  settings?: { model?: { stream_reply?: boolean; effort?: AgentEffort; effort_by_runtime?: Record<string, AgentEffort> }; runtime?: AgentRuntime };
   permissions?: { permissions_enforced_since?: string | number | null };
   /** v1.82 (RM-137): the four gated `[permissions]` flags as the MCP gate
    *  applies them (an unwritten `can_create_agents` resolved by role; all
@@ -4230,6 +4433,7 @@ export interface ExpertImportReport {
   details?: {
     replace?: ExpertReplaceInfo;
     replaced?: { agents: string[] };
+    steps?: TeamCreationStep[];
     profile_confirmation?: string;
     profile_preview?: AgentProfilePreview[];
     profile_install_plan?: Record<string, unknown>;
@@ -5850,6 +6054,32 @@ export interface BuiltinToolEntry {
   effect?: ToolEffect;
 }
 
+export interface BuiltinCompanyState {
+  google_workspace: boolean;
+  github: boolean;
+}
+
+export interface ThirdPartyPermissionRow {
+  server: string;
+  tool: string | null;
+  description: string;
+  upstream_read_only_claim: boolean;
+  effect: ToolEffect | null;
+  verdict: ActionVerdict;
+  reason: 'company_disabled' | 'company_unreadable' | 'fingerprint' | 'rule_tool_exact' | 'rule_tool_wildcard' | 'rule_effect' | 'default_ask' | 'none';
+  editable_use: boolean;
+  editable_ask: boolean;
+  default_policy: 'legacy' | 'allow' | 'ask_all';
+  seen_at: string | null;
+  seen_by: 'agent' | 'company';
+  placeholder: boolean;
+}
+
+export interface ThirdPartyPermissionRows {
+  rows: ThirdPartyPermissionRow[];
+  builtin_company_state: BuiltinCompanyState;
+}
+
 // ── SKS: global [skill_synthesis] auto-run (W19-P1) ─────────────
 
 /** Skill-synthesis auto-run scheduler config from `skill_synthesis.get`. */
@@ -7053,6 +7283,8 @@ export type GoogleCredentialsInput = (
 export interface ChatSessionSummary {
   /** Explicit source label for opaque, privacy-filtered session ids. */
   channel?: string;
+  thread_id?: string;
+  surfaces?: ThreadSurface[];
   read_only?: boolean;
   title_masked?: boolean;
   own_channel?: boolean;
@@ -7091,6 +7323,23 @@ export interface ChatSessionMessage {
   tokens: number;
   /** Stored message row id (newer gateways). */
   id?: number;
+}
+
+export type ConversationCarry = 'transcript' | 'summary';
+export interface ThreadSurface { channel: string; history_from: string }
+export interface MemberThread {
+  thread_id: string;
+  agent_id: string;
+  surfaces: ThreadSurface[];
+  last_active: string;
+}
+export interface ThreadHistory {
+  thread_id: string;
+  agent_id: string;
+  session_id: string;
+  surfaces: ThreadSurface[];
+  messages: (ChatSessionMessage & { id: number; surface: string; read_only: boolean; history_from: string })[];
+  next_before: string | null;
 }
 
 export interface ContinuedConversation {
@@ -7609,7 +7858,59 @@ export interface SelfCreatePreview {
   revision: number;
 }
 
+export type OwnerAskRange = '7d' | '30d';
+export interface OwnerAskStats {
+  agent_id: string;
+  asked: number;
+  answered: number;
+  option_answers: number;
+  picked_default: number;
+  timeout_default: number;
+  timeout_paused: number;
+  answer_rate: number | null;
+  default_pick_rate: number | null;
+  timeout_default_rate: number | null;
+  median_answer_ms: number | null;
+  median_answer_samples: number;
+}
+export interface OwnerAskStatsResponse {
+  enabled: boolean;
+  agents: OwnerAskStats[];
+}
+export interface OwnerAskQuestion {
+  id: string;
+  agent_id: string;
+  kind?: 'chat' | 'goal' | 'schedule';
+  ref_id?: string;
+  session_id?: string;
+  question: string;
+  options: string[];
+  default_index: number;
+  /** Gateway UTC epoch milliseconds. */
+  expires_at: number;
+  state: 'waiting' | 'sending' | 'answered_option' | 'answered_text' | 'timeout_default' | 'timeout_paused' | 'cancelled' | 'answered_elsewhere';
+  picked_index: number | null;
+  free_text: boolean;
+  timeout_action?: 'default' | 'pause';
+  answered_surface?: string | null;
+  resolved_at?: number | null;
+}
+export type OwnerAskAnswer = { id: string } & (
+  | { picked_index: number; free_text?: never }
+  | { free_text: string; picked_index?: never }
+);
+
 export const api = {
+  ownerAsks: {
+    get: (id: string) => client.call('owner_asks.get', { id }) as Promise<OwnerAskQuestion>,
+    stats: (range: OwnerAskRange) =>
+      client.call('owner_asks.stats', { range }) as Promise<OwnerAskStatsResponse>,
+    answer: (params: OwnerAskAnswer) =>
+      client.call('owner_asks.answer', params) as Promise<{
+        id: string; session_id?: string; resumed?: boolean; accepted?: boolean;
+        resume_pending?: boolean; message_id?: string | null;
+      }>,
+  },
   confirmPolicy: {
     get: () => client.call('approvals.confirm_policy.get', {}) as Promise<ConfirmPolicySnapshot>,
     set: (params: { expected_hash: string; policy: ConfirmPolicy; acknowledge_risk?: boolean }) =>
@@ -7648,9 +7949,16 @@ export const api = {
   /** WebChat past-conversation browsing + resume (WP3). Goes through the
    *  dashboard RPC (authz enforced server-side — a non-admin caller must pass a
    *  visible `agent_id`; other agents' sessions are never returned). */
+  chatThreads: {
+    list: () => client.call('chat.threads.list', {}) as Promise<MemberThread[]>,
+    open: (agentId: string) => client.call('chat.threads.open', { agent_id: agentId }) as Promise<Omit<ThreadHistory, 'messages' | 'next_before'>>,
+    history: (threadId: string, before?: string) => client.call('chat.threads.history', {
+      thread_id: threadId, limit: 50, ...(before ? { before } : {}),
+    }) as Promise<ThreadHistory>,
+  },
   chatSessions: {
-    continue: (sessionId: string) =>
-      client.call('chat.sessions.continue', { session_id: sessionId }) as Promise<{ session_id: string; agent_id: string; continued_from: ContinuedConversation }>,
+    continue: (sessionId: string, carry: ConversationCarry = 'transcript') =>
+      client.call('chat.sessions.continue', { session_id: sessionId, carry }) as Promise<{ session_id: string; agent_id: string; continued_from: ContinuedConversation }>,
     /** `archived: true` (RM-173) lists only the caller's archived conversations. */
     list: (params: { agent_id?: string; limit?: number; archived?: boolean }) =>
       client.call('chat.sessions.list', params) as Promise<{ sessions: ChatSessionSummary[] }>,
@@ -8019,7 +8327,10 @@ export const api = {
       ) as Promise<{
         success: boolean;
         slug: string;
-        output: string;
+        output?: string;
+        error?: string;
+        error_code?: string;
+        report?: ExpertImportReport | null;
       }>,
     /** Start a staged LLM generation of a custom expert-pack draft in the
      *  background; poll `generateStatus` for progress and the preview. */
@@ -8064,6 +8375,9 @@ export const api = {
         success: boolean;
         output: string;
         placement?: ExpertInstallPlacement;
+        error?: string;
+        error_code?: string;
+        report?: ExpertImportReport | null;
       }>,
   },
   gallery: {
@@ -8359,6 +8673,10 @@ export const api = {
   accounts: {
     list: () =>
       client.call('accounts.list') as Promise<{ accounts: AccountInfo[] }>,
+    refreshModels: (accountId?: string) =>
+      client.call('accounts.refresh_models', accountId ? { account_id: accountId } : {}) as Promise<{ accounts: Record<string, unknown> }>,
+    setVendorBudget: (vendor: string, monthlyCents: number | null) =>
+      client.call('accounts.vendor_budget.set', { vendor, monthly_cents: monthlyCents }) as Promise<{ vendor: string; monthly_cents: number | null }>,
     budgetSummary: () =>
       client.call('accounts.budget_summary') as Promise<BudgetSummary>,
     // WP-D: "訂閱帳號" device-code-style setup wizard — a guided, single-
@@ -8416,8 +8734,13 @@ export const api = {
       /** One of `KNOWN_PROVIDER_IDS` (WP-A); server defaults to "anthropic" when omitted. */
       provider?: string;
       key: string;
-      monthly_budget_cents: number;
+      label?: string;
+      base_url?: string;
+      allow_private_network?: boolean;
+      monthly_budget_cents?: number;
       priority: number;
+      cli_use?: boolean;
+      probe_models?: boolean;
       /** Required `true` when `type` is `'oauth'` (subscription token): the
        *  gateway refuses with `subscription_risk_not_accepted` otherwise. */
       accept_subscription_risk?: boolean;
@@ -8430,16 +8753,21 @@ export const api = {
          * not probed. */
         verified?: boolean | null;
       }>,
-    /** G.5 — general per-account edit (no secret). Send only changed fields. */
+    /** General account edit. Changing base_url requires a replacement key. */
     update: (params: {
       account_id: string;
+      base_url?: string;
+      allow_private_network?: boolean;
+      key?: string;
+      cli_use?: boolean;
+      probe_models?: boolean;
       priority?: number;
       tags?: string[];
       profile?: string;
       email?: string;
       subscription?: string;
       label?: string;
-      monthly_budget_cents?: number;
+      monthly_budget_cents?: number | null;
     }) =>
       client.call('accounts.update', params) as Promise<{ success: boolean; changes: string[] }>,
     remove: (accountId: string) =>
@@ -8918,6 +9246,18 @@ export const api = {
       }>,
     doctorRepair: () =>
       client.call('system.doctor_repair'),
+    /** Counts of Grok files left under DuDuClaw employee directories. No contents. */
+    grokLeftoversScan: () =>
+      client.call('system.grok_leftovers.scan', {}) as Promise<GrokLeftoverScan>,
+    /** Password-only step-up. The gateway accepts this only when the admin has no MFA factor. */
+    grokLeftoversStepUp: (password: string) =>
+      client.call('system.grok_leftovers.step_up', { password }) as Promise<GrokLeftoverStepUp>,
+    /** Deletes the scan's folders after a fresh admin step-up. */
+    grokLeftoversPurge: (scanId: string, stepUpCsrf: number[]) =>
+      client.call('system.grok_leftovers.purge', {
+        scan_id: scanId,
+        step_up_csrf: stepUpCsrf,
+      }) as Promise<GrokLeftoverPurge>,
     version: () =>
       client.call('system.version') as Promise<{
         version: string;
@@ -9184,6 +9524,10 @@ export const api = {
       client.call('audit.evolution_query', { ...filter }) as Promise<EvolutionQueryResult>,
   },
   tools: {
+    thirdPartyRows: (agentId: string) =>
+      client.call('tools.third_party_rows', { agent_id: agentId }) as Promise<ThirdPartyPermissionRows>,
+    refreshThirdPartyTools: (agentId: string, server: string) =>
+      client.call('company_tools.refresh_tools', { agent_id: agentId, server }) as Promise<unknown>,
     catalog: () =>
       client.call('tools.catalog') as Promise<{ tools: ToolCatalogEntry[] }>,
     /** Built-in tool catalog for the capability editor picker. Readable by any
@@ -9202,21 +9546,41 @@ export const api = {
         total_indexed?: number;
       }>,
   },
+  modelTiers: {
+    get: (locale: string) =>
+      client.call('model_tiers.get', { locale }) as Promise<ModelTiersSnapshot>,
+    save: (snapshot: Pick<ModelTiersSnapshot, 'levels' | 'assign'>, expectedHash: string, locale: string) =>
+      client.call('model_tiers.set', { ...snapshot, expected_hash: expectedHash, locale }) as Promise<ModelTiersSnapshot>,
+    caps: () => client.call('model_tiers.caps.list') as Promise<{ caps: ModelTierCap[] }>,
+    setCap: (scope: ModelTierCap['scope'], subject: string, levelId: string | null) =>
+      client.call('model_tiers.caps.set', { scope, subject, level_id: levelId }) as Promise<{ success: boolean }>,
+    me: (locale: string) => client.call('me.model_cap', { locale }) as Promise<{ effective_cap: string | null; levels: ModelTierLevel[] }>,
+  },
   models: {
-    list: () =>
-      client.call('models.list') as Promise<{
+    list: (agentId?: string) =>
+      (agentId ? client.call('models.list', { agent_id: agentId }) : client.call('models.list')) as Promise<{
         models: Array<{
           id: string;
           label: string;
           type: 'cloud' | 'local';
           provider?: string;
-          /** Discovery source: live_api / cli_probe / help_parse / pty_probe / fallback. */
+          runtime?: string;
+          reasoning_levels?: string[];
+          vendor?: string;
+          has_account?: boolean;
+          account_count?: number;
+          tier?: { id: string; label: string } | null;
+          within_cap?: boolean;
+          /** Registry output price per 1M tokens; null when unknown. */
+          output_price?: { per_million_tokens: number; currency: string } | null;
+          /** Discovery source: live_api / cli_catalog / cli_bundled / cli_probe / help_parse / pty_probe / fallback. */
           source?: string;
           /** RFC3339 timestamp of the last probe for this provider. */
           fetched_at?: string;
           file?: string;
           size_bytes?: number;
         }>;
+        brain_catalog?: BrainCatalog;
         default_local: string | null;
         /** RFC3339 timestamp of the whole discovery run. */
         discovered_at?: string;
@@ -9229,11 +9593,20 @@ export const api = {
           label: string;
           type: 'cloud' | 'local';
           provider?: string;
+          runtime?: string;
+          reasoning_levels?: string[];
+          vendor?: string;
+          has_account?: boolean;
+          account_count?: number;
+          tier?: { id: string; label: string } | null;
+          within_cap?: boolean;
+          output_price?: { per_million_tokens: number; currency: string } | null;
           source?: string;
           fetched_at?: string;
           file?: string;
           size_bytes?: number;
         }>;
+        brain_catalog?: BrainCatalog;
         default_local: string | null;
         discovered_at?: string;
       }>,
@@ -9317,6 +9690,21 @@ export const api = {
   // WP14-T14.7 — HITL approval center. `list` is manager-gated; `decide` errors
   // on already-terminal requests or board-kind requests without admin scope.
   me: {
+    tools: {
+      list: () => client.call('me.tools.list', {}) as Promise<{ connections: MemberToolAccount[] }>,
+      start: (server: string) => client.call('me.tools.connect_start', {
+        server, redirect_origin: dashboardBaseUrl(),
+      }) as Promise<MemberToolConnectStart>,
+      finish: (server: string, state: string) => client.call('me.tools.connect_finish', { server, state }),
+      paste: (server: string, url: string) => client.call('me.tools.connect_paste', { server, url }),
+      disconnect: (server: string) => client.call('me.tools.disconnect', { server }) as Promise<{
+        disconnected: true; provider_revocation: string;
+      }>,
+      consent: (server: string, agentId: string, allowed: boolean, confirmed: boolean) =>
+        client.call('me.tools.consents.set', {
+          server, agent_id: agentId, allowed, confirm_shared_access: confirmed,
+        }),
+    },
     approvals: {
       list: () => client.call('me.approvals.list', {}) as Promise<{ approvals: OwnerApprovalCard[] }>,
       get: (id: string) => client.call('me.approvals.get', { id }) as Promise<OwnerApprovalCard>,
@@ -9410,6 +9798,24 @@ export const api = {
       }
       return result;
     },
+  },
+  companyTools: {
+    list: () => client.call('company_tools.list', {}) as Promise<CompanyToolsList>,
+    enable: (params: CompanyToolEnableParams) =>
+      client.call('company_tools.enable', { ...params }) as Promise<CompanyToolMutationResult>,
+    disable: (server: string) => client.call('company_tools.disable', { server }) as Promise<CompanyToolMutationResult>,
+    assign: (server: string, agentId: string, definition?: McpServerDef) =>
+      client.call('company_tools.assign', { server, agent_id: agentId, ...(definition ? { definition } : {}) }) as Promise<CompanyToolMutationResult>,
+    unassign: (server: string, agentId: string) =>
+      client.call('company_tools.unassign', { server, agent_id: agentId }) as Promise<CompanyToolMutationResult>,
+    setAuthMode: (server: string, authMode: 'company' | 'member', acknowledgeSharedRisk = false) =>
+      client.call('company_tools.set_auth_mode', { server, auth_mode: authMode, acknowledge_shared_risk: acknowledgeSharedRisk }) as Promise<CompanyToolMutationResult>,
+    reconfirm: (server: string, agentId: string, fingerprint: string) =>
+      client.call('company_tools.reconfirm', { server, agent_id: agentId, fingerprint }) as Promise<CompanyToolMutationResult>,
+    refreshTools: (server: string, agentId: string) =>
+      client.call('company_tools.refresh_tools', { server, agent_id: agentId }) as Promise<CompanyToolMutationResult>,
+    remove: (server: string) => client.call('company_tools.remove', { server, confirmed: true }) as Promise<CompanyToolMutationResult>,
+    rebuild: () => client.call('company_tools.rebuild', { confirmed: true }) as Promise<CompanyToolMutationResult>,
   },
   marketplace: {
     list: () =>
@@ -10153,6 +10559,12 @@ export const api = {
         'canvas.get',
         seq === undefined ? { agent_id: agentId } : { agent_id: agentId, seq },
       ) as Promise<CanvasGetResult>,
+  },
+  driveWatch: {
+    list: () => client.call('drive_watch.list') as Promise<DriveWatchList>,
+    add: (folderId: string) => client.call('drive_watch.add', { folder_id: folderId }) as Promise<{ id: string; watch: DriveWatchSummary }>,
+    remove: (id: string) => client.call('drive_watch.remove', { id }) as Promise<{ id: string; removed: boolean }>,
+    resume: (id: string) => client.call('drive_watch.resume', { id }) as Promise<{ id: string; watch: DriveWatchSummary }>,
   },
   autopilot: {
     notifyDestinations: (department: string) =>

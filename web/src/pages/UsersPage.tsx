@@ -1,3 +1,4 @@
+import { ModelCapControl, useModelCaps } from './users/ModelCapControls';
 import { useSelfCreateAdmin } from '@/components/self-create/useSelfCreateAdmin';
 import { AgentSeatSummary } from '@/components/shared/AgentSeatSummary';
 import { useAdminStepUp } from '@/components/step-up/useAdminStepUp';
@@ -56,6 +57,7 @@ const COLUMNS = 'minmax(0,1.4fr) minmax(0,0.8fr) minmax(0,1.5fr) minmax(0,1.5fr)
 
 export function UsersPage() {
   const intl = useIntl();
+  const modelCaps = useModelCaps();
   const isMobile = useIsMobile();
   const selfCreate = useSelfCreateAdmin();
   const errorText = useErrorMessage();
@@ -376,6 +378,7 @@ export function UsersPage() {
                   {selfCreate.data?.settings.valid && selfCreate.data.settings.enabled && <p className="text-xs text-muted-foreground">{intl.formatMessage({ id: 'selfCreate.memberUsage' }, { count: selfCreate.data.usage.find(u => u.user_id === user.id)?.count ?? 0, limit: selfCreate.data.settings.per_member_limit })}</p>}
                   {isAdmin && <MemberSigninBadges user={user} credential={credentials[user.id]} />}
                   {avatarAction(user)}
+                  <ModelCapControl state={modelCaps} scope="user" subject={user.id} name={user.display_name} department={user.department} />
                 </div>
                 <div className="space-y-1">
                   <p className="text-xs font-medium text-muted-foreground">
@@ -403,7 +406,7 @@ export function UsersPage() {
         ) : (
         <div className="overflow-hidden rounded-xl border border-surface-border">
           <ListGridContainer
-            columns={isAdmin ? `2.5rem ${COLUMNS}` : COLUMNS}
+            columns={isAdmin ? `2.5rem ${modelCaps.enabled ? COLUMNS.replace('2.5rem', 'minmax(0,1fr) 2.5rem') : COLUMNS}` : COLUMNS}
             className="!h-auto [&>[aria-hidden]]:hidden"
             header={
               <ListGridHeader>
@@ -413,6 +416,7 @@ export function UsersPage() {
                 <ListGridHeaderCell>{intl.formatMessage({ id: 'users.col.agents' })}</ListGridHeaderCell>
                 <ListGridHeaderCell>{intl.formatMessage({ id: 'users.col.channelIdentity' })}</ListGridHeaderCell>
                 <ListGridHeaderCell>{intl.formatMessage({ id: 'users.col.status' })}</ListGridHeaderCell>
+                {modelCaps.enabled && <ListGridHeaderCell>{intl.formatMessage({ id: 'model.cap.title' })}</ListGridHeaderCell>}
                 <ListGridHeaderCell aria-hidden />
               </ListGridHeader>
             }
@@ -449,6 +453,7 @@ export function UsersPage() {
                   <StatusBadge status={user.status} />
                   <InviteStatusChip state={inviteStates[user.id]} />
                 </ListGridCell>
+                {modelCaps.enabled && <ListGridCell><ModelCapControl state={modelCaps} scope="user" subject={user.id} name={user.display_name} department={user.department} /></ListGridCell>}
                 <ListGridCell className="justify-end">
                   <UserActions user={user} {...actionsFor(user)} />
                 </ListGridCell>

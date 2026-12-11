@@ -6,6 +6,7 @@ use super::*;
 
 impl AccountRotator {
     pub async fn on_success(&self, account_id: &str, cost_cents: u64) {
+        let mut month = self.checked_month(Utc::now()).await;
         let mut accounts = self.accounts.write().await;
         if let Some(acc) = accounts.iter_mut().find(|a| a.id == account_id) {
             acc.consecutive_errors = 0;
@@ -31,9 +32,16 @@ impl AccountRotator {
             // nothing left to back off from.
             acc.probe_failures = 0;
             acc.next_probe_at = None;
-            acc.spent_this_month += cost_cents;
+            if acc.auth_method == AuthMethod::ApiKey {
+                acc.spent_this_month = acc.spent_this_month.saturating_add(cost_cents);
+                let spend = month.vendor.spend.entry(vendor::vendor_id(&acc.provider).into()).or_default();
+                spend.spent_cents = spend.spent_cents.saturating_add(cost_cents);
+            }
             acc.total_requests += 1;
             acc.last_used = Some(Utc::now());
+        }
+        for account in accounts.iter_mut() {
+            account.vendor_budget_blocked = account.auth_method == AuthMethod::ApiKey && !month.vendor.allows(&account.provider);
         }
     }
 
@@ -147,13 +155,6 @@ impl AccountRotator {
         }
     }
 
-    pub async fn reset_monthly(&self) {
-        let mut accounts = self.accounts.write().await;
-        for acc in accounts.iter_mut() {
-            acc.spent_this_month = 0;
-        }
-    }
-
     /// WP10 M4 — why is nothing selectable right now?
     ///
     /// Called on the "no account available" path so the user-facing message can
@@ -183,18 +184,40 @@ impl AccountRotator {
         }
     }
 
+    /// Earliest known cooldown/probe for this provider. No credentials or ids escape.
+    pub async fn next_retry_at(&self, provider: &str) -> Option<DateTime<Utc>> {
+        let accounts = self.accounts.read().await;
+        let now = Utc::now();
+        accounts.iter().filter(|a| a.provider == provider && !a.is_available()
+            && !a.credential_state.is_blocking())
+            .flat_map(|a| {
+                // Either cooldown expiry or a scheduled credential probe can retry.
+                let probe = matches!(a.credential_state, CredentialState::AuthDead(_))
+                    .then_some(a.next_probe_at).flatten();
+                [a.cooldown_until, probe].into_iter().flatten()
+            })
+            .filter(|at| *at > now).min()
+    }
+
     pub async fn status(&self) -> Vec<AccountStatus> {
+        let month = self.checked_month(Utc::now()).await;
         let accounts = self.accounts.read().await;
         accounts.iter().map(|a| AccountStatus {
             id: a.id.clone(),
             auth_method: format!("{:?}", a.auth_method).to_lowercase(),
             provider: a.provider.clone(),
+            base_url: a.base_url.clone(),
+            allow_private_network: a.allow_private_network,
+            cli_use: a.cli_use,
             priority: a.priority,
             is_healthy: a.is_healthy,
             spent_this_month: a.spent_this_month,
             monthly_budget_cents: a.monthly_budget_cents,
             total_requests: a.total_requests,
-            is_available: a.is_available(),
+            is_available: a.is_available() && month.allows(a),
+            month_key: month.window.month_key.clone(),
+            budget_detail: if a.vendor_budget_blocked { Some("廠商預算已用完，或無法確認廠商預算與花費，此帳號暫停使用") }
+                else { (!month.allows(a)).then_some("帳本無法讀取，無法確認本月花費，此預算帳號暫停使用") },
             email: mask_email(&a.email),
             subscription: a.subscription.clone(),
             label: a.label.clone(),

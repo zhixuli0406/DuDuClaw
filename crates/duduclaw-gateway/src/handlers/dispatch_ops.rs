@@ -213,14 +213,14 @@ impl MethodHandler {
                 if let Err(e) = crate::agent_files::flow::require_live_agent_access(&self.home_dir, ctx, agent, AccessLevel::Owner) {
                     return WsFrame::error_response("", &e);
                 }
-                boxed_frame(|| self.handle_skills_share(params)).await
+                boxed_frame(|| self.handle_skills_share(params, ctx)).await
             }
             "skills.adopt" => {
                 let agent = params.get("target_agent_id").and_then(|v| v.as_str()).unwrap_or("");
                 if let Err(e) = crate::agent_files::flow::require_live_agent_access(&self.home_dir, ctx, agent, AccessLevel::Owner) {
                     return WsFrame::error_response("", &e);
                 }
-                boxed_frame(|| self.handle_skills_adopt(params)).await
+                boxed_frame(|| self.handle_skills_adopt(params, ctx)).await
             }
 
             // ── Custom skills (human × agent authored; V13-T13.0) ───

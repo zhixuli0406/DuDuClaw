@@ -400,3 +400,26 @@ async fn googlechat_pubsub_subscription_only_change_reverifies_topic_before_save
     assert!(refused.contains("主題不符"), "{refused}");
     assert_eq!(agent_toml(home.path(), "a1"), stored);
 }
+
+#[tokio::test]
+async fn fallbacks_is_admin_only() {
+    let (home, handler) = setup().await;
+    // A readable default policy is required before the fallback field gate.
+    std::fs::write(home.path().join("config.toml"), "[general]\ndefault_agent='a2'\n").unwrap();
+    let before = agent_toml(home.path(), "a1");
+    let frame = handler.handle_agents_update_as(
+        serde_json::json!({"agent_id":"a1", "runtime":{"fallbacks":["codex", "grok"]}}),
+        Some(&owner()),
+    ).await;
+    assert!(matches!(frame, WsFrame::Response { ok: false, .. }), "{frame:?}");
+    assert!(serde_json::to_string(&frame).unwrap().contains("administrator"), "{frame:?}");
+    assert_eq!(agent_toml(home.path(), "a1"), before);
+    let frame = handler.handle_agents_update_as(
+        serde_json::json!({"agent_id":"a1", "runtime":{"fallback":"codex", "fallbacks":["grok"]}}),
+        Some(&admin()),
+    ).await;
+    assert!(matches!(frame, WsFrame::Response { ok: true, .. }), "{frame:?}");
+    let stored: toml::Table = agent_toml(home.path(), "a1").parse().unwrap();
+    assert_eq!(stored["runtime"]["fallback"].as_str(), Some("codex"));
+    assert_eq!(stored["runtime"]["fallbacks"][0].as_str(), Some("grok"));
+}

@@ -1,0 +1,177 @@
+{
+  "legacy_input_format": "{hostname}::ioplatformuuid:{UUID}",
+  "v2_input_format": "duduclaw:machine:v2::ioplatformuuid:{UUID}",
+  "truncate_bytes": 16,
+  "hex_case": "lower",
+  "vectors": [
+    {
+      "id": "A1",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "Mac-mini.local",
+        "uuid": "8F3A2C1E-5B7D-4E9F-A1C3-2D4E6F8A0B1C"
+      },
+      "original": "1d2798d12f7ef3e34e2fd7d73d31aac9",
+      "proposed": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9",
+      "expected": "convert",
+      "derived_legacy": "1d2798d12f7ef3e34e2fd7d73d31aac9",
+      "derived_stable": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9"
+    },
+    {
+      "id": "A2",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "office-mac-mini.local",
+        "uuid": "0D1B2C3E-4F5A-6B7C-8D9E-0A1B2C3D4E5F"
+      },
+      "original": "96e559c236ada6a56e9f5f1aeae374ec",
+      "proposed": "macos-uuid-v2:4072d01e010c67dd391c192a9be18af4",
+      "expected": "convert",
+      "derived_legacy": "96e559c236ada6a56e9f5f1aeae374ec",
+      "derived_stable": "macos-uuid-v2:4072d01e010c67dd391c192a9be18af4"
+    },
+    {
+      "id": "A3",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "會議室-Mac.local",
+        "uuid": "8F3A2C1E-5B7D-4E9F-A1C3-2D4E6F8A0B1C"
+      },
+      "original": "1e8c09e748cdfd9c0ff623fba27949d1",
+      "proposed": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9",
+      "expected": "convert",
+      "derived_legacy": "1e8c09e748cdfd9c0ff623fba27949d1",
+      "derived_stable": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9"
+    },
+    {
+      "id": "A4",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "Mac-mini-2.local",
+        "uuid": "8F3A2C1E-5B7D-4E9F-A1C3-2D4E6F8A0B1C"
+      },
+      "original": "8f3e00d5f71d4294ccf4863eb26778dc",
+      "proposed": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9",
+      "expected": "convert",
+      "derived_legacy": "8f3e00d5f71d4294ccf4863eb26778dc",
+      "derived_stable": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9"
+    },
+    {
+      "id": "R1",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "Mac-mini.local",
+        "uuid": "8f3a2c1e-5b7d-4e9f-a1c3-2d4e6f8a0b1c"
+      },
+      "original": "7a12d5ba39c83bbe163ca1bb057ed4cd",
+      "proposed": "macos-uuid-v2:5999c3437ecdd2bdafa1d3c6a8e07de7",
+      "expected": "uuid_not_canonical",
+      "derived_legacy": "7a12d5ba39c83bbe163ca1bb057ed4cd",
+      "derived_stable": "macos-uuid-v2:5999c3437ecdd2bdafa1d3c6a8e07de7"
+    },
+    {
+      "id": "R2",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "Mac-mini.local",
+        "uuid": "00000000-0000-0000-0000-000000000000"
+      },
+      "original": "48f8776bb1528e500bbc2fb8ad071963",
+      "proposed": "macos-uuid-v2:31d3f64a709aa1a574a4c63679fdff57",
+      "expected": "uuid_not_hardware",
+      "derived_legacy": "48f8776bb1528e500bbc2fb8ad071963",
+      "derived_stable": "macos-uuid-v2:31d3f64a709aa1a574a4c63679fdff57"
+    },
+    {
+      "id": "R3",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "Mac-mini.local",
+        "uuid": "03000200-0400-0500-0006-000700080009"
+      },
+      "original": "1ccbcac7e24142cabd5679d4b9f1191d",
+      "proposed": "macos-uuid-v2:ec46fba7666fc13e57e6e58ddd28bc73",
+      "expected": "uuid_not_hardware",
+      "derived_legacy": "1ccbcac7e24142cabd5679d4b9f1191d",
+      "derived_stable": "macos-uuid-v2:ec46fba7666fc13e57e6e58ddd28bc73"
+    },
+    {
+      "id": "R4",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "Mac-mini-2.local",
+        "uuid": "8F3A2C1E-5B7D-4E9F-A1C3-2D4E6F8A0B1C"
+      },
+      "original": "1d2798d12f7ef3e34e2fd7d73d31aac9",
+      "proposed": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9",
+      "expected": "legacy_mismatch",
+      "derived_legacy": "8f3e00d5f71d4294ccf4863eb26778dc",
+      "derived_stable": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9"
+    },
+    {
+      "id": "R5",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "Mac-mini.local",
+        "uuid": "8F3A2C1E-5B7D-4E9F-A1C3-2D4E6F8A0B1C"
+      },
+      "original": "1d2798d12f7ef3e34e2fd7d73d31aac9",
+      "proposed": "macos-uuid-v2:4072d01e010c67dd391c192a9be18af4",
+      "expected": "new_mismatch",
+      "derived_legacy": "1d2798d12f7ef3e34e2fd7d73d31aac9",
+      "derived_stable": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9"
+    },
+    {
+      "id": "R6",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "Mac-mini.local\n",
+        "uuid": "8F3A2C1E-5B7D-4E9F-A1C3-2D4E6F8A0B1C"
+      },
+      "original": "1d2798d12f7ef3e34e2fd7d73d31aac9",
+      "proposed": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9",
+      "expected": "hostname_invalid",
+      "derived_legacy": "7d3fc69f263f52b5bd800021d9efaaa7",
+      "derived_stable": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9"
+    },
+    {
+      "id": "R7",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "",
+        "uuid": "8F3A2C1E-5B7D-4E9F-A1C3-2D4E6F8A0B1C"
+      },
+      "original": "1d2798d12f7ef3e34e2fd7d73d31aac9",
+      "proposed": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9",
+      "expected": "hostname_invalid",
+      "derived_legacy": "883a4868fe4fff0615866869d46d16f6",
+      "derived_stable": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9"
+    },
+    {
+      "id": "R8",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "uuid": "8F3A2C1E-5B7D-4E9F-A1C3-2D4E6F8A0B1C"
+      },
+      "original": "1d2798d12f7ef3e34e2fd7d73d31aac9",
+      "proposed": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9",
+      "expected": "hostname_invalid",
+      "derived_legacy": "87f01f25b1afa1d7e02be50801ac9461",
+      "derived_stable": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9"
+    },
+    {
+      "id": "R9",
+      "binding_proof": {
+        "kind": "macos-uuid-legacy-v1",
+        "hostname": "Mac-mini.local",
+        "uuid": "8F3A2C1E-5B7D-4E9F-A1C3-2D4E6F8A0B1C"
+      },
+      "original": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9",
+      "proposed": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9",
+      "expected": "original_not_legacy",
+      "derived_legacy": "1d2798d12f7ef3e34e2fd7d73d31aac9",
+      "derived_stable": "macos-uuid-v2:5b43082f8b31e073d82c90615d7367c9"
+    }
+  ]
+}

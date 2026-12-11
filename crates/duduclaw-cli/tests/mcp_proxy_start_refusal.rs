@@ -90,12 +90,54 @@ fn proxy_upstream_fixture() {
     }
 }
 
+/// Register `server` for `agent` in the company tools registry the way the
+/// v1.88 migration would (mirrors `third_party_mcp_tests::register_config`,
+/// which integration tests cannot reach). Since RM-036 the proxy refuses an
+/// unregistered upstream before spawning it.
+fn register_fixture(home: &Path, agent: &str, server: &str, definition: &Value) {
+    use duduclaw_core::company_tools::*;
+    let dir = home.join("agents").join(agent);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".mcp.json"), json!({"mcpServers":{server:definition}}).to_string()).unwrap();
+    let at = "2026-12-09T00:00:00Z";
+    let exe = duduclaw_core::resolve_duduclaw_bin();
+    let fp = fingerprint::of_mcp(home, server, definition, &exe, None).unwrap();
+    store::migrate(home, false, |writer, _| {
+        writer.upsert_source(&ToolSource {
+            server: server.into(), kind: SourceKind::Stdio, display_name: None, enabled: true,
+            auth_mode: AuthMode::Company, default_policy: DefaultPolicy::Legacy, origin: Origin::Migrated,
+            added_at: at.into(), added_by: "fixture".into(), updated_at: at.into(), updated_by: "fixture".into(),
+        })?;
+        writer.approve_fingerprint(server, &fp, at, "fixture")?;
+        writer.assign(server, agent, at, "fixture")?;
+        writer.set_meta("migrated_at", at)
+    }).unwrap();
+    let (generation, recorded) = authority::success_audit_state(home).unwrap();
+    if !recorded {
+        let path = home.join("migration-success.fixture");
+        duduclaw_core::with_file_lock(&path, || {
+            let mut file = std::fs::File::create(&path)?;
+            writeln!(file, "company_tools_migrated:{generation}")?;
+            file.sync_all()
+        }).unwrap();
+        authority::record_success_audit(home, generation).unwrap();
+    }
+    authority::complete_migration(home).unwrap();
+    authority::require_migration_ready(home).unwrap();
+}
+
 fn upstream_exit_with_open_client(mode: &str) {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("config.toml"), "[delegation]\nrequire_identity_token=true\n").unwrap();
     std::fs::create_dir_all(home.path().join("agents/alice")).unwrap();
     let key = duduclaw_core::ensure_identity_key(home.path()).unwrap();
     let token = duduclaw_core::mint_identity_token(&key, "alice");
+    let fixture_args = ["--exact", "proxy_upstream_fixture", "--ignored", "--nocapture"];
+    register_fixture(home.path(), "alice", "fixture", &json!({
+        "command": std::env::current_exe().unwrap().to_str().unwrap(),
+        "args": fixture_args,
+        "env": {"MCP_FIXTURE_MODE": mode},
+    }));
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_duduclaw"));
     cmd.env_clear();
     for name in ["PATH", "TMPDIR", "SystemRoot"] {
@@ -107,7 +149,7 @@ fn upstream_exit_with_open_client(mode: &str) {
         .env("DUDUCLAW_MCP_PROXY_ENV", upstream_env)
         .args(["mcp-proxy", "--server", "fixture", "--"])
         .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "proxy_upstream_fixture", "--ignored", "--nocapture"])
+        .args(fixture_args)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut input = child.stdin.take().unwrap();
     input.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n").unwrap();

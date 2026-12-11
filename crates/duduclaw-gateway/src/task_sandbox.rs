@@ -512,6 +512,10 @@ pub async fn dispatch(
             message,
         )));
     }
+    if let Err(error) = crate::model_tier::require(home, Some(&spec.agent_id), &spec.model,
+        crate::model_tier::TierSite::TaskSandbox).and_then(|permit| permit.revalidate()) {
+        return SandboxDispatch::Completed(Err(SandboxFailure::failed(error.code(), error.to_string())));
+    }
     let (loaded, when_unavailable) = settings::load(home);
     let result = match loaded {
         Err(why) => Err(SandboxError::Unavailable(Unavailable::InvalidConfig(why))),
@@ -625,6 +629,7 @@ pub fn preflight(
 /// One credential that can enter the container, with the container env.
 struct Selected {
     account_id: String,
+    attribution: crate::cost_telemetry::AccountAttribution,
     env: BTreeMap<String, String>,
 }
 
@@ -674,6 +679,8 @@ async fn select_account(
             env.insert(adapter::CREDENTIAL_DEST_ENV.into(), dest.into());
         }
         return Some(Selected {
+            attribution: crate::cost_telemetry::AccountAttribution::managed(
+                &account.id, provider, &account.auth_method, family.name()),
             account_id: account.id,
             env,
         });
@@ -700,6 +707,10 @@ pub async fn run(
                 message,
             ))
         })?;
+    let tier_permit = crate::model_tier::require(home, Some(&spec.agent_id), &spec.model,
+        crate::model_tier::TierSite::TaskSandbox)
+        .map_err(|error| SandboxError::Failed(SandboxFailure::failed(error.code(), error.to_string())))?;
+    tier_permit.scope(async {
     let unavailable = SandboxError::Unavailable;
     let family = preflight(settings, spec).map_err(unavailable)?;
     if !container::docker_reachable().await {
@@ -759,6 +770,7 @@ pub async fn run(
         tracing::warn!(dir = %dir.root().display(), %error, "task sandbox directory could not be removed");
     }
     result
+    }).await
 }
 
 /// The `--disallowedTools` value for Claude: entries that are flag-shaped or
@@ -936,7 +948,9 @@ async fn execute(
     })
     .await;
     let summary = parse_stream(&transcript);
-    record_usage(spec, family, model, &summary).await;
+    crate::cost_telemetry::set_usage_account(selected.attribution.clone());
+    crate::cost_telemetry::with_usage_account(selected.attribution.clone(),
+        record_usage(spec, family, model, &summary)).await;
     if let Some(StopCause::ToolViolation(tool)) = &stop {
         audit(
             home,

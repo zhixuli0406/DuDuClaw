@@ -354,6 +354,8 @@ const EMPLOYEE_KEYS: &[&str] = &["agent_id", "agent", "agent_name", "from_agent"
 /// an employee, method by method, each with its reason. Required for every
 /// such arm in a namespace that also has a gated method.
 const EMPLOYEE_ARMS: &[(&str, &str)] = &[
+    ("tools.catalog", "static dashboard RPC name list; parameters are ignored and no employee is named or read"),
+    ("tools.builtin_catalog", "static built-in agent tool catalog for the capability editor; takes no request parameters and names no employee"),
     ("autopilot.affecting_me", "live direct Viewer binding; explicit owner-only Personal rule filter before projection; P1g default deny on agent_id and hidden rows"),
     // The shared broadcast_event helper reads assigned_to only for task events;
     // these system-status events neither select nor expose employee content.
@@ -402,6 +404,9 @@ const EMPLOYEE_ARMS: &[(&str, &str)] = &[
     ("memory.forget_receipts_get", "P1g: a receipt naming another person's Personal employee is withheld (names_hidden)"),
     ("agent_files.withdraw", "the requester (or an Admin) withdraws a pending change; reads no file"),
     ("chat.sessions.continue", "handler resolves source employee through history_session_access_in and rechecks own-channel and WebChat target authority"),
+    ("chat.threads.list", "only the live member's threads; validated sources and personal employee filter, no Admin override"),
+    ("chat.threads.open", "live member ownership plus authorize_resume_target and personal employee check; audited anchor creation"),
+    ("chat.threads.history", "thread resolved by exact id and live member, revalidated links, personal employee check and mandatory audit"),
     ("chat.sessions.history", "gated in the handler on the session's employee (personal_data_gate)"),
     ("chat.sessions.restore", "RM-173: same handler gate as chat.sessions.history on the session's employee (personal_data_gate)"),
     ("runs.get", "gated in the handler on the run's employee (personal_data_gate)"),
@@ -577,7 +582,8 @@ const NO_EMPLOYEE_NAMESPACES: &[(&str, &str)] = &[
     ("connect", "connection handshake"),
     ("ping", "liveness"),
     ("hello-ok", "connection handshake"),
-    ("tools", "static tool catalogs"),
+    // `tools.*` is listed method by method in EMPLOYEE_ARMS: `tools.third_party_rows`
+    // is gated (Admin, agent-scoped config). The other arms stay ungated.
     ("voice", "local TTS model install / status"),
     ("inference", "inference provider settings and local model serving"),
     ("mcp_oauth_grants", "OAuth grants of MCP clients"),

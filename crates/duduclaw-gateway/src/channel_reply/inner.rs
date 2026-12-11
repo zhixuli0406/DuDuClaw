@@ -150,6 +150,20 @@ pub(super) async fn build_reply_with_session_inner(
             text, ctx, agent_override, session_id, user_id, on_progress,
         ))).await;
     crate::google_authorization_requests::turn::flush(&notice).await;
+    // WebChat assistant rows are provisional until publication. Reconcile
+    // only after the delivery verdict, so a refresh sees the committed reply.
+    if let Some(verdict) = ccr_delivery_verdict() {
+        let home = ctx.home_dir.clone();
+        let sessions = ctx.session_manager.clone();
+        let session = session_id.to_owned();
+        tokio::spawn(async move {
+            if matches!(verdict.await, Ok(true)) {
+                crate::member_thread::live::changed(&home, &sessions, &session).await;
+            }
+        });
+    } else {
+        crate::member_thread::live::changed(&ctx.home_dir, &ctx.session_manager, session_id).await;
+    }
     let hint = notice.lock().ok().and_then(|mut value| value.text.take());
     match hint {
         Some(hint) if crate::google_authorization_requests::render::ticket_url(&hint).is_some() => {
@@ -214,6 +228,20 @@ async fn build_reply_with_session_inner_impl(
     if let Some(early_reply) = early_reply {
         return early_reply;
     }
+
+    if let Some(result) = crate::owner_ask::channel::incoming(ctx, session_id, user_id, text).await {
+        return live_only_notice(result.unwrap_or_else(|_| crate::owner_ask::chat::REFUSED.into()));
+    }
+    let owner_answer = match crate::owner_ask::chat::incoming(ctx, session_id, user_id, text).await {
+        Ok(answer) => answer,
+        Err(_) => return live_only_notice(crate::owner_ask::chat::REFUSED.into()),
+    };
+    // An answer is data, even if its bytes spell an approval command.
+    let text = if owner_answer.is_some() { crate::owner_ask::chat::RESUME } else { text };
+    let answer_route = owner_answer.as_ref().map(|answer| (answer.session().to_owned(), answer.agent().to_owned()));
+    let ingress_session = session_id;
+    let session_id = answer_route.as_ref().map_or(session_id, |(session, _)| session.as_str());
+    let agent_override = answer_route.as_ref().map(|(_, agent)| agent.as_str()).or(agent_override);
 
     // Bound decisions are consumed before takeover/budget/model work. Only
     // verified adapters can supply this task-local context.
@@ -476,10 +504,11 @@ async fn build_reply_with_session_inner_impl(
     // A called employee answers in its own session bucket of this
     // conversation (history, redaction vault, pending goal state); the
     // access gate and takeover above ran on the conversation itself.
-    let source_conversation = session_id;
+    let source_conversation = ingress_session;
     let called_sid;
     let own_bot = crate::trigger_route::in_own_bot_turn();
     let session_id: &str = match agent {
+        Some(_) if answer_route.is_some() => session_id,
         Some(a) if via_trigger || own_bot => {
             called_sid = crate::trigger_route::called_session(session_id, &a.config.agent.name);
             &called_sid
@@ -1265,7 +1294,9 @@ async fn build_reply_with_session_inner_impl(
 
     // Append user message to session using improved CJK-aware token estimate
     let client_msg_id = super::WEBCHAT_TURN_DELIVERY.try_with(|turn| turn.client_msg_id.clone()).ok();
-    let originals = super::WEBCHAT_ORIGINAL_MESSAGES.try_with(Clone::clone).unwrap_or_default();
+    let originals = if owner_answer.is_some() { Vec::new() } else {
+        super::WEBCHAT_ORIGINAL_MESSAGES.try_with(Clone::clone).unwrap_or_default()
+    };
     let merged_dispatch = !originals.is_empty();
     let mut history_rows = Vec::new();
     for (msg_id, original) in originals {
@@ -1290,7 +1321,15 @@ async fn build_reply_with_session_inner_impl(
         history_rows.push((Some(msg_id), original));
     }
     if history_rows.is_empty() { history_rows.push((client_msg_id, sanitized_text.clone())); }
+    let mut owner_answer_prompt = None;
     let mut user_message_id = None;
+    if let Some(answer) = owner_answer {
+        let client_id = history_rows.first().and_then(|(id, _)| id.as_deref());
+        match answer.record(ctx, session_id, &agent_id, turn_generation.as_deref(), client_id).await {
+            Ok((id, prompt)) => { user_message_id = Some(id); owner_answer_prompt = Some(prompt); history_rows.clear(); }
+            Err(_) => return live_only_notice(crate::owner_ask::chat::REFUSED.into()),
+        }
+    }
     for (msg_id, row) in history_rows {
         match session_mgr.append_delivery_message_in(
             session_id, "user", &row, estimate_tokens(&row), msg_id.as_deref(), false,
@@ -1311,6 +1350,9 @@ async fn build_reply_with_session_inner_impl(
         }
     }
     if let Some(id) = user_message_id {
+        crate::member_thread::record_turn(&ctx.home_dir, session_mgr, session_id, &agent_id,
+            user_id, id, turn_generation.as_deref()).await;
+        crate::member_thread::live::changed(&ctx.home_dir, session_mgr, session_id).await;
         if let Some(generation) = turn_generation.as_deref() {
             super::bind_failure_session(session_id, generation, &agent_id);
         }
@@ -1342,10 +1384,15 @@ async fn build_reply_with_session_inner_impl(
     // not in the conversation turns (Anthropic Messages API rejects them).
     //
     // Async summaries belong in system context, never a forged assistant turn.
+    let mut native_thread = super::history::ThreadMerge::unavailable();
     let (compression_summary, async_summary, conversation_history) = match session_mgr.history_snapshot(session_id).await {
         Ok(snapshot) => {
             let (summary, history) = crate::session_summarizer::session_history(
                 session_id, &snapshot.messages, &snapshot.rolling_summary, snapshot.summarized_through_turn);
+            let mut thread = super::history::thread_history(&ctx.home_dir, session_mgr,
+                session_id, &agent_id, user_id, &snapshot, &history).await;
+            let history = thread.history.take().unwrap_or(history);
+            native_thread = thread;
             (snapshot.compression_summary, summary, history)
         }
         Err(e) => {
@@ -1892,9 +1939,13 @@ async fn build_reply_with_session_inner_impl(
     let group_context = super::group_buffer::prompt(ctx).await;
     let mut quote_context = crate::conversation_ledger::quote::current_context_in_session(&ctx.home_dir, session_id).await;
     quote_context.push_prompt(&crate::conversation_ledger::quote::thread_context(&ctx.home_dir, session_id).await);
-    let group_user_part = crate::session_notice::compose_current_message(
+    let mut group_user_part = crate::session_notice::compose_current_message(
         &sanitized_text, &quote_context, &group_context,
     );
+    if let Some(answer) = &owner_answer_prompt {
+        group_user_part.push_literal("\n\n");
+        group_user_part.push_prompt(answer);
+    }
     let user_part = crate::knowledge::auto_retrieve::with_prepared_passages(
         &group_user_part,
         turn_knowledge.block.as_ref(),
@@ -1911,6 +1962,7 @@ async fn build_reply_with_session_inner_impl(
     let effective_message = super::prompt_build::with_file_delivery_reminder(
         effective_message,
         session_id.split(':').next().unwrap_or("unknown"),
+        &ctx.home_dir,
     );
     let in_chat_approval = crate::approval::CURRENT_TRUSTED_REPLY_TARGET
         .try_with(|target| target.is_some()).unwrap_or(false);
@@ -1948,6 +2000,17 @@ async fn build_reply_with_session_inner_impl(
     // and product policy against this artifact. Never reopen it mid-turn.
     let runtime_settings = &resolved_turn.runtime_settings;
     let non_claude = runtime_settings.non_claude_provider();
+    // Webchat enters this same chat path. Native evidence never reaches utility calls.
+    let native_turn = match agent_dir.as_deref() {
+        Some(dir) if non_claude.is_some() => Some(crate::native_sessions::chat::prepare(
+            crate::native_sessions::chat::ChatTurn {
+                home: &ctx.home_dir, agent_dir: dir, agent_id: &agent_id, session: session_id,
+                generation: turn_generation.as_deref(), user_message_id,
+                runtime: runtime_settings.provider, model: &model, system: &full_system_prompt,
+                current: &effective_message, layout: prompt_layout.as_deref(), compressed: compression_info.compressed,
+            }, session_mgr, &native_thread).await),
+        _ => None,
+    };
 
     // A channel reply needs the platform tools and the conversation state the
     // task sandbox does not provide, so it runs on the host — reported once
@@ -2020,6 +2083,7 @@ async fn build_reply_with_session_inner_impl(
         let hb_history = conversation_history.as_slice();
         let hb_settings = Some(runtime_settings);
         let hb_layout = prompt_layout.clone();
+        let hb_native = native_turn.clone();
         // Observability fix (2026-07-23 distributor incident): a silent
         // failover — the configured provider's CLI missing/unavailable so
         // `execute_with_failover` fell through to Claude — used to be
@@ -2053,6 +2117,7 @@ async fn build_reply_with_session_inner_impl(
             let work = crate::runtime_dispatch::CHANNEL_REPLY_PARTIAL.scope((), work);
             // RM-204: section boundaries for single-argument runtimes.
             let work = crate::runtime::prompt_budget::with_layout(hb_layout, work);
+            let work = crate::native_sessions::chat::scope(hb_native, work);
             tokio::pin!(work);
             let mut ticker =
                 tokio::time::interval(std::time::Duration::from_secs(KEEPALIVE_INTERVAL_SECS));
@@ -2402,7 +2467,10 @@ async fn build_reply_with_session_inner_impl(
                 .unwrap_or(false);
             let operator_tool_reply = if is_operator {
                 reply_assembly.text(ReplyOrigin::AnthropicApi, || async {
-                    try_operator_direct_api_tool_loop(
+                    let permit = crate::model_tier::require(&ctx.home_dir, Some(&agent_id), &model,
+                        crate::model_tier::TierSite::DirectApi).map_err(crate::model_tier::TierRefusal::into_error)?;
+                    permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+                    permit.scope(try_operator_direct_api_tool_loop(
                     &agent_id,
                     key,
                     &model,
@@ -2410,7 +2478,7 @@ async fn build_reply_with_session_inner_impl(
                     &effective_message,
                     capabilities.as_ref(),
                 )
-                .await.ok_or_else(|| "Operator tool loop unavailable".to_string())
+                ).await.ok_or_else(|| "Operator tool loop unavailable".to_string())
                 }).await
             } else {
                 Err("Operator tool loop not selected".into())
@@ -2427,14 +2495,18 @@ async fn build_reply_with_session_inner_impl(
                 let (direct_message, direct_history, direct_system) = direct_api_fallback_input(
                     "", false, &effective_message, &conversation_history, &full_system_prompt,
                 );
-                match reply_assembly.text(ReplyOrigin::AnthropicApi, || async { crate::direct_api::call_direct_api(
+                match reply_assembly.text(ReplyOrigin::AnthropicApi, || async {
+                    let permit = crate::model_tier::require(&ctx.home_dir, Some(&agent_id), &model,
+                        crate::model_tier::TierSite::DirectApi).map_err(crate::model_tier::TierRefusal::into_error)?;
+                    permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)?;
+                    permit.scope(crate::direct_api::call_direct_api(
                     key,
                     &model,
                     &direct_system,
                     &direct_message,
                     &direct_history,
                 )
-                .await.map(|resp| resp.text) }).await
+                ).await.map(|resp| resp.text) }).await
                 {
                     Ok(resp) if resp.trim().is_empty() => {
                         last_cli_error = Some(ReplyFailure::simple(ReplyOrigin::AnthropicApi, "Empty response".into()));
@@ -2482,6 +2554,17 @@ async fn build_reply_with_session_inner_impl(
         .filter(|text| !text.trim().is_empty());
     // Persist even when the final model reply failed: the tool may have created a draft.
     crate::pending_items::finish_turn(&ctx.home_dir, session_id, user_id, &agent_id, &turn_id);
+
+    match crate::owner_ask::chat::finish_turn(ctx, session_id, &agent_id, &turn_id,
+        turn_generation.as_deref(), super::WEBCHAT_TURN_DELIVERY.try_with(|_| ()).is_ok()
+            || crate::owner_ask::chat::rpc_turn()).await {
+        Ok(Some((id, question))) => {
+            super::record_turn_assistant_message(session_id, id);
+            return question;
+        }
+        Ok(None) => {}
+        Err(_) => return live_only_notice(crate::owner_ask::chat::REFUSED.into()),
+    }
 
     // KILLSWITCH [triggers] max_consecutive_errors / error_rate_threshold.
     crate::killswitch_triggers::record_reply_outcome(ctx, session_id, &agent_id, reply.is_some())
@@ -4350,6 +4433,9 @@ async fn build_reply_with_session_inner_impl(
     if failure.to_string() == crate::on_behalf_of::access::MAIN_TURN_REFUSAL {
         return crate::on_behalf_of::access::MAIN_TURN_REFUSAL.into();
     }
+    if let Some(refusal) = failure.entry_refusal() {
+        return super::failure_notice::entry_refusal_text(ctx, session_id, &agent_id, &turn_id, &refusal).await;
+    }
     let reason = failure.reason();
     super::health::mark(&agent_id, Some(if mcp_gate_refused && !crate::work_outcome::is_work_result(&failure) { "gate_refused" } else { super::health::reason(reason) }));
     let diagnostic = failure.audit();
@@ -4408,12 +4494,17 @@ async fn build_reply_with_session_inner_impl(
         agent_id.as_str()
     };
     if let Some(auth_error) = failure.claude_auth_error() {
-        crate::auth_outage::record_outage(&ctx.home_dir, outage_agent, auth_error).await;
+        let retry = crate::auth_outage::retry_at(&ctx.home_dir, Some("claude")).await;
+        crate::auth_outage::record_outage_with_metadata(&ctx.home_dir, outage_agent, auth_error, Some("claude"), retry.as_deref()).await;
+    } else if reason == FailureReason::AuthFailed {
+        let vendor = crate::auth_outage::public_vendor(failure.display_origin().telemetry_id());
+        let retry = crate::auth_outage::retry_at(&ctx.home_dir, vendor).await;
+        crate::auth_outage::record_outage_with_metadata(&ctx.home_dir, outage_agent, &err_str, vendor, retry.as_deref()).await;
     } else if super::failure_message::is_quota_exhaustion(reason) {
-        // Same immediate, once-per-outage alarm for "every account is out of
-        // quota" (Activity Feed row + one push); the member is told an
-        // administrator was notified.
-        crate::auth_outage::record_quota_outage(&ctx.home_dir, outage_agent).await;
+        // Same once-per-outage alarm; member copy uses the actual receipt.
+        let vendor = crate::auth_outage::public_vendor(failure.display_origin().telemetry_id());
+        let retry = crate::auth_outage::retry_at(&ctx.home_dir, vendor).await;
+        crate::auth_outage::record_quota_outage_with_metadata(&ctx.home_dir, outage_agent, vendor, retry.as_deref()).await;
     }
 
     // Append a structured audit line so the dashboard can surface failure trends.
@@ -4468,6 +4559,16 @@ async fn build_reply_with_session_inner_impl(
         ),
     }
 
+    let quota_outage = super::failure_message::is_quota_exhaustion(reason);
+    let outage = crate::auth_outage::reply_outage(&ctx.home_dir, quota_outage);
+    if (quota_outage || failure.claude_auth_error().is_some()) && outage.as_ref().is_some_and(|(since, _)| {
+        !super::outage_reply_gate::allow(&ctx.home_dir, session_id, since)
+    }) {
+        return String::new();
+    }
+    let quota_delivery = outage.map(|(_, delivery)| delivery)
+        .unwrap_or(crate::auth_outage::NoticeDelivery::Unavailable);
+
     let language = crate::prompt_identity::resolve_fixed_message_language_for_id(&ctx.home_dir, &agent_id).await;
     let visitor = super::assembly::public_session(session_id);
     let reference = super::failure_notice::notice_suffix(language.as_deref(), (!visitor).then_some(reason_code), &turn_id);
@@ -4507,6 +4608,9 @@ async fn build_reply_with_session_inner_impl(
             ) {
                 return text;
             }
+        }
+        if quota_outage {
+            return super::failure_message::quota_failure_message(language.as_deref(), quota_delivery);
         }
         return end_user_failure_message(&name, reason, language.as_deref());
     }
@@ -4961,7 +5065,7 @@ mod direct_api_fallback_input_tests {
         let message = crate::knowledge::auto_retrieve::with_prepared_passages(&current, Some(&knowledge));
         let message = crate::memory_reference::with_pinned_recap("Build a service <pin> &", true, &message);
         let message = crate::prompt_identity::with_channel_reply_language_reminder(message, None);
-        let message = super::super::prompt_build::with_file_delivery_reminder(message, "line");
+        let message = super::super::prompt_build::with_file_delivery_reminder(message, "line", std::path::Path::new("/nonexistent"));
         let message = crate::pending_items::with_prepared_reminder(message, Some(raw.to_owned()));
         for render in [crate::runtime::format_history_as_prompt_uncapped,
             crate::channel_reply::history::format_history_as_prompt] {

@@ -15,9 +15,14 @@ pub(crate) fn account_status_to_json(a: &duduclaw_agent::account_rotator::Accoun
         "id": a.id,
         "auth_method": a.auth_method,
         "provider": a.provider,
+        "base_url": a.base_url,
+        "allow_private_network": a.allow_private_network,
+        "cli_use": a.cli_use,
         "priority": a.priority,
         "is_healthy": a.is_healthy,
         "spent_this_month": a.spent_this_month,
+        "month_key": a.month_key,
+        "budget_detail": a.budget_detail,
         "monthly_budget_cents": a.monthly_budget_cents,
         "total_requests": a.total_requests,
         "is_available": a.is_available,
@@ -101,10 +106,12 @@ pub(crate) fn build_account_entry(
     account.insert("id".into(), toml::Value::String(id.into()));
     account.insert("type".into(), toml::Value::String(auth_type.into()));
     account.insert("provider".into(), toml::Value::String(provider.into()));
-    account.insert(
-        "monthly_budget_cents".into(),
-        toml::Value::Integer(budget_cents as i64),
-    );
+    if budget_cents != u64::MAX {
+        account.insert(
+            "monthly_budget_cents".into(),
+            toml::Value::Integer(budget_cents as i64),
+        );
+    }
     account.insert("priority".into(), toml::Value::Integer(priority as i64));
 
     let key_field = if auth_type == "oauth" {

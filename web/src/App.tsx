@@ -15,6 +15,7 @@ import { LoginPage } from './pages/LoginPage';
 import { useConnectionStore } from './stores/connection-store';
 import { useAuthStore } from './stores/auth-store';
 import { AppRouteRedirect, LegacyRouteRedirect } from './apps/AppRouteRedirect';
+import { CompanyToolsRedirect } from './apps/CompanyToolsRedirect';
 import { useIsAppliance } from './hooks/useIsAppliance';
 import { BreakGlassPromptHost } from './components/step-up/BreakGlassPromptHost';
 
@@ -43,7 +44,7 @@ const KnowledgeBasePage = lazyPage(() => import('./pages/KnowledgeBasePage'), 'K
 const CollectionDetailPage = lazyPage(() => import('./pages/knowledge/CollectionDetailPage'), 'CollectionDetailPage');
 const WidgetsPage = lazyPage(() => import('./pages/WidgetsPage'), 'WidgetsPage');
 const WidgetComposerPage = lazyPage(() => import('./pages/WidgetComposerPage'), 'WidgetComposerPage');
-const IntegrationsPage = lazyPage(() => import('./pages/IntegrationsPage'), 'IntegrationsPage');
+const CompanyToolsPage = lazyPage(() => import('./pages/CompanyToolsPage'), 'CompanyToolsPage');
 const BillingShell = lazyPage(() => import('./pages/BillingShell'), 'BillingShell');
 const WikiTrustPage = lazyPage(() => import('./pages/WikiTrustPage'), 'WikiTrustPage');
 const LicenseShell = lazyPage(() => import('./pages/LicenseShell'), 'LicenseShell');
@@ -66,7 +67,6 @@ const AssignPage = lazyPage(() => import('./pages/AssignPage'), 'AssignPage');
 const ResponsibilitiesPage = lazyPage(() => import('./pages/ResponsibilitiesPage'), 'ResponsibilitiesPage');
 const ForesightPage = lazyPage(() => import('./pages/ForesightPage'), 'ForesightPage');
 const ForkPage = lazyPage(() => import('./pages/ForkPage'), 'ForkPage');
-const MarketplacePage = lazyPage(() => import('./pages/MarketplacePage'), 'MarketplacePage');
 const MemoryPage = lazyPage(() => import('./pages/MemoryPage'), 'MemoryPage');
 const KnowledgeHubPage = lazyPage(() => import('./pages/KnowledgeHubPage'), 'KnowledgeHubPage');
 const SharedWikiPage = lazyPage(() => import('./pages/SharedWikiPage'), 'SharedWikiPage');
@@ -96,6 +96,7 @@ const MyMemoryPage = lazyPage(() => import('./pages/MyMemoryPage'), 'MyMemoryPag
 const MyHistoryViewsPage = lazyPage(() => import('./pages/MyHistoryViewsPage'), 'MyHistoryViewsPage');
 const TeamHistoryPage = lazyPage(() => import('./pages/TeamHistoryPage'), 'TeamHistoryPage');
 const DepartmentsPage = lazyPage(() => import('./pages/DepartmentsPage'), 'DepartmentsPage');
+const ModelTiersPage = lazyPage(() => import('./pages/manage/ModelTiersPage'), 'ModelTiersPage');
 const MigratePage = lazyPage(() => import('./pages/MigratePage'), 'MigratePage');
 const WelcomePage = lazyPage(() => import('./pages/WelcomePage'), 'WelcomePage');
 // N-1 (`DESIGN-agent-os-native-apps-2026-08.md` §5 WP N-1) — the app-registry
@@ -459,7 +460,8 @@ export function App() {
                       N-3 promotes them one level further, out of 管理 entirely. */}
                   <Route path="accounts" element={<LegacyRouteRedirect to="/app/system/accounts" />} />
                   <Route path="updates" element={<LegacyRouteRedirect to="/app/system/updates" />} />
-                  <Route path="integrations" element={<IntegrationsPage />} />
+                  <Route path="/manage/integrations" element={<CompanyToolsRedirect />} />
+                  <Route path="tools" element={<CompanyToolsPage />} />
                   <Route path="inference" element={<InferencePage />} />
                   <Route path="local-models" element={<LocalModelsPage />} />
                   {/* 微調與後訓練 (WP-E) — curate here, train elsewhere,
@@ -488,6 +490,7 @@ export function App() {
                     <Route path="governance" element={<Navigate to="/manage/wiki-trust" replace />} />
                     <Route path="users" element={<UsersPage />} />
                     <Route path="departments" element={<DepartmentsPage />} />
+                    <Route path="model-tiers" element={<ModelTiersPage />} />
                     <Route path="distributors" element={<DistributorsPage />} />
                   </Route>
                 </Route>
@@ -497,7 +500,7 @@ export function App() {
               {/* The old overview page was an earlier draft of `/` and nothing
                   linked to it (§2-13); its component is gone. */}
               <Route path="legacy-dashboard" element={<Navigate to="/" replace />} />
-              <Route path="marketplace" element={<MarketplacePage />} />
+              <Route path="marketplace" element={<CompanyToolsRedirect view="catalog" />} />
               <Route path="wiki" element={<KnowledgeHubPage />} />
               <Route path="shared-wiki" element={<SharedWikiPage />} />
               {/* The approval centre showed the same decisions as the inbox but
@@ -508,12 +511,11 @@ export function App() {
                   One door for decisions; this one redirects to it. */}
               <Route element={<EditionGuard enterprise />}><Route path="approvals/confirm" element={<ApprovalConfirmPage />} /></Route>
               <Route path="approvals" element={<Navigate to="/inbox" replace />} />
-              {/* These three are the source files behind 管理 → 整合's tabs, not
-                  standalone pages (§2-8). Their old paths land on the tab that
-                  actually renders them — MCP access keys share the 工具伺服器 tab. */}
-              <Route path="mcp" element={<Navigate to="/manage/integrations?tab=mcp" replace />} />
-              <Route path="mcp-keys" element={<Navigate to="/manage/integrations?tab=mcp" replace />} />
-              <Route path="odoo" element={<Navigate to="/manage/integrations?tab=odoo" replace />} />
+              {/* Legacy tool URLs land directly on the corresponding company tools
+                  tab, including the dedicated MCP access keys tab. */}
+              <Route path="mcp" element={<CompanyToolsRedirect tab="tools" />} />
+              <Route path="mcp-keys" element={<CompanyToolsRedirect tab="keys" />} />
+              <Route path="odoo" element={<CompanyToolsRedirect tab="odoo" />} />
               {/* Orphan-page fixups (X04, audit phase4): these three used to render
                   a full standalone page with no nav-model / command-palette entry
                   pointing at it. Their content lives inside a `/manage/*` shell

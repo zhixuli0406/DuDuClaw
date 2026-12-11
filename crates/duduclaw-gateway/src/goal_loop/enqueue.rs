@@ -94,6 +94,12 @@ impl GoalLoopDriver {
         if task.team_spec_json.is_some() || task.revision_round != 0 {
             crate::team_composer::check_team_dispatchable(&self.home_dir, &task.assigned_to)
                 .map_err(TeamDispatchError::ConfigRefused)?;
+            if let Some(raw) = &task.team_spec_json {
+                let spec = serde_json::from_str::<crate::team_composer::FrozenTeamSpec>(raw)
+                    .map_err(|_| TeamDispatchError::ConfigRefused(crate::model_tier::TierRefusal::ConfigUnreadable.into_error()))?;
+                crate::team_composer::check_team_tiers(&self.home_dir, &task.assigned_to, &spec)
+                    .map_err(|error| TeamDispatchError::ConfigRefused(error.into_error()))?;
+            }
             return check_frozen_team_runtime(task);
         }
         match crate::team_composer::freeze_for_task(
@@ -286,7 +292,8 @@ impl GoalLoopDriver {
                 }
                 crate::team_composer::TeamRoundOutcome::Failed { error } => {
                     if let Some(code) = crate::entry_gate::background_refusal_code(&error) {
-                        let pause = crate::pause_reason::PauseReason::BlockedNeedsDecision;
+                        let pause = if code == "model_tier_exceeded" { crate::pause_reason::PauseReason::ModelTierExceeded }
+                            else { crate::pause_reason::PauseReason::BlockedNeedsDecision };
                         if let Err(e) = store.mark_needs_human_with_pause(&task.id, &error, pause).await {
                             warn!(task = %task.id, "team entry-refusal pause failed: {e}");
                         } else {
@@ -565,5 +572,23 @@ mod human_answer_tests {
         assert_eq!(payload.matches("<human_answer>").count(), 1);
         assert!(!payload.contains("<grant>"));
         assert!(!payload.contains(crate::task_store::HUMAN_ANSWER_PREFIX));
+    }
+}
+
+#[cfg(test)]
+mod owner_answer_tests {
+    use super::*;
+
+    #[test]
+    fn next_round_sees_question_options_and_pick() {
+        let mut task = TaskRow::new("ask-round".into(), "Report".into(), "Prepare report".into(),
+            "medium".into(), "worker".into(), "owner".into());
+        task.judge_feedback = Some(format!("{}<owner_answer question=\"格式？\" options=\"[文字,表格]\" picked=\"1\" default=\"1\" by=\"owner\">表格</owner_answer>",
+            crate::task_store::HUMAN_ANSWER_PREFIX));
+        let prompt = build_goal_payload(&task, 2, "", None);
+        for expected in ["格式？", "文字,表格", "picked=\"1\"", "不改變你的權限", "原有授權與審批"] {
+            assert!(prompt.contains(expected), "missing {expected}");
+        }
+        assert!(!prompt.contains("上一輪驗收未"));
     }
 }

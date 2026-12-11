@@ -97,6 +97,7 @@ fields! {
     ReplyLanguage => ("reply_language", "prompt.reply_language", "回覆語言", "Reply language", "返信言語"),
     Model => ("model", "model.preferred", "主要模型", "Primary model", "メインモデル"),
     FallbackModel => ("fallback_model", "model.fallback", "備援模型", "Fallback model", "予備モデル"),
+    EffortByRuntime => ("effort_by_runtime", "model.effort_by_runtime", "各引擎思考強度", "Reasoning effort by runtime", "エンジン別の思考の深さ"),
     Effort => ("effort", "model.effort", "思考強度", "Reasoning effort", "思考の深さ"),
     TimeoutSecs => ("timeout_secs", "runtime.timeout_secs", "單次執行時間上限", "Time limit per run", "1 回の実行時間の上限"),
     MaxTurns => ("max_turns", "runtime.max_turns", "每次最多步數", "Maximum steps per run", "1 回の最大ステップ数"),
@@ -334,6 +335,11 @@ fn validate_field(field: AdminAiField, value: &Value, bounds: &Bounds) -> Result
             Err(AdminAiRefusal::new("out_of_bounds", label, "超出允許範圍。"))
         };
     }
+    if field == EffortByRuntime {
+        if !value.is_object() { return Err(wrong_type()); }
+        crate::effort::validate_effort_by_runtime(value).map_err(|_| invalid())?;
+        return Ok(value.clone());
+    }
     let text = value.as_str().ok_or_else(wrong_type)?;
     match field {
         DisplayName => {
@@ -442,7 +448,9 @@ pub const DIFF_REFUSED: &str = "admin_ai_diff_refused";
 /// Validate the final artifact, including any automatic runtime alignment.
 pub fn validate_changed_leaves(before: &toml::Table, after: &toml::Table, fields: &[AdminAiField]) -> Result<(), &'static str> {
     let allowed: BTreeSet<_> = fields.iter().flat_map(|field| field.paths()).collect();
-    if changed_leaves(before, after).iter().any(|(path, _, _)| !allowed.contains(path.as_str())) {
+    if changed_leaves(before, after).iter().any(|(path, _, _)| !allowed.contains(path.as_str()) && !(fields.contains(&AdminAiField::EffortByRuntime)
+            && path.strip_prefix("model.effort_by_runtime.").is_some_and(|key|
+                crate::types::RuntimeType::parse(key).is_some_and(crate::effort::Effort::is_supported_by)))) {
         return Err(DIFF_REFUSED);
     }
     Ok(())

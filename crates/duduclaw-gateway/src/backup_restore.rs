@@ -685,6 +685,8 @@ fn stage_restore_locked(home: &Path, source: &Path, single_binary: bool) -> Resu
         strip_restore_drive_write(&read_config(&restored_path)?)?;
     let current_config = home.join("config.toml");
     let before = read_config(&current_config)?;
+    duduclaw_core::company_tools::authority::guard_config_write(home, &before, &restored_config)
+        .map_err(|e| e.to_string())?;
     let (restored_config, mut odoo_notice) =
         crate::handlers::config_commit::strip_odoo_widening_preserving(&before, &restored_config)?;
     odoo_notice |= strip_restore_odoo_agents(home, &root)?;
@@ -860,6 +862,10 @@ pub(crate) const AUTHORITY_BACKUP_EXCLUDES: &[&str] = &[
     ".[gG][oO][oO][gG][lL][eE]-[aA][uU][tT][hH][oO][rR][iI][tT][yY][. :]*",
     "*/.[gG][oO][oO][gG][lL][eE]-[aA][uU][tT][hH][oO][rR][iI][tT][yY]",
     "*/.[gG][oO][oO][gG][lL][eE]-[aA][uU][tT][hH][oO][rR][iI][tT][yY][. :]*",
+    ".[cC][oO][mM][pP][aA][nN][yY]-[tT][oO][oO][lL][sS]-[aA][uU][tT][hH][oO][rR][iI][tT][yY]",
+    ".[cC][oO][mM][pP][aA][nN][yY]-[tT][oO][oO][lL][sS]-[aA][uU][tT][hH][oO][rR][iI][tT][yY][. :]*",
+    "*/.[cC][oO][mM][pP][aA][nN][yY]-[tT][oO][oO][lL][sS]-[aA][uU][tT][hH][oO][rR][iI][tT][yY]",
+    "*/.[cC][oO][mM][pP][aA][nN][yY]-[tT][oO][oO][lL][sS]-[aA][uU][tT][hH][oO][rR][iI][tT][yY][. :]*",
 ];
 
 // Ignore Windows aliases too, even when this restore runs on Unix.
@@ -987,6 +993,9 @@ fn perform_pending_restore_swap_locked(
 
     let restored_config_path = restore_root.join("config.toml");
     let restored_config = read_config(&restored_config_path)?;
+    duduclaw_core::company_tools::authority::guard_config_write(
+        home_dir, &read_config(&current_config)?, &restored_config,
+    ).map_err(|e| RestoreSwapError::Io(e.to_string()))?;
     // Older staging paths may have left consent behind, even unchanged from current.
     let (_, removed_drive_write) =
         crate::handlers::config_commit::strip_drive_write_preserving(&restored_config)
@@ -1028,6 +1037,10 @@ fn perform_pending_restore_swap_locked(
         std::fs::write(&restored_config_path, updated)
             .map_err(|e| RestoreSwapError::Io(e.to_string()))?;
     }
+
+    // Registry replacement is a writer too; do not swap under a live transport admission.
+    let _registry_lease = duduclaw_core::company_tools::authority::rebuild_lease(home_dir)
+        .map_err(|e| RestoreSwapError::Io(e.to_string()))?;
 
     // LINE inbox (F2/F5): events restored from an archive may already have
     // been handled on the device the archive came from. This one-shot marker
@@ -1111,6 +1124,20 @@ mod tests {
     use std::io::Write;
 
     // ── RestoreLimits config ────────────────────────────────────
+
+    #[test]
+    fn restore_cannot_downgrade_registry_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let before = "[company_tools]\nregistry_initialized=true\n";
+        std::fs::write(home.path().join("config.toml"), before).unwrap();
+        let staging = staging_dir(home.path());
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("config.toml"), "").unwrap();
+        write_marker(home.path(), &RestoreMarker { staged_at: Utc::now(), source_filename: "old.tar.gz".into() }).unwrap();
+        assert!(perform_pending_restore_swap_with_protection(home.path(), "registry-marker", RestoreProtection::Off).is_err());
+        assert_eq!(std::fs::read_to_string(home.path().join("config.toml")).unwrap(), before);
+        assert!(staging.exists());
+    }
 
     #[test]
     fn limits_default_when_absent() {
@@ -2057,8 +2084,11 @@ mod tests {
             }).unwrap();
             let report = perform_pending_restore_swap(home.path(), "authority").unwrap().unwrap();
             assert_eq!(report.entries_swapped, 1);
-            assert_eq!(std::fs::read_dir(home.path()).unwrap().filter(|entry|
-                is_authority_namespace(&entry.as_ref().unwrap().file_name().to_string_lossy())).count(), 1);
+            let namespaces: std::collections::BTreeSet<_> = std::fs::read_dir(home.path()).unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| is_authority_namespace(name)).collect();
+            assert_eq!(namespaces, [".google-authority".to_owned(), ".company-tools-authority".to_owned()].into());
+            assert!(home.path().join(".company-tools-authority").is_dir());
             assert!(!report.preserved_dir.join(".google-authority").exists());
             assert!(home.path().join(".google-authority").is_dir());
             let epoch = std::fs::read(home.path().join(".google-authority/epoch")).unwrap();
@@ -2094,7 +2124,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let parent = root.path().join("source");
         let home = parent.join("home");
-        for name in [".google-authority", ".GOOGLE-AUTHORITY. ", ".google-authority:stream"] {
+        for name in [".google-authority", ".GOOGLE-AUTHORITY. ", ".google-authority:stream",
+            ".company-tools-authority", ".COMPANY-TOOLS-AUTHORITY. ", ".company-tools-authority:stream"] {
             std::fs::create_dir_all(home.join(name)).unwrap();
             std::fs::write(home.join(name).join("epoch"), b"old epoch").unwrap();
         }
