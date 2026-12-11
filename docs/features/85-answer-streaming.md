@@ -41,9 +41,9 @@ Turning thinking display off does not turn off reply streaming. The two settings
 
 Some paid API fallback paths also show only the final reply.
 
-**Grok.** Streaming follows the format described in Grok's official source and has not been tried against a real Grok account. Messages that do not match the expected format are skipped and never shown. If Grok's output cannot be read at all, streaming stops and that attempt counts as failed: the fallback service takes over, or an error is shown.
+**Grok.** Streaming follows the format described in Grok's official source and has not been tried against a real Grok account. Messages that do not match the expected format are skipped and never shown. If a Grok reply finishes without any recognisable text or end message and nothing has been shown yet, that reply fails with a message asking you to send it again, and from then on Grok replies use plain output without streaming until the gateway restarts. Malformed output, an error message from Grok, or a missing end message or session id fails that attempt and clears the preview: the fallback service takes over, or an error is shown.
 
-**Native Linux protected mode.** Codex, Grok and the other engines show only the final reply. Claude streaming needs the publisher's updated signed launch policy, installed with a complete signed release; without it you see the work process and the final reply only. Streaming in protected mode has not been verified on a real host.
+**Native Linux protected mode.** Codex, OpenAI-compatible services and the other CLI engines show only the final reply. Grok does not run in protected mode; the reply is refused. Claude streaming needs the publisher's updated signed launch policy, installed with a complete signed release; without it you see the work process and the final reply only. Streaming in protected mode has not been verified on a real host.
 
 ## Turning it on or off
 
@@ -70,6 +70,7 @@ Each part is masked and checked before it is shown, the same way the final reply
 - Replies do not stream when the company setting, the employee's settings or the employee's behaviour contract (`CONTRACT.toml`) cannot be read, or when the redaction display settings do not allow in-progress text.
 - Messaging apps, website widget visitors and Odoo live chat visitors do not stream.
 - Grok streaming is implemented according to the official format and has not been tested on a live account.
+- After one unrecognised Grok output, Grok streaming stays off until the gateway restarts.
 - Protected mode streaming for Claude depends on the publisher's updated signed policy and has not been verified on a real host.
 
 ## For administrators: settings and protocol

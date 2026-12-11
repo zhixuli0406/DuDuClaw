@@ -5,8 +5,9 @@
 Employee edit page → **Brain & engine** → **Resume native conversations** writes the
 administrator-only employee setting `[runtime] native_resume` (default `false`). It
 opts a sandboxed **Codex or Grok** employee into native conversation resume. Only
-administrators can change it; saving `true` is refused when the employee would run
-without a sandbox or uses another engine. The company-wide `[native_sessions]
+administrators can change it. Saving `true` is refused for an employee with full
+access (no sandbox). Other engines do not offer the switch; a saved value is kept but
+ignored. The company-wide `[native_sessions]
 enabled` switch must also be on. Full-access employees, native Linux protected mode,
 utility calls, explore runs, goal tasks, schedules, delegated work and team roles do
 not resume. On Windows every turn sends the full context.
@@ -66,7 +67,7 @@ described in [AI replies that appear as they are written](../features/85-answer-
 - The dashboard offers only low, medium and high. Saved `xhigh` or `max` values keep working and are shown as **(current setting)**. Each engine clamps the value to what it accepts: Claude up to `max`, Codex up to `xhigh` (and to the levels the chosen Codex model reports), Grok and OpenAI-compatible APIs up to `high`. Qwen, Kimi, Copilot, Kiro, Cursor, Mistral Vibe and OpenCode have no effort control; their rows are hidden and saved values are ignored.
 - Effort order for a reply: an explicit value from a team role or background job, then `[model.effort_by_runtime]` for the engine that actually answers (recomputed for every fallback hop), then `[model] effort`.
 - Saving refuses unknown engine keys, engines without an effort control and values outside the five levels. A hand-edited file with a bad entry ignores that entry and logs a warning.
-- The fallback chain is `fallback` followed by `fallbacks`, without duplicates or the primary engine, at most 3 hops. Saving more than 3, or an unknown engine, is refused; a hand-edited file is cut to 3 with a warning and unknown names are skipped. Each hop picks a compatible model automatically. A hop is skipped when policy, cooldown, missing engine, no compatible model, model tier cap, cross-family rules or the vendor budget refuses it. The employee's own budget, a background refusal or exhausted machine resources stop the whole chain.
+- The fallback chain is `fallback` followed by `fallbacks`, without duplicates or the primary engine, at most 3 hops. Saving more than 3, a duplicate, the primary engine or an unknown engine is refused; a hand-edited file is cut to 3 with a warning and unknown names are skipped. Each hop picks a compatible model automatically. A hop is skipped when policy, cooldown, missing engine, no compatible model, model tier cap, cross-family rules or the vendor budget refuses it. The employee's own budget, a background refusal or exhausted machine resources stop the whole chain.
 - An older version reads only `fallback`, so downgrading shortens the chain to its first hop.
 
 ## Telegram table display (v1.88.0)
