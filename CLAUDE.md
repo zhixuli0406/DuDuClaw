@@ -12,7 +12,7 @@ Owner instruction, 2026-10-03: 「每次有新功能與修復時都開分支」.
 - Opening a branch is not permission to merge or release. Merging a PR and cutting a release stay the owner's decision.
 
 ## 主動回報到 Claude Duet
-每當完成一個段落（功能、修正、發版、審查告一段落），或遇到需要 Louis 決定的事，用 Claude Code 內建的 RemoteTrigger 工具觸發「Mac 推播 → duduclaw 頻道」排程（action `run`，trigger_id `trig_01BvPvnb7w6aqWbXh4YTye5B`，body `{"text": "<回報>"}`），排程會把回報貼到 Claude Duet 的「duduclaw」頻道；觸發後用 `get_run_log` 確認出現 `post_message`，失敗就把錯誤原文告訴 Louis，不改用其他方式。回報是一則簡短繁中文字：做完了什麼；或待決事項、各選項一句話、你的建議。一般進度不要傳，每個段落最多一則。
+每當完成一個段落（功能、修正、發版、審查告一段落），或遇到需要 Louis 決定的事，用 Claude Code 內建的 RemoteTrigger 工具觸發「Mac 推播」排程（action `run`，trigger_id `trig_01UWYbWKkGPE34suLVLPNN4Y`，body `{"text": "<回報>"}`），排程會把回報貼到 Claude Duet 的「Mac 推播」頻道；觸發後用 `get_run_log` 確認出現 `post_message`，失敗就把錯誤原文告訴 Louis，不改用其他方式。回報是一則簡短繁中文字：做完了什麼；或待決事項、各選項一句話、你的建議。一般進度不要傳，每個段落最多一則。
 
 
 ## Where the detail lives
