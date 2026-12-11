@@ -15,7 +15,7 @@ Gmail 搜尋與讀信會在郵件文字交給 AI 員工前遮罩登入連結及�
 
 ## 從 DuDuClaw 開始
 
-1. 以管理員登入，開啟「管理 → 整合 → Google」（`/manage/integrations?tab=google`），按「設定 Google 連線」。原本的表單可從「進階設定」開啟。
+1. 以管理員登入，開啟「管理 → 公司工具 → Google」（`/manage/tools?tab=google`），按「設定 Google 連線」。原本的表單可從「進階設定」開啟。
 2. 選擇上表的情況。OAuth 路徑會顯示資料使用說明，請閱讀並確認。密鑰只填在儀表板，不要貼到與 AI 員工的對話。
 3. 完成下列一種路徑。儲存服務帳號或 Apps Script 憑證，或完成 OAuth 授權後，整合會自動啟用。切換成 OAuth 時，新的授權成功前仍使用目前的連線；取消或拒絕會保留原連線。
 
@@ -34,7 +34,7 @@ Gmail 搜尋與讀信會在郵件文字交給 AI 員工前遮罩登入連結及�
 
 ### 公司 Google 登入
 
-公司登入使用已設定的公司 Google OAuth 用戶端 ID 與密鑰，服務帳號委派及 Apps Script 無法提供這項登入。預設關閉，須由管理員確認風險並設定允許的 `hd` 網域，個人版不提供。在「整合 → Google → 公司 Google 帳號登入」設定網域、管理員核准或直接建立、每日上限、分身範本及核准時的 MFA 預先授權。卡片提供要登記的重新導向 URI 與檢查清單；除了關閉功能，每次儲存都須輸入密碼與驗證器代碼。啟用且已設定公開網址時，登入頁會顯示「使用公司 Google 帳號登入」。在「成員」（`/manage/users`）的「待開通」核准或拒絕申請，勾選多人後可用「批次確認 Google 登入」，列選單可「取消 Google 登入」。成員列有 Google 登入、Odoo 與 AI 分身標章。本人在「我的連線 → Google 登入」輸入密碼後開啟或關閉。透過 Google 開通的成員會在首頁「還差幾步」看到五個步驟，Odoo 步驟連到「我的連線」。沒有密碼的帳號須先在帳號頁重新驗證 Google，才能變更兩步驟驗證方式。
+公司登入使用已設定的公司 Google OAuth 用戶端 ID 與密鑰，服務帳號委派及 Apps Script 無法提供這項登入。預設關閉，須由管理員確認風險並設定允許的 `hd` 網域，個人版不提供。在「公司工具 → Google → 公司 Google 帳號登入」設定網域、管理員核准或直接建立、每日上限、分身範本及核准時的 MFA 預先授權。卡片提供要登記的重新導向 URI 與檢查清單；除了關閉功能，每次儲存都須輸入密碼與驗證器代碼。啟用且已設定公開網址時，登入頁會顯示「使用公司 Google 帳號登入」。在「成員」（`/manage/users`）的「待開通」核准或拒絕申請，勾選多人後可用「批次確認 Google 登入」，列選單可「取消 Google 登入」。成員列有 Google 登入、Odoo 與 AI 分身標章。本人在「我的連線 → Google 登入」輸入密碼後開啟或關閉。透過 Google 開通的成員會在首頁「還差幾步」看到五個步驟，Odoo 步驟連到「我的連線」。沒有密碼的帳號須先在帳號頁重新驗證 Google，才能變更兩步驟驗證方式。
 
 將 `[dashboard] public_url` 設為外部可連線的儀表板基底網址，包含路徑前綴。請使用 HTTPS，HTTP 僅接受 localhost 或 loopback 位址。在 Google Cloud Web OAuth 用戶端的 Authorized redirect URIs 完整登記 `<public_url>/api/login/google/callback`。例如 `public_url = "https://company.example/agents"` 應登記 `https://company.example/agents/api/login/google/callback`，基底網址不留結尾斜線。個人連線及遠端 MCP 需要的回呼網址須另外保留。
 
@@ -64,7 +64,7 @@ DuDuClaw 要求的權限範圍中，`gmail.readonly`、`gmail.compose` 和 `driv
 2. 請持有 Google Cloud 專案的人在該專案啟用 OAuth 步驟列出的八項 API。進入「IAM & Admin → Service Accounts」建立服務帳號，再開啟該帳號，選「Keys → Add key → Create new key → JSON」並下載。數字 Client ID 就是 JSON 裡的 `client_id` 欄位。
 3. 把 Client ID 和儀表板完整權限範圍清單交給超級管理員。管理員進入「Admin console → Security → Access and data control → API controls → Manage Domain Wide Delegation → Add new」，貼上兩者並授權。Google 最多需要 24 小時傳播設定。
 4. 全公司共用一個帳號時，在精靈選「公司 Workspace，有超級管理員」。將 JSON 放在 DuDuClaw 主機，只開放檔案擁有者讀取，填入絕對路徑，例如 DuDuClaw 家目錄下的 `/Users/alex/.duduclaw/keys/google-sa.json`，請換成主機上的實際路徑。不要用 `~`，程式不會展開它。填入要代表的 Workspace 使用者信箱後儲存，請填真人帳號。
-5. 每位 AI 員工要代表不同同事時，先到「安全 → 憑證保護 → 改放系統金鑰圈」，再到「整合 → Google → 進階設定 → 公司授權代表 → 匯入金鑰檔」。這條獨立流程會保護金鑰，需要支援的 macOS 或 Windows 鑰匙圈，或用 person-credentials 疊加設定啟動的 Docker（見 [Docker 指南](docker.md#74-個人帳號person-credentials-疊加設定)，按鈕名稱是「開啟憑證保護」）；[原生 Linux 受保護系統服務](linux-protected-service.md)也可使用，按鈕同樣是「開啟憑證保護」。一般 Docker 安裝與 Linux 使用者服務仍不能使用。設定允許網域，再於員工的連線分頁選同事。詳見[帳號安全與設定](google-workspace.md#每位-ai-員工用不同的-google-帳號公司授權代表v1760)。
+5. 每位 AI 員工要代表不同同事時，先到「安全 → 憑證保護 → 改放系統金鑰圈」，再到「公司工具 → Google → 進階設定 → 公司授權代表 → 匯入金鑰檔」。這條獨立流程會保護金鑰，需要支援的 macOS 或 Windows 鑰匙圈，或用 person-credentials 疊加設定啟動的 Docker（見 [Docker 指南](docker.md#74-個人帳號person-credentials-疊加設定)，按鈕名稱是「開啟憑證保護」）；[原生 Linux 受保護系統服務](linux-protected-service.md)也可使用，按鈕同樣是「開啟憑證保護」。一般 Docker 安裝與 Linux 使用者服務仍不能使用。設定允許網域，再於員工的連線分頁選同事。詳見[帳號安全與設定](google-workspace.md#每位-ai-員工用不同的-google-帳號公司授權代表v1760)。
 6. 執行服務檢查，確認選定帳號及各服務的結果。取得授權不代表已成功讀取資料。
 
 公司授權代表的設定可限制同事信箱的網域；Enterprise 個人連線則有獨立的帳號網域限制。設定方式見 [Google Workspace 參考](google-workspace.md)。
@@ -118,7 +118,7 @@ https://www.googleapis.com/auth/gmail.readonly,https://www.googleapis.com/auth/g
 
 ## 準備雲端硬碟寫入授權
 
-建立、修改、搬移與移到垃圾桶由管理員分別開放，預設全關。開啟或放寬存取前須明確確認了解風險，系統記錄管理員與時間，不要求額外重新驗證。各項預設由成員本人確認；管理員可逐項關閉確認或加上管理員核准。資料夾清單為空時，建立與修改可用於帳號能寫入的任何位置，搬移與移到垃圾桶則不能使用。在「整合 → Google → 雲端硬碟寫入」設定四種動作、各動作的核准模式與資料夾清單。就緒檢查列出委派權限範圍、個別員工測試與公司帳號同意。成員在「我的連線 → 雲端硬碟寫入」連結並處理寫入確認卡；紀錄在「日誌 → 歷史日誌」用「雲端硬碟寫入」快速篩選。
+建立、修改、搬移與移到垃圾桶由管理員分別開放，預設全關。開啟或放寬存取前須明確確認了解風險，系統記錄管理員與時間，不要求額外重新驗證。各項預設由成員本人確認；管理員可逐項關閉確認或加上管理員核准。資料夾清單為空時，建立與修改可用於帳號能寫入的任何位置，搬移與移到垃圾桶則不能使用。在「公司工具 → Google → 雲端硬碟寫入」設定四種動作、各動作的核准模式與資料夾清單。就緒檢查列出委派權限範圍、個別員工測試與公司帳號同意。成員在「我的連線 → 雲端硬碟寫入」連結並處理寫入確認卡；紀錄在「日誌 → 歷史日誌」用「雲端硬碟寫入」快速篩選。
 
 使用網域全權委派時，Workspace 超級管理員須在 **Google 管理控制台 → 安全性 → 存取權與資料控管 → API 控制項 → 管理網域全權委派**，將以下三個範圍加入服務帳號的授權清單，並保留其他服務原本需要的範圍：
 

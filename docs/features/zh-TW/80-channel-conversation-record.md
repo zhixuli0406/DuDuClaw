@@ -70,7 +70,7 @@ API 用法：
 
 ## 在新的網頁對話接著聊
 
-在儀表板另開新對話接續時，可選「重點摘要」（預設）或「逐則帶入」。API 可傳 `carry: "summary"` 或 `carry: "transcript"`，也接受 `"verbatim"`；本版處理器省略 `carry` 時採摘要。來源先去識別化，再交由該員工的工具類模型摘要，等待上限 30 秒、輸出上限 4,000 字；結果再次遮蔽後，以 `<continued_context ... kind="summary">` 保存。空白結果、逾時或失敗會回 `summary unavailable; retry with carry=verbatim`，對話框可明確改選逐則帶入，不會自動換成全文。未知的 `carry` 值會拒絕。此方式會複製前情、另開獨立對話；需要持續共用前文時，請使用成員對話串。
+在儀表板另開新對話接續時，可選「重點摘要」（預設）或「逐則帶入」。API 可傳 `carry: "summary"` 或 `carry: "transcript"`，也接受 `"verbatim"`；省略 `carry` 時，處理器會逐則帶入；要摘要的 API 呼叫請明確傳 `carry: "summary"`。來源先去識別化，再交由該員工的工具類模型摘要，等待上限 30 秒、輸出上限 4,000 字；結果再次遮蔽後，以 `<continued_context ... kind="summary">` 保存。空白結果、逾時或失敗會回 `summary unavailable; retry with carry=verbatim`，對話框可明確改選逐則帶入，不會自動換成全文。未知的 `carry` 值會拒絕。此方式會複製前情、另開獨立對話；需要持續共用前文時，請使用成員對話串。
 
 
 

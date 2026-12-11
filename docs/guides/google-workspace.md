@@ -1,6 +1,6 @@
 # Google Workspace tools and security
 
-Use **Integrations → Google → Drive writing** for the four actions, approval mode per action and folder list. Its readiness panel shows delegated scopes, a per-employee test and company-account consent. Members connect through **My connections → Drive writing** and review write confirmation cards there. For records, open **Logs → History → Drive writing**.
+Use **Company tools → Google → Drive writing** for the four actions, approval mode per action and folder list. Its readiness panel shows delegated scopes, a per-employee test and company-account consent. Members connect through **My connections → Drive writing** and review write confirmation cards there. For records, open **Logs → History → Drive writing**.
 
 For setup, use [Connect Google](google-setup.md). Native REST tools cover nine services and thirty-eight tools. The Apps Script path covers three services and eight actions including status. The dashboard remains visible with the integration disabled; tools are hidden until `[integrations] google_workspace = true`. DuDuClaw does not ship shared OAuth credentials.
 
@@ -109,7 +109,7 @@ Use the native names in the table above for new Docs, Sheets and calendar editin
 
 `google_chat_messages` reads recent messages from a strict `spaces/...` resource name, newest first. `limit` defaults to 30 (1–100); optional `since` must be RFC3339 and `thread` must be a thread resource within that space. Each message includes its sender, creation time, text (at most 2,000 characters), thread and attachment names. Attachments are never downloaded. Sender names use Google's returned display name or the `users/...` resource; no People API or extra membership permission is used. The complete returned content is capped at 30,000 characters.
 
-1. An administrator enables **Google Chat read** in the dashboard under Manage → Integrations → Google (`[google] chat_read = true`, default false).
+1. An administrator enables **Google Chat read** in the dashboard under Manage → Company tools → Google (`[google] chat_read = true`, default false).
 2. The user reconnects their own Google account in **My connections** and selects both Chat read permissions. The optional scopes are `https://www.googleapis.com/auth/chat.spaces.readonly` and `https://www.googleapis.com/auth/chat.messages.readonly`; existing users are not asked for them while the switch is off.
 3. In the OAuth client's Google Cloud project, enable **Google Chat API** and configure a **Chat app**, even for user authentication. A Workspace administrator may also need to allow the OAuth app.
 
@@ -144,7 +144,7 @@ delegation serves all of them; each employee names the colleague it acts as.
 ### Set it up
 
 1. **Security → Credential protection → Move to system keychain.**
-2. **Integrations → Google → Company delegation → Import key file.** Pick
+2. **Company tools → Google → Company delegation → Import key file.** Pick
    the service-account JSON key. The gateway checks it, seals it and stores
    it as `<home>/protected/google-service-account.sealed` (owner-only). Delete
    the original file afterwards. The panel shows the client id and the scope
@@ -214,7 +214,7 @@ every setting. An unbound channel sender is refused unless `anyone` is set.
 **Google Chat senders (v1.82):** a Chat sender counts as a person here when
 an Admin bound their Chat user id under **Users → Verify identity**, or — only
 if an Admin turned on the optional, **off-by-default** setting
-`[google] chat_identity_from_account` (Manage → Integrations → Google) — when
+`[google] chat_identity_from_account` (Manage → Company tools → Google) — when
 they connected their own Google account under **My connections** (matched on
 the Google account id; this automatic match has **not yet been verified
 against a real Google Workspace**; leave the setting off unless you have
@@ -335,7 +335,7 @@ To follow an AI employee's responsible member:
 2. Select **Company authorization: follow responsible member** (`identity = "delegate:owner"`). Configure allowed subject domains and import the sealed delegation key as above.
 
    After a permission change, the call already in progress may still complete as the previous responsible member; all subsequent calls are checked again.
-3. In **Integrations → Google → Company authorization**, review the employee, current owner, login email and attestation status. Confirm each listed member's address using the attest action. This works outside protected mode too; it requires an active Admin and the existing password + authenticator step-up with a session-bound CSRF token. If the member set the address themselves, explicitly acknowledge that you independently verified it.
+3. In **Company tools → Google → Company authorization**, review the employee, current owner, login email and attestation status. Confirm each listed member's address using the attest action. This works outside protected mode too; it requires an active Admin and the existing password + authenticator step-up with a session-bound CSRF token. If the member set the address themselves, explicitly acknowledge that you independently verified it.
 4. Test the connection. Every call derives the subject from the current primary-owner binding and login account, never a tool argument. Missing attestation, changed ownership (including changing back), changed email, inactive owner or an unreadable account record refuses the call and requires administrator attention. `requesters` defaults to `owner_only`, with the existing requester rules for scheduled work; `fallback = "home"` is forbidden for this selector. Protected mode retains its stricter tenant-route and requester rules.
 
 The attestation uses `google.delegation.attest_subject {agent_id, subject, user_id, acknowledge_self_set?, csrf_token}`. The server checks the displayed user id and email against the current owner and records the administrator, subject user and email in the audit logs. This company delegation does not create personal OAuth consent.

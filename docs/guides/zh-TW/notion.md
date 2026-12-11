@@ -56,7 +56,7 @@
 
 ## 從儀表板連線
 
-1. 前往**管理 → 整合／工具連線 → 工具伺服器**（`/manage/integrations`）。
+1. 前往**管理 → 公司工具 → 工具**（`/manage/tools`）。
 2. 捲到**需要授權的服務**區塊，找到 **Notion** 卡片。
 3. 點卡片上的 **Configure**。貼上 OAuth client ID 與 secret，對話框也會
    顯示要登記的精確 callback URL，必須跟你在上面步驟 3 填的完全一致。

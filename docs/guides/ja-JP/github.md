@@ -70,7 +70,7 @@ repo
 
 ## ダッシュボードから接続する
 
-1. **Manage → Integrations → Tool servers**(`/manage/integrations`)に
+1. **管理 → 会社のツール → ツール**(`/manage/tools`)に
    移動する。
 2. **Services that need authorization**までスクロールし、**GitHub**
    カードを探す。

@@ -39,7 +39,7 @@ The bus has a capacity of 8,192 — enough to absorb a burst of events without a
 
 ## The Event Types
 
-A rule can subscribe to thirteen kinds of `AutopilotEvent`. Each carries a payload that is flattened into a field map the conditions can match against:
+A rule can subscribe to fourteen kinds of `AutopilotEvent`. Each carries a payload that is flattened into a field map the conditions can match against:
 
 | Event | `event_name` | Fired when | Key fields |
 |-------|--------------|------------|------------|
@@ -56,8 +56,17 @@ A rule can subscribe to thirteen kinds of `AutopilotEvent`. Each carries a paylo
 | **Tick** | `tick` | A resident-sensing source (`[[tick.sources]]`, editable since v1.68.0 under Settings → Advanced → Automation → Live data feeds) produces an observation | `source`, `ts`, the extracted fields and their `prev_` / `delta_` / `pct_` companions |
 | **SecurityEvent** | `security_event` | A warning- or critical-level audit event, or a security posture change (emitted inside the gateway only; see "Gateway-only events") | `severity`, `event_type`, `agent_id`, `source` |
 | **OdooEvent** | `odoo_event` | The Odoo poller or `POST /webhook/odoo` reports an ERP change | `event_type`, `model`, `record_id`, `record` (its top-level scalar keys are also flattened) |
+| **DriveFileEvent** | `drive_file` | A watched company Google Drive folder gains, changes or loses a file (v1.88.0; see "Google Drive folder watch" below) | `watch_id`, `file_id`, `name`, `mime_type`, `kind` (created / modified / removed), `modified_time`, `web_link` |
 
-A rule declares which `trigger_event` it cares about, so a `channel_message` rule never sees a `task_created`. `autopilot.create` accepts the twelve names other than `cron_tick`; `autopilot.update` accepts `cron_tick` only when the stored rule already has it, so such a rule can still be saved; changing another rule to `cron_tick` is refused with the same message as on create. Work that should run on a schedule belongs to the cron scheduler (the 例行工作 / Routines page, or `tasks_create` with `schedule`). All thirteen names are still legal `first` / `then` events of a `sequence` rule. The engine also carries an internal `cep_trigger` event that the sequence matcher emits to fire a matched rule; it is not a valid `trigger_event`.
+A rule declares which `trigger_event` it cares about, so a `channel_message` rule never sees a `task_created`. `autopilot.create` accepts the thirteen names other than `cron_tick`; `autopilot.update` accepts `cron_tick` only when the stored rule already has it, so such a rule can still be saved; changing another rule to `cron_tick` is refused with the same message as on create. Work that should run on a schedule belongs to the cron scheduler (the 例行工作 / Routines page, or `tasks_create` with `schedule`). Every name except `drive_file` is still a legal `first` / `then` event of a `sequence` rule. The engine also carries an internal `cep_trigger` event that the sequence matcher emits to fire a matched rule; it is not a valid `trigger_event`.
+
+### Google Drive folder watch (v1.88.0)
+
+Administrators add watches in **Settings → Advanced → Autopilot**, card **Watched Google Drive folders**, by pasting a folder link or ID. A watch uses the company Google connection and sees only files directly in the folder, not in subfolders. A service account can reach only its own Drive or folders shared with it. There can be at most 20 watches. Only administrators can add, resume or remove them.
+
+A `drive_file` rule names exactly one watch (`watch_id` with `eq`), a non-empty list of kinds (`kind` with `in`: `created`, `modified`, `removed`) and optionally one MIME type prefix (`mime_type` with `starts_with`, for example `image/`). Department rules and event sequences cannot use `drive_file`. File names and other Drive metadata are treated as untrusted data.
+
+`config.toml [autopilot] drive_poll_secs` sets how often each watch is checked: default 60 seconds, values below 30 are raised to 30. There is no dashboard field for it. The value is read every round, so a change needs no restart; an unreadable config or a value that is not a non-negative integer stops Drive polling until it is fixed. Temporary errors are retried; from the fifth error in a row the wait doubles each time, up to 30 minutes. Lost access, a changed company Google connection, a target that is no longer a folder or a full file record (10,000 files) pauses the watch, and the card shows the reason. Only the gateway that holds the gateway lock polls.
 
 ---
 
@@ -294,7 +303,7 @@ Every `create` / `update` validates the `trigger_event`, the `conditions` tree a
 
 Settings → Advanced → Autopilot creates and edits rules. Before v1.67.1 its form sent an action with `agent_id` and `prompt_template` where the server requires `target_agent` and `prompt`, offered a `schedule` trigger that does not exist, and wrote conditions such as `from_status` / `idle_minutes` / `cron` that are not field/op/value leaves. The server refused every save, so no rule could be created from the dashboard. Since v1.67.1:
 
-- The trigger list is the twelve events `autopilot.create` accepts, including `tick` ("A monitoring source reports new data") and `odoo_event` ("An Odoo record changes"). A stored rule whose trigger the form does not offer (for example `cron_tick`) keeps it and shows it.
+- The trigger list is the thirteen events `autopilot.create` accepts, including `tick` ("A monitoring source reports new data"), `odoo_event` ("An Odoo record changes") and `drive_file` (v1.88.0; choose a watched folder, event kinds and an optional file type prefix). A stored rule whose trigger the form does not offer (for example `cron_tick`) keeps it and shows it.
 - Conditions are a list of field / operator / value rows joined by "all" or "any" matching. Field names are suggested per trigger; any name can be typed. For `tick` and `odoo_event` the field names come from your source or Odoo records, and the form says so. Values for `gt` / `gte` / `lt` / `lte` must be numbers; `in` / `not_in` take a comma-separated list. With no rows the form saves `{ "all": [] }`, which fires on every event.
 - Steps (at most five) are `delegate`, `notify`, `run_skill` and `wait`, with the required fields from the table above. `notify` offers telegram, line, discord, slack, whatsapp, feishu, googlechat, teams, wecom and dingtalk.
 - Each rule has an edit button. Editing sends only the fields that changed. Conditions the form cannot show as a flat list, event-sequence rules and actions other than these four step types are shown as locked and kept exactly as stored. Action keys the form does not own (`screen`, `context_ticks`, `require_approval`, …) are kept as stored; the form cannot add them to a new rule, so set those through `autopilot.create` / `autopilot.update`.

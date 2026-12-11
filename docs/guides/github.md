@@ -64,7 +64,7 @@ repositories.
 
 ## Connect from the dashboard
 
-1. Go to **Manage → Integrations → Tool servers** (`/manage/integrations`).
+1. Go to **Manage → Company tools → Tools** (`/manage/tools`).
 2. Scroll to **Services that need authorization** and find the **GitHub** card.
 3. Click **Configure** on the card. Paste the Client ID and Client secret — the
    dialog also shows the exact callback URL to register, which must match what

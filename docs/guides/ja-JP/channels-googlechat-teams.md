@@ -85,7 +85,7 @@ duduclaw channels googlechat import --project-number 123456789012 --key-file /pr
 Google Chat の送信者は既定では不明な人として扱われるため、`[google] requesters = "bound_people"`／`owner_only` は拒否し、`@` で呼べるのも既定のスタッフと公開スタッフだけです。次の場合に、送信者はダッシュボードのアカウントとして見分けられます。
 
 - 管理者が **ユーザー → 本人確認を設定 → Google Chat** で Chat のユーザー ID（`users/<数字>`）を紐付けた（既定ではこの方法だけです）。
-- 任意・**既定はオフ**：管理者が「管理 → 連携 → Google」で **接続済みの Google アカウントで Google Chat の送信者を識別する**（`[google] chat_identity_from_account = true`）をオンにし、本人が **自分の接続** で自分の Google アカウントを連携している。送信者の ID をその Google アカウントの ID と照合し、一致すれば本人とみなします。**実際の Google Workspace ではまだ検証されていません**。ご自身の Workspace で 2 つの ID が一致することを確認していない限り、オフのままにしてください。
+- 任意・**既定はオフ**：管理者が「管理 → 会社のツール → Google」で **接続済みの Google アカウントで Google Chat の送信者を識別する**（`[google] chat_identity_from_account = true`）をオンにし、本人が **自分の接続** で自分の Google アカウントを連携している。送信者の ID をその Google アカウントの ID と照合し、一致すれば本人とみなします。**実際の Google Workspace ではまだ検証されていません**。ご自身の Workspace で 2 つの ID が一致することを確認していない限り、オフのままにしてください。
 
 メールアドレスでの照合はしません。人ではない送信者（別の Chat アプリ）からのメッセージは無視し、Google Chat の ID には DuDuClaw からの通知を送りません。Google Chat ではログインコードや 2 段階認証コードを受け取れません。詳細と 1 人 1 ID のルール：[ダッシュボード設定 → ユーザー → 本人確認を設定](dashboard-settings.md#ユーザー--本人確認を設定メッセージアプリの-idv182)。
 

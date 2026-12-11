@@ -77,7 +77,7 @@ Separately, Google also offers Chat (`preset = "google:chat"`) and People
      --project=PROJECT_ID
    ```
 
-3. **Connect a Google account**: the dashboard's Integrations → Google (整合 → Google)
+3. **Connect a Google account**: the dashboard's Company tools → Google (公司工具 → Google)
    tab. The scopes already cover Drive/Docs/Sheets/Slides (see
    [google-workspace.md](google-workspace.md)); accounts connected before v1.47 need to
    reconnect once to pick up the new scopes.
@@ -154,7 +154,7 @@ The gateway keeps one request ID with the operation and never automatically rese
 
 ## Cloud-drive write tools
 
-These nine native tools require `google:write`. Administrators control create, modify, move and trash separately; all four start off. Enabling an action or widening its policy requires an explicit acknowledgement of the risks and records the administrator and time. No additional sign-in is required for that settings change. Use **Integrations → Google → Drive writing** for the four actions, approval mode per action and folder list. Its readiness panel shows delegated scopes, a per-employee test and company-account consent. Members connect through **My connections → Drive writing** and review write confirmation cards there. For records, open **Logs → History → Drive writing**.
+These nine native tools require `google:write`. Administrators control create, modify, move and trash separately; all four start off. Enabling an action or widening its policy requires an explicit acknowledgement of the risks and records the administrator and time. No additional sign-in is required for that settings change. Use **Company tools → Google → Drive writing** for the four actions, approval mode per action and folder list. Its readiness panel shows delegated scopes, a per-employee test and company-account consent. Members connect through **My connections → Drive writing** and review write confirmation cards there. For records, open **Logs → History → Drive writing**.
 
 Each action defaults to confirmation by the member. An administrator can turn confirmation off per action, or require both member and administrator approval. Required member confirmation lasts five minutes and only that member can decide. Tool allowlists, Admin tokens and standing workflow approval cannot replace it. Background or unattended work is refused when confirmation is required. With personal connections or delegation to the owner, the requester must be the account holder; shared company and fixed-delegation connections use the verified requesting member.
 
