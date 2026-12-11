@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::super::{route::{AskArguments, Kind}, state::State};
 
 struct Fixture {
-    home: tempfile::TempDir,
+    home: crate::fs_safe::GatewayTestHome,
     ctx: ReplyContext,
     session: String,
     generation: String,
@@ -12,7 +12,7 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    let home = crate::fs_safe::private_test_home().unwrap();
+    let home = crate::fs_safe::gateway_private_test_home();
     std::fs::create_dir_all(home.path().join("agents/employee")).unwrap();
     std::fs::write(home.path().join("config.toml"), "").unwrap();
     std::fs::write(home.path().join("agents/employee/agent.toml"), "").unwrap();
@@ -158,7 +158,9 @@ async fn pending_chat_answer_never_enters_approval_text_fastlane() {
     let channel_session = "telegram:42#agent:employee";
     f.ctx.session_manager.get_or_create(channel_session, "employee").await.unwrap();
     // The question's transport binding is host state, never an input field.
-    let conn = crate::fs_safe::sqlite::open_existing(f.home.path(), super::super::store::DATABASE,
+    // The store lives in the platform's private database directory (`secure-db` on Windows).
+    let path = crate::fs_safe::sqlite::database_path(f.home.path(), super::super::store::DATABASE);
+    let conn = crate::fs_safe::sqlite::open_existing(path.parent().unwrap(), super::super::store::DATABASE,
         crate::fs_safe::sqlite::Access::ReadWrite).unwrap();
     conn.execute("UPDATE owner_asks SET session_id=?1 WHERE id=?2", params![channel_session, f.ask.id]).unwrap();
     let context = crate::approval::DecisionContext { channel: "telegram".into(), account_id: "bot".into(),
@@ -168,7 +170,7 @@ async fn pending_chat_answer_never_enters_approval_text_fastlane() {
     assert!(matches!(crate::decision_notify::route_bound_text(f.home.path(), &context, text).await, Some(Err(_))));
     assert!(crate::decision_notify::route_trusted_decision_fastlane_with_scope(&f.ctx, &context, text,
         crate::decision_notify::DecisionAccessScope { channel_id: None, guild_id: None, session_id: None }).await.is_some_and(|r| r.is_err()));
-    assert!(!f.home.path().join("approvals.db").exists());
+    assert!(!duduclaw_core::private_sqlite::approvals_db_path(f.home.path()).exists());
     assert_eq!(f.store.get(&f.ask.id).unwrap().unwrap().state, State::Waiting);
 }
 

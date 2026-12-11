@@ -3,7 +3,9 @@ use chrono::Utc;
 use super::{store::{Ask, Store}, route::{AskArguments, Kind, ResolvedTurn}};
 
 pub(crate) struct Fixture {
-    pub home: tempfile::TempDir,
+    // On Windows the home must be a protected ACL boundary: owner_ask opens
+    // sessions.db / tasks.db / cron_tasks.db with the secure existing-store opener.
+    pub home: crate::fs_safe::GatewayTestHome,
     pub users: duduclaw_auth::UserDb,
     pub user: String,
     pub other: String,
@@ -15,7 +17,7 @@ pub(crate) struct Fixture {
 }
 impl Fixture {
     pub(crate) async fn new(kind: Kind) -> Self {
-        let home = crate::fs_safe::private_test_home().unwrap();
+        let home = crate::fs_safe::gateway_private_test_home();
         std::fs::write(home.path().join("config.toml"), "[owner_ask]\ntimeout_action='default'\n[people]\nmember_threads=true\n").unwrap();
         crate::trigger_route::tests::write_agent(&home.path().join("agents"), "worker", "Worker", "", "worker", "");
         let users = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();

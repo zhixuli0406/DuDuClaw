@@ -1744,7 +1744,7 @@ duduclaw-gateway/owner_ask/store.rs::restrict_timeout#1|non-security|SQLite exec
 duduclaw-gateway/owner_ask/surface.rs::bind_chat#1|non-security|SQLite execute; database mutation only|825c82c80b0f357a|transport:execute=1
 duduclaw-gateway/owner_ask/surface.rs::record#1|non-security|SQLite execute; database mutation only|b1b270d4dc6092ba|transport:execute=1
 duduclaw-gateway/owner_ask/test_support.rs::control#1|non-security|State/fixture/private-directory publication; no model or process terminal|c190dc3c50ef4191|publication:write=1
-duduclaw-gateway/owner_ask/test_support.rs::new#1|non-security|State/fixture/private-directory publication; no model or process terminal|01314b411b76eb78|publication:create=1,publication:write=1
+duduclaw-gateway/owner_ask/test_support.rs::new#1|non-security|State/fixture/private-directory publication; no model or process terminal|bc0f56a14b9c9039|publication:create=1,publication:write=1
 duduclaw-gateway/owner_ask/test_support.rs::presence#1|non-security|SQLite execute; database mutation only|df926e5d9ff643e7|transport:execute=1
 duduclaw-gateway/owner_ask/timeout.rs::done#1|non-security|SQLite execute; database mutation only|3f9e94508b21c945|transport:execute=1
 duduclaw-gateway/owner_ask/timeout.rs::mark_notice_sent#1|non-security|SQLite execute; database mutation only|b63d21c5ff25c55f|transport:execute=1
