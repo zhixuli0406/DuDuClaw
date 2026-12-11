@@ -291,7 +291,13 @@ fn audit_step_up_kind(db: &UserDb, user: &str, action: &str, kind: &str, reason:
     let _ = db.log_action(Some(user), action, None, Some(&detail), None);
 }
 
-const PASSWORD_STEP_UP_FAILED: &str = "密碼不正確，沒有刪除任何檔案。";
+// One message for a wrong password, a throttled attempt and an unavailable
+// check, so the reply never tells a session holder which of the three it was.
+const PASSWORD_STEP_UP_FAILED: &str = "無法完成密碼驗證：密碼不正確、嘗試次數過多，或暫時無法驗證。請稍後再試。沒有刪除任何檔案。";
+
+fn is_step_up(method: &str) -> bool {
+    matches!(method, "grok_leftovers.step_up" | "system.grok_leftovers.step_up")
+}
 const PASSWORD_STEP_UP_TOTP: &str = "這個帳號已設定驗證碼，請改用密碼與驗證碼。沒有刪除任何檔案。";
 
 #[derive(serde::Deserialize)]
@@ -616,6 +622,15 @@ impl MethodHandler {
                 return WsFrame::error_response("", REFUSED);
             }
         };
+        // Password step-up spends the shared dashboard step-up budget (the
+        // login limiter under the UNSPECIFIED key: 5 per 15 minutes per account,
+        // separate from /api/login), like the other dashboard step-ups.
+        // Throttled attempts are not audited, so a held session cannot flood
+        // the audit log.
+        if is_step_up(method) && !crate::server::check_login_rate_limit(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), &ctx.email) {
+            return WsFrame::error_response("", PASSWORD_STEP_UP_FAILED);
+        }
         let (home, ctx, method) = (self.home_dir.clone(), ctx.clone(), method.to_owned());
         match tokio::task::spawn_blocking(move || serve(&home, &db, &ctx, &session, &method, params)).await {
             Ok(Ok(value)) => WsFrame::ok_response("", value),
@@ -666,7 +681,7 @@ fn serve_password_step_up(db: &UserDb, ctx: &UserContext, session: &str, params:
         }
         Err(PasswordOnlyStepUpError::Unavailable) => {
             audit_step_up_kind(db, &ctx.user_id, "grok_leftovers.step_up_failed", "password", Some("unavailable"));
-            Err(FAILED.into())
+            Err(PASSWORD_STEP_UP_FAILED.into())
         }
     }
 }
@@ -949,7 +964,9 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         duduclaw_core::gateway_instance::acquire(&home).unwrap();
         let db = Arc::new(UserDb::new(&home.join("users.db")).unwrap());
-        let user = db.create_user("admin@test.invalid", "Admin", "test-password-123", UserRole::Admin).unwrap();
+        // Unique per fixture: the login limiter is process-wide and keyed by email.
+        let email = format!("admin-{}@test.invalid", uuid::Uuid::new_v4().simple());
+        let user = db.create_user(&email, "Admin", "test-password-123", UserRole::Admin).unwrap();
         let raw = rusqlite::Connection::open(home.join("users.db")).unwrap();
         if totp {
             raw.execute(
@@ -1668,6 +1685,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "keep");
         assert_eq!(password_proof_count(&fix), 0);
         assert!(fix.db.query_audit_log(Some(&fix.admin.user_id), Some("grok_leftovers.purged"), 5).unwrap().is_empty());
+    }
+
+    fn error_text(frame: WsFrame) -> String {
+        match frame {
+            WsFrame::Response { ok: false, error: Some(error), .. } => error.as_str().map_or_else(|| error.to_string(), str::to_owned),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn password_step_up_spends_the_login_budget_with_one_message() {
+        let fix = password_fix().await;
+        let _scan = payload(call(&fix, &fix.admin, "system.grok_leftovers.scan", json!({})).await);
+        let mut messages = std::collections::BTreeSet::new();
+        for _ in 0..5 {
+            messages.insert(error_text(call(&fix, &fix.admin, "system.grok_leftovers.step_up",
+                json!({"password": "not-the-admin-password"})).await));
+        }
+        // The sixth attempt is throttled even with the right password, and
+        // answers exactly like a wrong password.
+        messages.insert(error_text(call(&fix, &fix.admin, "system.grok_leftovers.step_up",
+            json!({"password": "test-password-123"})).await));
+        assert_eq!(messages.into_iter().collect::<Vec<_>>(), [PASSWORD_STEP_UP_FAILED]);
+        assert_eq!(password_proof_count(&fix), 0);
+        let failed = fix.db.query_audit_log(Some(&fix.admin.user_id), Some("grok_leftovers.step_up_failed"), 20).unwrap();
+        assert_eq!(failed.len(), 5, "throttled attempts are not audited: {failed:?}");
+        assert!(!crate::server::check_login_rate_limit(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), &fix.admin.email));
     }
 
     #[tokio::test]
