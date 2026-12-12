@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use duduclaw_isolation::{bounded::Text, egress::ProfileId, execution::{RunHandle, DiskQuota, NetworkPolicy, ResourceLimits, RunTimeouts, RuntimeKind},
     ids::{EmployeeId, Sha256Digest, UidRange}, ipc::{ErrorCode, QueueClass}, update::{InstallTarget, ReleaseManifest}};
 use duduclaw_updated::linux::{files::Directory, service::{artifact_name, verified_committed_generation}, INSTALL_ROOT};
+use duduclaw_updated::publication::{ExternalClaude, CLAUDE_ENTRY, verified_external_claude};
 use crate::{Result, policy::{EmployeeEntitlement, Executable, PublishedRuntime, RootPolicy}};
 const ROOT: &str = "/var/lib/duduclaw-spawnd";
 pub(crate) const ETC_STATE_DIRECTORY: &str = "/var/lib/duduclaw-spawnd/etc-state";
@@ -13,7 +14,6 @@ pub(crate) const PROJECTIONS_DIRECTORY: &str = "/var/lib/duduclaw-spawnd/project
 const RECEIPTS: &str = "/run/duduclaw-isolation-evidence";
 pub const GATEWAY_PUBLICATION: &str = "/run/duduclaw-spawnd/publication.json";
 const POLICY_ID: &str = "isolation-policy-v1";
-const CLAUDE_ENTRY: &str = "runtime-vendor-claude";
 #[cfg(feature = "policy-tool")]
 #[path = "installed_claude_policy.rs"]
 pub mod claude_policy;
@@ -208,6 +208,7 @@ struct SignedPolicy {
     runtimes: Vec<RuntimeRecord>,
     native: Vec<NativeRecord>,
     dns_probe_name: Option<String>,
+    external_claude: Option<ExternalClaude>,
 }
 /// Exact v1 document. A v2 document always carries `domain`, so this strict
 /// reader (and every deployed v1 reader) refuses it instead of reinterpreting it.
@@ -229,6 +230,8 @@ struct SignedPolicyV4 {
     runtimes: Vec<RuntimeRecord>,
     native: Vec<NativeRecord>,
     dns_probe_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_claude: Option<ExternalClaude>,
 }
 #[derive(Deserialize)]
 struct PolicyVersion { version: u16 }
@@ -241,19 +244,19 @@ fn parse_policy(bytes: &[u8]) -> io::Result<SignedPolicy> {
         1 => {
             let v1: SignedPolicyV1 = serde_json::from_slice(bytes).map_err(|_| denied())?;
             if v1.version != 1 || v1.native.iter().any(|n| n.launcher.is_some()) { return Err(denied()); }
-            Ok(SignedPolicy { version: 1, runtimes: v1.runtimes, native: v1.native, dns_probe_name: None })
+            Ok(SignedPolicy { version: 1, runtimes: v1.runtimes, native: v1.native, dns_probe_name: None, external_claude: None })
         }
         2 => {
             let v2: SignedPolicyV2 = serde_json::from_slice(bytes).map_err(|_| denied())?;
             if v2.version != 2 || v2.domain != POLICY_DOMAIN_V2 { return Err(denied()); }
-            Ok(SignedPolicy { version: 2, runtimes: v2.runtimes, native: v2.native, dns_probe_name: None })
+            Ok(SignedPolicy { version: 2, runtimes: v2.runtimes, native: v2.native, dns_probe_name: None, external_claude: None })
         }
         4 => {
             let v4: SignedPolicyV4 = serde_json::from_slice(bytes).map_err(|_| denied())?;
             if v4.version != 4 || v4.domain != POLICY_DOMAIN_V4 { return Err(denied()); }
             io(duduclaw_isolation::egress::validate_dns_probe_name(&v4.dns_probe_name))?;
             let policy = SignedPolicy { version: 4, runtimes: v4.runtimes, native: v4.native,
-                dns_probe_name: Some(v4.dns_probe_name) };
+                dns_probe_name: Some(v4.dns_probe_name), external_claude: v4.external_claude };
             let (runtime, _) = claude_policy_records(&policy)?;
             check_claude_arguments(&runtime.fixed_args)?;
             Ok(policy)
@@ -268,6 +271,7 @@ pub fn signed_policy_dns_probe_name(bytes: &[u8]) -> io::Result<Option<String>> 
 
 /// Select the only network profile admitted to a fresh installation.
 pub fn fresh_claude_profile(bytes: &[u8], manifest: &ReleaseManifest) -> io::Result<ProfileId> {
+    io(verified_external_claude(bytes, manifest))?;
     let policy = parse_policy(bytes)?;
     let (runtime, native) = claude_policy_records(&policy)?;
     validate_runtime_artifacts(&policy, manifest)?;
@@ -387,6 +391,13 @@ fn bundle() -> io::Result<Bundle> {
     let bytes = io(io(Directory::open(&directory))?.bytes(&io(artifact_name(&target))?, 1024 * 1024))?;
     if bytes.len() as u64 != artifact.size_bytes || Sha256Digest(Sha256::digest(&bytes).into()) != artifact.sha256 { return Err(denied()); }
     let policy = parse_policy(&bytes)?;
+    let marker = io(duduclaw_updated::linux::bootstrap_verify::fresh_marker())?;
+    let directory = if marker.is_some() || policy.external_claude.is_some() {
+        if marker != Some(generation) { return Err(denied()); }
+        io(duduclaw_updated::linux::external_runtime::registered(generation, &manifest))?.directory
+    } else {
+        directory
+    };
     let host: HostPublication = if policy.version == 4 {
         crate::host_state::read_json(Path::new(HOST_PUBLICATION), 0, 0o600)?
     } else {
@@ -419,6 +430,20 @@ fn validate_runtime_artifacts(policy: &SignedPolicy, manifest: &ReleaseManifest)
             ExecutableRecord::Elf { entry, digest } => (entry.as_str(), *digest),
             ExecutableRecord::Script { .. } => continue,
         };
+        if let Some(descriptor) = &policy.external_claude {
+            if policy.version != 4 || entry != CLAUDE_ENTRY || runtime.runtime != RuntimeKind::Claude {
+                return Err(denied());
+            }
+            io(descriptor.validate(manifest.arch, runtime.pinned_version.as_str(), digest))?;
+            let forwarder = native.forwarder.as_ref().ok_or_else(denied)?;
+            if !manifest.artifacts.iter().any(|artifact| {
+                artifact.install_target == InstallTarget::EgressForwarder
+                    && artifact.id == forwarder.entry && artifact.sha256 == forwarder.executable_digest
+            }) {
+                return Err(denied());
+            }
+            continue;
+        }
         let artifact = manifest.artifacts.iter().find(|a| artifact_name(&a.install_target).is_ok_and(|name| name == entry))
             .ok_or_else(denied)?;
         if artifact.sha256 != digest || artifact.mode != 0o755 { return Err(denied()); }
@@ -622,8 +647,13 @@ impl crate::host::Publication for InstalledPublication {
             if matches!(*arg, "--mcp-config" | "--strict-mcp-config") { return Err(ErrorCode::RuntimeDenied); }
         }
         let projection_mount_id = os(crate::bootstrap_mounts::verify_mcp_projection(mounts, &projection))?;
-        os(crate::bootstrap_mounts::open_verified(mounts.runtime.as_fd(), "duduclaw-mcp-bridge", bridge.sha256, true,
-            std::time::Instant::now() + std::time::Duration::from_secs(15)))?;
+        if let Some(descriptor) = &b.policy.external_claude {
+            let expected = os(duduclaw_updated::linux::external_runtime::artifacts(descriptor, &b.manifest))?;
+            os(crate::bootstrap_mounts::verify_fresh_runtime(mounts, &b.directory, &expected))?;
+        } else {
+            os(crate::bootstrap_mounts::open_verified(mounts.runtime.as_fd(), "duduclaw-mcp-bridge", bridge.sha256, true,
+                std::time::Instant::now() + std::time::Duration::from_secs(15)))?;
+        }
         let report = McpRunReceipt { version: 1, generation: b.generation,
             boot_id: os(fs::read_to_string("/proc/sys/kernel/random/boot_id"))?.trim().into(),
             checked_boottime_ms: os(crate::host_state::boottime_ms())?, employee: plan.employee, run: plan.run,
@@ -765,7 +795,11 @@ impl crate::host::DnsEvidence for InstalledEvidence {
         signed.map(|name| {
             let dns = os(receipt())?.dns;
             if dns.query.as_str() != name { return Err(ErrorCode::IsolationUnavailable); }
-            Ok((name, dns.route))
+            let route = match dns.route {
+                DnsRoute::ResolvedVarlink => duduclaw_isolation::egress::DnsRoute::ResolvedVarlink,
+                DnsRoute::DedicatedBroker => duduclaw_isolation::egress::DnsRoute::DedicatedDnsBroker,
+            };
+            Ok((name, route))
         }).transpose()
     }
     fn verify(&mut self) -> Result<crate::readiness::EgressSecondLayer> {
@@ -825,7 +859,7 @@ mod tests {
                 vendor_digest: Some(Sha256Digest([3;32])), profile: record.profile,
                 runtime: duduclaw_run::seccomp::RuntimeProfile { allowed_syscalls: vec![0] },
                 runtime_digest: Sha256Digest([4;32]), forwarder: None, tmpfs_bytes: 4096,
-                tmpfs_inodes: 32, proc_subset_pid: true, launcher: None }], dns_probe_name: None };
+                tmpfs_inodes: 32, proc_subset_pid: true, launcher: None }], dns_probe_name: None, external_claude: None };
             let mut manifest = ReleaseManifest { schema_version: 1, product: Product::Duduclaw, version,
                 channel: ReleaseChannel::Stable, os: OperatingSystem::Linux, arch: Architecture::X86_64,
                 minimum_version: version, serial: 1, created_at_unix: 1, expires_at_unix: 2,

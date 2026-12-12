@@ -55,10 +55,24 @@ const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
 /// Which root key set the compiled pin belongs to (plan §3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PinKind { Production }
-impl PinKind {
-    pub fn label(self) -> &'static str { match self { Self::Production => "PRODUCTION" } }
+pub enum PinKind {
+    Production,
+    #[cfg(duduclaw_test_root)]
+    Test,
 }
+impl PinKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Production => "PRODUCTION",
+            #[cfg(duduclaw_test_root)]
+            Self::Test => "TEST",
+        }
+    }
+}
+
+#[cfg(duduclaw_test_root)]
+#[used]
+static TEST_ISOLATION_BUILD_MARKER: &[u8] = b"DUDUCLAW-TEST-ISOLATION-ROOT-BUILD";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,7 +184,46 @@ impl Refusal {
 
 /// Compile-time root fingerprint. Missing or malformed input disables bootstrap.
 pub fn pinned_root() -> Result<(Sha256Digest, PinKind)> {
-    Ok((parse_pin(option_env!("DUDUCLAW_BOOTSTRAP_ROOT_SHA256"))?, PinKind::Production))
+    #[cfg(not(duduclaw_test_root))]
+    { Ok((parse_pin(option_env!("DUDUCLAW_BOOTSTRAP_ROOT_SHA256"))?, PinKind::Production)) }
+    #[cfg(duduclaw_test_root)]
+    {
+        let _ = std::hint::black_box(TEST_ISOLATION_BUILD_MARKER);
+        Ok((parse_pin(option_env!("DUDUCLAW_BOOTSTRAP_TEST_ROOT_SHA256"))?, PinKind::Test))
+    }
+}
+
+#[cfg(duduclaw_test_root)]
+pub fn require_disposable_test_host() -> Result<()> {
+    let (pin, _) = pinned_root()?;
+    let etc = Directory::open(Path::new("/etc"))?;
+    let marker = etc.read("duduclaw-TEST-disposable")?;
+    let metadata = marker.metadata()?;
+    let machine = etc.bytes("machine-id", 128)?;
+    let machine = std::str::from_utf8(&machine).map_err(|_| Error::Maintenance)?.trim_end_matches('\n');
+    if machine.len() != 32 || !machine.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || metadata.permissions().mode() & 0o7777 != 0o444
+    {
+        return Err(Error::Maintenance);
+    }
+    let expected = format!("TEST {} {}\n", hex::encode(pin.0), machine);
+    let mut actual = Vec::new();
+    marker.take(expected.len() as u64 + 1).read_to_end(&mut actual)?;
+    if actual != expected.as_bytes() { return Err(Error::Maintenance); }
+    Ok(())
+}
+
+fn compiled_bundle_key() -> Result<String> {
+    #[cfg(not(duduclaw_test_root))]
+    { Ok(LEGACY_RELEASE_MINISIGN_KEY.to_owned()) }
+    #[cfg(duduclaw_test_root)]
+    {
+        let key = option_env!("DUDUCLAW_BOOTSTRAP_TEST_MINISIGN_KEY").ok_or(Error::Maintenance)?;
+        if key == LEGACY_RELEASE_MINISIGN_KEY || minisign_verify::PublicKey::from_base64(key).is_err() {
+            return Err(Error::Maintenance);
+        }
+        Ok(key.to_owned())
+    }
 }
 fn parse_pin(raw: Option<&str>) -> Result<Sha256Digest> {
     let text = raw.ok_or(Error::Maintenance)?;
@@ -205,17 +258,19 @@ pub(crate) struct Context {
 impl Context {
     pub(crate) fn production() -> Result<Self> {
         let (pin, pin_kind) = pinned_root()?;
-        Ok(Self { pin, pin_kind, release_key: LEGACY_RELEASE_MINISIGN_KEY.to_owned(),
+        Ok(Self { pin, pin_kind, release_key: compiled_bundle_key()?,
             arch: super::bootstrap::host_architecture()?,
             version: crate::parse_version(env!("CARGO_PKG_VERSION"))?, now: super::now()? })
     }
     /// Fixed bundle file name (plan §3.2) for this verifier's version and the host arch.
     pub(crate) fn tar_name(&self) -> String {
-        format!("duduclaw-isolated-linux-{}-{}.tar", arch_text(self.arch), crate::version_text(self.version))
+        let lane = if cfg!(duduclaw_test_root) { "-TEST" } else { "" };
+        format!("duduclaw-isolated-linux-{}-{}{lane}.tar", arch_text(self.arch), crate::version_text(self.version))
     }
     /// The comment the release pipeline signs (`minisign -t "duduclaw $TAG $f"`).
     pub(crate) fn trusted_comment(&self) -> String {
-        format!("duduclaw v{} {}", crate::version_text(self.version), self.tar_name())
+        let lane = if cfg!(duduclaw_test_root) { " TEST" } else { "" };
+        format!("duduclaw{lane} v{} {}", crate::version_text(self.version), self.tar_name())
     }
 }
 
@@ -370,6 +425,46 @@ pub fn verify_inbox() -> std::result::Result<(Sha256Digest, Sha256Digest), Refus
     result.map_err(|error| Refusal::at(step, error))
 }
 
+/// Read-only initial root check using the same compiled production pin and
+/// threshold verifier as bootstrap. The separately approved pin must agree.
+pub fn verify_private_initial_root(root_path: &Path, signatures_path: &Path, approved_pin: &str) -> Result<Sha256Digest> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let (pin, kind) = pinned_root()?;
+    if kind != PinKind::Production || parse_digest(approved_pin)? != pin {
+        return Err(Error::Signature);
+    }
+    let read_public = |path: &Path, limit: u64| -> Result<Vec<u8>> {
+        let file = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(path)?;
+        let metadata = file.metadata()?;
+        let size = metadata.len();
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.mode() & 0o022 != 0
+            || size == 0 || size > limit {
+            return Err(Error::Invalid);
+        }
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != size {
+            return Err(Error::Invalid);
+        }
+        Ok(bytes)
+    };
+    let bytes = read_public(root_path, MAX_METADATA_BYTES as u64)?;
+    let signatures = signature_list(&read_public(signatures_path, MAX_SIDE_FILE_BYTES)?)?;
+    let root = crate::trust::verify_root(&bytes, &signatures, pin, super::now()?)?;
+    if root.version != 1 || root.frozen || !root.revoked_key_ids.is_empty() {
+        return Err(Error::Incompatible);
+    }
+    let mut public_keys = std::collections::BTreeSet::new();
+    for key in root.root_keys.iter().chain(std::iter::once(&root.target_key)) {
+        if !public_keys.insert(crate::sshsig::validate_key(key)?.to_bytes()) {
+            return Err(Error::Signature);
+        }
+    }
+    Ok(pin)
+}
+
 /// Offline delivery readback from a private snapshot. The release workstation
 /// may check either architecture. The pin, legacy key, version, validity, and
 /// artifact rules are shared with the native installer. No root state is read.
@@ -377,6 +472,9 @@ pub fn verify_private_delivery(directory: &Path, arch: Architecture) -> Result<s
     use std::os::unix::fs::OpenOptionsExt;
 
     let (pin, pin_kind) = pinned_root()?;
+    if pin_kind != PinKind::Production {
+        return Err(Error::Maintenance);
+    }
     let context = Context { pin, pin_kind, release_key: LEGACY_RELEASE_MINISIGN_KEY.to_owned(),
         arch, version: crate::parse_version(env!("CARGO_PKG_VERSION"))?, now: super::now()? };
     let directory = std::fs::OpenOptions::new().read(true)
@@ -413,11 +511,14 @@ pub fn verify_private_delivery(directory: &Path, arch: Architecture) -> Result<s
     let verified = verify_bundle(image.bytes(), &side, &context, &mut Step::LegacySignature)?;
     let mut artifacts = std::collections::BTreeMap::new();
     let mut claude_acceptance = None;
+    let mut external_claude = None;
     for artifact in &verified.manifest.artifacts {
         let entry = *verified.entries.artifacts.get(&artifact.id).ok_or(Error::Signature)?;
         let content = BundleEntries::data(image.bytes(), entry)?;
         if manifest_digest(content) != artifact.sha256 { return Err(Error::Signature); }
-        if artifact.id == "runtime-isolation-policy-v1" {
+        if artifact.id == crate::publication::POLICY_ENTRY {
+            let descriptor = crate::publication::verified_external_claude(content, &verified.manifest)?;
+            external_claude = Some(descriptor);
             let policy: serde_json::Value = serde_json::from_slice(content)?;
             let runtimes = policy["runtimes"].as_array().ok_or(Error::Invalid)?;
             let [runtime] = runtimes.as_slice() else { return Err(Error::Incompatible); };
@@ -430,6 +531,7 @@ pub fn verify_private_delivery(directory: &Path, arch: Architecture) -> Result<s
         "root_sha256": hex::encode(pin.0), "bundle_sha256": hex::encode(verified.bundle_sha256.0),
         "generation_sha256": hex::encode(manifest_digest(&verified.manifest_bytes).0), "artifacts": artifacts,
         "claude_acceptance": claude_acceptance.ok_or(Error::Incompatible)?,
+        "external_claude": external_claude.ok_or(Error::Incompatible)?,
     }))
 }
 
@@ -439,6 +541,8 @@ pub fn verify_private_delivery(directory: &Path, arch: Architecture) -> Result<s
 fn harden_and_configure() -> Result<Config> {
     super::harden()?;
     super::require_root()?;
+    #[cfg(duduclaw_test_root)]
+    require_disposable_test_host()?;
     Ok(Config { context: Context::production()?, paths: Paths::production() })
 }
 
@@ -625,6 +729,9 @@ impl FreshTransaction {
         let mut file = verify_fd(self.files.artifacts.read(&artifact.id)?, artifact.size_bytes, artifact.sha256)?;
         file.seek(SeekFrom::Start(0))?;
         Ok(file)
+    }
+    pub fn register_claude(&self, downloader: &super::download::Downloader) -> Result<()> {
+        super::external_runtime::register(self, downloader)
     }
     pub fn cancel_preparation(&self) -> Result<()> {
         if self.phase() != FreshPhase::Prepared { return Err(Error::Maintenance); }
@@ -1250,6 +1357,8 @@ pub(crate) fn verify_bundle(image: &[u8], side: &SideFiles, context: &Context, s
     crate::publication::validate_fresh_manifest(&manifest)?;
     if manifest.version != authorization.version { return Err(Error::Incompatible); }
     entries.check_manifest(&manifest)?;
+    let policy = *entries.artifacts.get(crate::publication::POLICY_ENTRY).ok_or(Error::Incompatible)?;
+    crate::publication::verified_external_claude(BundleEntries::data(image, policy)?, &manifest)?;
     Ok(Verified { bundle_sha256, bundle_size, authorization_sha256: Sha256Digest(Sha256::digest(&side.authorization).into()),
         entries, root_bytes, root_signature_bytes, manifest_bytes, manifest_signature_bytes, manifest })
 }
@@ -1444,6 +1553,10 @@ fn check_stage(dir: &Directory, generation: Sha256Digest, context: &Context) -> 
         if file.metadata()?.permissions().mode() & 0o7777 != u32::from(artifact.mode) { return Err(Error::Signature); }
         verify_fd(file, artifact.size_bytes, artifact.sha256)?;
     }
+    crate::publication::verified_external_claude(
+        &artifacts.bytes(crate::publication::POLICY_ENTRY, 1024 * 1024)?,
+        &manifest,
+    )?;
     // publication::authenticate accepted exactly one target signature.
     let manifest_signature = manifest_signatures.into_iter().next().ok_or(Error::Signature)?;
     Ok((receipt, StagedFiles { artifacts, root_bytes, root_signatures, manifest_bytes, manifest_signature, manifest }))

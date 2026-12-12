@@ -3,7 +3,7 @@
 use super::*;
 use duduclaw_isolation::{
     egress::{DnsRoute, ProfileId},
-    ids::{RequestId, SELFTEST_USER, Sha256Digest},
+    ids::{DOWNLOAD_USER, RequestId, SELFTEST_USER, Sha256Digest},
     update::{InstallTarget, ReleaseManifest},
 };
 use duduclaw_updated::{
@@ -276,6 +276,10 @@ fn configure(
         "native-systemd\n",
     )?;
     let owner = service_accounts(&defs)?;
+    let (uid, gid) = isolation_account(DOWNLOAD_USER, &defs)?;
+    let downloader = duduclaw_updated::linux::download::Downloader::new(uid, gid)
+        .map_err(refused)?;
+    tx.register_claude(&downloader).map_err(refused)?;
     prepare_gateway_home(owner, &license()?)?;
     for (path, target) in PROGRAMS {
         program(tx, path, target)?;
@@ -711,6 +715,8 @@ fn activate(tx: &FreshTransaction, digest: Sha256Digest, options: &Forwarded) ->
     if duduclaw_updated::linux::bootstrap_verify::fresh_marker().map_err(refused)? != Some(digest) {
         return Err(refused("啟用標記與簽章世代不符。"));
     }
+    duduclaw_updated::linux::external_runtime::registered(digest, tx.manifest())
+        .map_err(refused)?;
     for (path, target) in PROGRAMS {
         verify_program(tx.manifest(), path, target)?;
     }
@@ -760,7 +766,7 @@ fn activate(tx: &FreshTransaction, digest: Sha256Digest, options: &Forwarded) ->
             _ => {}
         }
     }
-    await_ready(|| verify(tx.manifest(), digest))?;
+    await_ready(|| verify(tx.manifest(), digest).map(|_| ()))?;
     // Enable only after readback. Socket activation and unit dependencies
     // restore the same start order after reboot.
     checked(
@@ -818,7 +824,11 @@ fn live_program(manifest: &ReleaseManifest, service: &str, target: InstallTarget
     Ok(pid)
 }
 
-pub(super) fn verify(manifest: &ReleaseManifest, digest: Sha256Digest) -> Result<()> {
+pub(super) fn verify(
+    manifest: &ReleaseManifest,
+    digest: Sha256Digest,
+) -> Result<duduclaw_updated::publication::ExternalClaude> {
+    duduclaw_updated::linux::external_runtime::registered(digest, manifest).map_err(refused)?;
     for name in SERVICES {
         unit(name, true)?;
     }
@@ -845,5 +855,6 @@ pub(super) fn verify(manifest: &ReleaseManifest, digest: Sha256Digest) -> Result
     }
     spawnd(digest, owner.1)?;
     updater(manifest, digest)?;
-    Ok(())
+    Ok(duduclaw_updated::linux::external_runtime::registered(digest, manifest)
+        .map_err(refused)?.descriptor)
 }

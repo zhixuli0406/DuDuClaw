@@ -4,6 +4,22 @@ use duduclaw_isolation::{execution::{ResourceLimits, RunTimeouts}, ids::{Employe
 
 pub const TRAMPOLINE: &str = "/usr/lib/duduclaw/duduclaw-run";
 pub const SPAWND: &str = "/usr/lib/duduclaw/duduclaw-spawnd";
+#[cfg(all(target_os = "linux", feature = "claude-presign", debug_assertions))]
+pub(crate) const PRESIGN_TRAMPOLINE: &str = "/run/duduclaw-claude-presign/duduclaw-run";
+#[cfg(all(target_os = "linux", feature = "claude-presign", debug_assertions))]
+pub(crate) const PRESIGN_SUPERVISOR: &str = "/usr/local/libexec/duduclaw-claude-presign";
+#[cfg(all(target_os = "linux", feature = "claude-presign", debug_assertions))]
+const PRESIGN_SERVICE: &str = "duduclaw-claude-presign.service";
+#[cfg(all(target_os = "linux", feature = "claude-presign", debug_assertions))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PresignMode { LaunchCheck, Capture }
+#[cfg(all(target_os = "linux", feature = "claude-presign", debug_assertions))]
+impl PresignMode {
+    fn command(self) -> &'static str {
+        match self { Self::LaunchCheck => "launch-check", Self::Capture => "capture-check" }
+    }
+}
+const SPAWND_SERVICE: &str = "duduclaw-spawnd.service";
 // CAP_CHOWN is required for per-run devpts (R7-M1). No CAP_FOWNER is granted.
 // CAP_SYS_RESOURCE (24): supervisor-only oom_score_adj = -1000 and init's reset
 // of value and inherited minimum to 0 (HX D8 revision §2.1 [F2]); dropped with
@@ -29,12 +45,18 @@ pub struct UnitPolicy {
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid unit policy") }
 pub fn run_unit(run: RunId) -> String {
+    named_run_unit("duduclaw-run-", run)
+}
+fn named_run_unit(prefix: &str, run: RunId) -> String {
     let hex: String = run.0.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("duduclaw-run-{hex}.service")
+    format!("{prefix}{hex}.service")
 }
 /// Exact namespace parser used only for host-side restart reconciliation.
 pub fn parse_run_unit(name: &str) -> Option<RunId> {
-    let hex = name.strip_prefix("duduclaw-run-")?.strip_suffix(".service")?;
+    parse_named_run_unit("duduclaw-run-", name)
+}
+fn parse_named_run_unit(prefix: &str, name: &str) -> Option<RunId> {
+    let hex = name.strip_prefix(prefix)?.strip_suffix(".service")?;
     if hex.len() != 32 { return None; }
     let nibble = |byte| match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -106,8 +128,8 @@ impl UnitPolicy {
         properties.insert("Environment", Property::Strings(Vec::new()));
         // PID 1 stops these units even if the daemon is SIGKILLed before its
         // asynchronous shutdown work can run. Startup still reconciles residue.
-        properties.insert("BindsTo", Property::Strings(vec!["duduclaw-spawnd.service".into()]));
-        properties.insert("After", Property::Strings(vec!["duduclaw-spawnd.service".into()]));
+        properties.insert("BindsTo", Property::Strings(vec![SPAWND_SERVICE.into()]));
+        properties.insert("After", Property::Strings(vec![SPAWND_SERVICE.into()]));
         properties.insert("DeviceAllow", Property::DeviceAccess(vec![
             ("char-pts".into(), "rw".into()), ("/dev/ptmx".into(), "rw".into())]));
         let device = format!("/dev/block/{device_major}:{device_minor}");
@@ -229,7 +251,41 @@ pub mod linux {
     }
     pub struct Systemd { connection: Connection, references: Mutex<UnitReferences> }
     /// A host-only receipt; no cgroup paths or PIDs go back over gateway IPC.
-    pub struct StartedUnit { pub name: String, path: OwnedObjectPath, pub cgroup: PathBuf }
+    pub struct StartedUnit { pub name: String, path: OwnedObjectPath, pub cgroup: PathBuf, scope: LaunchScope }
+    #[derive(Clone, Copy)]
+    enum LaunchScope {
+        Installed,
+        #[cfg(all(feature = "claude-presign", debug_assertions))]
+        Presign,
+    }
+    impl LaunchScope {
+        fn prefix(self) -> &'static str {
+            match self {
+                Self::Installed => "duduclaw-run-",
+                #[cfg(all(feature = "claude-presign", debug_assertions))]
+                Self::Presign => "duduclaw-presign-run-",
+            }
+        }
+        fn binding(self) -> (&'static str, &'static str) {
+            match self {
+                Self::Installed => (TRAMPOLINE, SPAWND_SERVICE),
+                #[cfg(all(feature = "claude-presign", debug_assertions))]
+                Self::Presign => (PRESIGN_TRAMPOLINE, PRESIGN_SERVICE),
+            }
+        }
+    }
+    impl StartedUnit {
+        pub(crate) fn installed_run(&self) -> Option<RunId> {
+            if matches!(self.scope, LaunchScope::Installed) { parse_run_unit(&self.name) } else { None }
+        }
+
+        #[cfg(all(feature = "claude-presign", debug_assertions))]
+        pub(crate) fn presign_run(&self) -> Option<RunId> {
+            if matches!(self.scope, LaunchScope::Presign) {
+                parse_named_run_unit(LaunchScope::Presign.prefix(), &self.name)
+            } else { None }
+        }
+    }
     impl Systemd {
         pub fn connect() -> io::Result<Self> {
             let connection = Builder::system().map_err(bus_error)?
@@ -256,10 +312,13 @@ pub mod linux {
         /// Enumerate only exact daemon-generated names, including inactive units.
         /// Callers must reconcile this inventory before admitting a fresh run.
         pub fn list_runs(&self) -> io::Result<Vec<RunId>> {
+            self.list_scoped_runs(LaunchScope::Installed)
+        }
+        fn list_scoped_runs(&self, scope: LaunchScope) -> io::Result<Vec<RunId>> {
             type ListedUnit = (String, String, String, String, String, String,
                 OwnedObjectPath, u32, String, OwnedObjectPath);
             let units: Vec<ListedUnit> = self.manager()?.call("ListUnits", &()).map_err(bus_error)?;
-            let mut runs: Vec<_> = units.into_iter().filter_map(|unit| parse_run_unit(&unit.0)).collect();
+            let mut runs: Vec<_> = units.into_iter().filter_map(|unit| parse_named_run_unit(scope.prefix(), &unit.0)).collect();
             runs.sort();
             runs.dedup();
             if runs.len() > 1024 { return Err(invalid()); }
@@ -268,7 +327,10 @@ pub mod linux {
         /// Recover a receipt after a failed launch or daemon restart. Missing
         /// cgroups are only cleanup proof after an inactive readback.
         pub fn inspect_run(&self, run: RunId) -> io::Result<StartedUnit> {
-            let name = run_unit(run);
+            self.inspect_scoped_run(run, LaunchScope::Installed)
+        }
+        fn inspect_scoped_run(&self, run: RunId, scope: LaunchScope) -> io::Result<StartedUnit> {
+            let name = named_run_unit(scope.prefix(), run);
             let manager = self.manager()?;
             self.references.lock().map_err(|_| invalid())?.acquire(&name, true, || {
                 manager.call::<_, _, ()>("RefUnit", &(name.as_str(),)).map_err(bus_error)
@@ -288,7 +350,7 @@ pub mod linux {
                     else { checked_cgroup_with_missing(&path_text, true)? };
                 drop(service);
                 drop(unit);
-                Ok(StartedUnit { name: name.clone(), path, cgroup })
+                Ok(StartedUnit { name: name.clone(), path, cgroup, scope })
             })()
         }
         /// Cancellation remains available even when no launch receipt was returned.
@@ -367,11 +429,19 @@ pub mod linux {
         /// remains blocked on the bootstrap handshake and B2 status readback.
         pub fn start(&self, policy: &UnitPolicy, bootstrap: BorrowedFd<'_>,
             stdout: BorrowedFd<'_>, stderr: BorrowedFd<'_>) -> io::Result<StartedUnit> {
-            if parse_run_unit(&policy.name).is_none() { return Err(invalid()); }
+            self.start_scoped(policy, LaunchScope::Installed, bootstrap, stdout, stderr)
+        }
+        fn start_scoped(&self, policy: &UnitPolicy, scope: LaunchScope, bootstrap: BorrowedFd<'_>,
+            stdout: BorrowedFd<'_>, stderr: BorrowedFd<'_>) -> io::Result<StartedUnit> {
+            let (program, supervisor) = scope.binding();
+            let dependency = Property::Strings(vec![supervisor.into()]);
+            if parse_named_run_unit(scope.prefix(), &policy.name).is_none()
+                || policy.properties.get("BindsTo") != Some(&dependency)
+                || policy.properties.get("After") != Some(&dependency) { return Err(invalid()); }
             self.ensure_employee_slice(policy)?;
             let mut properties: Vec<(&str, Value<'_>)> = policy.properties.iter()
                 .map(|(key, property)| (*key, value(property))).collect();
-            properties.push(("ExecStart", Value::from(vec![(TRAMPOLINE, vec![TRAMPOLINE], false)])));
+            properties.push(("ExecStart", Value::from(vec![(program, vec![program], false)])));
             properties.push(("StandardInputFileDescriptor", Value::from(Fd::from(bootstrap))));
             properties.push(("StandardOutputFileDescriptor", Value::from(Fd::from(stdout))));
             properties.push(("StandardErrorFileDescriptor", Value::from(Fd::from(stderr))));
@@ -385,7 +455,8 @@ pub mod linux {
                     let actual: OwnedValue = if matches!(key, "BindsTo" | "After") {
                         let actual: Vec<String> = unit_proxy.get_property(key).map_err(bus_error)?;
                         // systemd adds implicit ordering dependencies as well.
-                        if !actual.iter().any(|name| name == "duduclaw-spawnd.service") { return Err(invalid()); }
+                        if !actual.iter().any(|name| name == supervisor)
+                            || (key == "BindsTo" && actual.len() != 1) { return Err(invalid()); }
                         continue;
                     } else { service.get_property(key).map_err(bus_error)? };
                     if !property_matches(expected, actual)? { return Err(invalid()); }
@@ -400,13 +471,125 @@ pub mod linux {
                     if std::time::Instant::now() >= until { return Err(bus_error("cgroup timeout")); }
                     std::thread::sleep(Duration::from_millis(25));
                 };
+                let record: Vec<(String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32)> =
+                    service.get_property("ExecStart").map_err(bus_error)?;
+                if !matches!(record.as_slice(), [entry] if entry.0 == program
+                    && entry.1.iter().map(String::as_str).eq([program]) && !entry.2)
+                    || cgroup.file_name().and_then(|name| name.to_str()) != Some(policy.name.as_str()) {
+                    return Err(invalid());
+                }
                 verify_run_resources(&cgroup, policy)?;
                 drop(service);
                 drop(unit_proxy);
-                Ok(StartedUnit { name: policy.name.clone(), path, cgroup })
+                Ok(StartedUnit { name: policy.name.clone(), path, cgroup, scope })
             })();
             if result.is_err() { let _ = self.kill_name(&policy.name); }
             result
+        }
+
+        #[cfg(all(feature = "claude-presign", debug_assertions))]
+        pub(crate) fn list_presign_runs(&self) -> io::Result<Vec<RunId>> {
+            self.list_scoped_runs(LaunchScope::Presign)
+        }
+
+        #[cfg(all(feature = "claude-presign", debug_assertions))]
+        pub(crate) fn stop_presign_run(&self, run: RunId) -> io::Result<Option<StartedUnit>> {
+            let name = named_run_unit(LaunchScope::Presign.prefix(), run);
+            self.kill_name(&name)?;
+            match self.manager()?.call::<_, _, OwnedObjectPath>("GetUnit", &(name.as_str(),)) {
+                Ok(_) => self.inspect_scoped_run(run, LaunchScope::Presign).map(Some),
+                Err(error) if missing_unit(&error) => Ok(None),
+                Err(error) => Err(bus_error(error)),
+            }
+        }
+
+        #[cfg(all(feature = "claude-presign", debug_assertions))]
+        pub(crate) fn finish_presign_slice(&self, run: RunId, employee: EmployeeId) -> io::Result<()> {
+            let name = employee_slice(employee);
+            let cgroup = Path::new("/sys/fs/cgroup/duduclaw.slice/duduclaw-employees.slice").join(&name);
+            let child = cgroup.join(named_run_unit(LaunchScope::Presign.prefix(), run));
+            if !cleanup_cgroup_empty(std::fs::read_to_string(child.join("cgroup.events")), true)? {
+                return Err(invalid());
+            }
+            self.kill_name(&name)?;
+            let manager = self.manager()?;
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let inactive = match manager.call::<_, _, OwnedObjectPath>("GetUnit", &(name.as_str(),)) {
+                    Ok(path) => {
+                        let unit = Proxy::new(&self.connection, BUS, path.as_str(), "org.freedesktop.systemd1.Unit").map_err(bus_error)?;
+                        unit.get_property::<String>("ActiveState").map_err(bus_error)? == "inactive"
+                    }
+                    Err(error) if missing_unit(&error) => true,
+                    Err(error) => return Err(bus_error(error)),
+                };
+                if inactive && cleanup_cgroup_empty(std::fs::read_to_string(cgroup.join("cgroup.events")), true)? {
+                    return Ok(());
+                }
+                if Instant::now() >= until { return Err(io::ErrorKind::TimedOut.into()); }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        #[cfg(all(feature = "claude-presign", debug_assertions))]
+        pub(crate) fn start_presign(&self, policy: &UnitPolicy,
+            programs: &crate::installed::claude_policy::PresignPrograms, bootstrap: BorrowedFd<'_>,
+            stdout: BorrowedFd<'_>, stderr: BorrowedFd<'_>) -> io::Result<StartedUnit> {
+            programs.verify()?;
+            self.verify_presign_supervisor(programs.mode)?;
+            let run = parse_run_unit(&policy.name).ok_or_else(invalid)?;
+            let mut private = policy.clone();
+            private.name = named_run_unit(LaunchScope::Presign.prefix(), run);
+            for key in ["After", "BindsTo"] {
+                private.properties.insert(key, Property::Strings(vec![PRESIGN_SERVICE.into()]));
+            }
+            let unit = self.start_scoped(&private, LaunchScope::Presign, bootstrap, stdout, stderr)?;
+            self.verify_presign_supervisor(programs.mode)?;
+            {
+                let service = Proxy::new(&self.connection, BUS, unit.path.as_str(), "org.freedesktop.systemd1.Service").map_err(bus_error)?;
+                programs.verify_running_trampoline(service.get_property("MainPID").map_err(bus_error)?)?;
+            }
+            Ok(unit)
+        }
+
+        #[cfg(all(feature = "claude-presign", debug_assertions))]
+        pub(crate) fn verify_presign_supervisor(&self, mode: PresignMode) -> io::Result<()> {
+            const HEADER: &str = concat!(
+                "[Service]\nType=exec\nUser=root\nGroup=root\nRestart=no\nKillMode=control-group\n",
+                "UMask=0077\nEnvironment=DUDUCLAW_ISO_DISPOSABLE=1\n",
+            );
+            let fragment = format!("{HEADER}ExecStart={PRESIGN_SUPERVISOR} {}\n", mode.command());
+            let root = Path::new("/run/systemd/system");
+            let directory = duduclaw_updated::linux::files::Directory::open(root).map_err(bus_error)?;
+            let file = directory.read(PRESIGN_SERVICE).map_err(bus_error)?;
+            use std::os::unix::fs::MetadataExt;
+            if file.metadata()?.mode() & 0o7777 != 0o644
+                || directory.bytes(PRESIGN_SERVICE, fragment.len()).map_err(bus_error)? != fragment.as_bytes() {
+                return Err(invalid());
+            }
+            let path: OwnedObjectPath = self.manager()?.call("GetUnit", &(PRESIGN_SERVICE,)).map_err(bus_error)?;
+            let unit = Proxy::new(&self.connection, BUS, path.as_str(), "org.freedesktop.systemd1.Unit").map_err(bus_error)?;
+            if unit.get_property::<String>("Id").map_err(bus_error)? != PRESIGN_SERVICE
+                || unit.get_property::<String>("FragmentPath").map_err(bus_error)? != "/run/systemd/system/duduclaw-claude-presign.service"
+                || !unit.get_property::<Vec<String>>("DropInPaths").map_err(bus_error)?.is_empty()
+                || unit.get_property::<bool>("NeedDaemonReload").map_err(bus_error)?
+                || unit.get_property::<String>("ActiveState").map_err(bus_error)? != "active" {
+                return Err(invalid());
+            }
+            let service = Proxy::new(&self.connection, BUS, path.as_str(), "org.freedesktop.systemd1.Service").map_err(bus_error)?;
+            let group: String = service.get_property("ControlGroup").map_err(bus_error)?;
+            let records: Vec<(String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32)> =
+                service.get_property("ExecStart").map_err(bus_error)?;
+            if service.get_property::<u32>("MainPID").map_err(bus_error)? != std::process::id()
+                || service.get_property::<String>("User").map_err(bus_error)? != "root"
+                || service.get_property::<String>("Group").map_err(bus_error)? != "root"
+                || service.get_property::<String>("KillMode").map_err(bus_error)? != "control-group"
+                || !matches!(records.as_slice(), [entry] if entry.0 == PRESIGN_SUPERVISOR
+                    && entry.1.iter().map(String::as_str).eq([PRESIGN_SUPERVISOR, mode.command()]) && !entry.2)
+                || crate::accounts::unified_cgroup(&std::fs::read_to_string("/proc/self/cgroup")?)? != group {
+                return Err(invalid());
+            }
+            Ok(())
         }
         fn ensure_employee_slice(&self, policy: &UnitPolicy) -> io::Result<()> {
             let Some(Property::Text(name)) = policy.properties.get("Slice") else { return Err(invalid()); };
@@ -663,6 +846,38 @@ pub mod linux {
         use super::*;
         use std::os::fd::{AsFd, AsRawFd};
         use nix::fcntl::OFlag;
+
+        #[cfg(all(feature = "claude-presign", debug_assertions))]
+        #[test]
+        fn private_systemd_unit_is_outside_production_namespace() {
+            let run = RunId([3; 16]);
+            let private = named_run_unit(LaunchScope::Presign.prefix(), run);
+            assert_eq!(parse_run_unit(&private), None);
+            assert_eq!(parse_named_run_unit(LaunchScope::Presign.prefix(), &run_unit(run)), None);
+            assert_eq!(parse_named_run_unit(LaunchScope::Presign.prefix(), &private), Some(run));
+            assert_eq!(LaunchScope::Installed.binding(), (TRAMPOLINE, SPAWND_SERVICE));
+            assert_eq!(LaunchScope::Presign.binding(), (PRESIGN_TRAMPOLINE, PRESIGN_SERVICE));
+            let mut receipt = StartedUnit {
+                name: private,
+                path: OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/test").unwrap(),
+                cgroup: PathBuf::new(),
+                scope: LaunchScope::Presign,
+            };
+            assert_eq!(receipt.presign_run(), Some(run));
+            assert_eq!(receipt.installed_run(), None);
+            receipt.name = run_unit(run);
+            assert_eq!(receipt.installed_run(), None);
+        }
+
+        #[cfg(all(feature = "claude-presign", debug_assertions))]
+        #[test]
+        #[ignore = "Run as root in a disposable native VM from an ordinary shell, never the private supervisor unit"]
+        fn iso_root_private_supervisor_refuses_direct_invocation() {
+            assert_eq!(unsafe { libc::geteuid() }, 0);
+            assert_eq!(std::env::var("DUDUCLAW_ISO_DISPOSABLE").as_deref(), Ok("1"));
+            assert!(Systemd::connect().unwrap().verify_presign_supervisor(PresignMode::LaunchCheck).is_err());
+            assert!(Systemd::connect().unwrap().verify_presign_supervisor(PresignMode::Capture).is_err());
+        }
 
         fn test_id() -> RunId {
             let mut bytes = [0u8; 16];

@@ -38,6 +38,12 @@ tokio.workspace = true
 [features]
 root-test-fixture = []
 policy-tool = []
+claude-presign = ["policy-tool"]
+
+[[bin]]
+name = "duduclaw-claude-presign"
+path = "src/bin/claude-presign.rs"
+required-features = ["claude-presign"]
 
 [[bin]]
 name = "duduclaw-isolation-policy"

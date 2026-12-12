@@ -11,7 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(feature = "claude-presign", debug_assertions))]
+#[path = "installed_claude_private_capture.rs"]
+pub(super) mod private;
+
 const FORMAT: &str = "duduclaw-claude-mcp-live-v1";
+const PRIVATE_FORMAT: &str = "duduclaw-claude-mcp-private-v1";
 const TOOL: &str = "release_acceptance_nonce";
 const MAX_LINE: usize = 16 * 1024;
 const RUNTIME: &str = "/runtime/runtime-vendor-claude";
@@ -30,6 +35,53 @@ struct Transcript {
     nonce: String,
     witness: Option<Witness>,
     exchanges: Vec<Exchange>,
+    #[serde(default, deserialize_with = "present_private", skip_serializing_if = "Option::is_none")]
+    private: Option<PrivateProof>,
+}
+
+fn present_private<'de, D: serde::Deserializer<'de>>(source: D) -> std::result::Result<Option<PrivateProof>, D::Error> {
+    PrivateProof::deserialize(source).map(Some)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateProof {
+    run: RunHandle,
+    employee: EmployeeId,
+    uid: u32,
+    cgroup: (u64, u64),
+    stdin: (u64, u64),
+    stdout: (u64, u64),
+    final_nonce_sha256: Sha256Digest,
+}
+
+fn private_group(employee: EmployeeId, run: RunHandle) -> String {
+    let suffix = crate::systemd::run_unit(run.0);
+    let suffix = suffix.strip_prefix("duduclaw-run-").expect("fixed production prefix");
+    format!("duduclaw.slice/duduclaw-employees.slice/{}/duduclaw-presign-run-{suffix}",
+        crate::systemd::employee_slice(employee))
+}
+
+fn matches_private_group(actual: &str, expected: &str) -> bool { actual == expected }
+
+enum WitnessScope<'a> {
+    Installed,
+    #[cfg_attr(not(all(feature = "claude-presign", debug_assertions)), allow(dead_code))]
+    Private(&'a str, &'a PrivateProof),
+}
+
+impl WitnessScope<'_> {
+    fn group(&self, pid: u32) -> io::Result<String> {
+        match self {
+            Self::Installed => cgroup_for(pid),
+            Self::Private(expected, _) => {
+                let text = proc_text(&format!("/proc/{pid}/cgroup"), 4096)?;
+                let group = crate::accounts::unified_cgroup(&text)?.strip_prefix('/').ok_or_else(denied)?;
+                if !matches_private_group(group, expected) { return Err(denied()); }
+                Ok(group.into())
+            }
+        }
+    }
 }
 
 fn valid_boot_id(boot_id: &str) -> bool {
@@ -58,22 +110,9 @@ pub(super) fn collect(
     bridge_pid: u32,
     out: &Path,
 ) -> io::Result<()> {
-    if unsafe { libc::getuid() } != 0
-        || unsafe { libc::geteuid() } != 0
-        || std::env::var_os("DUDUCLAW_ISO_DISPOSABLE").as_deref() != Some(std::ffi::OsStr::new("1"))
-        || fd <= 2
-        || runtime_pid <= 1
-        || bridge_pid <= 1
-        || runtime_pid == bridge_pid
-    {
+    require_disposable()?;
+    if fd <= 2 || runtime_pid <= 1 || bridge_pid <= 1 || runtime_pid == bridge_pid {
         return Err(denied());
-    }
-    // This tool operates only before installation on a dedicated acceptance VM.
-    for path in duduclaw_isolation::update::ISOLATION_FACTS {
-        if !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
-        {
-            return Err(denied());
-        }
     }
     if !matches!(fs::symlink_metadata(out), Err(error) if error.kind() == io::ErrorKind::NotFound) {
         return Err(denied());
@@ -100,6 +139,7 @@ pub(super) fn collect(
             .collect(),
         witness: None,
         exchanges: Vec::with_capacity(4),
+        private: None,
     };
     if !valid_boot_id(&transcript.boot_id) {
         return Err(denied());
@@ -127,6 +167,7 @@ pub(super) fn collect(
                 runtime_pid,
                 bridge_pid,
                 host_inode,
+                &WitnessScope::Installed,
             )?;
             if transcript
                 .witness
@@ -160,6 +201,23 @@ pub(super) fn collect(
     // missing its policy and cannot be used as a packaging input.
     write_new(&out.join("runtime-isolation-policy-v1"), &policy_bytes)?;
     File::open(out)?.sync_all()
+}
+
+pub(super) fn require_disposable() -> io::Result<()> {
+    if unsafe { libc::getuid() } != 0
+        || unsafe { libc::geteuid() } != 0
+        || std::env::var_os("DUDUCLAW_ISO_DISPOSABLE").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return Err(denied());
+    }
+    // This tool operates only before installation on a dedicated acceptance VM.
+    for path in duduclaw_isolation::update::ISOLATION_FACTS {
+        if !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(denied());
+        }
+    }
+    Ok(())
 }
 
 fn read_line(input: &mut BufReader<UnixStream>, until: Instant) -> io::Result<String> {
@@ -212,9 +270,35 @@ pub(super) fn readback(
     bridge: Sha256Digest,
     trampoline: Sha256Digest,
 ) -> io::Result<McpAcceptance> {
+    readback_scoped(bytes, runtime, native, bridge, trampoline, false)
+}
+
+/// Offline structural replay, with no authority to approve a release.
+pub(super) fn inspect(
+    bytes: &[u8],
+    runtime: &RuntimeRecord,
+    native: &NativeRecord,
+    bridge: Sha256Digest,
+    trampoline: Sha256Digest,
+) -> io::Result<(McpAcceptance, &'static str)> {
+    let value: Transcript = io(serde_json::from_slice(bytes))?;
+    if value.format == PRIVATE_FORMAT {
+        return Ok((readback_scoped(bytes, runtime, native, bridge, trampoline, true)?, PRIVATE_FORMAT));
+    }
+    Ok((readback(bytes, runtime, native, bridge, trampoline)?, FORMAT))
+}
+
+fn readback_scoped(
+    bytes: &[u8],
+    runtime: &RuntimeRecord,
+    native: &NativeRecord,
+    bridge: Sha256Digest,
+    trampoline: Sha256Digest,
+    private: bool,
+) -> io::Result<McpAcceptance> {
     let value: Transcript = io(serde_json::from_slice(bytes))?;
     let projection = claude_projection(runtime, bridge)?;
-    if value.format != FORMAT
+    if value.private.is_some() != private || !value.valid_scope()
         || value.arch != std::env::consts::ARCH
         || !valid_boot_id(&value.boot_id)
         || value.trampoline != trampoline
@@ -227,7 +311,6 @@ pub(super) fn readback(
             .nonce
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || !value.witness.as_ref().is_some_and(Witness::valid)
         || value.exchanges.len() != 4
     {
         return Err(denied());
@@ -253,6 +336,26 @@ pub(super) fn readback(
         exclusive_config_exit: 0,
         transcript_digest: Sha256Digest(Sha256::digest(bytes).into()),
     })
+}
+
+impl Transcript {
+    fn valid_scope(&self) -> bool {
+        let Some(witness) = self.witness.as_ref().filter(|witness| witness.valid_identities()) else {
+            return false;
+        };
+        match (self.format.as_str(), &self.private) {
+            (FORMAT, None) => witness.cgroup.rsplit('/').next()
+                .is_some_and(|name| crate::systemd::parse_run_unit(name).is_some()),
+            (PRIVATE_FORMAT, Some(proof)) => {
+                matches_private_group(&witness.cgroup, &private_group(proof.employee, proof.run))
+                    && (duduclaw_isolation::ids::EMPLOYEE_UID_MIN..=duduclaw_isolation::ids::EMPLOYEE_UID_MAX).contains(&proof.uid)
+                    && crate::storage::valid_employee_uid(proof.uid)
+                    && proof.cgroup.1 > 0 && proof.stdin.1 > 0 && proof.stdout.1 > 0 && proof.stdin != proof.stdout
+                    && proof.final_nonce_sha256 == Sha256Digest(Sha256::digest(self.nonce.as_bytes()).into())
+            }
+            _ => false,
+        }
+    }
 }
 
 fn reply(index: usize, line: &str, nonce: &str) -> io::Result<Option<Value>> {
@@ -321,7 +424,7 @@ struct Witness {
 }
 
 impl Witness {
-    fn valid(&self) -> bool {
+    fn valid_identities(&self) -> bool {
         self.runtime_pid > 1
             && self.bridge_pid > 1
             && self.launcher_pid > 1
@@ -334,11 +437,6 @@ impl Witness {
             && self.runtime_socket > 0
             && self.host_socket != self.runtime_socket
             && self.host_socket > 0
-            && self
-                .cgroup
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| crate::systemd::parse_run_unit(name).is_some())
     }
 }
 
@@ -349,18 +447,19 @@ fn runtime_witness(
     runtime: u32,
     bridge: u32,
     host_inode: u64,
+    scope: &WitnessScope<'_>,
 ) -> io::Result<Witness> {
     let (_, runtime_started) = proc_stat(runtime)?;
     let (_, bridge_started) = proc_stat(bridge)?;
-    let cgroup = cgroup_for(runtime)?;
-    if cgroup != cgroup_for(bridge)?
+    let cgroup = scope.group(runtime)?;
+    if cgroup != scope.group(bridge)?
         || proc_executable(runtime)? != projection.registration.runtime_digest
         || proc_executable(bridge)? != projection.registration.bridge_digest
     {
         return Err(denied());
     }
-    let ancestors = ancestry(bridge, runtime, &cgroup)?;
-    let (launcher, launcher_started) = ancestry(runtime, 0, &cgroup)?
+    let ancestors = ancestry(bridge, runtime, &cgroup, scope)?;
+    let (launcher, launcher_started) = ancestry(runtime, 0, &cgroup, scope)?
         .into_iter()
         .find_map(|(pid, started)| {
             (proc_executable(pid).ok()? == trampoline).then_some((pid, started))
@@ -368,6 +467,13 @@ fn runtime_witness(
         .ok_or_else(denied)?;
     if !ancestors.iter().any(|(pid, _)| *pid == runtime) || launcher == runtime {
         return Err(denied());
+    }
+    if let WitnessScope::Private(_, proof) = scope {
+        if !private_process(runtime, proof.uid)? || !private_process(bridge, proof.uid)?
+            || pipe_identity(&fs::metadata(format!("/proc/{runtime}/fd/0"))?)? != proof.stdin
+            || pipe_identity(&fs::metadata(format!("/proc/{runtime}/fd/1"))?)? != proof.stdout {
+            return Err(denied());
+        }
     }
     let bytes = proc_bytes(&format!("/proc/{runtime}/cmdline"), 64 * 1024)?;
     let argv = bytes.strip_suffix(&[0]).ok_or_else(denied)?;
@@ -484,6 +590,18 @@ fn runtime_witness(
     })
 }
 
+fn pipe_identity(meta: &fs::Metadata) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::FileTypeExt;
+    if !meta.file_type().is_fifo() || meta.ino() == 0 { return Err(denied()); }
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn private_process(pid: u32, uid: u32) -> io::Result<bool> {
+    let status = proc_text(&format!("/proc/{pid}/status"), 16 * 1024)?;
+    Ok(crate::accounts::process_uids(&status)? == [uid; 4]
+        && crate::accounts::process_gids(&status)? == [uid; 4])
+}
+
 fn proc_stat(pid: u32) -> io::Result<(u32, u64)> {
     let text = proc_text(&format!("/proc/{pid}/stat"), 4096)?;
     let (_, suffix) = text.rsplit_once(") ").ok_or_else(denied)?;
@@ -519,11 +637,11 @@ fn cgroup_for(pid: u32) -> io::Result<String> {
     Ok(units[..=depth].join("/"))
 }
 
-fn ancestry(start: u32, target: u32, group: &str) -> io::Result<Vec<(u32, u64)>> {
+fn ancestry(start: u32, target: u32, group: &str, scope: &WitnessScope<'_>) -> io::Result<Vec<(u32, u64)>> {
     let mut next = proc_stat(start)?.0;
     let mut chain = Vec::new();
     for _ in 0..8 {
-        if next <= 1 || cgroup_for(next).as_deref().ok() != Some(group) {
+        if next <= 1 || scope.group(next).as_deref().ok() != Some(group) {
             break;
         }
         let (parent, started) = proc_stat(next)?;

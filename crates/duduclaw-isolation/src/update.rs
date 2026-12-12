@@ -6,13 +6,27 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{RequestId, Sha256Digest};
 use crate::ContractError;
 
-pub const ROOT_SSHSIG_NAMESPACE: &str = "duduclaw-root-metadata-v1@dudustudio";
-pub const RELEASE_SSHSIG_NAMESPACE: &str = "duduclaw-release-manifest-v1@dudustudio";
-pub const RUNTIME_SSHSIG_NAMESPACE: &str = "duduclaw-runtime-manifest-v1@dudustudio";
-pub const EMERGENCY_SSHSIG_NAMESPACE: &str = "duduclaw-emergency-v1@dudustudio";
+#[cfg(all(duduclaw_test_root, not(target_os = "linux")))]
+compile_error!("the disposable TEST trust build requires Linux");
+
+macro_rules! namespace {
+    ($role:literal) => {
+        if cfg!(duduclaw_test_root) {
+            concat!("duduclaw-TEST-", $role, "-v1@dudustudio")
+        } else {
+            concat!("duduclaw-", $role, "-v1@dudustudio")
+        }
+    };
+}
+
+pub const ROOT_SSHSIG_NAMESPACE: &str = namespace!("root-metadata");
+pub const RELEASE_SSHSIG_NAMESPACE: &str = namespace!("release-manifest");
+pub const RUNTIME_SSHSIG_NAMESPACE: &str = namespace!("runtime-manifest");
+pub const EMERGENCY_SSHSIG_NAMESPACE: &str = namespace!("emergency");
 /// Root-threshold authorization of one migration bundle (plan §3.2). Fixed in the
 /// verifier, never read from the bundle or its signature files.
-pub const MIGRATION_BUNDLE_SSHSIG_NAMESPACE: &str = "duduclaw-migration-bundle-v1@dudustudio";
+pub const MIGRATION_BUNDLE_SSHSIG_NAMESPACE: &str = namespace!("migration-bundle");
+pub const ROOT_SCHEMA_VERSION: u16 = if cfg!(duduclaw_test_root) { 2 } else { 1 };
 /// Legacy release minisign key, the other half of the transition dual signature
 /// (plan §3.2, design §8). Mirror of `duduclaw_core::publishers::OFFICIAL_PUBLISHER_KEY`:
 /// the root bootstrap verifier must not link duduclaw-core (sqlite, tokio, pty), so
@@ -136,6 +150,8 @@ pub enum OperatingSystem {
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseChannel {
     Stable,
+    #[cfg(duduclaw_test_root)]
+    Test,
 }
 
 /// Fixed installer destinations; package F maps these to root-owned paths (§8).
@@ -224,6 +240,10 @@ impl ReleaseManifest {
     pub fn validate(&self) -> Result<(), ContractError> {
         if self.schema_version != 1 {
             return Err(ContractError::UnsupportedVersion);
+        }
+        #[cfg(duduclaw_test_root)]
+        if self.channel != ReleaseChannel::Test {
+            return Err(ContractError::InvalidValue("TEST release channel"));
         }
         if self.serial == 0 || self.created_at_unix >= self.expires_at_unix
             || self.minimum_version > self.version
@@ -321,7 +341,7 @@ pub struct RootMetadata {
 
 impl RootMetadata {
     pub fn validate(&self) -> Result<(), ContractError> {
-        if self.schema_version != 1 {
+        if self.schema_version != ROOT_SCHEMA_VERSION {
             return Err(ContractError::UnsupportedVersion);
         }
         if self.version == 0 || self.expires_at_unix == 0
@@ -330,7 +350,14 @@ impl RootMetadata {
         {
             return Err(ContractError::InvalidValue("root threshold metadata"));
         }
+        #[cfg(not(duduclaw_test_root))]
         self.target_key.validate(TARGET_SK_APPLICATION, true)?;
+        #[cfg(duduclaw_test_root)]
+        if self.target_key.algorithm != SigningAlgorithm::Ed25519 || self.target_key.application.is_some()
+            || self.root_keys.iter().any(|key| key.algorithm != SigningAlgorithm::Ed25519)
+        {
+            return Err(ContractError::InvalidValue("TEST signing key role"));
+        }
         for (index, key) in self.root_keys.iter().enumerate() {
             key.validate(ROOT_SK_APPLICATION, false)?;
             if key.key_id == self.target_key.key_id || key.public_blob == self.target_key.public_blob
@@ -380,7 +407,7 @@ pub struct BundleAuthorization {
 
 impl BundleAuthorization {
     pub fn validate(&self) -> Result<(), ContractError> {
-        if self.schema_version != 1 {
+        if self.schema_version != ROOT_SCHEMA_VERSION {
             return Err(ContractError::UnsupportedVersion);
         }
         if self.product != Product::Duduclaw || self.expires_at_unix == 0 {

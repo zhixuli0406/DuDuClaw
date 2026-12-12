@@ -20,7 +20,12 @@ impl CompositeReadiness for InstalledComposite {
         let (generation, manifest) = duduclaw_updated::linux::service::verified_committed_generation()
             .map_err(|_| refused("已安裝的簽章世代無法驗證。"))?;
         match duduclaw_updated::linux::bootstrap_verify::fresh_marker().map_err(refused)? {
-            Some(marker) if marker == generation => return super::activation::verify(&manifest, generation),
+            Some(marker) if marker == generation => {
+                let runtime = super::activation::verify(&manifest, generation)?;
+                println!("registered Claude {} {} generation {}",
+                    runtime.version, hex::encode(runtime.sha256.0), hex::encode(generation.0));
+                return Ok(());
+            }
             Some(_) => return Err(refused("新機標記與已安裝世代不符。")),
             None => (),
         }

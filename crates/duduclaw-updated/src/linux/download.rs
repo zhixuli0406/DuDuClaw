@@ -4,7 +4,7 @@ use duduclaw_isolation::update::{Architecture, Product, ReleaseVersion};
 use crate::{Error, Result};
 
 pub struct Downloader { pub uid: u32, pub gid: u32 }
-pub struct Transfer { child: Child, output: ChildStdout, deadline: Instant }
+pub struct Transfer { child: Child, output: ChildStdout, deadline: Instant, direct_https: bool }
 impl Downloader {
     pub fn new(uid: u32, gid: u32) -> Result<Self> {
         if uid == 0 || gid == 0 || uid >= 60000 || gid >= 60000 { return Err(Error::Maintenance); }
@@ -17,12 +17,16 @@ impl Downloader {
         if product != Product::Duduclaw { return Err(Error::Incompatible); }
         let arch = match arch { Architecture::X86_64 => "x86_64", Architecture::Aarch64 => "aarch64" };
         let url = format!("https://github.com/zhixuli0406/DuDuClaw/releases/download/v{}/isolated-linux-{arch}-{asset}", crate::version_text(version));
-        self.url(&url)
+        self.url(&url, false)
     }
     pub fn latest(&self) -> Result<Transfer> {
-        self.url("https://api.github.com/repos/zhixuli0406/DuDuClaw/releases/latest")
+        self.url("https://api.github.com/repos/zhixuli0406/DuDuClaw/releases/latest", false)
     }
-    fn url(&self, url: &str) -> Result<Transfer> {
+    pub(super) fn claude(&self, descriptor: &crate::publication::ExternalClaude) -> Result<Transfer> {
+        descriptor.validate(descriptor.arch, &descriptor.version, descriptor.sha256)?;
+        self.url(&descriptor.source_url, true)
+    }
+    fn url(&self, url: &str, direct_https: bool) -> Result<Transfer> {
         let uid = self.uid;
         let gid = self.gid;
         // /usr/bin is a trusted OS executable, not release content. Clear all
@@ -34,13 +38,21 @@ impl Downloader {
         let mut command = Command::new("/usr/bin/curl");
         command.env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent").env("LC_ALL", "C")
             .current_dir("/").args(["-q", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
-                "--fail", "--silent", "--location", "--max-redirs", "3", "--connect-timeout", "15", "--max-time", "300",
-                "--user-agent", "DuDuClaw-isolated-updater", "--", url])
-            .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
+                "--fail", "--silent", "--connect-timeout", "15", "--max-time", "300",
+                "--user-agent", "DuDuClaw-isolated-updater"])
+            .stdin(Stdio::null()).stdout(Stdio::piped());
+        if direct_https {
+            // The signed supplier URL must return the artifact directly. The
+            // isolated curl child has neither credentials nor a destination fd.
+            command.args(["--write-out", "%{stderr}%{http_code}"]).stderr(Stdio::piped());
+        } else {
+            command.args(["--location", "--max-redirs", "3"]).stderr(Stdio::null());
+        }
+        command.args(["--", url]);
         drop_identity(&mut command, uid, gid);
         let mut child = command.spawn()?;
         let output = child.stdout.take().ok_or(Error::Maintenance)?;
-        Ok(Transfer { child, output, deadline: Instant::now() + Duration::from_secs(305) })
+        Ok(Transfer { child, output, deadline: Instant::now() + Duration::from_secs(305), direct_https })
     }
 }
 /// Shared by the downloader and its real uid/group acceptance test.
@@ -85,7 +97,13 @@ impl Transfer {
     pub fn finish(&mut self) -> Result<()> {
         loop {
             if let Some(status) = self.child.try_wait()? {
-                return if status.success() { Ok(()) } else { Err(Error::Maintenance) };
+                if !status.success() { return Err(Error::Maintenance); }
+                if self.direct_https {
+                    let mut response = Vec::new();
+                    self.child.stderr.take().ok_or(Error::Maintenance)?.take(4).read_to_end(&mut response)?;
+                    if response != b"200" { return Err(Error::Maintenance); }
+                }
+                return Ok(());
             }
             if Instant::now() >= self.deadline { return Err(Error::Maintenance); }
             std::thread::sleep(Duration::from_millis(20));

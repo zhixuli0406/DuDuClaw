@@ -59,8 +59,7 @@ impl LinuxEgress {
     pub fn new(dns: Box<dyn DnsEvidence>) -> Self { Self { dns, client: None } }
     fn client(&mut self) -> Result<&mut crate::egress::EgressControlClient> {
         if self.client.is_none() {
-            let (uid, gid) = os(crate::server::named_identity(c"duduclaw-egress"))?;
-            self.client = Some(os(crate::egress::EgressControlClient::connect(uid, gid))?);
+            self.client = Some(os(crate::egress::EgressControlClient::connect())?);
         }
         self.client.as_mut().ok_or_else(unavailable)
     }

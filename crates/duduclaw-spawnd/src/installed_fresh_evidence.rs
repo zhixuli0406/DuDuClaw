@@ -250,7 +250,11 @@ fn verify_program(manifest: &ReleaseManifest, target: InstallTarget, path: &str)
 }
 
 fn verify_fragment(fragment: &str, text: &str) -> io::Result<()> {
-    let directory = io(Directory::open(Path::new("/etc/systemd/system")))?;
+    verify_fragment_at("/etc/systemd/system", fragment, text)
+}
+
+fn verify_fragment_at(root: &str, fragment: &str, text: &str) -> io::Result<()> {
+    let directory = io(Directory::open(Path::new(root)))?;
     let file = io(directory.read(fragment))?;
     if file.metadata()?.mode() & 0o7777 != 0o644
         || io(directory.bytes(fragment, text.len()))? != text.as_bytes()
@@ -278,7 +282,11 @@ impl Bus {
     }
 
     fn load_matches(&self, unit: &Proxy<'_>, name: &str, fragment: &str) -> io::Result<()> {
-        let expected = format!("/etc/systemd/system/{fragment}");
+        self.load_matches_at(unit, name, "/etc/systemd/system", fragment)
+    }
+
+    fn load_matches_at(&self, unit: &Proxy<'_>, name: &str, root: &str, fragment: &str) -> io::Result<()> {
+        let expected = format!("{root}/{fragment}");
         let dropins: Vec<String> = io(unit.get_property("DropInPaths"))?;
         if io(unit.get_property::<String>("Id"))? != name
             || io(unit.get_property::<String>("LoadState"))? != "loaded"
@@ -300,14 +308,26 @@ impl Bus {
         executable: &str,
         arg: Option<&str>,
     ) -> io::Result<()> {
-        verify_fragment(fragment, text)?;
+        self.run_fixed_at("/etc/systemd/system", name, fragment, text, executable, arg)
+    }
+
+    fn run_fixed_at(
+        &self,
+        root: &str,
+        name: &str,
+        fragment: &str,
+        text: &str,
+        executable: &str,
+        arg: Option<&str>,
+    ) -> io::Result<()> {
+        verify_fragment_at(root, fragment, text)?;
         let manager = self.manager()?;
         let path: OwnedObjectPath = io(manager.call("LoadUnit", &(name,)))?;
         let unit = io(Proxy::new(&self.0, BUS, path.as_str(), UNIT))?;
         io(unit.call::<_, _, ()>("Ref", &()))?;
         let result = (|| {
             let service = io(Proxy::new(&self.0, BUS, path.as_str(), SERVICE))?;
-            self.load_matches(&unit, name, fragment)?;
+            self.load_matches_at(&unit, name, root, fragment)?;
             let argv: Vec<_> = std::iter::once(executable).chain(arg).collect();
             let expected_user = arg
                 .map(|_| duduclaw_isolation::ids::SELFTEST_USER)
@@ -338,7 +358,7 @@ impl Bus {
                     && invocation != before
                     && matches!(state.as_str(), "inactive" | "failed")
                 {
-                    self.load_matches(&unit, name, fragment)?;
+                    self.load_matches_at(&unit, name, root, fragment)?;
                     let recorded = start_record(&service, executable, &argv)?;
                     if state != "inactive"
                         || io(service.get_property::<String>("Result"))? != "success"
@@ -352,7 +372,7 @@ impl Bus {
                     {
                         return Err(denied());
                     }
-                    return verify_fragment(fragment, text);
+                    return verify_fragment_at(root, fragment, text);
                 }
                 if Instant::now() >= until {
                     let _: zbus::Result<OwnedObjectPath> =
@@ -442,41 +462,122 @@ impl Bus {
             return Err(denied());
         }
         let service = io(Proxy::new(&self.0, BUS, path.as_str(), SERVICE))?;
-        for key in ["IPAddressAllow", "IPAddressDeny"] {
-            type Rule = (i32, Vec<u8>, u32);
-            let mut actual: Vec<Rule> = io(service.get_property(key))?;
-            let mut expected = Vec::new();
-            for value in EGRESS_TEXT
-                .lines()
-                .filter_map(|line| {
-                    let (directive, value) = line.split_once('=')?;
-                    (directive == key).then_some(value)
-                })
-                .flat_map(str::split_whitespace)
-            {
-                let (address, length) = value.split_once('/').ok_or_else(denied)?;
-                let prefix = io(length.parse::<u32>())?;
-                let entry = match io(address.parse::<std::net::IpAddr>())? {
-                    std::net::IpAddr::V4(address) => {
-                        (libc::AF_INET, address.octets().to_vec(), prefix)
-                    }
-                    std::net::IpAddr::V6(address) => {
-                        (libc::AF_INET6, address.octets().to_vec(), prefix)
-                    }
-                };
-                expected.push(entry);
-            }
-            if actual.len() != expected.len() {
-                return Err(denied());
-            }
-            actual.sort_unstable();
-            expected.sort_unstable();
-            if actual != expected {
-                return Err(denied());
-            }
-        }
-        Ok(())
+        verify_egress_ip_rules(&service)
     }
+}
+
+fn verify_egress_ip_rules(service: &Proxy<'_>) -> io::Result<()> {
+    for key in ["IPAddressAllow", "IPAddressDeny"] {
+        type Rule = (i32, Vec<u8>, u32);
+        let mut actual: Vec<Rule> = io(service.get_property(key))?;
+        let mut expected = Vec::new();
+        for value in EGRESS_TEXT
+            .lines()
+            .filter_map(|line| {
+                let (directive, value) = line.split_once('=')?;
+                (directive == key).then_some(value)
+            })
+            .flat_map(str::split_whitespace)
+        {
+            let (address, length) = value.split_once('/').ok_or_else(denied)?;
+            let prefix = io(length.parse::<u32>())?;
+            let entry = match io(address.parse::<std::net::IpAddr>())? {
+                std::net::IpAddr::V4(address) => {
+                    (libc::AF_INET, address.octets().to_vec(), prefix)
+                }
+                std::net::IpAddr::V6(address) => {
+                    (libc::AF_INET6, address.octets().to_vec(), prefix)
+                }
+            };
+            expected.push(entry);
+        }
+        if actual.len() != expected.len() {
+            return Err(denied());
+        }
+        actual.sort_unstable();
+        expected.sort_unstable();
+        if actual != expected {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "claude-presign", debug_assertions))]
+pub(super) const PRESIGN_SSH_PROBE: &str = "/usr/local/libexec/duduclaw-claude-presign-ssh-probe";
+
+#[cfg(all(feature = "claude-presign", debug_assertions))]
+pub(super) fn presign_ssh_denied(account: &str, measure: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    use duduclaw_isolation::{ids, ssh_config::SshdEffective};
+
+    if !ids::employee_account_name_valid(account) { return Err(denied()); }
+    let context = format!("user={account},host=localhost,addr=127.0.0.1");
+    let read_config = || crate::accounts::linux::success(FRESH_SSHD, &["-T", "-C", &context]);
+    let config = read_config()?;
+    let facts = SshdEffective::parse(&config);
+    if !facts.denies_employees() || config.lines().filter(|line| line.starts_with("port ")).count() != 1 {
+        return Err(denied());
+    }
+    let instance = ids::probe_instance_text(account, facts.port.ok_or_else(denied)?).ok_or_else(denied)?;
+    let name = format!("{}{instance}.service", ids::ISOLATION_PROBE_UNIT_PREFIX);
+    let bus = Bus::connect()?;
+    let listener = bus.ssh_listener()?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let started = Instant::now();
+    measure()?;
+    let fragment = PROBE_TEXT.replace(
+        "ExecStart=/usr/lib/duduclaw/duduclaw-isolation-probe %i",
+        &format!("ExecStart={PRESIGN_SSH_PROBE} %i"),
+    );
+    bus.run_fixed_at("/run/systemd/system", &name, PROBE_TEMPLATE, &fragment, PRESIGN_SSH_PROBE, Some(&instance))?;
+    measure()?;
+    if started.elapsed() >= Duration::from_secs(60) || fs::read_to_string("/proc/sys/kernel/random/boot_id")? != boot
+        || bus.ssh_listener()? != listener || read_config()? != config {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "claude-presign", debug_assertions))]
+pub(super) const PRESIGN_EGRESS: &str = "/usr/local/libexec/duduclaw-claude-presign-egress";
+
+#[cfg(all(feature = "claude-presign", debug_assertions))]
+pub(super) fn presign_egress_unit() -> io::Result<(u32, u64)> {
+    const ROOT: &str = "/run/systemd/system";
+    const SOCKET: &str = "duduclaw-egress.socket";
+    const SERVICE_NAME: &str = "duduclaw-egress.service";
+    let service_text = EGRESS_TEXT.replace("/opt/duduclaw/bin/duduclaw-egress", PRESIGN_EGRESS);
+    let socket_text = include_str!("../../duduclaw-egress/systemd/duduclaw-egress.socket");
+    verify_fragment_at(ROOT, SOCKET, socket_text)?;
+    verify_fragment_at(ROOT, SERVICE_NAME, &service_text)?;
+    let bus = Bus::connect()?;
+    let socket_path: OwnedObjectPath = io(bus.manager()?.call("GetUnit", &(SOCKET,)))?;
+    let socket = io(Proxy::new(&bus.0, BUS, socket_path.as_str(), UNIT))?;
+    bus.load_matches_at(&socket, SOCKET, ROOT, SOCKET)?;
+    let service_path: OwnedObjectPath = io(bus.manager()?.call("GetUnit", &(SERVICE_NAME,)))?;
+    let service_unit = io(Proxy::new(&bus.0, BUS, service_path.as_str(), UNIT))?;
+    bus.load_matches_at(&service_unit, SERVICE_NAME, ROOT, SERVICE_NAME)?;
+    for unit in [socket, service_unit] {
+        if io(unit.get_property::<String>("ActiveState"))? != "active" {
+            return Err(denied());
+        }
+    }
+    let service = io(Proxy::new(&bus.0, BUS, service_path.as_str(), SERVICE))?;
+    let identity = duduclaw_isolation::ids::EGRESS_USER;
+    if io(service.get_property::<String>("User"))? != identity
+        || io(service.get_property::<String>("Group"))? != identity
+        || !io(service.get_property::<bool>("NoNewPrivileges"))?
+    {
+        return Err(denied());
+    }
+    verify_egress_ip_rules(&service)?;
+    start_record(&service, PRESIGN_EGRESS, &[PRESIGN_EGRESS])?;
+    let pid: u32 = io(service.get_property("MainPID"))?;
+    let started: u64 = io(service.get_property("ExecMainStartTimestampMonotonic"))?;
+    if pid <= 1 || started == 0 {
+        return Err(denied());
+    }
+    Ok((pid, started))
 }
 
 fn start_record(service: &Proxy<'_>, path: &str, argv: &[&str]) -> io::Result<ExecStart> {

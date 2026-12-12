@@ -54,7 +54,7 @@ pub fn run(slot: UpdateSlot) -> Result<()> {
         Some(expected) => {
             let (digest, manifest) = verified_state_generation(&state, true)?;
             if expected != digest || state.selector.trial_slot.is_some() { return Err(Error::Maintenance); }
-            crate::publication::validate_fresh_manifest(&manifest)?;
+            super::external_runtime::registered(digest, &manifest)?;
             true
         }
     };

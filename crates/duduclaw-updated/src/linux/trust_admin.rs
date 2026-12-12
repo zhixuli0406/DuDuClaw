@@ -27,10 +27,17 @@ pub(super) fn ledger() -> Result<TrustLedger> { ledger_at(super::now()?) }
 pub(super) fn ledger_at(now: u64) -> Result<TrustLedger> {
     let state = Directory::open(Path::new(STATE_ROOT))?;
     match state.json::<TrustLedger>("trust-ledger.json") {
-        Ok(ledger) => { ledger.current(now)?; Ok(ledger) }
+        Ok(ledger) => {
+            #[cfg(duduclaw_test_root)]
+            require_test_pin(ledger.pin)?;
+            ledger.current(now)?;
+            Ok(ledger)
+        }
         Err(error) if missing(&error) => {
             let config = Directory::open(Path::new(CONFIG_ROOT))?;
             let bundle: BootstrapBundle = config.json("trust.json")?;
+            #[cfg(duduclaw_test_root)]
+            require_test_pin(bundle.pin)?;
             let installed: State = state.json("state.json")?;
             installed.validate()?;
             let active_name = match installed.selector.active {
@@ -42,6 +49,14 @@ pub(super) fn ledger_at(now: u64) -> Result<TrustLedger> {
         }
         Err(error) => Err(error),
     }
+}
+
+#[cfg(duduclaw_test_root)]
+fn require_test_pin(pin: Sha256Digest) -> Result<()> {
+    if super::bootstrap_verify::pinned_root()?.0 != pin {
+        return Err(Error::Signature);
+    }
+    Ok(())
 }
 /// Pure: the ledger derived from trust.json, state.json and the state's active slot
 /// receipt. The root entry is stamped `now`; the release keeps the receipt's time.

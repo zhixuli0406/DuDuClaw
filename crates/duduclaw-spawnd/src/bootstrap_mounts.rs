@@ -110,6 +110,12 @@ pub struct PreparedMounts {
     pub projection_run: RunHandle,
 }
 
+fn read_only_runtime(path: &Path) -> io::Result<OwnedFd> {
+    let source = trusted_directory(path)?;
+    let readonly = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSYMFOLLOW;
+    detached_clone(source.as_fd(), readonly)
+}
+
 /// At most two bounded 512 MiB hashes, five tiny projection files and five
 /// detached mount clones. Invoke in the supervised B1 preparation worker; the
 /// CPU/read loop checks its deadline, but blocked kernel I/O needs worker fencing.
@@ -122,9 +128,7 @@ pub fn prepare(plan: &BootstrapPlan, storage: &AttachedStorage, anchors: &RootPu
     // The initial B1 seam narrows all work mounts to noexec. Profiles requiring
     // executable workspace content must declare a reviewed explicit policy.
     let work = detached_clone(storage.work.as_fd(), MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC)?;
-    let runtime_anchor = trusted_directory(&anchors.runtime)?;
-    let readonly = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSYMFOLLOW;
-    let runtime = detached_clone(runtime_anchor.as_fd(), readonly)?;
+    let runtime = read_only_runtime(&anchors.runtime)?;
     let projection = employee_projection(anchors, plan.employee)?;
     let home = super::native_home::prepare(persistent_home, work.as_fd(), projection.as_fd(), plan.uid, plan.gid)?;
     let etc_anchor = publish_projection(anchors, plan)?;
@@ -385,6 +389,80 @@ pub(crate) fn verify_mcp_projection(mounts: &PreparedMounts,
         if opened.identity.bytes != contents.len() as u64 || opened.identity.mount_id != mount_id { return Err(invalid()); }
     }
     Ok(mount_id)
+}
+
+/// Check the exact detached runtime mount that B2 will receive and bind it to
+/// the same generation directory that was read back from the installer.
+pub(crate) fn verify_fresh_runtime(
+    mounts: &PreparedMounts,
+    registered: &Path,
+    expected: &[duduclaw_isolation::update::ReleaseArtifact; 3],
+) -> io::Result<()> {
+    if mounts.script.is_some() {
+        return Err(invalid());
+    }
+    verify_runtime_members(mounts.runtime.as_fd(), &mounts.executable, registered, expected)
+}
+
+#[cfg(all(feature = "claude-presign", debug_assertions))]
+pub(crate) fn verify_presign_runtime(
+    registry: &Path,
+    expected: &[duduclaw_isolation::update::ReleaseArtifact; 3],
+) -> io::Result<()> {
+    let runtime = read_only_runtime(registry)?;
+    let executable = open_verified(runtime.as_fd(), &expected[0].id, expected[0].sha256,
+        true, Instant::now() + Duration::from_secs(15))?;
+    verify_runtime_members(runtime.as_fd(), &executable, registry, expected)
+}
+
+fn verify_runtime_members(
+    runtime: BorrowedFd<'_>,
+    executable: &VerifiedExecutable,
+    registered: &Path,
+    expected: &[duduclaw_isolation::update::ReleaseArtifact; 3],
+) -> io::Result<()> {
+    let actual = identity(runtime)?;
+    let source = trusted_directory(registered)?;
+    let source = identity(source.as_fd())?;
+    if (actual.inode, actual.device_major, actual.device_minor)
+        != (source.inode, source.device_major, source.device_minor)
+        || actual.mode & 0o7777 != 0o755 {
+        return Err(invalid());
+    }
+    let mut flags: libc::statvfs = unsafe { mem::zeroed() };
+    let readonly = libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV;
+    if unsafe { libc::fstatvfs(runtime.as_raw_fd(), &mut flags) } != 0
+        || flags.f_flag & readonly != readonly {
+        return Err(invalid());
+    }
+    let mut count = 0;
+    for entry in fs::read_dir(format!("/proc/self/fd/{}", runtime.as_raw_fd()))? {
+        let name = entry?.file_name();
+        if count == expected.len() || !expected.iter().any(|a| name == OsStr::new(&a.id)) {
+            return Err(invalid());
+        }
+        count += 1;
+    }
+    if count != expected.len() {
+        return Err(invalid());
+    }
+    let check = |opened: &VerifiedExecutable, artifact: &duduclaw_isolation::update::ReleaseArtifact| {
+        if opened.digest != artifact.sha256 || opened.identity.bytes != artifact.size_bytes
+            || opened.identity.mode & 0o7777 != u32::from(artifact.mode)
+            || opened.identity.mount_id != actual.mount_id
+            || identity(opened.fd.as_fd())? != opened.identity {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    let [claude, forwarder, bridge] = expected;
+    check(executable, claude)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    for artifact in [forwarder, bridge] {
+        let file = open_verified(runtime, &artifact.id, artifact.sha256, true, deadline)?;
+        check(&file, artifact)?;
+    }
+    Ok(())
 }
 
 /// Enumerate crash residues without accepting arbitrary directory names. The
@@ -661,5 +739,53 @@ mod tests {
         drop(verified); drop(mount); drop(source); drop(projection);
         fs::remove_file(root.join(&other_name)).unwrap(); fs::remove_dir(root.join(&employee_name)).unwrap();
         fs::remove_file(root.join("fixture")).unwrap(); fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires root and CAP_SYS_ADMIN on disposable Linux VM; never executes the fixtures"]
+    fn iso_root_fresh_runtime_projection_binds_members_and_source() {
+        use duduclaw_isolation::{ids::RunId, update::{InstallTarget, ReleaseArtifact}};
+        use duduclaw_updated::linux::external_runtime::{BRIDGE, FORWARDER};
+        use duduclaw_updated::publication::CLAUDE_ENTRY;
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let scratch = tempfile::Builder::new().prefix("duduclaw-runtime-mount-test-").tempdir_in("/run").unwrap();
+        let root = scratch.path().join("registry");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        let expected = [
+            (CLAUDE_ENTRY, InstallTarget::RuntimeEntry { registry_id: "vendor-claude".into() }),
+            (FORWARDER, InstallTarget::EgressForwarder),
+            (BRIDGE, InstallTarget::McpBridge),
+        ].map(|(name, install_target)| {
+            let contents = format!("\x7fELF-{name}");
+            fs::write(root.join(name), &contents).unwrap();
+            fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+            ReleaseArtifact {
+                id: name.into(), sha256: Sha256Digest(Sha256::digest(contents.as_bytes()).into()),
+                size_bytes: contents.len() as u64, mode: 0o755, install_target,
+            }
+        });
+        let source = trusted_directory(&root).unwrap();
+        let clone = |flags| {
+            let runtime = detached_clone(source.as_fd(), flags).unwrap();
+            let executable = open_verified(runtime.as_fd(), CLAUDE_ENTRY, expected[0].sha256, true,
+                Instant::now() + Duration::from_secs(5)).unwrap();
+            PreparedMounts {
+                home: source.try_clone().unwrap(), work: source.try_clone().unwrap(),
+                projection: source.try_clone().unwrap(), etc: source.try_clone().unwrap(),
+                runtime, executable, script: None, projection_run: RunHandle(RunId([2; 16])),
+            }
+        };
+        let flags = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSYMFOLLOW;
+        let mounts = clone(flags);
+        assert!(verify_fresh_runtime(&mounts, &root, &expected).is_ok());
+        assert!(verify_fresh_runtime(&mounts, scratch.path(), &expected).is_err());
+        assert!(verify_fresh_runtime(&clone(flags & !MOUNT_ATTR_RDONLY), &root, &expected).is_err());
+        fs::set_permissions(root.join(BRIDGE), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify_fresh_runtime(&mounts, &root, &expected).is_err());
+        fs::remove_file(root.join(BRIDGE)).unwrap();
+        assert!(verify_fresh_runtime(&mounts, &root, &expected).is_err());
     }
 }

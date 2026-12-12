@@ -4236,6 +4236,21 @@ pub fn entry_point_blocking() {
 }
 
 pub async fn entry_point() {
+    #[cfg(duduclaw_test_root)]
+    {
+        if std::env::args_os().skip(1).eq([std::ffi::OsString::from("print-license-issuer")]) {
+            let Some(key) = duduclaw_gateway::license_runtime::test_license_build_identity() else {
+                eprintln!("TEST issuer was not compiled into this build");
+                std::process::exit(1);
+            };
+            println!("TEST-LICENSE {key}");
+            return;
+        }
+        if duduclaw_updated::linux::bootstrap_verify::require_disposable_test_host().is_err() {
+            eprintln!("TEST build requires its disposable-host declaration");
+            std::process::exit(1);
+        }
+    }
     let cli = Cli::parse();
     // Import must precede even CLI logging/OTLP and redaction initialization.
     // An explicit import environment never falls through to another command.

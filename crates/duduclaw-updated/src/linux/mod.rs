@@ -2,6 +2,7 @@
 pub mod files;
 pub mod transport;
 pub mod download;
+pub mod external_runtime;
 pub mod service;
 pub mod launcher;
 pub mod activation;
