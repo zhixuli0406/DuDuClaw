@@ -11,6 +11,16 @@ Owner instruction, 2026-10-03: 「每次有新功能與修復時都開分支」.
 - Release lanes: `minor`/`major` require the full signed delivery review; `hotfix` (deprecated alias: `patch`) auto-signs five unchanged delivery items and publishes all channels. Hotfix fixes and bump PRs use owner admin merge after `Rust ubuntu-latest` succeeds.
 - Opening a branch is not permission to merge or release. Merging a PR and cutting a release stay the owner's decision.
 
+## 主動回報到 Claude Duet
+每當完成一個段落（功能、修正、發版、審查告一段落），或遇到需要 Louis 決定的事，回報一則。一般進度不要傳，每個段落最多一則。回報是一則簡短繁中文字：做完了什麼；或待決事項、各選項一句話、你的建議。先執行 `echo "$DUET_SESSION"` 看自己是哪一種 session：
+
+- **有值（duet-bridge 開的 session，名稱是 `duet-…`）**：「等你回覆／等你允許工具／需要信任資料夾」這些狀態由 duet-bridge 的 hook 自動記錄，不必另外回報。要回報時：
+  1. 執行 `~/.config/duet-bridge/bin/duet-note "<回報>"`，把回報記成 DuDuClaw 的事件。
+  2. 用 Claude Code 內建的 RemoteTrigger 工具叫醒「duet-bridge → DuDuClaw 回報」（action `run`，trigger_id `trig_01Wq5zcR5UnhgF7CVgx3C9wX`，body `{"text": "wake"}`），它會讀事件並貼到 Claude Duet 的「duduclaw-回報」頻道。
+- **沒有值（其他 session）**：用 RemoteTrigger 觸發「Mac 推播」排程（action `run`，trigger_id `trig_01UWYbWKkGPE34suLVLPNN4Y`，body `{"text": "<回報>"}`），排程會把回報貼到「Mac 推播」頻道。
+
+兩種都要在觸發後用 `get_run_log` 確認出現 `post_message`，失敗就把錯誤原文告訴 Louis，不改用其他方式。
+
 
 ## Where the detail lives
 
