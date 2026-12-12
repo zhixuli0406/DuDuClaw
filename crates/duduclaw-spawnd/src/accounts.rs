@@ -222,7 +222,7 @@ fn start_ticks(stat: &str) -> io::Result<u64> {
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(crate) mod linux {
     use super::*;
     use crate::registry::{root_path, AccountHost};
     use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, os::{fd::OwnedFd, unix::{fs::OpenOptionsExt, net::UnixStream}},
@@ -275,10 +275,16 @@ mod linux {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    fn success(path: &str, args: &[&str]) -> io::Result<String> {
+    pub(crate) fn success(path: &str, args: &[&str]) -> io::Result<String> {
         let (status, text) = command(path, args)?;
         if status != 0 { return Err(denied()); }
         Ok(text)
+    }
+
+    pub(crate) fn sshd_extra_options() -> io::Result<bool> {
+        let Some(text) = optional_text(Path::new("/etc/default/ssh"))? else { return Ok(true); };
+        Ok(text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .any(|line| !matches!(line, "SSHD_OPTS=" | "SSHD_OPTS=\"\"" | "SSHD_OPTS=''")))
     }
 
     fn replace_root_file(path: &Path, text: &str) -> io::Result<()> {

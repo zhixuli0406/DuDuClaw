@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { screen } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { renderWithProviders } from '@/test/render';
 import { SidebarProvider } from '@/components/mds';
 import { PetStudioPage } from './PetStudioPage';
@@ -46,4 +46,25 @@ describe('PetStudioPage', () => {
     expect(invoke).toHaveBeenCalledWith('pet_list', undefined);
     expect(invoke).toHaveBeenCalledWith('pet_model_status', undefined);
   });
+});
+
+it('distinguishes a hidden mascot from the visible built-in cat', async () => {
+  let visible = false;
+  const invoke = vi.fn(async (cmd: string, args?: { builtin?: boolean }) => {
+    if (cmd === 'pet_list') return [];
+    if (cmd === 'pet_is_visible') return visible;
+    if (cmd === 'pet_activate') visible = args?.builtin === true;
+    return null;
+  });
+  vi.stubGlobal('__TAURI__', { core: { invoke } });
+  try {
+    renderPage();
+    const show = await screen.findByRole('button', { name: 'Put on desktop' });
+    expect(screen.queryByText('On desktop')).toBeNull();
+    fireEvent.click(show);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('pet_activate', { slug: null, builtin: true }));
+    expect(await screen.findByText('On desktop')).toBeInTheDocument();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

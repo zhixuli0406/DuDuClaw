@@ -468,11 +468,7 @@ fn launch(plan: TrustedRun, fds: Vec<OwnedFd>, ready: probe::Readiness, mut mach
     let write = unsafe { OwnedFd::from_raw_fd(pipe[1]) };
     let failure = FailurePage::new()?;
     super::checked(unsafe { libc::unshare(libc::CLONE_NEWPID) }, Error::Namespace)?;
-    let mut pidfd = -1;
-    let mut args = CloneArgs::default(); args.flags = libc::CLONE_PIDFD as u64;
-    args.pidfd = (&mut pidfd as *mut i32) as u64; args.exit_signal = libc::SIGCHLD as u64;
-    let child = unsafe { libc::syscall(libc::SYS_clone3, &args, std::mem::size_of_val(&args)) };
-    if child < 0 { return Err(Error::Process); }
+    let (child, pidfd) = unsafe { clone_pid_namespace_init()? };
     machine.advance(Stage::PidNamespace)?;
     if child > 0 {
         let status = read.into_raw_fd();
@@ -495,11 +491,25 @@ fn launch(plan: TrustedRun, fds: Vec<OwnedFd>, ready: probe::Readiness, mut mach
     }
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct CloneArgs {
-    flags: u64, pidfd: u64, child_tid: u64, parent_tid: u64, exit_signal: u64,
-    stack: u64, stack_size: u64, tls: u64, set_tid: u64, set_tid_size: u64, cgroup: u64,
+/// Fork semantics with an atomic pidfd, using the fixed x86_64/aarch64 ABI.
+/// The new PID namespace comes from the preceding unshare. This clone passes
+/// no namespace flags, and the existing systemd filters can inspect all flags.
+pub unsafe fn clone_pid_namespace_init() -> Result<(libc::pid_t, RawFd)> {
+    let mut pidfd: libc::c_int = -1;
+    let flags = (libc::CLONE_PIDFD | libc::SIGCHLD) as libc::c_ulong;
+    // The final child-tid and TLS slots are both zero on either architecture.
+    let child = unsafe {
+        libc::syscall(libc::SYS_clone, flags, 0usize, &mut pidfd as *mut libc::c_int, 0usize, 0usize)
+    };
+    if child < 0 { return Err(Error::Process); }
+    if child > 0 && pidfd < 0 {
+        // The child is ours and cannot enter the runtime before supervisor release.
+        unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL); }
+        while unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0) } < 0
+            && super::errno() == libc::EINTR {}
+        return Err(Error::Process);
+    }
+    Ok((child as libc::pid_t, pidfd))
 }
 
 /// A fixed error word bridges the interval after the exact fd sweep and before
@@ -817,7 +827,7 @@ fn arm_drain_alarm(ms: u64) {
     unsafe { libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()); }
 }
 
-fn restrict_filesystem(abi: u32) -> Result<()> {
+pub fn restrict_filesystem(abi: u32) -> Result<()> {
     let policy = Policy::for_abi(abi).map_err(|_| Error::Landlock)?;
     let mut roots = Vec::new();
     // One table: HX publication check 6 is computed against exactly this list.

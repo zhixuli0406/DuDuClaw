@@ -3675,6 +3675,21 @@ mod compat_feature_gate_tests {
 
 #[derive(Subcommand)]
 enum ServiceCommands {
+    #[command(hide = true)]
+    BootstrapContinue {
+        #[arg(long, required = true)]
+        protected_linux: bool,
+        #[arg(long)]
+        mode: String,
+        #[arg(long)]
+        generation: String,
+        #[arg(long)]
+        dns_upstream: Option<std::net::SocketAddr>,
+        #[arg(long)]
+        host_public_address: Vec<std::net::IpAddr>,
+        #[arg(long)]
+        enable_now: bool,
+    },
     /// Check protected Linux installation and isolation readiness without starting services
     Readiness {
         #[arg(long, required = true)]
@@ -4221,6 +4236,21 @@ pub fn entry_point_blocking() {
 }
 
 pub async fn entry_point() {
+    #[cfg(duduclaw_test_root)]
+    {
+        if std::env::args_os().skip(1).eq([std::ffi::OsString::from("print-license-issuer")]) {
+            let Some(key) = duduclaw_gateway::license_runtime::test_license_build_identity() else {
+                eprintln!("TEST issuer was not compiled into this build");
+                std::process::exit(1);
+            };
+            println!("TEST-LICENSE {key}");
+            return;
+        }
+        if duduclaw_updated::linux::bootstrap_verify::require_disposable_test_host().is_err() {
+            eprintln!("TEST build requires its disposable-host declaration");
+            std::process::exit(1);
+        }
+    }
     let cli = Cli::parse();
     // Import must precede even CLI logging/OTLP and redaction initialization.
     // An explicit import environment never falls through to another command.
@@ -5671,6 +5701,11 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
             },
         },
         Commands::Ops(OpsCommands::Service { command }) => match command {
+            ServiceCommands::BootstrapContinue { protected_linux: _, mode, generation, dns_upstream,
+                host_public_address, enable_now } => service::protected_linux::bootstrap_continue(
+                    &mode, &generation, duduclaw_updated::bootstrap_cli::Forwarded {
+                        dns_upstream, host_public_addresses: host_public_address, enable_now,
+                    }),
             ServiceCommands::Readiness { protected_linux: _ } => service::protected_linux::readiness(),
             ServiceCommands::ProtectedLinux { command } => {
                 service::protected_linux::policy::handle(command)

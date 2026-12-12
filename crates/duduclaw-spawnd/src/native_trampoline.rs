@@ -168,6 +168,45 @@ fn launcher_plan(profile: LauncherProfile, control: OwnedFd)
 pub struct NativeTrampoline { installation: Box<dyn Installation>, runs: BTreeMap<RunId, Pending> }
 impl NativeTrampoline {
     pub fn new(installation: Box<dyn Installation>) -> Self { Self { installation, runs: BTreeMap::new() } }
+
+    #[cfg(all(feature = "claude-presign", debug_assertions))]
+    pub(crate) fn bind_presign_unit(&mut self, run: RunHandle, unit: &crate::systemd::linux::StartedUnit,
+        cancelled: Arc<AtomicBool>) -> Result<()> {
+        if unit.presign_run() != Some(run.0) { return Err(unavailable()); }
+        self.bind_checked_unit(run, unit, cancelled)
+    }
+
+    fn bind_checked_unit(&mut self, run: RunHandle, unit: &crate::systemd::linux::StartedUnit,
+        cancelled: Arc<AtomicBool>) -> Result<()> {
+        let pending = self.runs.get_mut(&run.0).ok_or(ErrorCode::NotFound)?;
+        if pending.cancelled.is_some()
+            || !unit.cgroup.starts_with("/sys/fs/cgroup") || cancelled.load(Ordering::Acquire) { return Err(unavailable()); }
+        // StartedUnit can only be obtained from Systemd's checked start/adopt.
+        // The monitor has installed this cgroup before releasing the B2 barrier.
+        let challenge = checked(bootstrap::receive_challenge(pending.socket.as_raw_fd()))?;
+        let (mut plan, mut rights) = pending.manifest.take().ok_or_else(unavailable)?;
+        if plan.launcher.is_some() {
+            // The waiting trampoline is the unit's only process: spawnd, as root
+            // outside the unit's mount namespace, builds the HX cgroup leaves now,
+            // before any employee-uid process exists (D8 revision §2.4 [F6]).
+            match crate::helper_cgroup::linux::prepare_run(&unit.cgroup) {
+                Ok((cgroups, fds)) => { rights.extend(fds); pending.cgroups = Some(cgroups); }
+                Err(reason) => {
+                    // Fail closed for helpers only; the run starts without a launcher.
+                    let keep = rights.len().checked_sub(pending.launcher_rights).ok_or_else(unavailable)?;
+                    rights.truncate(keep);
+                    plan.launcher = None;
+                    pending.control = None; pending.helper_table.clear();
+                    pending.helpers = HelperState::Unavailable(reason.as_reason());
+                }
+            }
+        }
+        if cancelled.load(Ordering::Acquire) { return Err(unavailable()); }
+        let raw: Vec<_> = rights.iter().map(AsRawFd::as_raw_fd).collect();
+        checked(sealed_registry::send(pending.socket.as_raw_fd(), challenge, run.0, plan, &raw))?;
+        pending.cancelled = Some(cancelled);
+        Ok(())
+    }
 }
 impl Default for NativeTrampoline { fn default() -> Self { Self::new(Box::new(MissingInstallation)) } }
 impl Trampoline for NativeTrampoline {
@@ -252,34 +291,8 @@ impl Trampoline for NativeTrampoline {
         Ok(PreparedBootstrap { bootstrap_for_unit })
     }
     fn bind_unit(&mut self, run: RunHandle, unit: &crate::systemd::linux::StartedUnit, cancelled: Arc<AtomicBool>) -> Result<()> {
-        let pending = self.runs.get_mut(&run.0).ok_or(ErrorCode::NotFound)?;
-        if pending.cancelled.is_some() || crate::systemd::parse_run_unit(&unit.name) != Some(run.0)
-            || !unit.cgroup.starts_with("/sys/fs/cgroup") || cancelled.load(Ordering::Acquire) { return Err(unavailable()); }
-        // StartedUnit can only be obtained from Systemd's checked start/adopt.
-        // The monitor has installed this cgroup before releasing the B2 barrier.
-        let challenge = checked(bootstrap::receive_challenge(pending.socket.as_raw_fd()))?;
-        let (mut plan, mut rights) = pending.manifest.take().ok_or_else(unavailable)?;
-        if plan.launcher.is_some() {
-            // The waiting trampoline is the unit's only process: spawnd, as root
-            // outside the unit's mount namespace, builds the HX cgroup leaves now,
-            // before any employee-uid process exists (D8 revision §2.4 [F6]).
-            match crate::helper_cgroup::linux::prepare_run(&unit.cgroup) {
-                Ok((cgroups, fds)) => { rights.extend(fds); pending.cgroups = Some(cgroups); }
-                Err(reason) => {
-                    // Fail closed for helpers only; the run starts without a launcher.
-                    let keep = rights.len().checked_sub(pending.launcher_rights).ok_or_else(unavailable)?;
-                    rights.truncate(keep);
-                    plan.launcher = None;
-                    pending.control = None; pending.helper_table.clear();
-                    pending.helpers = HelperState::Unavailable(reason.as_reason());
-                }
-            }
-        }
-        if cancelled.load(Ordering::Acquire) { return Err(unavailable()); }
-        let raw: Vec<_> = rights.iter().map(AsRawFd::as_raw_fd).collect();
-        checked(sealed_registry::send(pending.socket.as_raw_fd(), challenge, run.0, plan, &raw))?;
-        pending.cancelled = Some(cancelled);
-        Ok(())
+        if unit.installed_run() != Some(run.0) { return Err(unavailable()); }
+        self.bind_checked_unit(run, unit, cancelled)
     }
     fn poll(&mut self, run: RunHandle) -> Result<HostProgress> {
         let occupied_mounts: Vec<_> = self.runs.values().filter_map(|pending|

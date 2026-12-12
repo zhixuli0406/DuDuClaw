@@ -1,10 +1,10 @@
-//! Bake a single pixel-art sprite into a Codex Pets / openpets spritesheet.
+//! Bake a single pixel-art sprite into a v2 pixel pet spritesheet.
 //!
 //! Takes one background-removed, pixel-quantised cutout (see `pixelate`) and
-//! synthesises an 8-column × 9-row grid of animation frames using only
+//! synthesises an 8-column × 11-row grid of animation frames using only
 //! deterministic geometric transforms (scale / translate / horizontal flip /
-//! shear) — no drawing model, no external API. Each row is one animation state,
-//! ordered to match openpets so the sheet drops into that ecosystem:
+//! shear) — no drawing model, no external API. The first nine rows are animation loops.
+//! The last two contain sixteen addressable poses, clockwise from twelve o’clock.
 //!
 //! | row | state          | motion signature                              |
 //! |-----|----------------|-----------------------------------------------|
@@ -15,7 +15,7 @@
 //! | 4   | jumping        | rises + stretches at the apex                 |
 //! | 5   | failed         | droops down, slumped                          |
 //! | 6   | waiting        | slow, shallow breath                          |
-//! | 7   | running        | upright bounce (no lean)                      |
+//! | 7   | running        | focused, small work pulses                      |
 //! | 8   | review         | small forward nod                             |
 //!
 //! Every cell begins fully transparent, so a sheet composited from a cutout with
@@ -47,10 +47,15 @@ pub const ROWS: [&str; 9] = [
     "review",
 ];
 
+/// Only these cells are animated. Remaining cells in each row stay transparent.
+pub const FRAMES: [u32; ROWS.len()] = [6, 8, 8, 4, 5, 8, 6, 6, 6];
+pub const LOOK_COUNT: u32 = 16;
+pub const MAX_BYTES: usize = 20 * 1024 * 1024;
+
 /// Total spritesheet width (`COLS · FRAME_W`).
 pub const SHEET_W: u32 = COLS * FRAME_W;
-/// Total spritesheet height (`ROWS · FRAME_H`).
-pub const SHEET_H: u32 = FRAME_H * ROWS.len() as u32;
+/// Total height including two rows of static directional poses.
+pub const SHEET_H: u32 = FRAME_H * (ROWS.len() as u32 + LOOK_COUNT / COLS);
 
 // Fitting: the base sprite is scaled to sit inside the cell, feet near the
 // bottom so poses share a consistent ground line. FIT_H leaves ~40px of cell
@@ -88,12 +93,13 @@ impl Transform {
     }
 }
 
-/// Compute the transform for `(row, frame)`. `phase` is `frame / COLS` in
+/// Compute the transform for `(row, frame)`. `phase` is `frame / FRAMES[row]` in
 /// `[0,1)`; a full sine period over the row keeps every animation seamless.
 fn transform_for(row: usize, frame: u32) -> Transform {
-    let phase = frame as f32 / COLS as f32;
+    let phase = frame as f32 / FRAMES[row] as f32;
     let wave = (phase * std::f32::consts::TAU).sin(); // one loop over the row
     let bounce = wave.abs();
+    let lead = (phase * std::f32::consts::TAU).cos();
     let mut t = Transform::identity();
     match row {
         // idle — breathing.
@@ -101,11 +107,12 @@ fn transform_for(row: usize, frame: u32) -> Transform {
             t.scale_y = 1.0 + 0.05 * wave;
             t.scale_x = 1.0 - 0.025 * wave;
             t.dy = -3.0 * wave;
+            t.shear = 1.6 * lead;
         }
         // running-right — forward lean + bounce + gait sway.
         1 => {
             t.dy = -14.0 * bounce;
-            t.dx = 5.0 * wave;
+            t.dx = 5.0 * wave + 2.0 * lead;
             t.shear = 11.0 + 5.0 * wave;
             t.scale_y = 1.0 + 0.05 * bounce;
             t.scale_x = 1.0 - 0.03 * bounce;
@@ -113,7 +120,7 @@ fn transform_for(row: usize, frame: u32) -> Transform {
         // running-left — mirror of running-right.
         2 => {
             t.dy = -14.0 * bounce;
-            t.dx = -5.0 * wave;
+            t.dx = -5.0 * wave - 2.0 * lead;
             t.shear = -(11.0 + 5.0 * wave);
             t.scale_y = 1.0 + 0.05 * bounce;
             t.scale_x = 1.0 - 0.03 * bounce;
@@ -121,12 +128,13 @@ fn transform_for(row: usize, frame: u32) -> Transform {
         }
         // waving — big side-to-side rock.
         3 => {
-            t.shear = 15.0 * wave;
+            t.shear = 12.0 * wave + 2.0 * lead;
             t.dy = -3.0 * bounce;
             t.scale_x = 1.0 + 0.03 * wave;
         }
         // jumping — full arc: crouch, launch, stretch at the apex.
         4 => {
+            let bounce = [0.0, 0.55, 1.0, 0.64, 0.12][frame as usize];
             t.dy = -26.0 * bounce + 4.0 * (1.0 - bounce);
             t.scale_y = 1.0 + 0.10 * bounce - 0.06 * (1.0 - bounce);
             t.scale_x = 1.0 - 0.08 * bounce + 0.05 * (1.0 - bounce);
@@ -136,7 +144,8 @@ fn transform_for(row: usize, frame: u32) -> Transform {
             t.dy = 10.0 + 2.0 * bounce;
             t.scale_y = 0.80 - 0.02 * bounce;
             t.scale_x = 1.08;
-            t.shear = 7.0 + 2.0 * wave;
+            t.shear = 7.0 + 3.0 * wave;
+            t.dx = 2.0 * lead;
         }
         // waiting — SIT: settle into a low crouch and breathe there.
         6 => {
@@ -144,16 +153,18 @@ fn transform_for(row: usize, frame: u32) -> Transform {
             t.scale_y = 0.72 + 0.03 * calm;
             t.scale_x = 1.14 - 0.03 * calm;
             t.dy = 2.0;
+            t.shear = 4.0 * lead;
+            t.dx = 1.5 * wave;
         }
-        // running — upright bounce, no lean.
+        // running — focused work, feet planted.
         7 => {
-            t.dy = -12.0 * bounce;
-            t.scale_y = 1.0 + 0.06 * bounce;
-            t.scale_x = 1.0 - 0.04 * bounce;
+            t.shear = 3.0 * wave;
+            t.scale_y = 0.97 + 0.02 * lead;
+            t.scale_x = 1.0 + 0.02 * bounce;
         }
         // review — pronounced forward nod.
         8 => {
-            t.dy = 4.0 * bounce;
+            t.dy = 2.0 * (1.0 - lead);
             t.shear = 6.0 * wave;
             t.scale_y = 1.0 - 0.03 * bounce;
         }
@@ -195,13 +206,49 @@ pub fn bake_spritesheet(base: &RgbaImage) -> RgbaImage {
 
     for (row, _name) in ROWS.iter().enumerate() {
         let cell_y0 = row as i32 * FRAME_H as i32;
-        for frame in 0..COLS {
+        for frame in 0..FRAMES[row] {
             let cell_x0 = frame as i32 * FRAME_W as i32;
             let t = transform_for(row, frame);
             composite_frame(&mut sheet, &fitted, cell_x0, cell_y0, &t);
         }
     }
+    for step in 0..LOOK_COUNT {
+        composite_look(&mut sheet, &fitted, step);
+    }
     sheet
+}
+
+/// A single cutout supplies no eye landmarks. Turn the upper silhouette in
+/// local coordinates, tapering to zero displacement at the feet. Inverse
+/// sampling keeps pixel edges crisp and avoids holes in diagonal directions.
+fn composite_look(sheet: &mut RgbaImage, fitted: &RgbaImage, step: u32) {
+    let angle = step as f32 * std::f32::consts::TAU / LOOK_COUNT as f32;
+    let (right, down) = (angle.sin(), -angle.cos());
+    let w = fitted.width() as i32;
+    let h = fitted.height() as i32;
+    let cx = (step % COLS) * FRAME_W;
+    let cy = (ROWS.len() as u32 + step / COLS) * FRAME_H;
+    let baseline = FRAME_H as i32 - BASELINE_MARGIN - 1;
+    let left = (FRAME_W as i32 - w) / 2;
+    let reach = (h as f32 * 0.085).clamp(0.0, 11.0);
+    let height = ((h - 1) as f32 - down * reach).round().max(0.0) as i32;
+    for y in 0..=height {
+        let t = y as f32 / height.max(1) as f32;
+        let weight = t * t * (3.0 - 2.0 * t);
+        let shift = (right * weight * 13.0).round() as i32;
+        for x in 0..w {
+            let side = x as f32 / w as f32 - 0.5;
+            let pitch = down * weight * reach;
+            let yaw = right * weight * side * 5.0;
+            let sy = (h - 1 - y) as f32 - pitch + yaw * (1.0 - t);
+            let src = fitted.get_pixel(x as u32, sy.round().clamp(0.0, (h - 1) as f32) as u32);
+            sheet.put_pixel(
+                cx + (left + x + shift) as u32,
+                cy + (baseline - y) as u32,
+                *src,
+            );
+        }
+    }
 }
 
 /// Composite one transformed frame into the sheet at cell origin `(cx, cy)`.
@@ -275,7 +322,7 @@ pub fn spritesheet_animations() -> BTreeMap<String, AnimationSpec> {
             name.to_string(),
             AnimationSpec {
                 row: row as u32,
-                frames: COLS,
+                frames: FRAMES[row],
                 fps: fps_for(row),
                 loops: true,
                 velocity: None,
@@ -319,22 +366,50 @@ mod tests {
         assert_eq!(sheet.width(), SHEET_W);
         assert_eq!(sheet.height(), SHEET_H);
         assert_eq!(SHEET_W, 8 * 192);
-        assert_eq!(SHEET_H, 9 * 208);
+        assert_eq!(SHEET_H, 11 * 208);
     }
 
     #[test]
-    fn every_row_and_frame_is_non_empty() {
+    fn populated_cells_and_padding_match_v2() {
         let sheet = bake_spritesheet(&block(48, 60));
-        for row in 0..ROWS.len() {
+        let mut count = 0;
+        for (row, used) in [6, 8, 8, 4, 5, 8, 6, 6, 6, 8, 8].into_iter().enumerate() {
             for col in 0..COLS {
-                assert!(
-                    cell_opaque_count(&sheet, row, col) > 0,
-                    "row {} ({}) frame {} is empty",
-                    row,
-                    ROWS[row],
-                    col
-                );
+                let populated = cell_opaque_count(&sheet, row, col) > 0;
+                assert_eq!(populated, col < used, "row {row} col {col}");
+                count += usize::from(populated);
             }
+        }
+        assert_eq!(count, 73);
+    }
+
+    #[test]
+    fn looks_rotate_clockwise_and_keep_the_same_baseline() {
+        let sheet = bake_spritesheet(&block(48, 60));
+        let mut poses = std::collections::HashSet::new();
+        for step in 0..LOOK_COUNT {
+            let x = step % COLS * FRAME_W;
+            let y = (9 + step / COLS) * FRAME_H;
+            let cell = image::imageops::crop_imm(&sheet, x, y, FRAME_W, FRAME_H).to_image();
+            let mut top = FRAME_H;
+            let mut foot = 0;
+            let mut left = FRAME_W;
+            for (xx, yy, p) in cell.enumerate_pixels() {
+                if p[3] == 0 {
+                    continue;
+                }
+                if yy < top {
+                    top = yy;
+                    left = xx;
+                }
+                foot = foot.max(yy);
+            }
+            let angle = step as f32 * std::f32::consts::TAU / 16.0;
+            let center = (FRAME_W - fit_base(&block(48, 60)).width()) / 2;
+            assert!((left as f32 - center as f32 - 13.0 * angle.sin()).abs() < 1.0);
+            assert!((foot as f32 - top as f32 - 147.0 - 11.0 * angle.cos()).abs() < 1.0);
+            assert_eq!(foot, FRAME_H - 19);
+            assert!(poses.insert(cell.into_raw()));
         }
     }
 
@@ -354,7 +429,7 @@ mod tests {
         for (row, name) in ROWS.iter().enumerate() {
             let spec = m.get(*name).expect("row present");
             assert_eq!(spec.row, row as u32);
-            assert_eq!(spec.frames, COLS);
+            assert_eq!(spec.frames, FRAMES[row]);
             assert!(spec.loops);
         }
     }

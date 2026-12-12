@@ -1,17 +1,113 @@
 //! Publication policy shared by offline bootstrap staging and normal updates.
 //! Staging verified bytes does not activate services or establish readiness.
 use duduclaw_isolation::{ids::Sha256Digest, update::*};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use crate::{Error, Result};
 
 /// Kept below the generic updater's 768 MiB cap; bounds a staged artifact.
 const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 
+pub const CLAUDE_ENTRY: &str = "runtime-vendor-claude";
+pub const POLICY_ENTRY: &str = "runtime-isolation-policy-v1";
+
+/// Signed by reference: the target manifest authenticates the policy bytes.
+/// The supplier's executable is never a release artifact.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalClaude {
+    pub source_url: String,
+    pub version: String,
+    pub arch: Architecture,
+    pub size_bytes: u64,
+    pub sha256: Sha256Digest,
+}
+
+impl ExternalClaude {
+    pub fn validate(&self, arch: Architecture, version: &str, sha256: Sha256Digest) -> Result<()> {
+        let platform = match arch {
+            Architecture::X86_64 => "linux-x64",
+            Architecture::Aarch64 => "linux-arm64",
+        };
+        if self.arch != arch || self.version != version || self.sha256 != sha256
+            || sha256.0 == [0; 32] || !(64..MAX_ARTIFACT_BYTES).contains(&self.size_bytes)
+            || crate::version_text(crate::parse_version(version)?) != version
+            || self.source_url != format!(
+                "https://downloads.claude.ai/claude-code-releases/{version}/{platform}/claude"
+            )
+        {
+            return Err(Error::Incompatible);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct FreshPolicyBinding {
+    domain: String,
+    version: u16,
+    external_claude: ExternalClaude,
+    runtimes: [FreshRuntimeBinding; 1],
+}
+
+#[derive(Deserialize)]
+struct FreshRuntimeBinding {
+    runtime: String,
+    pinned_version: String,
+    executable: FreshExecutableBinding,
+    mcp_acceptance: FreshAcceptanceBinding,
+}
+
+#[derive(Deserialize)]
+struct FreshExecutableBinding {
+    kind: String,
+    entry: String,
+    digest: Sha256Digest,
+}
+
+#[derive(Deserialize)]
+struct FreshAcceptanceBinding {
+    runtime: String,
+    version: String,
+    runtime_digest: Sha256Digest,
+}
+
+pub fn fresh_policy_artifact(manifest: &ReleaseManifest) -> Result<&ReleaseArtifact> {
+    manifest.artifacts.iter().find(|artifact| artifact.id == POLICY_ENTRY
+        && matches!(&artifact.install_target, InstallTarget::RuntimeEntry { registry_id }
+            if registry_id == "isolation-policy-v1"))
+        .ok_or(Error::Incompatible)
+}
+
+pub fn verified_external_claude(policy: &[u8], manifest: &ReleaseManifest) -> Result<ExternalClaude> {
+    validate_fresh_manifest(manifest)?;
+    let artifact = fresh_policy_artifact(manifest)?;
+    if policy.len() as u64 != artifact.size_bytes || manifest_digest(policy) != artifact.sha256 {
+        return Err(Error::Signature);
+    }
+    let binding: FreshPolicyBinding = serde_json::from_slice(policy)?;
+    let [runtime] = binding.runtimes;
+    let descriptor = binding.external_claude;
+    descriptor.validate(manifest.arch, &runtime.pinned_version, runtime.executable.digest)?;
+    if binding.version != 4 || binding.domain != "duduclaw-isolation-policy-v4"
+        || runtime.runtime != "claude" || runtime.executable.kind != "elf"
+        || runtime.executable.entry != CLAUDE_ENTRY || runtime.mcp_acceptance.runtime != "claude"
+        || runtime.mcp_acceptance.version != descriptor.version
+        || runtime.mcp_acceptance.runtime_digest != descriptor.sha256
+        || manifest.artifacts.iter().any(|artifact| artifact.sha256 == descriptor.sha256)
+    {
+        return Err(Error::Incompatible);
+    }
+    Ok(descriptor)
+}
+
 pub fn artifact_name(target: &InstallTarget) -> Result<String> {
     Ok(match target {
         InstallTarget::Gateway => "duduclaw".into(),
         InstallTarget::Spawnd => "duduclaw-spawnd".into(),
         InstallTarget::Trampoline => "duduclaw-run".into(),
+        InstallTarget::TrampolineSelftest => "duduclaw-run-selftest".into(),
+        InstallTarget::IsolationProbe => "duduclaw-isolation-probe".into(),
         InstallTarget::Egress => "duduclaw-egress".into(),
         InstallTarget::EgressForwarder => "duduclaw-egress-forwarder".into(),
         InstallTarget::McpBridge => "duduclaw-mcp-bridge".into(),
@@ -24,6 +120,29 @@ pub fn artifact_name(target: &InstallTarget) -> Result<String> {
             format!("runtime-{registry_id}")
         },
     })
+}
+
+/// The fresh-install contract adds the host acceptance programs and one exact
+/// native Claude policy. Legacy updater generations use their existing schema.
+pub(crate) fn validate_fresh_manifest(manifest: &ReleaseManifest) -> Result<()> {
+    let additions = [InstallTarget::TrampolineSelftest, InstallTarget::IsolationProbe,
+        InstallTarget::RuntimeEntry { registry_id: "isolation-policy-v1".into() }];
+    if !manifest.migrations.is_empty()
+        || manifest.artifacts.len() != 13
+        || additions.iter().any(|target| !manifest.artifacts.iter().any(|artifact| &artifact.install_target == target)) {
+        return Err(Error::Incompatible);
+    }
+    for artifact in &manifest.artifacts {
+        let name = artifact_name(&artifact.install_target)?;
+        let mode = if name == POLICY_ENTRY { 0o444 } else { 0o755 };
+        if matches!(&artifact.install_target, InstallTarget::RuntimeEntry { .. }) && name != POLICY_ENTRY {
+            return Err(Error::Incompatible);
+        }
+        if artifact.id != name || artifact.mode != mode || artifact.size_bytes >= MAX_ARTIFACT_BYTES {
+            return Err(Error::Incompatible);
+        }
+    }
+    Ok(())
 }
 
 /// Validate a complete installer generation after authenticating its manifest.

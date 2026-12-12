@@ -109,6 +109,8 @@ Dashboard 的一鍵登入支援已安裝的 Claude、Codex、Grok、Kimi、Copil
 
 ## 安裝
 
+受保護 Linux 新機候選支援原生 x86_64 與 arm64。安裝時由主機驗證簽章政策，再向 Anthropic 直接下載指定的 Claude 執行檔。候選包含 bootstrap 驗證、可續接的服務啟用與就緒讀回。客戶交付仍待兩種架構的正式簽後驗收。[原生 Linux 受保護服務](docs/guides/zh-TW/linux-protected-service.md#安裝與就緒檢查)
+
 ### 桌面應用程式(個人使用推薦)
 
 Tauri 原生桌面版,啟動應用程式時會自動拉起本機 Gateway,全程免碰終端機,與 CLI 共用 `~/.duduclaw`。到 [Releases](https://github.com/zhixuli0406/DuDuClaw/releases) 下載:

@@ -126,6 +126,10 @@ pub(super) fn host_is_fresh() -> bool {
     fresh_for_install(Path::new("/"), (0, 0), account_state)
 }
 
+pub(super) fn host_has_no_legacy_install() -> bool {
+    absent(Path::new(FRESH_PENDING)) && is_fresh(Path::new("/"), account_state)
+}
+
 /// Caller holds the version lock and has decided the host is fresh; written
 /// before `account()` creates anything.
 pub(super) fn mark_pending() -> Result<()> {

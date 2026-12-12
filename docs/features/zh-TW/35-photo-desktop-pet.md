@@ -12,12 +12,12 @@
 
 ```text
 photo → EXIF orientation fix → background removal → RGBA cutout
-      → pixel quantization → 8×9 spritesheet bake → pet pack on disk
+      → pixel quantization → 8×11 spritesheet bake → pet pack on disk
 ```
 
 1. **去背**(`segmentation.rs`):本地 ONNX 推論,主用 BiRefNet-general-lite,低資源 fallback 用 silueta,藏在 `onnx` feature 後面。`PassthroughRemover` 永遠可用:它支撐「我已經自己去好背了」的流程,並保證沒裝任何模型也能生成。模型放在 `~/.duduclaw/models/`(與 GGUF 倉庫共用),按需下載,絕不在建置時下載。手機照片會先套用 EXIF `Orientation` 標籤,直式照片不會橫著進來。
 2. **像素量化**(`pixelate.rs`):nearest-neighbour 縮小到 64 像素寬的標準網格,硬 alpha 門檻(像素風就是硬邊),再以 median-cut 色彩量化壓到 16 色調色盤。結果讀起來是一張限色 sprite,不是縮小的照片。
-3. **Spritesheet 烘焙**(`sprite_bake.rs`):單張 sprite 只用確定性的幾何變換(scale / translate / flip / shear)展開成 8 欄 × 9 列的動畫幀網格,不用繪圖模型。列的排列遵循 openpets / Codex Pets 佈局(idle、running-right、running-left、waving、jumping、failed、waiting、running、review),幀格 192×208,烘出來的 sheet 可直接投入該生態系使用。
+3. **像素圖集**。本機把去背圖放進 192×208 的格子，輸出 1536×2288 透明 PNG。前九排動作依序使用 6、8、8、4、5、8、6、6、6 張。最後兩排是從正上方順時針排列的 16 個方向。其餘 15 格全透明。游標在待命的桌寵視窗內移動時，會用上半身轉向模擬注視。單張照片無法推斷所有眼睛或肢體的位置。舊九排套件維持原有播放方式，若要使用方向功能，請用原圖另建像素套件。
 
 包落在 `~/.duduclaw/pets/<slug>/`,帶一份 `pet.json` manifest(Codex Pets 的超集)。原始照片原樣保留(`source.png`),之後重新生成寵物不必重新上傳。
 
@@ -26,7 +26,7 @@ photo → EXIF orientation fix → background removal → RGBA cutout
 | 模式 | 來源 | 動畫 |
 |---|---|---|
 | `procedural` | 一張去背後的 cutout | WAAPI keyframes + 手刻 spring,作用在單張圖上 |
-| `sprite` | 烘好的 8×9 spritesheet | 在 `<canvas>` 上按狀態逐幀播放,nearest-neighbour 縮放 |
+| `sprite` | 烘好的 8×11 spritesheet | 在 `<canvas>` 上按狀態逐幀播放,nearest-neighbour 縮放 |
 
 procedural 路徑是 P0 流程(快,任何照片都行);sprite 路徑是像素風流程。兩者由同一套 runtime 與同一個互動狀態機驅動。
 
@@ -52,7 +52,11 @@ procedural 路徑是 P0 流程(快,任何照片都行);sprite 路徑是像素風
 
 ## Agent 訊號
 
-寵物兼作狀態面。agent 訊號(`working` / `notify` / `idle`)切換牠的狀態:`working` 播忙碌動畫,`notify` 舉起一塊使用者可關閉的告示牌(新項目到達時重新舉起)。待決審批是第一個接上的即時來源:未決的審批請求會舉起 notify 告示牌;`working` 的即時 agent 狀態流是規劃中的下一個掛點。
+登入後，主視窗根據可見員工與有效待審事項更新桌寵，待審優先。任務受阻或完成時，像素寵物會短暫顯示受阻或檢查成果的動作。團隊事件只帶 `notify`、`working`、`review`、`failed` 或 `idle`，沒有姓名、件數或任務內容。斷線或 30 秒沒收到訊號就回到待命。
+
+在桌寵工作室可將內建像素貓或照片寵物放上桌面。從系統匣切換顯示或隱藏時，會保留目前的選擇。單擊揮手，有待審或受阻提示時會開啟主視窗。雙擊開啟主視窗，拖曳移動。右鍵或 Shift+F10 可選動作、休息或進入原生選單。自訂寵物保留原本的點擊、拖曳和右鍵選單。
+
+在「世界」點地面或用方向鍵沿走道移動。點員工即可打招呼、招手請他過來或開啟資料。這些動作只影響畫面。啟用任務功能時，連線代表可見父子任務的指派關係。可依姓名、部門和工作狀態篩選名冊。減少動態效果時直接移到目的地。衣帽間沿用六個裝扮欄位，八種動物由員工識別碼決定。
 
 ## Pet Studio
 
@@ -64,6 +68,6 @@ procedural 路徑是 P0 流程(快,任何照片都行);sprite 路徑是像素風
 |---|---|
 | 像素網格寬度 | 64 px(標準) |
 | 調色盤 | 16 色(median-cut) |
-| Spritesheet | 8 欄 × 9 列,192×208 px 幀格 |
+| Spritesheet | 8 欄 × 11 列,192×208 px 幀格 |
 | 生成期間的雲端呼叫 | 無 |
 | 去背模型 | BiRefNet-lite / silueta(可選),passthrough 永遠可用 |

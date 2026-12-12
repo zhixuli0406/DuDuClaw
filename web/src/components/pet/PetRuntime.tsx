@@ -1,6 +1,8 @@
+import { direction, hasLookRows } from './spriteLayout';
+import type { PetMood } from '@/lib/staff-presence';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PetRuntimePayload, SpriteAnimation } from '@/lib/pet';
-import { isTauri, onPetAgentSignal, openPetContextMenu, petMoveBy, startWindowDrag } from '@/lib/pet';
+import { finishPetDrag, isTauri, onPetAgentSignal, openPetContextMenu, petMoveBy, startWindowDrag } from '@/lib/pet';
 import { DEFAULT_AGENT_GLYPH } from '@/lib/product-identity';
 
 /**
@@ -126,6 +128,8 @@ interface PetRuntimeProps {
   pet: PetRuntimePayload;
   /** Show the notify placard / hop (e.g. pending approvals count). */
   pendingCount?: number;
+  mood?: PetMood;
+  hint?: string;
   /** Click handler (opens the main window in the overlay host). */
   onActivate?: () => void;
 }
@@ -143,7 +147,7 @@ function canAnimate(el: HTMLElement | null): el is HTMLElement {
   return !!el && typeof el.animate === 'function' && !prefersReducedMotion();
 }
 
-export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProps) {
+export function PetRuntime({ pet, pendingCount = 0, mood = 'idle', hint, onActivate }: PetRuntimeProps) {
   const spriteRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [state, setState] = useState<PetState>('idle');
@@ -158,12 +162,14 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
   const sheet = pet.spriteSheet ?? null;
   const isSprite = !!sheet && !!pet.imageDataUrl;
 
-  const hasPending = pendingCount > 0;
+  const [external, setExternal] = useState<PetAgentSignal['state']>('idle');
+  const hasPending = pendingCount > 0 || mood === 'notify' || external === 'notify';
+  const working = mood === 'working' || mood === 'review' || mood === 'failed' || external === 'working';
   // A notify raised by pending items is dismissable; re-arms when more arrive.
   const [notifyDismissed, setNotifyDismissed] = useState(false);
   useEffect(() => {
-    if (pendingCount > 0) setNotifyDismissed(false);
-  }, [pendingCount]);
+    if (hasPending) setNotifyDismissed(false);
+  }, [pendingCount, hasPending]);
   const showPlacard = state === 'notify';
 
   // ── Sprite playback (pixel-art pets) ──────────────────────────────────────
@@ -175,6 +181,7 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
 
   // Load the spritesheet image once.
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const [look, setLook] = useState<number>();
   const [imgReady, setImgReady] = useState(false);
   useEffect(() => {
     if (!isSprite || !pet.imageDataUrl) return;
@@ -185,6 +192,8 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
     };
     img.src = pet.imageDataUrl;
     return () => {
+      img.onload = null;
+      setLook(undefined);
       imgRef.current = null;
       setImgReady(false);
     };
@@ -209,7 +218,19 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
     if (!ctx) return;
     ctx.imageSmoothingEnabled = false;
 
-    const rowName = stateToRow(state);
+    const v2 = hasLookRows(sheet, img.naturalWidth, img.naturalHeight);
+    if (v2 && look !== undefined && state === 'idle' && !prefersReducedMotion()) {
+      const { frameWidth: w, frameHeight: h } = sheet;
+      ctx.clearRect(0, 0, w, h);
+      ctx.drawImage(img, (look % 8) * w, (9 + Math.floor(look / 8)) * h, w, h, 0, 0, w, h);
+      return;
+    }
+    const rowName =
+      state === 'working' && (mood === 'review' || mood === 'failed')
+        ? mood
+        : v2 && state === 'notify'
+          ? 'waiting'
+          : stateToRow(state);
     const anim = anims.get(rowName) ?? anims.get('idle');
     if (!anim) return;
     const { frameWidth: fw, frameHeight: fh } = sheet;
@@ -226,12 +247,15 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
     }
     let col = 0;
     drawFrame(0);
-    const interval = window.setInterval(() => {
-      col = (col + 1) % anim.frames;
-      drawFrame(col);
-    }, Math.max(1000 / Math.max(anim.fps, 1), 40));
+    const interval = window.setInterval(
+      () => {
+        col = (col + 1) % anim.frames;
+        drawFrame(col);
+      },
+      Math.max(1000 / Math.max(anim.fps, 1), 40),
+    );
     return () => window.clearInterval(interval);
-  }, [isSprite, imgReady, sheet, anims, state]);
+  }, [isSprite, imgReady, sheet, anims, state, look, mood]);
 
   // ── Idle / sleep breathing (procedural mode only — sprite frames handle it) ─
   const startBreathing = useCallback(
@@ -258,7 +282,7 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
         easing: 'ease-in-out',
       });
     },
-    [isSprite]
+    [isSprite],
   );
 
   // Occasional idle sway — a weighted-random variant (procedural mode only).
@@ -277,7 +301,7 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
               { transform: `rotate(${Math.random() > 0.5 ? 3 : -3}deg)` },
               { transform: 'rotate(0deg)' },
             ],
-            { duration: 900, easing: 'ease-in-out' }
+            { duration: 900, easing: 'ease-in-out' },
           );
         }
         scheduleSway();
@@ -313,19 +337,10 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
   }, [resetIdleTimer]);
 
   // ── External agent signals ────────────────────────────────────────────────
-  // Two sources, same handler: a `pet:agent-signal` DOM CustomEvent (testable /
-  // in-page) and — when hosted in Tauri — a `pet://agent-signal` app event the
-  // gateway can push. Only pending-approval "notify" is wired to a real signal
-  // today (via `pendingCount`); "working" awaits a live agent-status feed.
+  // Keep optional host signals separate from the authoritative team mood.
   const applySignal = useCallback((detail: PetAgentSignal | undefined) => {
-    if (!detail) return;
-    if (detail.state === 'working') setState('working');
-    else if (detail.state === 'notify') {
-      setNotifyDismissed(false);
-      setState('notify');
-    } else if (stateRef.current === 'working' || stateRef.current === 'notify') {
-      setState('idle');
-    }
+    const next = detail?.state;
+    if (next === 'working' || next === 'notify' || next === 'idle') setExternal(next);
   }, []);
 
   useEffect(() => {
@@ -345,14 +360,13 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
     };
   }, [applySignal]);
 
-  // Pending approvals raise the notify placard (CatPaw-style attention flag).
+  // A gesture finishes first. Alerts interrupt a walk and outrank work.
   useEffect(() => {
-    if (hasPending && !notifyDismissed) {
-      if (stateRef.current === 'idle' || stateRef.current === 'sleep') setState('notify');
-    } else if (stateRef.current === 'notify') {
-      setState('idle');
-    }
-  }, [hasPending, notifyDismissed]);
+    if (state === 'click' || state === 'drag' || state === 'fall') return;
+    if (hasPending && !notifyDismissed) setState('notify');
+    else if (working) setState('working');
+    else if (state === 'working' || state === 'notify') setState('idle');
+  }, [hasPending, notifyDismissed, working, state]);
 
   // ── Autonomous wander engine (Codex-Pets style) ──────────────────────────
   // While idle, periodically pick a weighted-random behavior: walk left/right
@@ -457,12 +471,8 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
     const el = spriteRef.current;
     if (!canAnimate(el)) return;
     const anim = el.animate(
-      [
-        { transform: 'translateY(0)' },
-        { transform: 'translateY(-4%)' },
-        { transform: 'translateY(0)' },
-      ],
-      { duration: 700, iterations: Infinity, easing: 'ease-in-out' }
+      [{ transform: 'translateY(0)' }, { transform: 'translateY(-4%)' }, { transform: 'translateY(0)' }],
+      { duration: 700, iterations: Infinity, easing: 'ease-in-out' },
     );
     return () => anim.cancel();
   }, [state, isSprite]);
@@ -478,7 +488,7 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
         { transform: 'translateY(0) scale(0.96, 1.04)' },
         { transform: 'translateY(0) scale(1)' },
       ],
-      { duration: 480, easing: 'cubic-bezier(0.34, 1.56, 0.64, 1)' }
+      { duration: 480, easing: 'cubic-bezier(0.34, 1.56, 0.64, 1)' },
     );
   }, []);
 
@@ -493,7 +503,7 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
         { transform: 'translateY(0) scale(1.04, 0.97)', offset: 0.75 },
         { transform: 'translateY(0) scale(1)', offset: 1 },
       ],
-      { duration: 620, easing: 'ease-out' }
+      { duration: 620, easing: 'ease-out' },
     );
   }, []);
 
@@ -501,29 +511,52 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
   const onPointerDown = useCallback(
     (e: React.PointerEvent) => {
       if (e.button !== 0) return; // let right-click through to contextmenu
+      e.currentTarget.setPointerCapture?.(e.pointerId);
       pressRef.current = { x: e.clientX, y: e.clientY, dragging: false };
       if (stateRef.current === 'sleep') setState('idle');
       resetIdleTimer();
     },
-    [resetIdleTimer]
+    [resetIdleTimer],
   );
 
-  const onPointerMove = useCallback((e: React.PointerEvent) => {
-    const press = pressRef.current;
-    if (!press || press.dragging) return;
-    const dist = Math.hypot(e.clientX - press.x, e.clientY - press.y);
-    if (dist > DRAG_THRESHOLD) {
-      press.dragging = true;
-      setState('drag');
-      void startWindowDrag();
-    }
-  }, []);
+  const onPointerMove = useCallback(
+    (e: React.PointerEvent) => {
+      const press = pressRef.current;
+      if (!press) {
+        const img = imgRef.current;
+        if (
+          !img ||
+          !sheet ||
+          !hasLookRows(sheet, img.naturalWidth, img.naturalHeight) ||
+          prefersReducedMotion()
+        )
+          return;
+        const bounds = e.currentTarget.getBoundingClientRect();
+        const x = e.clientX - bounds.left - bounds.width / 2,
+          y = e.clientY - bounds.top - bounds.height / 2;
+        setLook(Math.hypot(x, y) < 6 ? undefined : direction(x, y));
+        return;
+      }
+      if (press.dragging) return;
+      const dist = Math.hypot(e.clientX - press.x, e.clientY - press.y);
+      if (dist > DRAG_THRESHOLD) {
+        press.dragging = true;
+        setState('drag');
+        void startWindowDrag();
+      }
+    },
+    [sheet],
+  );
 
-  const endPress = useCallback(() => {
+  const endPress = useCallback((e: React.PointerEvent) => {
+    if (e.button !== 0) return;
     const press = pressRef.current;
     pressRef.current = null;
     if (!press) return;
-    if (press.dragging) {
+    const dx = e.clientX - press.x;
+    const dy = e.clientY - press.y;
+    if (press.dragging || Math.hypot(dx, dy) > DRAG_THRESHOLD) {
+      finishPetDrag(dx, dy);
       setState('fall');
       playLandingSpring();
       window.setTimeout(() => setState('idle'), 620);
@@ -550,7 +583,7 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
       setState('idle');
       onActivate?.();
     },
-    [onActivate]
+    [onActivate],
   );
 
   const label = pet.displayName || 'pet';
@@ -561,7 +594,13 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={endPress}
-      onPointerCancel={endPress}
+      onPointerLeave={() => setLook(undefined)}
+      onPointerCancel={() => {
+        pressRef.current = null;
+        setLook(undefined);
+        setState('idle');
+        resetIdleTimer();
+      }}
       onContextMenu={onContextMenu}
       onPointerEnter={() => {
         if (stateRef.current === 'sleep') setState('idle');
@@ -569,8 +608,8 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
       data-pet-state={state}
       role="button"
       tabIndex={0}
-      aria-label={label}
-      title={label}
+      aria-label={hint ? `${label} · ${hint}` : label}
+      title={hint || label}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') onActivate?.();
       }}
@@ -609,6 +648,9 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
         {showPlacard && (
           <button
             type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onPointerUp={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
             onClick={onPlacardClick}
             aria-label={`${label}: ${pendingCount || ''}`.trim()}
             className="dudu-placard absolute -right-3 -top-8 grid place-items-center"
@@ -627,14 +669,7 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
                 stroke="#fff"
                 strokeWidth="2"
               />
-              <text
-                x="23"
-                y="20"
-                textAnchor="middle"
-                fontSize="16"
-                fill="#fff"
-                fontWeight="bold"
-              >
+              <text x="23" y="20" textAnchor="middle" fontSize="16" fill="#fff" fontWeight="bold">
                 {pendingCount > 0 ? (pendingCount > 9 ? '9+' : String(pendingCount)) : '!'}
               </text>
             </svg>
@@ -646,7 +681,7 @@ export function PetRuntime({ pet, pendingCount = 0, onActivate }: PetRuntimeProp
             className="absolute -right-1 -top-1 grid min-h-[22px] min-w-[22px] place-items-center rounded-full bg-[var(--status-agent-paused)] px-1.5 text-[11px] font-bold text-white shadow-[var(--shadow-pop)] ring-2 ring-background"
             aria-hidden="true"
           >
-            {pendingCount > 99 ? '99+' : pendingCount}
+            {pendingCount > 99 ? '99+' : pendingCount || '!'}
           </span>
         )}
       </div>

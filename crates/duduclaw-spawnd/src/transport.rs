@@ -1,4 +1,4 @@
-//! Linux seqpacket transport. Peer uid/gid authorize the connection; PID never does.
+//! Linux seqpacket transport. Egress authenticates each response's sender.
 use std::{fs, io::{self, IoSlice}, mem, os::{fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd}, unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}}, path::Path};
 use nix::{fcntl::{fcntl, FcntlArg, FdFlag, OFlag}, sys::{socket::{self, AddressFamily, Backlog, ControlMessage, MsgFlags, SockFlag, SockType, UnixAddr, sockopt}, time::TimeVal}};
 use duduclaw_isolation::{ids::{SPAWND_SOCKET, EGRESS_CONTROL_SOCKET}, ipc::{self, CONTROL_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_INPUT_FDS}};
@@ -35,16 +35,14 @@ impl Seqpacket {
 
     /// Connect only to C's fixed control endpoint. The installation pins its
     /// account; neither destination nor identity may come from a gateway frame.
-    pub fn connect_fixed_egress(expected_uid: u32, expected_gid: u32) -> io::Result<Self> {
-        if expected_uid == 0 { return Err(denied()); }
-        trusted_parent_of(Path::new(EGRESS_CONTROL_SOCKET))?;
-        let metadata = fs::symlink_metadata(EGRESS_CONTROL_SOCKET)?;
-        if !metadata.file_type().is_socket() || metadata.uid() != expected_uid
-            || metadata.gid() != expected_gid || metadata.mode() & 0o007 != 0 {
-            return Err(denied());
-        }
+    pub(crate) fn connect_fixed_egress() -> io::Result<Self> {
+        let path = Path::new(EGRESS_CONTROL_SOCKET);
+        let before = EgressEndpoint::read(path)?;
         let fd = socket::socket(AddressFamily::Unix, SockType::SeqPacket,
             SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK, None)?;
+        // systemd owns the listener. SO_PEERCRED would report the listener
+        // creator, so request kernel credentials on every response record.
+        socket::setsockopt(&fd, sockopt::PassCred, &true)?;
         match socket::connect(fd.as_raw_fd(), &UnixAddr::new(EGRESS_CONTROL_SOCKET)?) {
             Ok(()) => (),
             Err(nix::errno::Errno::EINPROGRESS) => {
@@ -70,8 +68,11 @@ impl Seqpacket {
             // no reconnect loop may extend the control deadline.
             Err(error) => return Err(error.into()),
         }
+        let peer: UnixAddr = socket::getpeername(fd.as_raw_fd())?;
+        if peer.path() != Some(path) || before != EgressEndpoint::read(path)? {
+            return Err(denied());
+        }
         let connection = Self::from_owned(fd)?;
-        connection.authenticate(expected_uid, expected_gid)?;
         connection.set_nonblocking(false)?;
         Ok(connection)
     }
@@ -98,6 +99,21 @@ impl Seqpacket {
     }
 
     fn recv_with_capacity(&self, capacity: usize) -> io::Result<Packet> {
+        self.recv_record(capacity, None)
+    }
+
+    pub(crate) fn recv_egress(&self, uid: u32, gid: u32) -> io::Result<Packet> {
+        // This endpoint is SOCK_SEQPACKET. A short or split frame cannot be
+        // continued with bytes or credentials from the next record.
+        self.recv_record(MAX_FRAME_BYTES + 4, Some((uid, gid)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_sender_credentials(&self) -> io::Result<()> {
+        socket::setsockopt(&self.fd, sockopt::PassCred, &true).map_err(Into::into)
+    }
+
+    fn recv_record(&self, capacity: usize, egress_peer: Option<(u32, u32)>) -> io::Result<Packet> {
         let mut bytes = vec![0u8; capacity];
         // usize storage gives cmsghdr its required alignment. Extra space permits
         // unexpected credentials to be parsed and rejected without losing rights.
@@ -116,6 +132,7 @@ impl Seqpacket {
         let mut fds = Vec::new();
         let mut rejected = message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
         let mut rights_messages = 0;
+        let mut credentials = None;
         let mut offset = 0usize;
         let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
         while offset + mem::size_of::<libc::cmsghdr>() <= message.msg_controllen {
@@ -136,13 +153,29 @@ impl Seqpacket {
                     // recvmsg created a distinct descriptor owned by this process.
                     fds.push(unsafe { OwnedFd::from_raw_fd(raw) });
                 }
+            } else if egress_peer.is_some() && header.cmsg_level == libc::SOL_SOCKET
+                && header.cmsg_type == libc::SCM_CREDENTIALS {
+                if credentials.is_some() || data_len != mem::size_of::<libc::ucred>() {
+                    rejected = true;
+                } else {
+                    // The kernel supplies this fixed-size payload within cmsg_len.
+                    credentials = Some(unsafe { std::ptr::read_unaligned(control.as_ptr().cast::<u8>()
+                        .add(offset + header_len).cast::<libc::ucred>()) });
+                }
             } else { rejected = true; }
             let aligned = header.cmsg_len.div_ceil(mem::size_of::<usize>()) * mem::size_of::<usize>();
             offset += aligned;
         }
-        if rights_messages > 1 || fds.len() > MAX_RIGHTS { rejected = true; }
+        if rights_messages > 1 || fds.len() > MAX_RIGHTS
+            || (egress_peer.is_some() && rights_messages != 0) { rejected = true; }
         if received == 0 { return Err(io::Error::from(io::ErrorKind::UnexpectedEof)); }
         if rejected || received as usize > bytes.len() { return Err(invalid()); }
+        if let Some((uid, gid)) = egress_peer {
+            if uid == 0 || gid == 0
+                || !credentials.is_some_and(|cred| cred.pid > 0 && (cred.uid, cred.gid) == (uid, gid)) {
+                return Err(denied());
+            }
+        }
         bytes.truncate(received as usize);
         ipc::payload(&bytes).map_err(|_| invalid())?;
         Ok(Packet { bytes, fds })
@@ -156,6 +189,32 @@ impl Seqpacket {
         let count = socket::sendmsg::<UnixAddr>(self.as_raw_fd(), &[IoSlice::new(bytes)], &messages, MsgFlags::MSG_NOSIGNAL, None)?;
         if count != bytes.len() { return Err(io::Error::from(io::ErrorKind::WriteZero)); }
         Ok(())
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct EgressEndpoint {
+    socket: (u64, u64, i64, i64),
+    ancestors: Vec<(u64, u64)>,
+}
+
+impl EgressEndpoint {
+    fn read(path: &Path) -> io::Result<Self> {
+        let mut ancestors = Vec::new();
+        for ancestor in path.parent().ok_or_else(invalid)?.ancestors() {
+            let metadata = fs::symlink_metadata(ancestor)?;
+            if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+                return Err(denied());
+            }
+            ancestors.push((metadata.dev(), metadata.ino()));
+        }
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_socket() || metadata.uid() != 0 || metadata.gid() != 0
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o7777 != 0o600 {
+            return Err(denied());
+        }
+        Ok(Self { socket: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()), ancestors })
     }
 }
 
@@ -316,5 +375,72 @@ mod tests {
     fn seqpacket_rejects_stream_socket() {
         let (fd, _) = socket::socketpair(AddressFamily::Unix, SockType::Stream, None, SockFlag::SOCK_CLOEXEC).unwrap();
         assert!(Seqpacket::from_owned(fd).is_err());
+    }
+
+    #[test]
+    #[ignore = "Run on Linux as an unprivileged user to exercise kernel-generated credentials"]
+    fn egress_seqpacket_checks_credentials_and_record_boundaries() {
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        assert_ne!(uid, 0);
+        assert_ne!(gid, 0);
+        let (sender, receiver) = Seqpacket::pair().unwrap();
+        let bytes = ipc::frame_payload(b"{}").unwrap();
+        sender.send(&bytes, &[]).unwrap();
+        assert_eq!(receiver.recv_egress(uid, gid).err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+        receiver.enable_sender_credentials().unwrap();
+        for (expected_uid, expected_gid) in [(uid, gid), (uid + 1, gid), (uid, gid + 1), (0, 0)] {
+            sender.send(&bytes, &[]).unwrap();
+            let result = receiver.recv_egress(expected_uid, expected_gid);
+            if (expected_uid, expected_gid) == (uid, gid) {
+                assert_eq!(result.unwrap().bytes, bytes);
+            } else {
+                assert_eq!(result.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+        sender.send(&bytes, &[]).unwrap();
+        assert_eq!(receiver.recv_record(4, Some((uid, gid))).err().unwrap().kind(), io::ErrorKind::InvalidData);
+        for part in bytes.chunks(4) {
+            socket::sendmsg::<UnixAddr>(sender.as_raw_fd(), &[IoSlice::new(part)], &[], MsgFlags::MSG_NOSIGNAL, None).unwrap();
+        }
+        assert!(receiver.recv_egress(uid, gid).is_err());
+        assert!(receiver.recv_egress(uid, gid).is_err());
+        let (reader, writer) = nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+        sender.send(&bytes, &[writer.as_fd()]).unwrap();
+        drop(writer);
+        assert!(receiver.recv_egress(uid, gid).is_err());
+        assert_eq!(nix::unistd::read(reader.as_raw_fd(), &mut [0u8; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    #[ignore = "Requires root and writable /run on a disposable Linux VM"]
+    fn iso_root_egress_endpoint_rejects_replacement_links_and_writable_ancestors() {
+        assert_eq!(nix::unistd::geteuid().as_raw(), 0);
+        let directory = tempfile::Builder::new().prefix("duduclaw-egress-endpoint-test-").tempdir_in("/run").unwrap();
+        let path = directory.path().join("control.sock");
+        let bind = |path: &Path| {
+            let fd = socket::socket(AddressFamily::Unix, SockType::SeqPacket, SockFlag::SOCK_CLOEXEC, None).unwrap();
+            socket::bind(fd.as_raw_fd(), &UnixAddr::new(path).unwrap()).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            fd
+        };
+        let _listener = bind(&path);
+        let original = EgressEndpoint::read(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(EgressEndpoint::read(&path).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let alternate = directory.path().join("alternate.sock");
+        fs::hard_link(&path, &alternate).unwrap();
+        assert!(EgressEndpoint::read(&path).is_err());
+        fs::remove_file(&alternate).unwrap();
+        std::os::unix::fs::symlink(&path, &alternate).unwrap();
+        assert!(EgressEndpoint::read(&alternate).is_err());
+        fs::remove_file(&alternate).unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(EgressEndpoint::read(&path).is_err());
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(&path, &alternate).unwrap();
+        let _replacement = bind(&path);
+        assert!(original != EgressEndpoint::read(&path).unwrap());
     }
 }

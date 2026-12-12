@@ -9,7 +9,8 @@ pub fn validate_root(root: &RootMetadata, now: u64) -> Result<()> {
     root.validate()?;
     if now >= root.expires_at_unix { return Err(Error::Expired); }
     // At least one hardware root permits future rotations to more hardware keys.
-    if !root.root_keys.iter().any(|key| key.algorithm == SigningAlgorithm::SkEd25519) {
+    if !cfg!(duduclaw_test_root)
+        && !root.root_keys.iter().any(|key| key.algorithm == SigningAlgorithm::SkEd25519) {
         return Err(Error::Signature);
     }
     for key in root.root_keys.iter().chain(std::iter::once(&root.target_key)) { validate_key(key)?; }
@@ -46,6 +47,12 @@ fn reject_unknown(signatures: &[SshSignature], roots: &[&RootMetadata]) -> Resul
         return Err(Error::Signature);
     }
     Ok(())
+}
+
+pub(crate) fn verify_bundle_threshold(root: &RootMetadata, armors: &[String], bytes: &[u8]) -> Result<()> {
+    let signatures = signatures(armors)?;
+    reject_unknown(&signatures, &[root])?;
+    threshold(root, &signatures, MIGRATION_BUNDLE_SSHSIG_NAMESPACE, bytes)
 }
 
 /// Initial root must match a fingerprint independently pinned by the bootstrap verifier.
@@ -137,6 +144,38 @@ mod tests {
 
     fn root_sigs(root: &RootMetadata, secrets: &[PrivateKey], bytes: &[u8], indices: &[usize]) -> Vec<String> {
         indices.iter().map(|index| sign(&secrets[*index], &root.root_keys[*index], ROOT_SSHSIG_NAMESPACE, bytes, 5)).collect()
+    }
+
+    #[test]
+    fn compiled_root_lane_rejects_other_root() {
+        const PRODUCTION_NAMESPACE: &str = "duduclaw-root-metadata-v1@dudustudio";
+        const TEST_NAMESPACE: &str = "duduclaw-TEST-root-metadata-v1@dudustudio";
+        let (production, production_secrets, _) = root(1);
+        let disposable_pairs = [key(11, None), key(12, None), key(13, None)];
+        let disposable = RootMetadata {
+            schema_version: 2,
+            root_keys: disposable_pairs.iter().map(|(_, key)| key.clone()).collect(),
+            target_key: key(14, None).1,
+            ..production.clone()
+        };
+        let disposable_secrets: Vec<_> = disposable_pairs.into_iter().map(|(secret, _)| secret).collect();
+        let attempts = [
+            (&production, &production_secrets, PRODUCTION_NAMESPACE, TEST_NAMESPACE),
+            (&disposable, &disposable_secrets, TEST_NAMESPACE, PRODUCTION_NAMESPACE),
+        ];
+        for (fixture, secrets, namespace, other_namespace) in attempts {
+            let bytes = canonical_bytes(fixture).unwrap();
+            let pin = Sha256Digest(Sha256::digest(&bytes).into());
+            let signed = |namespace| {
+                (0..2).map(|index| sign(&secrets[index], &fixture.root_keys[index], namespace, &bytes, 5))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                verify_root(&bytes, &signed(namespace), pin, 100).is_ok(),
+                fixture.schema_version == ROOT_SCHEMA_VERSION,
+            );
+            assert!(verify_root(&bytes, &signed(other_namespace), pin, 100).is_err());
+        }
     }
 
     fn manifest() -> ReleaseManifest {

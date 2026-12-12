@@ -1842,6 +1842,7 @@ dependencies = [
  "duduclaw-container",
  "duduclaw-core",
  "duduclaw-db",
+ "duduclaw-egress",
  "duduclaw-fork",
  "duduclaw-gateway",
  "duduclaw-identity",
@@ -1858,6 +1859,7 @@ dependencies = [
  "duduclaw-parse-worker",
  "duduclaw-redaction",
  "duduclaw-security",
+ "duduclaw-spawnd",
  "duduclaw-tui",
  "duduclaw-updated",
  "encoding_rs",
@@ -2250,6 +2252,7 @@ dependencies = [
 name = "duduclaw-isolation"
 version = "1.87.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2738,6 +2741,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "libc",
+ "minisign-verify",
  "nix 0.29.0",
  "serde",
  "serde_json",

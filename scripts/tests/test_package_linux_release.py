@@ -20,7 +20,41 @@ SCRIPT = ROOT / "scripts/package-linux-release.py"
 SPEC = importlib.util.spec_from_file_location("linux_release", SCRIPT)
 PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
+DELIVERY_SPEC = importlib.util.spec_from_file_location("protected_linux_delivery", ROOT / "scripts/protected_linux_delivery.py")
+DELIVERY = importlib.util.module_from_spec(DELIVERY_SPEC)
+DELIVERY_SPEC.loader.exec_module(DELIVERY)
 TARGET = "x86_64-unknown-linux-gnu"
+LEGACY_VERSION = {"major": 1, "minor": 87, "patch": 0}
+
+
+def claude_fixture(arch):
+    header = bytearray(64)
+    header[:7] = bytes.fromhex("7f454c46020101")
+    header[16:18] = (3).to_bytes(2, "little")
+    header[18:20] = PACKAGE.ELF_MACHINE[arch].to_bytes(2, "little")
+    header[20:24] = (1).to_bytes(4, "little")
+    header[52:54] = (64).to_bytes(2, "little")
+    return bytes(header) + f"{arch} private vendor ELF fixture only".encode()
+
+
+def claude_policy_fixture(arch, vendor, *, version="2.0.0", bridge=None, transcript=None):
+    digest = list(hashlib.sha256(vendor).digest())
+    acceptance = {name: digest for name in DELIVERY.SIGNER.MCP_ACCEPTANCE_DIGESTS}
+    acceptance.update({name: 0 for name in DELIVERY.SIGNER.MCP_ACCEPTANCE_EXITS})
+    acceptance.update(runtime="claude", version=version, inherited_fd=3)
+    if bridge is not None:
+        acceptance["bridge_digest"] = bridge
+    if transcript is not None:
+        acceptance["transcript_digest"] = transcript
+    platform = DELIVERY.SIGNER.CLAUDE_PLATFORMS[arch]
+    external = {"version": version, "arch": arch, "size_bytes": len(vendor), "sha256": digest,
+                "source_url": f"https://downloads.claude.ai/claude-code-releases/{version}/{platform}/claude"}
+    runtime = {"runtime": "claude", "mcp": True, "pty_allowed": False,
+               "pinned_version": version, "mcp_acceptance": acceptance,
+               "profile": digest, "network": {"kind": "egress"},
+               "executable": {"kind": "elf", "entry": "runtime-vendor-claude", "digest": digest}}
+    return {"domain": DELIVERY.SIGNER.POLICY_DOMAIN_V4, "version": 4, "dns_probe_name": "example.org",
+            "external_claude": external, "runtimes": [runtime], "native": [{"profile": digest, "forwarder": {}}]}
 
 
 class LinuxReleaseTests(unittest.TestCase):
@@ -56,6 +90,97 @@ class LinuxReleaseTests(unittest.TestCase):
                 self.assertFalse(any("fixture" in name for name in bundle.getnames()))
             self.assertEqual(Path(str(archive) + ".sha256").read_text(),
                              f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+
+    def test_release_archive_refuses_external_prebuilt_test_gateway(self):
+        gateway = self.binaries / "duduclaw"
+        marker = DELIVERY.SIGNER.RELEASE_GUARD.markers()["TEST_LICENSE_BUILD_MARKER"]
+        gateway.write_bytes(gateway.read_bytes() + marker)
+        with self.assertRaisesRegex(ValueError, "TEST trust build refused"):
+            self.package()
+        self.assertFalse((self.output / "duduclaw-linux-x64.tar.gz").exists())
+
+    @patch.object(PACKAGE, "workspace_version", return_value=LEGACY_VERSION)
+    def test_protected_bundle_binds_exact_architecture_and_signed_members(self, _version):
+        for target, (arch, _) in PACKAGE.TARGETS.items():
+            with self.subTest(arch=arch):
+                inbox = self.root / arch
+                (inbox / "artifacts").mkdir(parents=True)
+                names = PACKAGE.INSTALL_BINARIES | PACKAGE.PROTECTED_PROGRAMS
+                names = names | {"egress_forwarder": "duduclaw-egress-forwarder"}
+                artifacts = [{"id": name, "mode": 0o755, "install_target": {"kind": kind}}
+                             for kind, name in names.items()]
+                for registry in sorted(PACKAGE.PROTECTED_RUNTIME_IDS):
+                    artifacts.append({"id": "runtime-" + registry,
+                                      "mode": 0o444 if registry == "isolation-policy-v1" else 0o755,
+                                      "install_target": {"kind": "runtime_entry", "registry_id": registry}})
+                for entry in artifacts:
+                    data = f"{arch}:{entry['id']}".encode()
+                    if entry["id"] == PACKAGE.POLICY_ENTRY:
+                        data = json.dumps(claude_policy_fixture(arch, claude_fixture(arch))).encode()
+                    (inbox / "artifacts" / entry["id"]).write_bytes(data)
+                    entry.update(sha256=list(hashlib.sha256(data).digest()), size_bytes=len(data))
+                manifest = {"arch": arch, "version": PACKAGE.workspace_version(), "artifacts": artifacts,
+                            "migrations": [], "created_at_unix": 10, "expires_at_unix": 90}
+                PACKAGE.protected_targets(manifest)
+                with self.assertRaises(ValueError):
+                    PACKAGE.protected_targets(dict(manifest, artifacts=artifacts[:-1]))
+                for name in PACKAGE.BUNDLE_METADATA:
+                    (inbox / name).write_bytes(b"fixture")
+                (inbox / "root.json").write_text('{"schema_version":1}')
+                (inbox / "manifest.json").write_text(json.dumps(manifest))
+                pin = PACKAGE.sha256(inbox / "root.json")
+                candidate = PACKAGE.protected_inbox_tar(inbox, self.root, target, pin, manifest)
+                with tarfile.open(candidate, "r:") as bundle:
+                    self.assertEqual(bundle.getnames(), list(PACKAGE.BUNDLE_METADATA)
+                                     + ["artifacts/" + entry["id"] for entry in artifacts])
+                    self.assertTrue(all(entry.isreg() and entry.mode == 0o600 for entry in bundle))
+                    for member in bundle:
+                        self.assertNotIn(claude_fixture(arch), bundle.extractfile(member).read())
+                    policy_data = json.load(bundle.extractfile("artifacts/" + PACKAGE.POLICY_ENTRY))
+                    self.assertEqual(policy_data["external_claude"]["arch"], arch)
+                for unexpected in ("runtime-vendor-claude", "renamed-helper"):
+                    extra = inbox / "artifacts" / unexpected
+                    extra.write_bytes(claude_fixture(arch))
+                    with self.assertRaisesRegex(ValueError, "unexpected files"):
+                        PACKAGE.protected_inbox_tar(inbox, self.root, target, pin, manifest)
+                    extra.unlink()
+                authorization = PACKAGE.write_authorization_template(candidate, manifest, {"expires_at_unix": 80}, 70)
+                document = json.loads(authorization.read_bytes())
+                self.assertEqual(document["arch"], arch)
+                self.assertEqual(document["bundle_sha256"], list(bytes.fromhex(PACKAGE.sha256(candidate))))
+                self.assertEqual(document["bundle_size"], candidate.stat().st_size)
+                with self.assertRaises(ValueError):
+                    PACKAGE.write_authorization_template(candidate, manifest, {"expires_at_unix": 80}, 81)
+                other = next(key for key in PACKAGE.TARGETS if key != target)
+                with self.assertRaises(ValueError):
+                    PACKAGE.protected_inbox_tar(inbox, self.root, other, pin, manifest)
+                test_manifest = dict(manifest, channel="test")
+                (inbox / "manifest.json").write_text(json.dumps(test_manifest))
+                (inbox / "root.json").write_text('{"schema_version":2,"expires_at_unix":80}')
+                test_pin = PACKAGE.sha256(inbox / "root.json")
+                with self.assertRaisesRegex(ValueError, "TEST trust metadata refused"):
+                    PACKAGE.protected_inbox_tar(inbox, self.root, target, test_pin, test_manifest)
+                test_bundle = PACKAGE.protected_inbox_tar(inbox, self.root, target, test_pin, test_manifest, private_test=True)
+                self.assertTrue(test_bundle.name.endswith("-TEST.tar"))
+                with self.assertRaisesRegex(ValueError, "TEST trust metadata refused"):
+                    DELIVERY.SIGNER.RELEASE_GUARD.reject_paths([test_bundle])
+                test_auth = PACKAGE.write_authorization_template(test_bundle, test_manifest,
+                    {"schema_version": 2, "expires_at_unix": 80}, 70)
+                self.assertEqual(json.loads(test_auth.read_text())["schema_version"], 2)
+
+    def test_protected_build_selects_acceptance_tools_for_both_architectures(self):
+        for target in PACKAGE.TARGETS:
+            with self.subTest(target=target):
+                ordinary = PACKAGE.build_command(target, "cargo")
+                protected = PACKAGE.build_command(target, "cargo", protected=True)
+                for name in (PACKAGE.BOOTSTRAP, PACKAGE.POLICY_TOOL, PACKAGE.DELIVERY_VERIFIER,
+                             *PACKAGE.PROTECTED_PROGRAMS.values()):
+                    self.assertNotIn(name, ordinary)
+                    self.assertIn(name, protected)
+                self.assertIn("duduclaw-spawnd/policy-tool", protected)
+        for pin in ("", "0" * 64, "A" * 64):
+            with self.assertRaises(ValueError):
+                PACKAGE.validate_pin(pin)
 
     def test_missing_component_refused_before_archive_output(self):
         for name in PACKAGE.BIN_PACKAGES:
@@ -449,6 +574,312 @@ class LinuxReleaseTests(unittest.TestCase):
         for workflow in ("release.yml", "release-cache-warm.yml"):
             body = (ROOT / ".github/workflows" / workflow).read_text()
             self.assertIn("package-linux-release.py --target ${{ matrix.target }} --build-only", body)
+
+
+    @patch.object(PACKAGE, "workspace_version", return_value=LEGACY_VERSION)
+    def test_prepare_then_assemble_exact_detached_target_without_signer(self, _version):
+        manifest = self.manifest()
+        names = PACKAGE.INSTALL_BINARIES | PACKAGE.PROTECTED_PROGRAMS | {"egress_forwarder": "duduclaw-egress-forwarder"}
+        manifest["artifacts"] = [
+            {"id": name, "mode": 0o755, "install_target": {"kind": kind}}
+            for kind, name in names.items()
+        ]
+        for program in PACKAGE.PROTECTED_PROGRAMS.values():
+            (self.binaries / program).write_bytes(b"acceptance-component-fixture")
+            (self.binaries / program).chmod(0o755)
+        for registry in sorted(PACKAGE.PROTECTED_RUNTIME_IDS):
+            manifest["artifacts"].append({"id": f"runtime-{registry}",
+                    "mode": 0o444 if registry == "isolation-policy-v1" else 0o755,
+                    "install_target": {"kind": "runtime_entry", "registry_id": registry}})
+        vendor = self.root / "runtime-vendor-claude"
+        vendor.write_bytes(claude_fixture("x86_64"))
+        vendor.chmod(0o755)
+        policy = claude_policy_fixture("x86_64", vendor.read_bytes())
+        (self.root / "runtime-isolation-policy-v1").write_text(json.dumps(policy))
+        template = self.root / "template.json"
+        template.write_text(json.dumps(manifest))
+        prepared = self.root / "prepare"
+        detached = self.root / "signed.signatures.json"
+        detached.write_text('["detached-fixture"]')
+        with patch.object(PACKAGE.subprocess, "run") as subprocess_run:
+            [frozen] = PACKAGE.sign_release(self.binaries, TARGET, prepared, template, None,
+                                            "ssh-keygen", self.root, protected=True, prepare=True)
+            published = PACKAGE.sign_release(self.binaries, TARGET, self.output, frozen, None,
+                                             "ssh-keygen", self.root, protected=True, detached=detached)
+            self.assertEqual(published[0].read_bytes(), frozen.read_bytes())
+            self.assertEqual(published[1].read_bytes(), detached.read_bytes())
+            for path in [*(prepared / "target-artifacts").iterdir(), *published]:
+                self.assertNotIn(vendor.read_bytes(), path.read_bytes())
+                self.assertNotIn("runtime-vendor-claude", path.name)
+            (self.binaries / "duduclaw").write_bytes(b"\x7fELF changed component")
+            with self.assertRaisesRegex(ValueError, "staged artifact bytes"):
+                PACKAGE.sign_release(self.binaries, TARGET, self.root / "refused", frozen, None,
+                                     "ssh-keygen", self.root, protected=True, detached=detached)
+            subprocess_run.assert_not_called()
+
+    def test_prepare_refuses_private_vendor_bytes_under_a_product_artifact_name(self):
+        arch = "x86_64"
+        vendor = claude_fixture(arch)
+        (self.binaries / "duduclaw").write_bytes(vendor)
+        names = PACKAGE.INSTALL_BINARIES | PACKAGE.PROTECTED_PROGRAMS | {"egress_forwarder": "duduclaw-egress-forwarder"}
+        manifest = self.manifest()
+        manifest["artifacts"] = [{"id": name, "mode": 0o755, "install_target": {"kind": kind}}
+                                 for kind, name in names.items()]
+        manifest["artifacts"].append({"id": PACKAGE.POLICY_ENTRY, "mode": 0o444,
+            "install_target": {"kind": "runtime_entry", "registry_id": "isolation-policy-v1"}})
+        for name in PACKAGE.PROTECTED_PROGRAMS.values():
+            (self.binaries / name).write_bytes(b"\x7fELF component fixture")
+            (self.binaries / name).chmod(0o755)
+        (self.root / PACKAGE.POLICY_ENTRY).write_text(json.dumps(claude_policy_fixture(arch, vendor)))
+        template = self.root / "template.json"
+        template.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "forbidden as release artifacts"):
+            PACKAGE.sign_release(self.binaries, TARGET, self.output, template, None, "ssh-keygen", self.root,
+                                 protected=True, prepare=True)
+        self.assertFalse((self.output / "target-artifacts").exists())
+
+
+class ProtectedDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        # Historical delivery fixtures exercise pre-attestation versions.
+        for module in (PACKAGE, DELIVERY.PACKAGE):
+            version = patch.object(module, "workspace_version", return_value=LEGACY_VERSION)
+            version.start()
+            self.addCleanup(version.stop)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.version = ".".join(str(part) for part in PACKAGE.workspace_version().values())
+        self.commit = "9" * 40
+        self.pin = "f" * 64
+        self.review_path = self.root / "release-review.json"
+        self.output = self.root / "handoff"
+        self.verifier = self.root / PACKAGE.DELIVERY_VERIFIER
+        self.write_elf(self.verifier, "x86_64")
+        self.readbacks = {}
+        self.rows = {}
+        for arch in DELIVERY.ARCHITECTURES:
+            self.make_candidate(arch)
+
+    def sha(self, data):
+        return hashlib.sha256(data).hexdigest()
+
+    def write_elf(self, path, arch):
+        header = bytearray(64)
+        header[:7] = bytes.fromhex("7f454c46020101")
+        header[16:18] = (3).to_bytes(2, "little")
+        header[18:20] = PACKAGE.ELF_MACHINE[arch].to_bytes(2, "little")
+        path.write_bytes(header)
+        path.chmod(0o755)
+
+    def write_json(self, path, value):
+        path.write_text(json.dumps(value, sort_keys=True))
+
+    def make_candidate(self, arch, *, claude_version="2.0.0"):
+        directory = self.root / f"protected-linux-{arch}"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        names = DELIVERY.public_names(arch, self.version)
+        bootstrap, bundle = names[0], names[2]
+        self.write_elf(directory / bootstrap, arch)
+        for name in (*names[4:], *[name for name in DELIVERY.PRIVATE_EVIDENCE if name.endswith(".log")]):
+            (directory / name).write_text(f"{name} {arch} fixture")
+        transcript_path = directory / "claude-mcp-transcript.json"
+        transcript_path.write_text(f"{arch}: synthetic unit-test input")
+        with tempfile.TemporaryDirectory(dir=self.root) as temporary:
+            inbox = Path(temporary)
+            artifacts_dir = inbox / "artifacts"
+            artifacts_dir.mkdir()
+            (inbox / "root.json").write_text('{"schema_version":1}')
+            (inbox / "root.json.signatures.json").write_text('["fixture"]')
+            (inbox / "manifest.json.signatures.json").write_text('["fixture"]')
+            policy = claude_policy_fixture(arch, claude_fixture(arch), version=claude_version,
+                bridge=list(hashlib.sha256(f"{arch}:mcp_bridge".encode()).digest()),
+                transcript=list(bytes.fromhex(PACKAGE.sha256(transcript_path))))
+            artifacts = []
+            for kind, name in (PACKAGE.INSTALL_BINARIES | PACKAGE.PROTECTED_PROGRAMS | {
+                    "egress_forwarder": "duduclaw-egress-forwarder", "runtime_entry": PACKAGE.POLICY_ENTRY}).items():
+                target = {"kind": kind}
+                content = f"{arch}:{kind}".encode()
+                if kind == "runtime_entry":
+                    target["registry_id"] = "isolation-policy-v1"
+                    content = json.dumps(policy).encode()
+                (artifacts_dir / name).write_bytes(content)
+                artifacts.append({"id": name, "mode": 0o444 if kind == "runtime_entry" else 0o755,
+                    "install_target": target, "size_bytes": len(content), "sha256": list(hashlib.sha256(content).digest())})
+            manifest = {"version": PACKAGE.workspace_version(), "arch": arch, "artifacts": artifacts, "migrations": []}
+            self.write_json(inbox / "manifest.json", manifest)
+            generation = PACKAGE.sha256(inbox / "manifest.json")
+            (directory / bundle).unlink(missing_ok=True)
+            target = next(key for key, value in PACKAGE.TARGETS.items() if value[0] == arch)
+            PACKAGE.protected_inbox_tar(inbox, directory, target, PACKAGE.sha256(inbox / "root.json"), manifest)
+        bootstrap_sha = PACKAGE.sha256(directory / bootstrap)
+        bundle_sha = PACKAGE.sha256(directory / bundle)
+        for name, digest in ((bootstrap, bootstrap_sha), (bundle, bundle_sha)):
+            (directory / f"{name}.sha256").write_text(f"{digest}  {name}\n")
+        (directory / "bootstrap-verify.log").write_text(
+            f"bundle sha256 {bundle_sha}\ngeneration sha256 {generation}\n")
+        self.write_json(directory / "postsign-acceptance.json",
+                        {"schema_version": 1, "os": "linux", "native_arch": arch, "version": self.version,
+                         "source_commit": self.commit, "bootstrap_sha256": bootstrap_sha,
+                         "bundle_sha256": bundle_sha, "generation_sha256": generation,
+                         "checks": {check: "passed" for check in DELIVERY.CHECKS}})
+        digests = {artifact["id"]: bytes(artifact["sha256"]).hex() for artifact in artifacts}
+        capture = policy["runtimes"][0]["mcp_acceptance"]
+        descriptor = policy["external_claude"]
+        (directory / "service-readiness.log").write_text(
+            f"registered Claude {descriptor['version']} {bytes(descriptor['sha256']).hex()} generation {generation}\n")
+        self.write_json(directory / "claude-policy-readback.json", {
+            "arch": arch, "policy_sha256": list(bytes.fromhex(digests["runtime-isolation-policy-v1"])),
+            "trampoline_sha256": list(bytes.fromhex(digests["duduclaw-run"])), "acceptance": capture,
+            "external_claude": descriptor})
+        self.readbacks[arch] = {"schema_version": 1, "arch": arch, "version": self.version,
+                                "root_sha256": self.pin, "bundle_sha256": bundle_sha,
+                                "generation_sha256": generation, "artifacts": digests,
+                                "claude_acceptance": capture, "external_claude": descriptor}
+        self.rows[arch] = {"generation_sha256": generation,
+                           "files": {name: PACKAGE.sha256(directory / name)
+                                     for name in (*names, *DELIVERY.PRIVATE_EVIDENCE)}}
+
+    def review(self):
+        self.write_json(self.review_path, {"schema_version": 1, "version": self.version,
+                        "source_commit": self.commit, "root_sha256": self.pin,
+                        "verifier_sha256": PACKAGE.sha256(self.verifier), "architectures": self.rows})
+        return PACKAGE.sha256(self.review_path)
+
+    def handoff(self, *, review_sha=None, check_only=False, verify=None):
+        if review_sha is None:
+            review_sha = self.review()
+        # Mock only the native verifier boundary. Crypto remains the production
+        # compiled-pin verifier's responsibility and is not asserted by this test.
+        if verify is None:
+            verify = lambda _, arch, __: self.readbacks[arch]
+        with (patch.object(DELIVERY.platform, "system", return_value="Linux"),
+              patch.object(DELIVERY.platform, "machine", return_value="x86_64"),
+              patch.object(DELIVERY, "verify_bundle", side_effect=verify)):
+            return DELIVERY.handoff(self.root, self.review_path, review_sha, self.verifier, self.version,
+                                    self.commit, self.pin, self.output, check_only=check_only)
+
+    def test_handoff_exports_both_exact_original_sets_and_detects_changed_export(self):
+        output = self.handoff()
+        self.assertEqual(output.stat().st_mode & 0o777, 0o700)
+        names = {"SHA256SUMS"}
+        for arch in DELIVERY.ARCHITECTURES:
+            for name in DELIVERY.public_names(arch, self.version):
+                names.add(name)
+                self.assertEqual((output / name).read_bytes(),
+                                 (self.root / f"protected-linux-{arch}" / name).read_bytes())
+                self.assertNotIn(claude_fixture("x86_64"), (output / name).read_bytes())
+                self.assertNotIn(claude_fixture("aarch64"), (output / name).read_bytes())
+            tar_name = DELIVERY.public_names(arch, self.version)[2]
+            with tarfile.open(output / tar_name, "r:") as archive:
+                self.assertEqual(set(archive.getnames()), set(PACKAGE.BUNDLE_METADATA)
+                                 | {f"artifacts/{name}" for name in DELIVERY.ARTIFACTS})
+                for member in archive:
+                    payload = archive.extractfile(member).read()
+                    self.assertNotIn(claude_fixture("x86_64"), payload)
+                    self.assertNotIn(claude_fixture("aarch64"), payload)
+        self.assertEqual({path.name for path in output.iterdir()}, names)
+        self.assertEqual(self.handoff(check_only=True), output)
+        changed = output / DELIVERY.public_names("aarch64", self.version)[2]
+        changed.chmod(0o600)
+        changed.write_text("changed after validation")
+        with self.assertRaisesRegex(ValueError, "approved digest differs"):
+            self.handoff(check_only=True)
+
+    def test_missing_architecture_or_official_signature_blocks_entire_handoff(self):
+        row = self.rows.pop("aarch64")
+        with self.assertRaisesRegex(ValueError, "incomplete delivery"):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+        self.rows["aarch64"] = row
+        path = self.root / "protected-linux-aarch64" / DELIVERY.public_names("aarch64", self.version)[-1]
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_signature_verifier_failure_even_if_approved_bytes_are_present(self):
+        def verify(_, arch, __):
+            if arch == "aarch64":
+                raise subprocess.CalledProcessError(1, PACKAGE.DELIVERY_VERIFIER)
+            return self.readbacks[arch]
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.handoff(verify=verify)
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_test_verifier_or_bootstrap_even_if_review_approves_its_digest(self):
+        marker = DELIVERY.SIGNER.RELEASE_GUARD.markers()["TEST_ISOLATION_BUILD_MARKER"]
+        original = self.verifier.read_bytes()
+        self.verifier.write_bytes(original + marker)
+        with self.assertRaisesRegex(ValueError, "TEST trust build refused"):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+        self.verifier.write_bytes(original)
+
+        arch = "x86_64"
+        directory = self.root / f"protected-linux-{arch}"
+        name = DELIVERY.public_names(arch, self.version)[0]
+        path = directory / name
+        path.write_bytes(path.read_bytes() + marker)
+        self.rows[arch]["files"][name] = PACKAGE.sha256(path)
+        with self.assertRaisesRegex(ValueError, "TEST trust build refused"):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_version_mismatch_even_with_matching_files_and_review(self):
+        self.readbacks["aarch64"]["version"] = "1.83.0"
+        with self.assertRaisesRegex(ValueError, "signed verification differs"):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_transcript_or_owner_review_digest_changes(self):
+        original = self.review()
+        self.review_path.write_text(self.review_path.read_text() + " ")
+        with self.assertRaisesRegex(ValueError, "approved digest differs"):
+            self.handoff(review_sha=original)
+        path = self.root / "protected-linux-aarch64" / "claude-mcp-transcript.json"
+        path.write_text("different transcript")
+        self.rows["aarch64"]["files"][path.name] = PACKAGE.sha256(path)
+        with self.assertRaisesRegex(ValueError, "presign Claude evidence differs"):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_failed_native_acceptance_even_with_correct_file_digests(self):
+        path = self.root / "protected-linux-aarch64" / "postsign-acceptance.json"
+        evidence = json.loads(path.read_text())
+        evidence["checks"]["claude_webchat"] = "failed"
+        self.write_json(path, evidence)
+        self.rows["aarch64"]["files"][path.name] = PACKAGE.sha256(path)
+        with self.assertRaisesRegex(ValueError, "lacks successful native acceptance"):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_missing_or_drifted_external_registration_even_with_approved_log_digest(self):
+        directory = self.root / "protected-linux-aarch64"
+        path = directory / "service-readiness.log"
+        expected = path.read_text()
+        for record in ("services healthy\n", expected.replace("2.0.0", "2.0.1"),
+                       expected.replace(self.rows["aarch64"]["generation_sha256"], "ab" * 32)):
+            with self.subTest(record=record):
+                path.write_text(record)
+                self.rows["aarch64"]["files"][path.name] = PACKAGE.sha256(path)
+                with self.assertRaisesRegex(ValueError, "lacks the signed Claude registry readback"):
+                    self.handoff()
+                self.assertFalse(self.output.exists())
+
+    def test_refuses_mixed_approved_claude_versions(self):
+        self.make_candidate("aarch64", claude_version="2.0.1")
+        with self.assertRaisesRegex(ValueError, "same approved Claude version"):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+
+    def test_release_owner_entry_has_readonly_recheck_mode(self):
+        result = subprocess.run(["bash", str(ROOT / "scripts/release.sh"), "protected-linux-handoff", "--help"],
+                                cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for arg in ("--review-sha256", "--check-only", "--source-commit"):
+            self.assertIn(arg, result.stdout)
 
 
 if __name__ == "__main__":

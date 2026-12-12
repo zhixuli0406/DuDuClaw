@@ -81,6 +81,15 @@ pub(crate) fn readiness() -> Result<()> {
     { Err(refused("--protected-linux requires native Linux")) }
 }
 
+pub(crate) fn bootstrap_continue(mode: &str, generation: &str, options: duduclaw_updated::bootstrap_cli::Forwarded)
+    -> Result<()> {
+    operator_gate()?;
+    #[cfg(target_os = "linux")]
+    { linux::bootstrap_continue(mode, generation, options) }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (mode, generation, options); Err(refused("--protected-linux requires native Linux")) }
+}
+
 fn operator_gate() -> Result<()> {
     if !crate::ai_session_guard::command_markers().is_empty() {
         return Err(refused("AI 員工不能安裝、升級、移除受保護服務或變更其政策，請由管理者在自己的終端機操作。"));

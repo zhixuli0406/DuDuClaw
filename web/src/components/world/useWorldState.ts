@@ -94,7 +94,7 @@ export function useWorldState(
   const liveMap = useAgentActivityStore((s) => s.live);
   const bubbles = useRef<Map<string, Bubble>>(new Map());
   const lastState = useRef<Map<string, AgentLiveState>>(new Map());
-  const [, force] = useState(0);
+  const [bubbleRevision, force] = useState(0);
   const phraseFor = opts.phraseFor;
 
   // Resolve the effective live state per agent (expired ⇒ idle).
@@ -103,7 +103,7 @@ export function useWorldState(
     const out = new Map<string, AgentLiveState>();
     for (const a of agents) {
       const e = liveMap[a.name];
-      out.set(a.name, e && e.expiresAt > now ? e.state : 'idle');
+      out.set(a.name, a.status === 'active' && e && e.expiresAt > now ? e.state : 'idle');
     }
     return out;
   }, [agents, liveMap]);
@@ -111,10 +111,21 @@ export function useWorldState(
   // Spawn a bubble when a live state transitions into a non-idle value.
   useEffect(() => {
     const now = Date.now();
+    let changed = false;
+    const present = new Set(agents.map(a => a.name));
+    for (const id of lastState.current.keys()) {
+      if (!present.has(id)) {
+        lastState.current.delete(id);
+        bubbles.current.delete(id);
+      }
+    }
     for (const a of agents) {
       const cur = resolvedLive.get(a.name) ?? 'idle';
       const prev = lastState.current.get(a.name) ?? 'idle';
-      if (cur !== prev && cur !== 'idle' && a.status === 'active') {
+      if (cur === 'idle') {
+        bubbles.current.delete(a.name);
+      } else if (cur !== prev) {
+        changed = true;
         bubbles.current.set(a.name, {
           text: truncateGraphemes(phraseFor(cur), BUBBLE_MAX),
           expiresAt: now + BUBBLE_TTL_MS,
@@ -122,6 +133,7 @@ export function useWorldState(
       }
       lastState.current.set(a.name, cur);
     }
+    if (changed) force(n => n + 1);
   }, [agents, resolvedLive, phraseFor]);
 
   // Sweep expired bubbles so they fade out.
@@ -146,12 +158,12 @@ export function useWorldState(
     agents.forEach((a, i) => {
       const live = resolvedLive.get(a.name) ?? 'idle';
       const b = bubbles.current.get(a.name);
-      const say = b && b.expiresAt > now ? b.text : undefined;
+      const say = live !== 'idle' && b && b.expiresAt > now ? b.text : undefined;
       const state = mapAgentToWorldState(scene, a, i, live, say);
       if (state) out.push(state);
     });
     return out;
     // bubbles is a ref; the `force` counter re-runs this via re-render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agents, resolvedLive, scene]);
+  }, [agents, resolvedLive, scene, bubbleRevision]);
 }

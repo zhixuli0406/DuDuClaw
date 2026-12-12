@@ -146,6 +146,7 @@ jobs:
           file: ${{ steps.recipe.outputs.file }}
           build-args: |
             CARGO_JOBS=${{ matrix.cargo_jobs }}
+            RELEASE_TEST_TRUST_CHECK=${{ (github.event.inputs.tag || github.ref_name) == 'v1.88.0' && 'v1.88.0' || '' }}
           labels: |
             org.opencontainers.image.revision=${{ needs.delivery-gate.outputs.commit }}
             org.duduclaw.build-recipe-revision=${{ steps.recipe.outputs.commit }}
@@ -155,10 +156,20 @@ jobs:
           # Tag refs cannot share GHA caches, and main writes no Docker cache scope.
 
       - name: Export digest
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          BUILD_ARCH: ${{ matrix.arch }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
+          set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/digests"
-          digest="${{ steps.build.outputs.digest }}"
-          touch "${RUNNER_TEMP}/digests/${digest#sha256:}"
+          if [[ "$RELEASE_TAG" == v1.88.0 ]]; then
+            [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf '%s\n' "$IMAGE_DIGEST" > "${RUNNER_TEMP}/digests/$BUILD_ARCH"
+          else
+            touch "${RUNNER_TEMP}/digests/${IMAGE_DIGEST#sha256:}"
+          fi
 
       - name: Upload digest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
@@ -171,7 +182,7 @@ jobs:
   merge:
     name: Merge manifest and tag
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build, delivery-gate]
     steps:
       - name: Resolve image tag
         id: meta
@@ -188,6 +199,11 @@ jobs:
           pattern: digest-*
           merge-multiple: true
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        if: steps.meta.outputs.tag == 'v1.88.0'
+        with:
+          ref: ${{ needs.delivery-gate.outputs.commit }}
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
 
@@ -199,6 +215,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create multi-arch manifest
+        if: steps.meta.outputs.tag != 'v1.88.0'
         working-directory: ${{ runner.temp }}/digests
         run: |
           set -eu
@@ -207,6 +224,17 @@ jobs:
             -t "${IMAGE}:${{ steps.meta.outputs.tag }}" \
             -t "${IMAGE}:latest" \
             $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Tag the two verified v1.88.0 image digests
+        if: steps.meta.outputs.tag == 'v1.88.0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          checked="$(python3 -I -B scripts/release_asset_guards.py image-digests "$RUNNER_TEMP/digests")"
+          mapfile -t digests <<< "$checked"
+          [[ ${#digests[@]} -eq 2 ]]
+          docker buildx imagetools create -t "${IMAGE}:v1.88.0" -t "${IMAGE}:latest" \
+            "${IMAGE}@${digests[0]}" "${IMAGE}@${digests[1]}"
 
       - name: Inspect
         run: |

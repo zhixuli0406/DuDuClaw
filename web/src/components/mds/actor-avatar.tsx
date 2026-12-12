@@ -1,3 +1,4 @@
+import { CharacterAvatar } from '@/components/character/CharacterAvatar';
 import { forwardRef, useState, type ComponentPropsWithoutRef } from 'react';
 import { cva, type VariantProps } from 'class-variance-authority';
 import { BotIcon, SparklesIcon, UserIcon, UsersIcon } from 'lucide-react';
@@ -48,6 +49,10 @@ const avatarVariants = cva(
   }
 );
 
+const FACE_SIZE: Record<ActorAvatarSize, number> = {
+  xs: 16, sm: 20, md: 24, lg: 32, xl: 40, '2xl': 56,
+};
+
 const DOT_POSITION: Record<ActorAvatarSize, string> = {
   xs: '-right-0 -bottom-0',
   sm: '-right-0 -bottom-0',
@@ -62,6 +67,8 @@ export const ActorAvatar = forwardRef<
   Omit<ComponentPropsWithoutRef<'span'>, 'children'> &
     VariantProps<typeof avatarVariants> & {
       actorType?: ActorType;
+      /** Stable, scoped employee ID. Never infer identity from the display name. */
+      agentId?: string;
       src?: string;
       alt?: string;
       name?: string;
@@ -74,6 +81,7 @@ export const ActorAvatar = forwardRef<
       className,
       size = 'md',
       actorType = 'user',
+      agentId,
       src,
       alt,
       name,
@@ -83,9 +91,10 @@ export const ActorAvatar = forwardRef<
     },
     ref
   ) => {
-    const [imgFailed, setImgFailed] = useState(false);
+    const [failedSrc, setFailedSrc] = useState<string>();
     const Icon = FALLBACK_ICON[actorType];
-    const showImage = src && !imgFailed;
+    const showImage = src && src !== failedSrc;
+    const staffId = actorType === 'agent' ? agentId : undefined;
 
     return (
       <span
@@ -95,12 +104,16 @@ export const ActorAvatar = forwardRef<
         className={cn(avatarVariants({ size }), className)}
         {...props}
       >
-        {showImage ? (
+        {staffId ? (
+          <CharacterAvatar agentId={staffId} name={alt || name || staffId} variant="avatar"
+            avatar={src} animated={false} size={FACE_SIZE[size ?? 'md']}
+            className="[&_svg]:size-full!" />
+        ) : showImage ? (
           <img
             src={src}
             alt={alt ?? name ?? actorType}
             className="size-full object-cover"
-            onError={() => setImgFailed(true)}
+            onError={() => setFailedSrc(src)}
           />
         ) : (
           <Icon aria-hidden data-slot="actor-avatar-fallback" />

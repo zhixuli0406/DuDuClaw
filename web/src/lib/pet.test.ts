@@ -29,3 +29,18 @@ describe('pet bridge', () => {
     await expect(startWindowDrag()).resolves.toBeUndefined();
   });
 });
+
+it('detaches an already-disposed native listener at most once', async () => {
+  const stop = vi.fn(async () => { throw Error('webview closed'); });
+  vi.stubGlobal('__TAURI__', { event: { listen: async () => stop } });
+  try {
+    const { onTeamMood } = await import('./pet');
+    const off = await onTeamMood(() => {});
+    off();
+    off();
+    await Promise.resolve();
+    expect(stop).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

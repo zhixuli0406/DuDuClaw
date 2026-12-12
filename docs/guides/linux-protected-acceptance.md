@@ -19,6 +19,110 @@ This runbook is for release maintainers. It lists what you need, which commands 
 | G2 | `iso_personal_chain` test binary (root) | Personal: request → approval → allocation → run with the owner's connector → tombstone (stops the live run) → restore (same uid) → adoption after a spawnd state reset (new uid, old token refused) → purge + retire (label free, new id and uid). Shared: tombstone → restore |
 | H15 | `scripts/live-test/linux-protected/package-h-acceptance.sh` + `iso_package_h_chain` test binary (root) | Matrix 16–27: host facts, brokered file tools, public-web tools and their refusals, in-run helpers (timeout ≥ 305 s projection, cancel), fixture skill hub and hostile archives, spawn tools under D8, the recording gate, readiness reasons |
 
+## v1.88.0 fresh Claude candidate
+
+Run the release checks on separate disposable native x86_64 and arm64 hosts. Use `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` for the respective `--target` values. Each requires a TEAM licence, the reviewed architecture-specific Claude ELF, and an approved Claude login and model in the isolated employee environment.
+
+Use the same locally reviewed v1.88.0 source on both architectures. The workspace version must already match. Keep the measurement inputs and working directories private. For each architecture, the owner reviews the official manifest and exact Claude ELF and supplies the v4 policy source with an `external_claude` object. Its fields are `source_url`, `version`, `arch`, `size_bytes` and `sha256` (32 bytes as a JSON array). The URL is an exact `https://downloads.claude.ai/claude-code-releases/<version>/<platform>/claude` endpoint, with `linux-x64` for `x86_64` or `linux-arm64` for `aarch64`. Both architectures must use the same reviewed version and their own verified size and digest. There is no default Claude version. Only the approved seven files per architecture and `SHA256SUMS` go into the handoff.
+
+1. Verify the [initial production root](#initial-production-root) before proceeding to presign review or target signing. On each architecture run `scripts/release.sh linux-assets --build-only --build-tool cargo` with `--target`, `--protected-version 1.88.0` and the independently supplied `--protected-root-pin`. The native build includes `duduclaw-isolation-policy`, `duduclaw-run-selftest`, `duduclaw-isolation-probe` and the offline `duduclaw-verify-protected-delivery`.
+2. Run `duduclaw-isolation-policy prepare SOURCE ARTIFACTS MODEL CANDIDATE` on each architecture. Use the private preflight below to compare the prepared inputs. For each completed capture, run `duduclaw-isolation-policy verify POLICY ARTIFACTS TRANSCRIPT TRAMPOLINE` on the native architecture and save the exact stdout as `claude-policy-readback.json`. Use the captured policy, the actual bridge, forwarder and Claude ELF, and the measured trampoline. This command replays the evidence offline. Follow the private review process below before signing.
+3. Run `scripts/release.sh linux-assets --skip-build --prepare-protected-target` on each architecture with the same version, root pin and source commit. Supply `--manifest-template`, `--runtime-artifacts-dir` (the private reviewed `runtime-vendor-claude` and captured `runtime-isolation-policy-v1`), `--policy-tool`, `--claude-transcript`, `--bootstrap-root`, `--bootstrap-root-signatures`, `--bundle-expires-at-unix`, `--source-commit` and a private `--output-dir`. The optional `--platform-artifacts-dir` selects reviewed copies that must match the built test and probe executables. Preparation writes the unsigned target manifest and target artifacts, native readback, transcript and build record. Prepare the joint private review, obtain the owner's approved SHA-256 independently, then use it for `scripts/sign-isolation-manifest.py --kind release` on both architectures. Supply each staged `target-manifest.json`, `target-artifacts/` and preparation directory as `--claude-evidence-dir`. The offline target signer returns the canonical manifest and detached signature JSON.
+4. With the same frozen native binaries and runtime inputs, rerun the packager into a separate private candidates parent. Supply the returned manifest as `--manifest-template` and use `--signed-target-signatures` in place of `--prepare-protected-target`. Pass `--claude-presign-review` and `--claude-presign-review-sha256`. The returned manifest must match the staged artifact bytes. Each output directory is named `protected-linux-x86_64` or `protected-linux-aarch64`. The packager writes a bundle-specific authorization template. For `--kind bundle-authorization`, the offline root signers verify the exact `--bundle` and use the same independently approved presign review, source commit and root pin, plus that architecture's private transcript and readback. They return `<bundle>.authorization.json` and `<bundle>.authorization.json.signatures.json`. The official legacy signer supplies `<bundle>.minisig` with trusted comment `duduclaw v<VERSION> <BUNDLE_FILENAME>`. Keep the three sidecars beside the bundle.
+5. On a fresh native snapshot of each architecture, verify the bootstrap digest and pin independently. Stage the exact bundle and its three sidecars and record the output of `duduclaw-bootstrap verify` as `bootstrap-verify.log`. Install those exact bytes and use the host's direct connection to the official URL to obtain and register Claude. Collect the readiness check in `service-readiness.log`, including its `registered Claude <version> <sha256> generation <generation>` readback. Record the results of `iso_root_e2e_claude_installed_shim_tool_transport` and `iso_root_e2e_claude_production_ingress_product_tool` in `claude-shim.log` and `claude-webchat.log`. The WebChat setup binds the verified generation and gateway, Claude and bridge digests. Record the nonce-linked task, chunks before completion and entitlement removal after a normal disable or retire. Save the removal proof as `entitlement-revoked.log`. Keep logs free of credentials and other private data.
+6. In each candidate directory, write `postsign-acceptance.json` from the reviewed native results. Its keys are `schema_version` (1), `os` (`linux`), `native_arch`, `version`, `source_commit`, `bootstrap_sha256`, `bundle_sha256`, `generation_sha256` and `checks`. The checks object has `bootstrap_verify`, `service_readiness`, `claude_shim`, `claude_webchat` and `entitlement_revoked`, each with value `passed` following a successful native check. Use `aarch64` in filenames and JSON.
+7. The release owner reviews both candidate directories and approves the exact SHA-256 of `release-review.json` over an independent channel. The JSON keys are `schema_version` (1), `version`, `source_commit`, `root_sha256`, `verifier_sha256`, `claude_presign_review_sha256` and `architectures`. Use the same presign review SHA-256 the owner approved before signing. The architectures object has `x86_64` and `aarch64`, each with `generation_sha256` and a `files` object mapping these filenames to SHA-256.
+   - The bootstrap, bundle, their two `.sha256` files, and the bundle's three signature sidecars.
+   - `claude-policy-readback.json` and `claude-mcp-transcript.json` as written by the packager.
+   - `postsign-acceptance.json` and all five native evidence logs named above.
+8. From the release source on Linux, run `scripts/release.sh protected-linux-handoff` with `--version 1.88.0`, `--source-commit`, `--root-pin`, `--review release-review.json`, `--review-sha256` (the independently approved digest), `--claude-presign-review`, `--claude-presign-review-sha256` (the independently approved presign digest), `--verifier`, `--candidates` and `--output-dir`. The tool checks both architectures' signatures and current validity with the reviewed compiled-pin verifier. It matches both signed manifests to the presign approval and replays the approved private captures against the signed generations and registered runtimes. The architectures must have separate boots, runs, nonces and provider and cleanup observations, and use the same reviewed Claude version. Vendor executable digests are rejected in release assets. It copies the verified public asset bytes into a new private handoff directory. Immediately before publication run the same command with `--check-only`. Use the exact checked files in the handoff and confirm the published asset digests against its `SHA256SUMS`.
+
+This protected Linux handoff needs only the locally built or supplied bytes. It does not require a public tag, and the ordinary release and delivery gates still apply. Both native runs and the approved digest remain required for distribution.
+
+### Initial production root
+
+Obtain three distinct root OpenSSH public-key files in the reviewed order and one distinct hardware target public key. At least one root key is SK-Ed25519 with application `ssh:duduclaw-root`. The other root keys may be Ed25519 or SK-Ed25519 with that same root application. The target is SK-Ed25519 with application `ssh:duduclaw-target`. This ceremony starts at root metadata version 1, with a 2-of-3 root threshold, an explicit future Unix expiry, and an empty revocation list. The root metadata version is separate from the product version.
+
+```sh
+python3 scripts/isolation-root-metadata.py prepare --version 1 \
+  --root-key "$ROOT_ONE_PUB" --root-key "$ROOT_TWO_PUB" --root-key "$ROOT_THREE_PUB" \
+  --target-key "$TARGET_PUB" --expires-at-unix "$ROOT_EXPIRES" \
+  --output "$PRIVATE/root.unsigned.json"
+```
+
+The draft's displayed SHA-256 is a proposal. The designated operator checks the public keys and expiry and obtains the approved digest from the owner through the existing independent trust channel. The existing root signers use the reviewed offline ceremony and production root SSHSIG namespace to sign the exact canonical bytes and return only `root.json` and `root.json.signatures.json`. Use the independently received value as `APPROVED_ROOT_PIN`.
+
+```sh
+python3 scripts/isolation-root-metadata.py check-structure \
+  --root "$PRIVATE/root.json" --signatures "$PRIVATE/root.json.signatures.json" \
+  --approved-pin "$APPROVED_ROOT_PIN"
+
+"$VERIFIER" --verify-initial-root "$PRIVATE/root.json" \
+  "$PRIVATE/root.json.signatures.json" "$APPROVED_ROOT_PIN"
+```
+
+The first command checks canonical metadata, the approved digest and the signer envelopes. The second performs cryptographic verification with the existing reviewed Linux `duduclaw-verify-protected-delivery` binary built with the same production pin. The signer envelopes must use the production root namespace and SHA-512. For signatures made with a hardware key, the native verifier also checks presence and user-verification flags. A missing production pin, TEST build, invalid threshold or unavailable verifier stops the ceremony. Both commands are read-only checks of the public files.
+
+Carry the same independent pin and verified public root pair into the two native protected builds. Then approve the joint private presign review, have the target signer sign the corresponding manifests, and have the root threshold authorize each exact assembled bundle. The existing legacy minisign signer supplies the detached bundle signature. Keep signing credentials, hardware handles and PINs with the designated signers.
+
+### Private presign preflight
+
+1. On each disposable native VM, use the same reviewed source as its candidate and build `cargo build --locked -p duduclaw-spawnd --features claude-presign --bin duduclaw-claude-presign` with the default debug profile. Keep this executable in private operator storage. Release checks refuse its binary marker.
+2. Set up a root-owned, mode `0700` `/run/duduclaw-claude-presign`. Place the prepared v4 policy at `candidate.json` and the operator's reviewed pins at `input.json`, both mode `0600`. The pin file has `policy_sha256`, `external_claude` (the complete official descriptor), and `bridge`, `forwarder` and `trampoline` objects containing `size_bytes` and `sha256`. Encode each SHA-256 as an array of 32 bytes. Stage the measured `duduclaw-run` at the root and exactly `runtime-vendor-claude`, `duduclaw-mcp-bridge` and `duduclaw-egress-forwarder` under `runtime/`. The runtime directory and executables use mode `0755`. Keep credentials outside this tree.
+3. As root, set `DUDUCLAW_ISO_DISPOSABLE=1` and run `duduclaw-claude-presign preflight`. It checks the disposable-host latch, native ELF architecture and digests, policy bindings, seccomp and the closed inventory on a detached read-only runtime mount.
+4. To check egress on the same disposable VM, give the input JSON an `egress` object with the reviewed native daemon's `size_bytes` and `sha256`. Stage that root-owned, mode `0755` binary at `/usr/local/libexec/duduclaw-claude-presign-egress`. Load the repository's egress socket and service from `/run/systemd/system`, using the unmodified socket unit and substituting only the daemon path in the service. Use the dedicated local egress account and root-owned VM profile for the candidate's DNS name and profile ID. With those units active and no other controller, run `duduclaw-claude-presign egress-check`. It verifies the live systemd units and daemon measurement, authenticates kernel sender credentials on every reply, probes DNS, and registers and revokes an unused socket pair. Keep these results private.
+5. On an operator-prepared disposable VM, the private `launch-check` runs under the fixed `duduclaw-claude-presign.service` supervisor. Its reviewed input also needs the native `supervisor` binary digest and size and a dedicated local `employee_uid`. It uses empty, separately provisioned Package H storage, an isolated transient unit, the same B1 mount checks and B2 handshake, and the authenticated egress controller. It holds stdin without sending a request and discards process output. A successful check requires revocation, unit and UID cleanup, and H release. An unfinished run leaves a marker on the scratch volume for operator recovery. This check issues no MCP acceptance evidence. Keep target signing paused until both native architectures have an independently verified MCP capture.
+6. A disposable VM with sshd can use the existing DuDuClaw denial probe. Review the probe's native digest and size in the `ssh_probe` input and use the root-owned runtime systemd template with its fixed private executable path. The probe verifies the dedicated local employee's actual SSH and forwarding denial. The operator's management connection remains separate.
+7. The private `capture-check` uses that same measured supervisor with a fixed capture command. Its collector binds the live B2 run, Claude and bridge executable identities, read-only MCP configuration, inherited socket and model pipes. It stages evidence only after the actual tool nonce appears in the final successful model response. The provider authorization and remote revocation adapter remains pending, so the command currently refuses before launch. For the v1.88.0 protected fresh-install candidate, the release gate requires this same-run format and an independently approved presign review. The older format remains readable for historical use.
+
+### Private presign review
+
+Keep the two `protected-linux-<arch>` preparation directories under a private parent. Each contains the canonical `target-manifest.json`, `target-artifacts/`, `claude-native-build.json`, `claude-policy-readback.json` and `claude-mcp-transcript.json`. The policy and the actual target bytes must match the manifest. The build record identifies the source, architecture, trust lane, root pin and native verifier binary used for replay.
+
+For each architecture, obtain the independently verifiable, redacted authorization, revocation and cleanup records from the actual capture. Put the original redacted observation bytes under `OBSERVATIONS/<arch>/{authorization,revocation,cleanup}.receipt`, and provide `OBSERVATIONS/<arch>.json` with the following fields. The operator and owner check the upstream provenance of the records through their approved channels.
+
+| Field | Required contents |
+| --- | --- |
+| `domain` | `duduclaw-claude-presign-observations-v1` |
+| `binding` | Exact `run`, `employee`, `uid`, `boot_id`, `policy_sha256` and `nonce_sha256` from the capture |
+| `authorization` | `receipt_sha256`, `issued_at` and `expires_at` |
+| `capture_at` | Unix time of the capture, inside the authorized window |
+| `revocation` | `receipt_sha256` and `observed_at` of the verified remote revocation |
+| `cleanup` | `receipt_sha256`, `observed_at`, `b2_exit`, `unit_inactive`, `cgroup_empty`, `uid_gid_absent`, `egress_revoked` and `storage_released` |
+
+Use lowercase hexadecimal for digests and Unix seconds for times. Use the run and employee identifiers as 16-byte lowercase hex values. Keep receipt bytes, transcripts, private model text, keys and credentials outside the release assets. The offline tool checks receipt bytes, the same-run bindings, temporal order and both native manifests. A successful replay or displayed proposal digest grants no approval.
+
+```sh
+python3 scripts/claude-presign-review.py prepare \
+  --prepared "$PREPARED" --observations "$OBSERVATIONS" --channel stable \
+  --version 1.88.0 --source-commit "$SOURCE_COMMIT" --root-pin "$ROOT_PIN" \
+  --review "$PRIVATE/claude-presign-review.json"
+
+python3 scripts/claude-presign-review.py check \
+  --prepared "$PREPARED" --observations "$OBSERVATIONS" --channel stable \
+  --version 1.88.0 --source-commit "$SOURCE_COMMIT" --root-pin "$ROOT_PIN" \
+  --review "$PRIVATE/claude-presign-review.json" --review-sha256 "$APPROVED_PRESIGN_SHA256"
+```
+
+The release owner reviews the actual observations, confirms the independent source and root pin, and sends the approved presign SHA-256 through a separate trusted channel. Enter that separately received value for `APPROVED_PRESIGN_SHA256`. Later signing commands use this value with `--claude-presign-review-sha256`, `--claude-presign-review`, `--source-commit` and `--protected-root-pin`. Both existing signing roles and the existing minisign signer keep their own original duties. The final release review is produced after both native postsign runs, and refers back to the already approved presign digest.
+
+### Private TEST trust build
+
+Use one new private work directory outside the repository per native architecture. On an unprivileged Linux build host with the existing toolchain, run the following with a native `TARGET` and unused `WORK` path.
+
+```sh
+python3 scripts/isolation-test-build.py --work "$WORK" --target "$TARGET" init
+python3 scripts/isolation-test-build.py --work "$WORK" --target "$TARGET" build
+```
+
+The kit creates its own short-lived TEST root, target and minisign keys, and an offline license issuer. The keys remain in the private work directory, where `TEST-target` is the target signing key. Cargo outputs go under the owner-only `TEST-cargo-target` directory. The kit refuses conflicting files and linked build directories. Check the bootstrap's `--print-root-pin` for `TEST <pin>` and the gateway's `print-license-issuer` for `TEST-LICENSE <public key>`. The TEST root and bundle authorization use schema 2, the target manifest uses channel `test`, and the signing namespaces and minisign comment identify the TEST lane. The TEST lane uses disposable software Ed25519 keys and retains the distinct target role and the two-of-three threshold. The production lane retains schema 1, its hardware target and production key rules.
+
+Use a dedicated, disposable native Linux VM without an existing DuDuClaw installation. The operator sets a root-owned, mode 0444 `/etc/duduclaw-TEST-disposable` containing one line `TEST <compiled-pin> <VM-machine-id>` from the selected TEST build and that VM. This is a host check on the already compiled TEST binary. There is no environment switch for root trust or license issuers. After obtaining the VM fingerprint using the TEST CLI, issue its short-lived local TEAM license using the same kit's `license HOST_FINGERPRINT` command. This writes `TEST-license.json` into the private directory. Keep its machine binding, expiry and signature checks enabled. TEST code does not contact the production licensing service.
+
+Once actual private presign capture is available, the kit's `package MANIFEST_TEMPLATE PRIVATE_MEASUREMENT CLAUDE_TRANSCRIPT` command measures the exact policy/runtime inputs and assembles TEST-only signed assets under `TEST-output`. Use the v4 E6 policy and a manifest template with channel `test`. For 1.88.0, first run the kit's `prepare` command with the same positional inputs and `--source-commit`. Review the two private `TEST-prepared` outputs for the same disposable TEST root with `--channel test`. Then pass that independent review and digest, and the same source commit, to `package`. It keeps the vendor ELF out of the bundle. The VM stages the `-TEST.tar` and its signature sidecars for its corresponding TEST bootstrap. The folder, archive and trust metadata remain private. Do not substitute production inputs or pass TEST outputs to the formal signer or handoff.
+
+The production authorization signer requires the actual `--bundle` for `--kind bundle-authorization`. It checks the same bytes against the authorization template and refuses TEST trust metadata and build markers before signing. Production Linux packaging and handoff also scan externally built inputs, including the actual gateway in the delivery bundle.
+
 ## Prerequisites
 
 **Hosts.** One disposable VM per distribution: Ubuntu 22.04, Ubuntu 24.04, Debian 12. Root access, systemd as PID 1, unified cgroup v2, not a container. Packages: `python3` (≥ 3.10), `util-linux` (`setpriv`), `passwd`, `openssl`, `ca-certificates`, `coreutils`, `procps`. About 2 GB free under `/var` and `/opt`.

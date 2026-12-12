@@ -98,9 +98,15 @@ export function WardrobeDialog({
                 size={168}
                 variant="bust"
                 pose="waving"
-                avatar={null}
+                avatar={cleared ? undefined : null}
                 outfit={cleared ? null : draft}
               />
+            </div>
+            <div aria-hidden="true" className="flex items-center gap-3">
+              {[20, 32, 48].map(size => (
+                <CharacterAvatar key={size} agentId={agentId} size={size} variant="avatar"
+                  animated={false} avatar={cleared ? undefined : null} outfit={cleared ? null : draft} />
+              ))}
             </div>
             <p className="flex items-center gap-1 text-center text-xs text-muted-foreground">
               <Footprints className="h-3.5 w-3.5 shrink-0" />
@@ -183,12 +189,15 @@ export function WardrobeDialog({
                         onClick={() => edit({ [slot]: item } as Partial<AgentOutfit>)}
                         aria-pressed={active}
                         className={cn(
-                          'rounded-full border px-3 py-1.5 text-xs font-medium transition-colors',
+                          'inline-flex items-center gap-1 rounded-xl border px-2 py-1.5 text-xs font-medium transition-colors',
                           active
                             ? 'border-brand/50 bg-brand/10 text-brand ring-2 ring-brand/25'
                             : 'border-border text-muted-foreground hover:bg-muted',
                         )}
                       >
+                        {item && <span aria-hidden="true"><CharacterAvatar agentId={agentId} avatar={null}
+                          size={40} variant={['feet','hands','body'].includes(slot)?'bust':'avatar'}
+                          animated={false} outfit={{...draft,[slot]:item}} /></span>}
                         {itemLabel(slot, item)}
                       </button>
                     );

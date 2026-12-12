@@ -8057,6 +8057,62 @@
       "rationale": "Tokio Handle::spawn runs the post-install mcp_start::probe as an async task; no OS process is created here. The probe's process launch is inventoried at mcp_start.rs::probe_entry_tools."
     },
     {
+      "symbol": "crates/duduclaw-gateway/src/isolation_mcp/boot_claude_probes.rs::install",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["thread_spawn"],
+      "identity": "gateway",
+      "migration": "not_process",
+      "rationale": "The gateway starts a Rust thread to observe the same-generation parse worker and Claude registration, publish readiness, and invalidate the observations when the boundary stops. It launches no child process."
+    },
+    {
+      "symbol": "crates/duduclaw-isolation/src/bin/probe.rs::linux::run_tool",
+      "apis": { "command_constructor": 1, "terminal_spawn": 1 },
+      "effects": ["process_spawn"],
+      "identity": "host_service",
+      "migration": "privileged_service",
+      "rationale": "The unprivileged duduclaw-selftest systemd probe runs checked absolute ssh-keygen, ssh and journalctl paths for loopback employee-denial evidence. It clears the environment, keeps output in its private workspace, and terminates and reaps the bounded process group."
+    },
+    {
+      "symbol": "crates/duduclaw-spawnd/src/egress.rs::tests::require_systemd_test_vm",
+      "apis": { "command_constructor": 1, "terminal_status": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Ignored root acceptance tests on a disposable systemd VM query is-active for the two fixed egress units with a cleared environment to verify the fixture is ready."
+    },
+    {
+      "symbol": "crates/duduclaw-spawnd/src/installed_claude_presign.rs::virtualization",
+      "apis": { "command_constructor": 1, "terminal_status": 1 },
+      "effects": ["process_spawn"],
+      "identity": "host_service",
+      "migration": "privileged_service",
+      "rationale": "The disposable-VM root preflight shared by the private operator tool and its supervisor runs checked systemd-detect-virt with fixed VM and container queries, a cleared environment and no inherited stdio. Only the exit status is used."
+    },
+    {
+      "symbol": "crates/duduclaw-spawnd/src/installed_claude_presign_run.rs::UidFence::start",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["thread_spawn"],
+      "identity": "host_service",
+      "migration": "not_process",
+      "rationale": "The private presign supervisor starts a Rust watcher that cancels the run on interruption or a process outside the bound employee cgroup. The watcher is joined on teardown and launches no child process."
+    },
+    {
+      "symbol": "crates/duduclaw-spawnd/src/installed_claude_private_capture.rs::collect",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["thread_spawn"],
+      "identity": "host_service",
+      "migration": "not_process",
+      "rationale": "The private presign supervisor uses a scoped Rust thread to read the already running child's bound stdout under the capture deadline. It joins the reader and launches no child process."
+    },
+    {
+      "symbol": "crates/duduclaw-spawnd/src/installed_fresh_evidence.rs::crate::native_trampoline::InstallationforFreshTrampoline::readback",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["thread_spawn"],
+      "identity": "spawn_daemon",
+      "migration": "not_process",
+      "rationale": "The spawn daemon starts a Rust thread to refresh same-generation trampoline readiness from the fixed systemd self-test path. The thread stops on channel shutdown and this call does not directly spawn a child process."
+    },
+    {
       "symbol": "crates/duduclaw-gateway/src/run_identity/bridge.rs::native_command",
       "apis": { "command_constructor": 1 },
       "effects": ["process_spawn"],

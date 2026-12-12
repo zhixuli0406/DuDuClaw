@@ -392,6 +392,7 @@ if [[ $# -lt 1 ]]; then
     echo "  $0 audit                             show each platform's version + drift"
     echo "  $0 verify [version]                  confirm PyPI/npm published <version>"
     echo "  $0 linux-assets --target <triple>     build/package all native Linux binaries"
+    echo "  $0 protected-linux-handoff --help    verify private signed candidates before publishing"
     exit 1
 fi
 
@@ -403,6 +404,10 @@ if [[ -z "$CURRENT_VERSION" ]]; then
 fi
 
 case "$1" in
+    protected-linux-handoff)
+        shift
+        exec python3 "$(dirname "$0")/protected_linux_delivery.py" "$@"
+        ;;
     linux-assets)
         shift
         exec python3 "$(dirname "$0")/package-linux-release.py" "$@"

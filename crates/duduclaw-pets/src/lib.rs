@@ -72,7 +72,7 @@ pub fn generate_procedural_pet(
 }
 
 /// End-to-end pixel-art path: remove the background, quantise the cutout to a
-/// retro pixel sprite, bake an 8×9 Codex Pets spritesheet from deterministic
+/// retro pixel sprite, bake an v2 8×11 pixel pet spritesheet from deterministic
 /// action transforms, and persist a `sprite`-mode pack. Zero external API.
 ///
 /// The original photo is retained verbatim for regeneration. Returns the pack.
@@ -96,8 +96,16 @@ pub fn generate_pixel_sprite_pet(
         pixelate::DEFAULT_PALETTE_SIZE,
     );
     // 3. Bake the action spritesheet.
+    if !pixel.pixels().any(|p| p[3] > 0) {
+        return Err(PetError::Image(
+            "empty cutout after pixel quantization".into(),
+        ));
+    }
     let sheet = sprite_bake::bake_spritesheet(&pixel);
     let sheet_png = segmentation::encode_png_rgba(&sheet)?;
+    if sheet_png.len() > sprite_bake::MAX_BYTES {
+        return Err(PetError::Image("sprite sheet exceeds 20 MiB".into()));
+    }
     let animations = sprite_bake::spritesheet_animations();
     // 4. Persist a sprite-mode pack.
     let unique = allocate_slug(display_name);
@@ -177,7 +185,18 @@ mod tests {
                 pack.manifest.spritesheet_path.as_deref(),
                 Some("spritesheet.png")
             );
-            // All 9 animation rows made it into the manifest.
+            let path = pack.image_path().unwrap();
+            assert_eq!(image::image_dimensions(&path).unwrap(), (1536, 2288));
+            assert!(std::fs::metadata(&path).unwrap().len() <= 20 * 1024 * 1024);
+            assert_eq!(
+                pack.manifest
+                    .animations
+                    .values()
+                    .map(|a| a.frames)
+                    .sum::<u32>(),
+                57
+            );
+            // The 16 directional poses are addressed directly, never looped.
             assert_eq!(pack.manifest.animations.len(), SPRITE_ROWS.len());
             assert!(pack.manifest.animations.contains_key("idle"));
 

@@ -15,6 +15,10 @@ use crate::isolation_lifecycle::{self as lifecycle, EmployeeLifecycle, RootAlloc
 use super::authority::{lifecycle_refusal, personal_facts};
 use super::selectors::{self, SelectorInput, SelectorSources};
 
+#[cfg(feature = "isolation-worker-integration")]
+#[path = "boot_claude_probes.rs"]
+mod claude_probes;
+
 /// CLI supplies its adapter before start_gateway. The gateway owns every input;
 /// the adapter must authenticate its original dispatcher and check completeness.
 pub trait DispatcherFactory: Send + Sync {
@@ -252,6 +256,10 @@ pub async fn boot_protected(home: &Path, users: Arc<duduclaw_auth::UserDb>, agen
             Ok(owner) => {
                 if OWNER.set(Arc::new(owner)).is_ok() {
                     let _ = STATUS.set(BootStatus { constructed: true, missing: vec![] });
+                    if std::fs::symlink_metadata(duduclaw_isolation::update::FRESH_CLAUDE_MARKER).is_ok()
+                        && claude_probes::install().is_err() {
+                        tracing::error!("Claude 與文件服務狀態檢查無法註冊，受保護團隊維持暫停。");
+                    }
                     if crate::isolation_readiness::install_integration_probe(
                         crate::isolation_readiness::IntegrationComponent::McpBoundary, Arc::new(BoundaryReadiness)).is_err() {
                         tracing::error!("隔離工具服務的狀態檢查無法註冊，團隊執行維持暫停。");

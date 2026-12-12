@@ -1,4 +1,4 @@
-//! Read-only installer checks. I1 supplies the composite runtime verifier.
+//! Read-only installer checks and authenticated component readback.
 use super::*;
 
 pub(super) trait CompositeReadiness {
@@ -8,6 +8,49 @@ pub(super) struct MissingComposite;
 impl CompositeReadiness for MissingComposite {
     fn verify(&mut self) -> Result<()> {
         Err(refused("尚未接上完整隔離就緒檢查；不能啟用員工執行。"))
+    }
+}
+
+pub(super) struct InstalledComposite;
+impl CompositeReadiness for InstalledComposite {
+    fn verify(&mut self) -> Result<()> {
+        use duduclaw_isolation::{ids::RequestId, update::InstallTarget};
+        use duduclaw_updated::{activation_contract, linux::activation::SocketRuntime};
+
+        let (generation, manifest) = duduclaw_updated::linux::service::verified_committed_generation()
+            .map_err(|_| refused("已安裝的簽章世代無法驗證。"))?;
+        match duduclaw_updated::linux::bootstrap_verify::fresh_marker().map_err(refused)? {
+            Some(marker) if marker == generation => {
+                let runtime = super::activation::verify(&manifest, generation)?;
+                println!("registered Claude {} {} generation {}",
+                    runtime.version, hex::encode(runtime.sha256.0), hex::encode(generation.0));
+                return Ok(());
+            }
+            Some(_) => return Err(refused("新機標記與已安裝世代不符。")),
+            None => (),
+        }
+        let nonce = RequestId(*uuid::Uuid::new_v4().as_bytes());
+        let updater = duduclaw_updated::client::probe(nonce)
+            .map_err(|_| refused("更新服務尚未提供已驗證的即時世代。"))?;
+        if updater.generation != generation || updater.product != manifest.product || updater.version != manifest.version
+            || updater.protocols != manifest.protocols { return Err(refused("更新服務與已安裝的世代不符。")); }
+        let spawnd = manifest.artifacts.iter().find(|artifact| artifact.install_target == InstallTarget::Spawnd)
+            .ok_or_else(|| refused("世代缺少啟動服務。"))?;
+        let executable = Path::new("/usr/lib/duduclaw/duduclaw-spawnd");
+        parents(executable)?;
+        trusted(executable, false)?;
+        let binary = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(executable)?;
+        duduclaw_updated::linux::files::verify_fd(binary, spawnd.size_bytes, spawnd.sha256)
+            .map_err(|_| refused("已安裝的 spawnd 與簽章世代不符。"))?;
+        checked("/usr/lib/duduclaw/duduclaw-spawnd", &["--check"])?;
+        let readbacks = SocketRuntime.read_back_once(generation)
+            .map_err(|_| refused("缺少 gateway、spawnd 或 egress 的即時世代讀回。"))?;
+        activation_contract::validate_readbacks(&manifest, &readbacks)
+            .map_err(|_| refused("服務讀回的元件或執行身分與簽章世代不符。"))?;
+        if duduclaw_updated::linux::activation::read_current().ok() != Some(generation) {
+            return Err(refused("檢查期間隔離世代已變更。"));
+        }
+        Ok(())
     }
 }
 
@@ -89,11 +132,13 @@ fn accounts() -> Result<()> {
 }
 
 fn units() -> Result<()> {
+    let fresh = duduclaw_updated::linux::bootstrap_verify::fresh_marker().map_err(refused)?.is_some();
     for (name, expected) in layout::UNITS {
+        let expected = if fresh { super::activation::unit_contents(name, expected) } else { (*expected).to_owned() };
         let path = Path::new("/etc/systemd/system").join(name);
         parents(&path)?;
         trusted(&path, false)?;
-        if fs::symlink_metadata(&path)?.mode() & 0o7777 != 0o644 || fs::read_to_string(&path)? != *expected {
+        if fs::symlink_metadata(&path)?.mode() & 0o7777 != 0o644 || fs::read_to_string(&path)? != expected {
             return Err(refused("隔離服務單元與安裝版本不符。"));
         }
     }
@@ -119,7 +164,12 @@ pub(super) fn check(composite: &mut impl CompositeReadiness) -> Result<()> {
     let mut failed = 0;
     for (label, result) in results {
         if result.is_ok() { println!("[通過] {label}"); }
-        else { failed += 1; println!("[未通過] {label}"); }
+        else {
+            failed += 1;
+            if let Err(error) = result {
+                println!("[未通過] {label}（{}）", duduclaw_core::root_key::recovery::sanitize_diagnostic(&error.to_string()));
+            }
+        }
     }
     if failed != 0 { return Err(refused(format!("{failed} 項就緒檢查未通過；尚未確認可安全執行員工工作。"))); }
     Ok(())

@@ -117,3 +117,24 @@ describe('useSharedLeaderQuery — single-tab fallback (no BroadcastChannel)', (
     unmount();
   });
 });
+
+it('drops late replies when navigation closed the last subscriber channel', async () => {
+  const post = vi.fn();
+  const close = vi.fn();
+  vi.stubGlobal('BroadcastChannel', class {
+    postMessage = post;
+    close = close;
+  });
+  try {
+    let settle!: (value: number) => void;
+    const response = new Promise<number>((resolve) => { settle = resolve; });
+    const { unmount } = renderHook(() => useSharedLeaderQuery('navigation', () => response));
+    unmount();
+    expect(close).toHaveBeenCalled();
+    post.mockClear();
+    await act(async () => { settle(42); await response; });
+    expect(post).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

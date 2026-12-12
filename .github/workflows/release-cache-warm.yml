@@ -205,6 +205,9 @@ jobs:
       - name: Build & stage gateway sidecar
         shell: bash
         run: |
+          python_cmd=python3
+          [[ "${{ runner.os }}" != "Windows" ]] || python_cmd=python
+          "$python_cmd" -I -B scripts/refuse-test-license-build.py --check-environment
           SIDECAR_TARGET_DIR=target
           if [[ "${{ runner.os }}" == Linux ]]; then
             # Never reuse native desktop host build scripts inside the older cross image.
@@ -225,6 +228,7 @@ jobs:
           EXT=""; [[ "${{ matrix.target }}" == *windows* ]] && EXT=".exe"
           cp "$SIDECAR_TARGET_DIR/${{ matrix.target }}/release/duduclaw${EXT}" \
              "src-tauri/binaries/duduclaw-${{ matrix.target }}${EXT}"
+          "$python_cmd" -I -B scripts/refuse-test-license-build.py "src-tauri/binaries/duduclaw-${{ matrix.target }}${EXT}"
 
       # Tauri uses the same release profile and custom-protocol feature as its
       # publishing action; --no-bundle stops before packaging and signing.
