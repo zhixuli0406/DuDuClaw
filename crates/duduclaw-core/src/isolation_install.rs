@@ -54,51 +54,7 @@ pub const DURABLE_IMPORT_MANIFEST: &str = "/etc/duduclaw/migration-import.json";
 /// unit runs in `duduclaw-tcb.slice`); likewise `/opt/duduclaw/bin`,
 /// `/usr/local/libexec/duduclaw`, `/var/lib/duduclaw`,
 /// `/var/lib/duduclaw-protected` and `duduclaw-gateway.service`.
-pub const FACTS: &[&str] = &[
-    duduclaw_isolation::ids::SPAWND_SOCKET,
-    // Isolation units (layout::UNITS minus the two slices above).
-    "/etc/systemd/system/duduclaw-spawnd.socket",
-    "/etc/systemd/system/duduclaw-spawnd.service",
-    "/etc/systemd/system/duduclaw-employees.slice",
-    "/etc/systemd/system/duduclaw-egress.socket",
-    "/etc/systemd/system/duduclaw-egress.service",
-    "/etc/systemd/system/duduclaw-dns-broker.socket",
-    "/etc/systemd/system/duduclaw-dns-broker.service",
-    "/etc/systemd/system/duduclaw-parse.socket",
-    "/etc/systemd/system/duduclaw-parse@.service",
-    "/etc/systemd/system/duduclaw-updated.service",
-    "/etc/systemd/system/duduclaw-import@.service",
-    "/etc/systemd/system/duduclaw-migrate-expire@.service",
-    "/etc/systemd/system/duduclaw-migrate-expire@.timer",
-    // Isolation-only directories (layout::DIRECTORIES minus /etc/duduclaw).
-    "/usr/lib/duduclaw",
-    "/usr/lib/duduclaw/parse-root",
-    "/usr/lib/duduclaw/parse-root-tree",
-    "/var/lib/duduclaw-spawnd",
-    "/var/lib/duduclaw-spawnd/etc",
-    "/var/log/duduclaw-spawnd",
-    "/etc/duduclaw-updated",
-    "/var/lib/duduclaw-updated",
-    "/opt/duduclaw-isolated",
-    "/opt/duduclaw-isolated/generations",
-    "/opt/duduclaw-isolated/slots",
-    "/opt/duduclaw-isolated/slots/a",
-    "/opt/duduclaw-isolated/slots/b",
-    "/var/lib/duduclaw-migrate",
-    // Updater / migration state.
-    "/opt/duduclaw-isolated/current",
-    "/var/lib/duduclaw-updated/state.json",
-    DURABLE_IMPORT_MANIFEST,
-    // Fixed-path isolation binaries (layout::BINARIES).
-    "/usr/lib/duduclaw/duduclaw-spawnd",
-    "/usr/lib/duduclaw/duduclaw-run",
-    "/opt/duduclaw/bin/duduclaw-egress",
-    "/usr/libexec/duduclaw/duduclaw-parse-worker",
-    "/usr/lib/duduclaw/current/duduclaw-import",
-    "/usr/lib/duduclaw/current/duduclaw-migrate",
-    "/usr/lib/duduclaw/current/duduclaw-mcp-bridge",
-    "/usr/libexec/duduclaw-updated-launch",
-];
+pub const FACTS: &[&str] = duduclaw_isolation::update::ISOLATION_FACTS;
 
 /// What a v1.80-style single-binary protected install writes or uses (see
 /// `duduclaw-cli` `protected_linux_install::install` without published

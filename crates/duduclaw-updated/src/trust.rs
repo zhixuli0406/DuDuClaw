@@ -48,6 +48,12 @@ fn reject_unknown(signatures: &[SshSignature], roots: &[&RootMetadata]) -> Resul
     Ok(())
 }
 
+pub(crate) fn verify_bundle_threshold(root: &RootMetadata, armors: &[String], bytes: &[u8]) -> Result<()> {
+    let signatures = signatures(armors)?;
+    reject_unknown(&signatures, &[root])?;
+    threshold(root, &signatures, MIGRATION_BUNDLE_SSHSIG_NAMESPACE, bytes)
+}
+
 /// Initial root must match a fingerprint independently pinned by the bootstrap verifier.
 /// Passing a digest extracted from the same download would not establish trust.
 pub fn verify_root(bytes: &[u8], armors: &[String], pinned_digest: Sha256Digest, now: u64) -> Result<RootMetadata> {

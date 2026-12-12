@@ -12,6 +12,8 @@ pub fn artifact_name(target: &InstallTarget) -> Result<String> {
         InstallTarget::Gateway => "duduclaw".into(),
         InstallTarget::Spawnd => "duduclaw-spawnd".into(),
         InstallTarget::Trampoline => "duduclaw-run".into(),
+        InstallTarget::TrampolineSelftest => "duduclaw-run-selftest".into(),
+        InstallTarget::IsolationProbe => "duduclaw-isolation-probe".into(),
         InstallTarget::Egress => "duduclaw-egress".into(),
         InstallTarget::EgressForwarder => "duduclaw-egress-forwarder".into(),
         InstallTarget::McpBridge => "duduclaw-mcp-bridge".into(),
@@ -24,6 +26,27 @@ pub fn artifact_name(target: &InstallTarget) -> Result<String> {
             format!("runtime-{registry_id}")
         },
     })
+}
+
+/// The fresh-install contract adds the host acceptance programs and one exact
+/// native Claude policy. Legacy updater generations use their existing schema.
+pub(crate) fn validate_fresh_manifest(manifest: &ReleaseManifest) -> Result<()> {
+    let additions = [InstallTarget::TrampolineSelftest, InstallTarget::IsolationProbe,
+        InstallTarget::RuntimeEntry { registry_id: "vendor-claude".into() },
+        InstallTarget::RuntimeEntry { registry_id: "isolation-policy-v1".into() }];
+    if !manifest.migrations.is_empty()
+        || manifest.artifacts.len() != 14
+        || additions.iter().any(|target| !manifest.artifacts.iter().any(|artifact| &artifact.install_target == target)) {
+        return Err(Error::Incompatible);
+    }
+    for artifact in &manifest.artifacts {
+        let name = artifact_name(&artifact.install_target)?;
+        let mode = if name == "runtime-isolation-policy-v1" { 0o444 } else { 0o755 };
+        if artifact.id != name || artifact.mode != mode || artifact.size_bytes >= MAX_ARTIFACT_BYTES {
+            return Err(Error::Incompatible);
+        }
+    }
+    Ok(())
 }
 
 /// Validate a complete installer generation after authenticating its manifest.
