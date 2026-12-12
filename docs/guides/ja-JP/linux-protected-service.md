@@ -70,6 +70,10 @@ sudo /opt/duduclaw/bin/duduclaw service upgrade --protected-linux [--version X.Y
 
 v1.88.0 の候補については、対象アーキテクチャ用の bootstrap、bundle、3 点の署名ファイルを取得します。実行ファイルの SHA-256 と `--print-root-pin` の出力を、別の経路で入手した発行元の値と照合してください。使い捨てのネイティブ VM で、bundle と署名ファイルを root 所有・0700 の `/root/duduclaw-migrate` に置き、管理者が `duduclaw-bootstrap verify` を実行します。出力された bundle と世代のダイジェストを記録します。cgroup v2、ローカルサービスアカウント、systemd-resolved、対応するストレージが必要です。このホストに紐づくチーム用 `license.json` を同じディレクトリに置き、管理者権限で `duduclaw-bootstrap install --enable-now` と `duduclaw service readiness --protected-linux` を実行します。処理が中断した場合は同じ bundle とオプションで再開できます。サービスから同じ署名済み世代を確認して完了します。両アーキテクチャの署名済み製品検証は未実施です。
 
+bundle の署名済みポリシーには Claude の固定バージョン、アーキテクチャ、サイズ、SHA-256 が記載されます。配布ファイルにサードパーティの実行ファイルや補助プログラムは含まれません。インストール時には専用の `duduclaw-dl` アカウントとホストの信頼済み curl・CA を使い、署名で指定された `downloads.claude.ai` の HTTPS URL から直接取得します。ホストからこの配布元を名前解決し、接続できることが前提です。インストーラーは ELF のアーキテクチャ、サイズ、ハッシュを検証して、root 管理の `/opt/duduclaw-isolated/external-runtimes/<generation>` にアトミックに登録します。通信が中断した場合は同じ bundle とオプションで再開できます。稼働世代の登録が見つからない、または内容が一致しない場合、準備完了と新しい Claude ジョブの起動を拒否します。
+
+同じ登録には、署名済み世代の DuDuClaw MCP bridge と egress forwarder も含まれます。3 ファイルのサイズ、ハッシュ、モードがすべて一致すると準備完了になります。起動直前に spawnd は、同じ世代の読み取り専用 `/runtime` マウント上で再確認します。
+
 管理者自身の端末で、AI セッションの外から操作します。x86_64 または aarch64 の完全なリリースを取得し、root 所有で全祖先が他のアカウントに書き込みを許さないステージング領域で検証してから root で実行してください。Linux アーカイブは個別のコンポーネントバイナリを含みます。`duduclaw` だけをコピーしても、この構成はインストールできません。
 
 完全なインストールには次の状態が必要です。

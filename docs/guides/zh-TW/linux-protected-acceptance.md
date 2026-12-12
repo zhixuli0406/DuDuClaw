@@ -21,7 +21,9 @@
 
 ## v1.88.0 Claude 新機候選
 
-x86_64 與 arm64 各用獨立的原生 VM。建置時指定正式根指紋。簽章前，使用 `duduclaw-isolation-policy prepare` 產出與正式 Claude 啟動契約相符的政策，再以 `collect` 從管理者準備的隔離執行收集真實的 MCP initialize、列出工具及呼叫證據。封裝需提供精確的 runtime、政策與採集紀錄。
+x86_64 與 arm64 各用獨立的原生 VM。正式套件建置時指定正式根指紋。先準備公開初始根草稿，經獨立管道取得已核准的根指紋，再用內建同一正式指紋的 Linux verifier 核對外部簽章。結構核對通過後仍須完成正式驗簽。[初始信任根操作](../linux-protected-acceptance.md#initial-production-root) 簽章前，使用 `duduclaw-isolation-policy prepare` 產出與正式 Claude 啟動契約相符的政策。私有工具的 `preflight` 比對政策與 ELF，`egress-check` 驗證 egress 回應身分及 DNS、登錄與撤銷，`launch-check` 透過固定的私有 supervisor 檢查 B2 暫態啟動與清理。這個啟動檢查不送模型請求，也不產生 MCP 證據。兩架構都取得真實隔離的 MCP 證據後再簽署。[簽前檢查與操作員輸入](../linux-protected-acceptance.md#private-presign-preflight)
+
+有 sshd 的一次性 VM 可以沿用既有 SSH 拒絕連線工具，驗證當次專用本機員工帳號的公鑰登入與轉送限制。私有 `capture-check` 的 collector 會核對同次程序、MCP socket 與模型輸出，供應商授權及遠端撤銷介面接通前會在啟動前拒絕。 原生 `duduclaw-isolation-policy verify` 可離線重驗私有 transcript。兩架構同次授權、遠端撤銷、清理觀測與 manifest 一起納入簽前審查。負責人經獨立管道核准摘要後才能簽署，最終交接再核對同一份簽前摘要。[私有簽前審查](../linux-protected-acceptance.md#private-presign-review)
 
 簽章後用新快照執行 `duduclaw-bootstrap verify`，比對 bundle 與世代雜湊，再用 `install --enable-now` 啟用並讀回同一世代。兩架構各自執行 Claude shim 傳輸及 WebChat 產品驗收。WebChat 的私有 `ISO_PRODUCT_SETUP_FILE` 需填入驗證過的 `generation_sha256` 與 gateway、Claude、bridge 雜湊。回證須包含最終回覆前的 `assistant_chunk` 與實際 `tasks_create` 的資料庫紀錄。[簽章與封裝參數](../linux-protected-acceptance.md#v1880-fresh-claude-candidate)
 
