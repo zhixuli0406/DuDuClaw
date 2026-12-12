@@ -123,6 +123,7 @@ RUN set -eu; \
 # grok exactly as their installers laid them out; only the Rust artifacts
 # and the pure-Python extensions land on top.
 FROM cli-tools AS runtime
+ARG RELEASE_TEST_TRUST_CHECK=""
 ENV DUDUCLAW_IN_CONTAINER=1
 
 # Create non-root user
@@ -154,6 +155,15 @@ RUN mkdir -p \
         /home/duduclaw/.cursor \
         /home/duduclaw/.local/share/opencode && \
     chown -R duduclaw:duduclaw /home/duduclaw
+
+# Inspect the actual runtime image bytes before the exporter can push them.
+# The signed source context is mounted read-only and does not enter the layer.
+RUN --mount=type=bind,source=.,target=/release-source \
+    case "$RELEASE_TEST_TRUST_CHECK" in \
+        "") ;; \
+        v1.88.0) python3 -I -B /release-source/scripts/refuse-test-license-build.py /usr/local/bin/duduclaw ;; \
+        *) exit 1 ;; \
+    esac
 
 USER duduclaw
 WORKDIR /home/duduclaw
