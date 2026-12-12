@@ -1102,7 +1102,7 @@ checksum = "f678cf4a922c215c63e0de95eb1ff08a958a81d47e485cf9da1e27bf6305cfa5"
 
 [[package]]
 name = "duduclaw-core"
-version = "1.88.0"
+version = "1.87.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1165,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-execution"
-version = "1.88.0"
+version = "1.87.0"
 dependencies = [
  "duduclaw-isolation",
  "libc",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-isolation"
-version = "1.88.0"
+version = "1.87.0"
 dependencies = [
  "libc",
  "serde",
@@ -1191,7 +1191,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-onnx"
-version = "1.88.0"
+version = "1.87.0"
 dependencies = [
  "duduclaw-core",
  "flate2",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "duduclaw-pets"
-version = "1.88.0"
+version = "1.87.0"
 dependencies = [
  "chrono",
  "duduclaw-core",
