@@ -7,6 +7,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import test_package_linux_release as base
 
@@ -113,6 +114,13 @@ class ClaudePresignTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        # Both signing fixtures target 1.88 even before the final version bump.
+        # Do not replace the script root or the protected-version comparison.
+        for module in (PACKAGE, base.DELIVERY.PACKAGE):
+            version = patch.object(module, "workspace_version",
+                                   return_value={"major": 1, "minor": 88, "patch": 0})
+            version.start()
+            self.addCleanup(version.stop)
         self.prepared = self.root / "prepared"
         self.observations = self.root / "observations"
         self.observations.mkdir()
@@ -121,6 +129,11 @@ class ClaudePresignTests(unittest.TestCase):
         self.review = self.root / EVIDENCE.REVIEW_NAME
         self.review.write_bytes(self.review_raw)
         self.approved_sha = EVIDENCE.sha(self.review_raw)
+
+    def test_reject_different_release_workspace(self):
+        for module in (PACKAGE, base.DELIVERY.PACKAGE):
+            with self.assertRaisesRegex(ValueError, "must match the release source workspace"):
+                module.checked_protected_version("1.87.0")
 
     def stage(self, arch, *, version="2.1.346", seed=""):
         row = fixture(arch, version=version, seed=seed)
