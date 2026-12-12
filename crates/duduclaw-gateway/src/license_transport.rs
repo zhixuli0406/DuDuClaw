@@ -82,6 +82,7 @@ pub async fn error_excerpt(response: reqwest::Response) -> String {
 
 /// Validate before DNS or sending data, then pin the checked DNS answers to
 /// this request's client. A fresh client prevents stale connection/DNS reuse.
+#[cfg(not(duduclaw_test_root))]
 pub async fn request(
     method: reqwest::Method,
     endpoint: &str,
@@ -97,6 +98,15 @@ pub async fn request(
         .collect();
     let client = pinned_client(host, &addresses, timeout)?;
     Ok(client.request(method, url))
+}
+
+#[cfg(duduclaw_test_root)]
+pub async fn request(
+    _method: reqwest::Method,
+    _endpoint: &str,
+    _timeout: Duration,
+) -> Result<reqwest::RequestBuilder, String> {
+    Err("TEST licensing is offline".to_owned())
 }
 
 fn pinned_client(host: &str, addresses: &[SocketAddr], timeout: Duration) -> Result<reqwest::Client, String> {

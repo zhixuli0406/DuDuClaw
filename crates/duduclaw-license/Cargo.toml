@@ -12,6 +12,13 @@ workspace = true
 [features]
 # Synthetic fingerprint constructors; only downstream dev-dependencies enable this.
 test-support = []
+# The issuer utility also requires the independent disposable TEST cfg.
+disposable-test-issuer = []
+
+[[bin]]
+name = "duduclaw-test-license"
+path = "src/bin/duduclaw-test-license.rs"
+required-features = ["disposable-test-issuer"]
 
 [dependencies]
 # Crypto: verification only (signing key stays in commercial/duduclaw-license)
