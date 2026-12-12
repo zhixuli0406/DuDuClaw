@@ -37,6 +37,12 @@ tokio.workspace = true
 
 [features]
 root-test-fixture = []
+policy-tool = []
+
+[[bin]]
+name = "duduclaw-isolation-policy"
+path = "src/bin/isolation-policy.rs"
+required-features = ["policy-tool"]
 
 [[bin]]
 name = "duduclaw-spawnd-d8-fixture"

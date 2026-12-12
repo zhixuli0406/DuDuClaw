@@ -11,22 +11,27 @@ impl EgressControlClient {
         Ok(Self { socket: Seqpacket::connect_fixed_egress(uid, gid)? })
     }
     pub fn register(&mut self, request: RequestId, run: RunId, profile: ProfileId, fd: BorrowedFd<'_>) -> io::Result<()> {
-        self.exchange(request, EgressControl::Register { run_id: run, profile_id: profile }, &[fd], true)
+        match self.exchange(request, EgressControl::Register { run_id: run, profile_id: profile }, &[fd])? {
+            EgressControlResponse::Registered => Ok(()), _ => Err(unavailable()),
+        }
     }
     pub fn unregister(&mut self, request: RequestId, run: RunId) -> io::Result<()> {
-        self.exchange(request, EgressControl::Unregister { run_id: run }, &[], false)
+        match self.exchange(request, EgressControl::Unregister { run_id: run }, &[])? {
+            EgressControlResponse::Unregistered => Ok(()), _ => Err(unavailable()),
+        }
     }
-    fn exchange(&mut self, request_id: RequestId, message: EgressControl, descriptors: &[BorrowedFd<'_>], register: bool) -> io::Result<()> {
+    pub fn probe_dns(&mut self, request: RequestId, name: String) -> io::Result<EgressControlResponse> {
+        self.exchange(request, EgressControl::ProbeDns { name }, &[])
+    }
+    fn exchange(&mut self, request_id: RequestId, message: EgressControl, descriptors: &[BorrowedFd<'_>])
+        -> io::Result<EgressControlResponse> {
         let bytes = ipc::encode(&Envelope { version: ipc::PROTOCOL_VERSION, request_id, message }).map_err(|_| unavailable())?;
         self.socket.send(&bytes, descriptors)?;
         let packet = self.socket.recv()?;
         if !packet.fds.is_empty() { return Err(unavailable()); }
         let response = ipc::decode::<EgressControlResponse>(&packet.bytes).map_err(|_| unavailable())?;
         if response.request_id != request_id { return Err(unavailable()); }
-        match (register, response.message) {
-            (true, EgressControlResponse::Registered) | (false, EgressControlResponse::Unregistered) => Ok(()),
-            _ => Err(unavailable()),
-        }
+        Ok(response.message)
     }
     pub fn register_owned(&mut self, request: RequestId, run: RunId, profile: ProfileId, fd: OwnedFd) -> io::Result<()> {
         self.register(request, run, profile, fd.as_fd())

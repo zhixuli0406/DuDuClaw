@@ -48,7 +48,7 @@ impl RootPublicationAnchors {
     }
 }
 fn metadata(fd: &OwnedFd) -> io::Result<fs::Metadata> { File::from(fd.try_clone()?).metadata() }
-fn trusted_directory(path: &Path) -> io::Result<OwnedFd> {
+pub(crate) fn trusted_directory(path: &Path) -> io::Result<OwnedFd> {
     if !path.is_absolute() { return Err(invalid()); }
     let mut current = owned(unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) } as _)?;
     let root = metadata(&current)?;

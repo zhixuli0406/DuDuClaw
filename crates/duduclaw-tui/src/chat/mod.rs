@@ -128,6 +128,7 @@ pub struct ChatState {
     pub connected: bool,
     pub stale: bool,
     pub running: bool,
+    answer_stream: AnswerStream,
     pub cancel_supported: bool,
     pub agent: Option<String>,
     pub conv: String,
@@ -137,6 +138,13 @@ pub struct ChatState {
     counter: u64,
     downstream: Option<DownstreamOffer>,
     downstream_request: Option<String>,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AnswerStream {
+    #[default]
+    Waiting,
+    Streaming,
+    Completed,
 }
 impl Default for ChatState {
     fn default() -> Self {
@@ -152,6 +160,7 @@ impl Default for ChatState {
             connected: false,
             stale: true,
             running: false,
+            answer_stream: AnswerStream::Waiting,
             cancel_supported: false,
             agent: None,
             conv: nonce(),
@@ -168,6 +177,11 @@ pub(crate) fn nonce() -> String {
     format!("tui-{:016x}", rand::random::<u64>())
 }
 impl ChatState {
+    /// Whether a nonempty assistant chunk preceded this turn's final answer.
+    pub fn completed_streamed_answer(&self) -> bool {
+        self.answer_stream == AnswerStream::Completed
+    }
+
     pub fn append(&mut self, label: &str, content: &str) {
         // Roles and turn ownership come from the local append call, never text markup.
         let label_safe = TerminalText::new(TerminalText::new(label.chars().take(512).collect()).plain());
@@ -260,6 +274,7 @@ impl ChatState {
             return Err(crate::Error::Busy);
         }
         self.activity.begin_turn();
+        self.answer_stream = AnswerStream::Waiting;
         if self.agent.as_deref() != Some(&input.agent) {
             self.conv = nonce();
             self.session_id = None;
@@ -412,8 +427,16 @@ impl ChatState {
             }
             // Never retain raw thinking or an old summary after a redaction frame.
             "thinking" => self.status = TerminalText::new(strings::CHAT_THINKING.into()),
-            "assistant_chunk" => self.status = TerminalText::new(strings::CHAT_RESPONDING.into()),
+            "assistant_chunk" => {
+                if frame.content.as_deref().is_some_and(|content| !content.is_empty()) {
+                    self.answer_stream = AnswerStream::Streaming;
+                }
+                self.status = TerminalText::new(strings::CHAT_RESPONDING.into());
+            }
             "assistant_done" => {
+                if self.answer_stream == AnswerStream::Streaming {
+                    self.answer_stream = AnswerStream::Completed;
+                }
                 self.append(
                     strings::CHAT_ASSISTANT,
                     frame.content.as_deref().unwrap_or(""),

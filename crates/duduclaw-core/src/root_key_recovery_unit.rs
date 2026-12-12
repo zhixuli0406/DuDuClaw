@@ -52,6 +52,15 @@ WantedBy=multi-user.target
 ")
 }
 
+/// Fresh bootstrap orders gateway behind its actual service dependencies.
+pub fn fresh_protected_unit_text() -> String {
+    protected_unit_text().replacen("[Unit]\n", concat!(
+        "[Unit]\n",
+        "After=duduclaw-spawnd.service duduclaw-updated.service duduclaw-parse.socket\n",
+        "Requires=duduclaw-spawnd.service duduclaw-updated.service duduclaw-parse.socket\n",
+    ), 1)
+}
+
 /// Byte comparison also detects removed directives, resets and duplicate keys.
 pub fn protected_content_differs(installed: Option<&[u8]>, expected: &[u8]) -> bool {
     installed != Some(expected)
@@ -93,9 +102,15 @@ fn read_pinned_unit(root: &Path, name: &std::ffi::CStr) -> std::io::Result<Strin
 
 pub(super) fn installed_unit_bounded() -> bool {
     #[cfg(target_os = "linux")]
-    { [c"duduclaw-gateway.service", c"duduclaw-gateway.recovery-bound"].iter().all(|name|
-        read_pinned_unit(Path::new("/"), name).is_ok_and(|text|
-            !protected_content_differs(Some(text.as_bytes()), protected_unit_text().as_bytes()))) }
+    {
+        let expected = match std::fs::symlink_metadata(duduclaw_isolation::update::FRESH_CLAUDE_MARKER) {
+            Ok(meta) if meta.is_file() => fresh_protected_unit_text(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => protected_unit_text(),
+            _ => return false,
+        };
+        [c"duduclaw-gateway.service", c"duduclaw-gateway.recovery-bound"].iter().all(|name|
+            read_pinned_unit(Path::new("/"), name).is_ok_and(|text| text == expected))
+    }
     #[cfg(not(target_os = "linux"))]
     { false }
 }

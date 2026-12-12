@@ -107,6 +107,41 @@ impl EgressProfile {
 pub enum EgressControl {
     Register { run_id: RunId, profile_id: ProfileId },
     Unregister { run_id: RunId },
+    ProbeDns { name: String },
+}
+
+/// R7b: the one rule for the signed policy's `dns_probe_name` (policy v4),
+/// shared by spawnd's policy reader and egress's `ProbeDns` handler, and
+/// mirrored by `scripts/sign-isolation-manifest.py`: ASCII lower case,
+/// 1–253 bytes, at least two labels, each 1–63 bytes of `[a-z0-9-]` not
+/// starting or ending with `-`, no trailing dot, a last label that is not all
+/// digits (no IPv4 literal), and neither `localhost` nor a name ending in
+/// `.local`, `.internal` or `.localhost`.
+pub fn validate_dns_probe_name(name: &str) -> Result<(), ContractError> {
+    let invalid = ContractError::InvalidValue("DNS probe name");
+    if name.is_empty() || name.len() > 253 || !name.is_ascii() {
+        return Err(invalid);
+    }
+    let labels: Vec<&str> = name.split('.').collect();
+    if labels.len() < 2 {
+        return Err(invalid);
+    }
+    for label in &labels {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63
+            || bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-')
+            || !bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return Err(invalid);
+        }
+    }
+    if labels.last().is_none_or(|last| last.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(invalid);
+    }
+    if name == "localhost" || [".local", ".internal", ".localhost"].iter().any(|suffix| name.ends_with(suffix)) {
+        return Err(invalid);
+    }
+    Ok(())
 }
 
 /// Root-only control framing (§4.3): exactly ipc::Envelope<EgressControl> with
@@ -122,6 +157,7 @@ pub type EgressControlFrame = crate::ipc::Envelope<EgressControl>;
 pub enum EgressControlResponse {
     Registered,
     Unregistered,
+    DnsProbed { route: DnsRoute, resolved: bool, public_addresses: u32 },
     Refused { code: EgressError },
 }
 
@@ -129,7 +165,7 @@ impl EgressControl {
     pub const fn expected_fd_count(&self) -> usize {
         match self {
             Self::Register { .. } => 1,
-            Self::Unregister { .. } => 0,
+            Self::Unregister { .. } | Self::ProbeDns { .. } => 0,
         }
     }
 }

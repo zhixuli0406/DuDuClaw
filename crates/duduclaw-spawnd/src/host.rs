@@ -12,7 +12,7 @@ use crate::{Result, admission::{BrokerJob, BrokerReply, BrokerStep, Host, HostPr
     host_state::{RunJournal, RunRecord}, host_worker::{WorkerHost, Scan}, policy::RootPolicy,
     readiness::Readiness, registry::{AccountHost, RegistryStore, EmployeeAccount},
     storage::{Storage, Attachment, UnavailableStorage}, systemd::{UnitPolicy, linux::{Systemd, StartedUnit}}};
-pub use crate::host_state::{EvidenceReport, SpawndFeatures, READINESS_PATH};
+pub use crate::host_state::{EvidenceReport, SpawndFeatures, READINESS_PATH, boottime_ms};
 fn unavailable() -> ErrorCode { ErrorCode::IsolationUnavailable }
 fn os<T>(r: io::Result<T>) -> Result<T> { r.map_err(|_| unavailable()) }
 
@@ -30,6 +30,10 @@ pub trait Publication: Send {
     fn record_mcp_projection(&mut self, _: &BootstrapPlan, _: &crate::policy::PublishedRuntime,
         _: &crate::bootstrap_mounts::PreparedMounts) -> Result<()> { Ok(()) }
     fn retire_mcp_projection(&mut self, _: RunHandle) -> Result<()> { Ok(()) }
+    fn entitle_claude(&mut self, _: EmployeeId, _: &duduclaw_isolation::migration::ConfirmationItem) -> Result<()> {
+        Err(unavailable())
+    }
+    fn revoke_employee(&mut self, _: EmployeeId) -> Result<()> { Ok(()) }
 }
 pub struct MissingPublication;
 impl Publication for MissingPublication {
@@ -44,7 +48,10 @@ pub trait Egress: Send {
     fn register(&mut self, run: RunId, profile: duduclaw_isolation::egress::ProfileId, fd: OwnedFd) -> Result<()>;
     fn unregister(&mut self, run: RunId) -> Result<()>;
 }
-pub trait DnsEvidence: Send { fn verify(&mut self) -> Result<crate::readiness::EgressSecondLayer>; }
+pub trait DnsEvidence: Send {
+    fn verify(&mut self) -> Result<crate::readiness::EgressSecondLayer>;
+    fn signed_probe(&mut self) -> Result<Option<(String, duduclaw_isolation::egress::DnsRoute)>> { Ok(None) }
+}
 pub struct MissingDnsEvidence;
 impl DnsEvidence for MissingDnsEvidence { fn verify(&mut self) -> Result<crate::readiness::EgressSecondLayer> { Err(unavailable()) } }
 pub struct LinuxEgress { dns: Box<dyn DnsEvidence>, client: Option<crate::egress::EgressControlClient> }
@@ -59,7 +66,22 @@ impl LinuxEgress {
     }
 }
 impl Egress for LinuxEgress {
-    fn readiness(&mut self) -> Result<crate::readiness::EgressSecondLayer> { let _ = self.client()?; self.dns.verify() }
+    fn readiness(&mut self) -> Result<crate::readiness::EgressSecondLayer> {
+        use duduclaw_isolation::egress::EgressControlResponse;
+        let _ = self.client()?;
+        let second_layer = self.dns.verify()?;
+        if let Some((name, expected)) = self.dns.signed_probe()? {
+            let request = RequestId(os(crate::server::random_id())?);
+            let result = self.client()?.probe_dns(request, name);
+            if result.is_err() { self.client = None; }
+            match os(result)? {
+                EgressControlResponse::DnsProbed { route, resolved: true, public_addresses } if route == expected
+                    && (1..=64).contains(&public_addresses) => (),
+                _ => return Err(unavailable()),
+            }
+        }
+        Ok(second_layer)
+    }
     fn register(&mut self, run: RunId, profile: duduclaw_isolation::egress::ProfileId, fd: OwnedFd) -> Result<()> {
         let request = RequestId(os(crate::server::random_id())?);
         let result = os(self.client()?.register_owned(request, run, profile, fd));
@@ -469,7 +491,7 @@ impl Host for Core {
         let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let mut accounts = LinuxAccounts { evidence: self.components.installation.as_ref() };
         let result = self.allocator.handle(request, crate::allocation::Env { registry: &mut self.registry, accounts: &mut accounts,
-            storage: self.components.storage.as_mut(), host_busy, idle, now_unix });
+            storage: self.components.storage.as_mut(), publication: self.components.publication.as_mut(), host_busy, idle, now_unix });
         for event in self.allocator.take_events() {
             match event {
                 crate::allocation::AllocationEvent::Retired { employee, detail } =>

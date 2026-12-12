@@ -114,6 +114,8 @@ tempfile = "3"
 unicode-normalization = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+duduclaw-spawnd = { path = "../duduclaw-spawnd" }
+duduclaw-egress = { path = "../duduclaw-egress" }
 duduclaw-migration = { path = "../duduclaw-migration" }
 
 [target.'cfg(windows)'.dependencies]

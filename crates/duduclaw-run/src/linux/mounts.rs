@@ -544,7 +544,7 @@ fn attach_input(input: DetachedMount, root: RawFd, name: &CStr, attrs: u64) -> R
     set_private(input.fd.as_raw_fd(), true)?;
     set_attributes(input.fd.as_raw_fd(), attrs, true)?;
     move_mount(input.fd, root, name)?;
-    let target = open_dir(root, name)?;
+    let target = open_dir_path(root, name)?;
     verify_mount(target.as_raw_fd(), Some(input.expected_mount_id), input.expected_fs_type, attrs)
 }
 
@@ -611,6 +611,17 @@ struct OpenHow { flags: u64, mode: u64, resolve: u64 }
 fn open_dir(parent: RawFd, name: &CStr) -> Result<OwnedFd, MountError> {
     // RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS; relative opens also BENEATH.
     let how = OpenHow { flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+        mode: 0, resolve: 0x02 | 0x04 | if parent == libc::AT_FDCWD { 0 } else { 0x08 } };
+    // SAFETY: initialized open_how v0 and valid C string.
+    owned(unsafe { libc::syscall(libc::SYS_openat2, parent, name.as_ptr(), &how, size_of::<OpenHow>()) },
+        MountError::Directory)
+}
+
+/// `open_dir` as an O_PATH descriptor (same resolve flags): needs search on the
+/// ancestors only, no permission on the directory itself. Valid for statx
+/// (AT_EMPTY_PATH) and fstatfs; never for getdents, *at creation or fchdir.
+fn open_dir_path(parent: RawFd, name: &CStr) -> Result<OwnedFd, MountError> {
+    let how = OpenHow { flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
         mode: 0, resolve: 0x02 | 0x04 | if parent == libc::AT_FDCWD { 0 } else { 0x08 } };
     // SAFETY: initialized open_how v0 and valid C string.
     owned(unsafe { libc::syscall(libc::SYS_openat2, parent, name.as_ptr(), &how, size_of::<OpenHow>()) },
