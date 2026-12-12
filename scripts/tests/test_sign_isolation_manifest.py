@@ -1,11 +1,13 @@
 """Offline release-tool tests. All private keys live only in temporary folders."""
 import importlib.util
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -40,6 +42,23 @@ class ManifestSigningTests(unittest.TestCase):
         for change in ({"pty_allowed": True}, {"runtime": "open_ai_compat"}, {"mcp_acceptance": None}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 SIGN.validate_policy_document(dict(policy, runtimes=[runtime | change]))
+        with self.assertRaisesRegex(ValueError, "signed external Claude descriptor"):
+            SIGN.validate_policy_document(policy, fresh_arch="x86_64")
+        for arch, platform in SIGN.CLAUDE_PLATFORMS.items():
+            url = f"https://downloads.claude.ai/claude-code-releases/2.0.0/{platform}/claude"
+            descriptor = {"arch": arch, "version": "2.0.0", "source_url": url,
+                          "size_bytes": 100, "sha256": [1] * 32}
+            fresh = dict(policy, external_claude=descriptor)
+            SIGN.validate_policy_document(fresh, fresh_arch=arch)
+            for change in ({"source_url": url.replace("https://", "http://")},
+                           {"source_url": url.replace("downloads.claude.ai", "downloads.claude.ai.example.org")},
+                           {"source_url": url + "?mirror=1"}, {"source_url": url.replace("/2.0.0/", "/stable/")},
+                           {"source_url": url.replace("/2.0.0/", "/2.0.1/")}, {"version": "2.0.1"},
+                           {"arch": "aarch64" if arch == "x86_64" else "x86_64"},
+                           {"size_bytes": 63}, {"size_bytes": True}, {"size_bytes": SIGN.MAX_CLAUDE_BYTES},
+                           {"sha256": [2] * 32}, {"payload": [99]}):
+                with self.subTest(arch=arch, change=change), self.assertRaisesRegex(ValueError, "invalid official Claude"):
+                    SIGN.validate_policy_document(dict(fresh, external_claude=descriptor | change), fresh_arch=arch)
 
     def test_artifact_digest_size_and_path_rejection(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -55,6 +74,37 @@ class ManifestSigningTests(unittest.TestCase):
                 document["artifacts"][0]["id"] = artifact_id
                 with self.assertRaises(ValueError):
                     SIGN.bind_artifacts(document, directory)
+
+    def test_formal_metadata_and_external_artifact_boundary_reject_test_lane(self):
+        for metadata, kind in [({"schema_version": 2}, "root"), ({"channel": "test"}, "release"),
+                               ({"schema_version": 2}, "bundle-authorization")]:
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "TEST trust metadata refused"):
+                SIGN.RELEASE_GUARD.release_metadata(metadata, kind)
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            marker = SIGN.RELEASE_GUARD.markers()["TEST_LICENSE_BUILD_MARKER"]
+            (directory / "renamed").write_bytes(b"external build" + marker)
+            document = {"artifacts": [{"id": "renamed", "mode": 0o755,
+                                       "install_target": {"kind": "gateway"}}]}
+            with self.assertRaisesRegex(ValueError, "TEST trust build refused"):
+                SIGN.bind_artifacts(document, directory)
+
+    def test_formal_authorization_rejects_test_bundle_even_with_matching_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = Path(temporary) / "renamed-production.tar"
+            for schema in (1, 2):
+                metadata = json.dumps({"schema_version": schema}).encode()
+                with tarfile.open(bundle, "w", format=tarfile.USTAR_FORMAT) as archive:
+                    member = tarfile.TarInfo("root.json")
+                    member.size = len(metadata)
+                    archive.addfile(member, io.BytesIO(metadata))
+                raw = bundle.read_bytes()
+                authorization = {"bundle_sha256": list(hashlib.sha256(raw).digest()), "bundle_size": len(raw)}
+                if schema == 1:
+                    SIGN.validate_authorized_bundle(authorization, bundle)
+                else:
+                    with self.assertRaisesRegex(ValueError, "TEST trust metadata refused"):
+                        SIGN.validate_authorized_bundle(authorization, bundle)
 
     @unittest.skipUnless(hasattr(__import__("os"), "O_NOFOLLOW"), "requires nofollow open")
     def test_symlink_artifact_refused(self):

@@ -25,6 +25,7 @@ def sibling(name, filename):
 
 PACKAGE = sibling("linux_release_package", "package-linux-release.py")
 SIGNER = sibling("isolation_release_signer", "sign-isolation-manifest.py")
+PRESIGN = SIGNER.CLAUDE_EVIDENCE
 ARCHITECTURES = ("x86_64", "aarch64")
 JSON_LIMIT = 256 * 1024
 EVIDENCE_LIMIT = 16 * 1024 * 1024
@@ -60,7 +61,6 @@ def public_names(arch, version):
             f"{bundle}.minisig", f"{bundle}.authorization.json",
             f"{bundle}.authorization.json.signatures.json")
 
-
 def sha_text(value):
     if not isinstance(value, str):
         raise ValueError("expected a SHA-256 digest")
@@ -75,13 +75,17 @@ def digest_bytes(value):
 
 
 def load_review(raw, *, version, source_commit, root_pin):
-    review = exact_keys(document(raw), ("schema_version", "version", "source_commit", "root_sha256",
-                                         "verifier_sha256", "architectures"))
+    fields = ("schema_version", "version", "source_commit", "root_sha256", "verifier_sha256", "architectures")
+    if PRESIGN.required(version):
+        fields += ("claude_presign_review_sha256",)
+    review = exact_keys(document(raw), fields)
     if (type(review["schema_version"]) is not int or review["schema_version"] != 1
             or review["version"] != version or review["source_commit"] != source_commit
             or review["root_sha256"] != root_pin):
         raise ValueError("approved review differs from the release version, source or root pin")
     sha_text(review["verifier_sha256"])
+    if PRESIGN.required(version):
+        sha_text(review["claude_presign_review_sha256"])
     rows = exact_keys(review["architectures"], ARCHITECTURES)
     for arch, row in rows.items():
         exact_keys(row, ("generation_sha256", "files"))
@@ -99,7 +103,7 @@ def file_limit(name):
         return PACKAGE.MAX_BUNDLE_BYTES
     if name.startswith("duduclaw-bootstrap-") and "." not in name:
         return PACKAGE.MAX_BINARY_BYTES - 1
-    return EVIDENCE_LIMIT if name in PRIVATE_EVIDENCE else JSON_LIMIT
+    return PRESIGN.LIMITS.get(name, EVIDENCE_LIMIT if name in PRIVATE_EVIDENCE else JSON_LIMIT)
 
 
 def freeze(source, destination, limit, digest, *, executable=False):
@@ -144,13 +148,13 @@ def expected_digest_file(directory, name, digest):
         raise ValueError(f"wrong published checksum for {name}")
 
 
-def check_evidence(directory, arch, version, source_commit, root_pin, row, verified):
+def check_evidence(directory, arch, version, source_commit, root_pin, row, verified, *, presign=None):
     names = public_names(arch, version)
     bootstrap, bundle = names[0], names[2]
     files = row["files"]
     generation = row["generation_sha256"]
     exact_keys(verified, ("schema_version", "arch", "version", "root_sha256", "bundle_sha256",
-                          "generation_sha256", "artifacts", "claude_acceptance"))
+                          "generation_sha256", "artifacts", "claude_acceptance", "external_claude"))
     if (type(verified["schema_version"]) is not int or verified["schema_version"] != 1
             or verified["arch"] != arch or verified["version"] != version
             or verified["root_sha256"] != root_pin or verified["bundle_sha256"] != files[bundle]
@@ -172,21 +176,37 @@ def check_evidence(directory, arch, version, source_commit, root_pin, row, verif
     if verification_log != f"bundle sha256 {files[bundle]}\ngeneration sha256 {generation}\n".encode("ascii"):
         raise ValueError(f"{arch} native bootstrap readback differs")
 
-    readback = exact_keys(document(PACKAGE.bounded_bytes(directory / "claude-policy-readback.json", JSON_LIMIT)),
-                          ("arch", "policy_sha256", "trampoline_sha256", "acceptance"))
+    readback = document(PACKAGE.bounded_bytes(directory / PRESIGN.READBACK, JSON_LIMIT))
+    legacy = ("arch", "policy_sha256", "trampoline_sha256", "acceptance", "external_claude")
+    current = (*legacy, "capture_format", "forwarder_sha256")
+    exact_keys(readback, current if PRESIGN.required(version) or set(readback) == set(current) else legacy)
     capture = readback["acceptance"]
     if (not isinstance(capture, dict) or capture != verified["claude_acceptance"]
             or capture.get("runtime") != "claude"
             or readback["arch"] != arch
+            or readback["external_claude"] != verified["external_claude"]
             or digest_bytes(readback["policy_sha256"]) != digests["runtime-isolation-policy-v1"]
             or digest_bytes(readback["trampoline_sha256"]) != digests["duduclaw-run"]
-            or digest_bytes(capture.get("runtime_digest")) != digests["runtime-vendor-claude"]
             or digest_bytes(capture.get("bridge_digest")) != digests["duduclaw-mcp-bridge"]
             or digest_bytes(capture.get("transcript_digest")) != files["claude-mcp-transcript.json"]):
         raise ValueError(f"{arch} presign Claude evidence differs from the signed generation")
+    descriptor = SIGNER.validate_external_claude(verified["external_claude"], arch,
+                                                 capture.get("version"), capture.get("runtime_digest"))
+    runtime_sha = digest_bytes(descriptor["sha256"])
+    runtime_readback = f"registered Claude {descriptor['version']} {runtime_sha} generation {generation}".encode()
+    readiness = PACKAGE.bounded_bytes(directory / "service-readiness.log", EVIDENCE_LIMIT)
+    if readiness.splitlines().count(runtime_readback) != 1:
+        raise ValueError(f"{arch} service readiness lacks the signed Claude registry readback")
+    measured = None
+    if PRESIGN.required(version):
+        measured = PRESIGN.authorize(PRESIGN.read_directory(directory), presign, arch=arch, artifacts=digests,
+            acceptance=capture, descriptor=descriptor, manifest_sha=generation)
+    return descriptor, set(digests.values()) | {files[name] for name in names}, measured
 
 
-def handoff(candidate_dir, review_path, review_sha256, verifier, version, source_commit, root_pin, output, *, check_only=False):
+def handoff(candidate_dir, review_path, review_sha256, verifier, version, source_commit, root_pin, output, *,
+            check_only=False, presign_path=None, presign_sha256=None):
+    SIGNER.RELEASE_GUARD.check_environment()
     PACKAGE.checked_protected_version(version)
     if re.fullmatch(r"[0-9a-f]{40}", source_commit) is None or source_commit == "0" * 40:
         raise ValueError("expected an explicit reviewed source commit")
@@ -213,8 +233,15 @@ def handoff(candidate_dir, review_path, review_sha256, verifier, version, source
         freeze(review_path, review_file, JSON_LIMIT, review_sha256)
         review = load_review(PACKAGE.bounded_bytes(review_file, JSON_LIMIT), version=version,
                              source_commit=source_commit, root_pin=root_pin)
+        presign = None
+        if PRESIGN.required(version):
+            presign = PRESIGN.read_approval(presign_path, presign_sha256, version=version,
+                source_commit=source_commit, root_pin=root_pin, channel="stable")
+            if presign_sha256 != review["claude_presign_review_sha256"]:
+                raise ValueError("final review differs from independent presign approval")
         verified_tool = scratch / PACKAGE.DELIVERY_VERIFIER
         freeze(verifier, verified_tool, PACKAGE.MAX_BINARY_BYTES - 1, review["verifier_sha256"], executable=True)
+        SIGNER.RELEASE_GUARD.reject_paths([verified_tool])
         machine = platform.machine()
         if platform.system() != "Linux" or machine not in ARCHITECTURES:
             raise ValueError("the offline delivery verifier requires native Linux")
@@ -223,6 +250,9 @@ def handoff(candidate_dir, review_path, review_sha256, verifier, version, source
         publish = scratch / "publish"
         publish.mkdir(mode=0o700)
         sums = []
+        descriptors = []
+        measurements = []
+        delivery_digests = set()
         for arch in ARCHITECTURES:
             row = review["architectures"][arch]
             source = candidate_dir / f"protected-linux-{arch}"
@@ -232,11 +262,24 @@ def handoff(candidate_dir, review_path, review_sha256, verifier, version, source
             for name, digest in row["files"].items():
                 freeze(source / name, frozen / name, file_limit(name), digest, executable=name == names[0])
             PACKAGE.validate_native_elf(frozen / names[0], arch)
+            SIGNER.RELEASE_GUARD.reject_paths(frozen / name for name in names)
             verified = verify_bundle(verified_tool, arch, frozen)
-            check_evidence(frozen, arch, version, source_commit, root_pin, row, verified)
+            descriptor, verified_digests, measured = check_evidence(frozen, arch, version, source_commit, root_pin,
+                row, verified, presign=presign)
+            descriptors.append(descriptor)
+            if measured is not None:
+                measurements.append(measured)
+            delivery_digests.update(verified_digests)
             for name in names:
                 (frozen / name).rename(publish / name)
                 sums.append(f"{row['files'][name]}  {name}\n")
+        if len({descriptor["version"] for descriptor in descriptors}) != 1:
+            raise ValueError("protected architectures require the same approved Claude version")
+        if PRESIGN.required(version):
+            PRESIGN.require_distinct_runs(measurements)
+        vendor_digests = {digest_bytes(descriptor["sha256"]) for descriptor in descriptors}
+        if len(vendor_digests) != len(ARCHITECTURES) or vendor_digests & delivery_digests:
+            raise ValueError("third-party Claude bytes are forbidden in protected delivery")
 
         if check_only:
             wanted = {"SHA256SUMS"}
@@ -275,13 +318,16 @@ def main():
     parser.add_argument("--root-pin", required=True)
     parser.add_argument("--review", type=Path, required=True)
     parser.add_argument("--review-sha256", required=True, help="approved review digest from the release owner")
+    parser.add_argument("--claude-presign-review", type=Path)
+    parser.add_argument("--claude-presign-review-sha256", help="independently approved presign review digest")
     parser.add_argument("--verifier", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--check-only", action="store_true", help="recheck the existing handoff directory")
     args = parser.parse_args()
     try:
         output = handoff(args.candidates, args.review, args.review_sha256, args.verifier,
-                         args.version, args.source_commit, args.root_pin, args.output_dir, check_only=args.check_only)
+                         args.version, args.source_commit, args.root_pin, args.output_dir, check_only=args.check_only,
+                         presign_path=args.claude_presign_review, presign_sha256=args.claude_presign_review_sha256)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Protected delivery refused: {error}\n")
     print(f"Verified protected Linux handoff: {output}")
