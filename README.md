@@ -108,6 +108,8 @@ In the Dashboard, one-click login supports Claude, Codex, Grok, Kimi, Copilot, K
 
 ## Install
 
+The fresh protected Linux candidate targets native x86_64 and arm64 with a signed Claude runtime. The candidate includes signed bootstrap verification, resumable service activation and readiness readback. Customer distribution awaits signed native acceptance on both architectures. [Protected native Linux service](docs/guides/linux-protected-service.md#installation-and-readiness)
+
 ### Desktop app (recommended for personal use)
 
 A native Tauri build that starts the local gateway automatically when you launch it — no terminal required — and shares `~/.duduclaw` with the CLI. Download from [Releases](https://github.com/zhixuli0406/DuDuClaw/releases):

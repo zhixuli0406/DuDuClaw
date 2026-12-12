@@ -19,6 +19,16 @@
 | G2 | `iso_personal_chain` テストプログラム（root） | 個人用：申請 → 承認 → 割り当て → 所有者の連携で実行 → 停止・保管（実行中の処理も止まる）→ 復元（同じ uid）→ spawnd の状態リセット後に新しい ID で引き継ぎ（新しい uid、古いトークンは拒否）→ 消去と解放（名前を再利用でき、新しい ID と uid）。共有：停止・保管 → 復元 |
 | H15 | `scripts/live-test/linux-protected/package-h-acceptance.sh` ＋ `iso_package_h_chain`（root） | 項目 16–27：ホスト情報、ブローカー経由のファイルツール、公開 Web ツールと拒否、同じ実行内の補助プログラム（305 秒以上のタイムアウト、取り消し）、テスト用スキル配布元と悪意のあるアーカイブ、D8 での委任ツール、録画の開閉、準備状態の理由 |
 
+## v1.88.0 の Claude 新規導入候補
+
+x86_64 と arm64 で別々のネイティブ VM を使います。正式な root 指紋を指定してビルドします。署名前に `duduclaw-isolation-policy prepare` で Claude の起動ポリシーを作り、管理者が用意した隔離実行から `collect` で MCP の初期化、ツール一覧、呼び出しの証拠を採取します。パッケージには同じランタイム、ポリシー、採取記録を指定します。
+
+署名後は新しいスナップショットで `duduclaw-bootstrap verify` を実行し、bundle と世代のダイジェストを照合します。`install --enable-now` でサービスを有効化し、同じ世代を確認してから両アーキテクチャで Claude shim と WebChat の検証を実施します。WebChat の非公開 `ISO_PRODUCT_SETUP_FILE` に検証済みの `generation_sha256` と gateway・Claude・bridge のダイジェストを指定し、最終応答より前の `assistant_chunk` と実際の `tasks_create` の DB 記録を確認します。[署名とパッケージの入力](../linux-protected-acceptance.md#v1880-fresh-claude-candidate)
+
+
+両方ともレビュー済みの 1.88.0 ソースからビルドします。`--prepare-protected-target` で署名する manifest とファイルを固定し、署名者が返した対象署名を `--signed-target-signatures` で取り込みます。両アーキテクチャの署名と実機検証が完了したら、リリース責任者が別の経路で `release-review.json` の SHA-256 を承認します。Linux で `scripts/release.sh protected-linux-handoff` を実行して署名、ファイル、証拠を確認します。公開直前に `--check-only` で引き渡し先を再確認し、そのファイルをそのまま使用します。[入力と運用手順](../linux-protected-acceptance.md#v1880-fresh-claude-candidate)
+
+
 ## 事前準備
 
 **ホスト。** ディストリビューションごとに使い捨て VM を 1 台：Ubuntu 22.04、Ubuntu 24.04、Debian 12。root、PID 1 が systemd、cgroup v2、コンテナでないこと。パッケージ：`python3`（3.10 以上）、`util-linux`（`setpriv`）、`passwd`、`openssl`、`ca-certificates`、`coreutils`、`procps`。`/var` と `/opt` に約 2 GB。

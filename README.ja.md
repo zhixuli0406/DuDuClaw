@@ -108,6 +108,8 @@ DuDuClaw 自体には LLM が含まれません。まず AI の頭脳を用意�
 
 ## インストール
 
+保護された Linux の新規導入候補は、ネイティブ x86_64 と arm64、署名で指定した Claude を対象とします。候補版は bootstrap 検証、中断からのサービス有効化の再開、準備状態の確認に対応します。利用者への配布には、両アーキテクチャで署名済み製品の実機検証が必要です。[ネイティブ Linux の保護サービス](docs/guides/ja-JP/linux-protected-service.md#インストールと準備完了の確認)
+
 ### デスクトップアプリ(個人利用におすすめ)
 
 Tauri 製のネイティブビルド。起動するだけでローカル gateway が自動で立ち上がり、ターミナル操作は一切不要です。CLI と `~/.duduclaw` を共有します。[Releases](https://github.com/zhixuli0406/DuDuClaw/releases) からダウンロード:

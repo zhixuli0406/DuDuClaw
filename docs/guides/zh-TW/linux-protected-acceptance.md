@@ -19,6 +19,16 @@
 | G2 | `iso_personal_chain` 測試程式（root） | 個人員工：申請 → 核准 → 配置 → 用擁有者的連線執行 → 停用封存（會停掉執行中的工作）→ 還原（同一個 uid）→ spawnd 狀態重設後改以新身分接手（新 uid，舊權杖被拒）→ 清除與釋放（名稱可再用，新 id 與 uid）。共用員工：停用封存 → 還原 |
 | H15 | `scripts/live-test/linux-protected/package-h-acceptance.sh` + `iso_package_h_chain` 測試程式（root） | 驗收表 16–27：主機資訊、經由代理讀檔的檔案工具、公開網站工具與拒絕情況、在同一次執行內跑的輔助程式（逾時至少 305 秒、取消）、測試用技能來源與惡意壓縮檔、D8 下的委派工具、錄影開關、就緒狀態原因 |
 
+## v1.88.0 Claude 新機候選
+
+x86_64 與 arm64 各用獨立的原生 VM。建置時指定正式根指紋。簽章前，使用 `duduclaw-isolation-policy prepare` 產出與正式 Claude 啟動契約相符的政策，再以 `collect` 從管理者準備的隔離執行收集真實的 MCP initialize、列出工具及呼叫證據。封裝需提供精確的 runtime、政策與採集紀錄。
+
+簽章後用新快照執行 `duduclaw-bootstrap verify`，比對 bundle 與世代雜湊，再用 `install --enable-now` 啟用並讀回同一世代。兩架構各自執行 Claude shim 傳輸及 WebChat 產品驗收。WebChat 的私有 `ISO_PRODUCT_SETUP_FILE` 需填入驗證過的 `generation_sha256` 與 gateway、Claude、bridge 雜湊。回證須包含最終回覆前的 `assistant_chunk` 與實際 `tasks_create` 的資料庫紀錄。[簽章與封裝參數](../linux-protected-acceptance.md#v1880-fresh-claude-candidate)
+
+
+先從同一份已審核且版本為 1.88.0 的本機來源各自建置。用 `--prepare-protected-target` 固定待簽 manifest 與元件，待離線 target 簽署回傳後，用 `--signed-target-signatures` 封裝原檔。兩組 bundle 完成正式共同授權及原生簽後驗收後，負責人經獨立管道核准 `release-review.json` 的 SHA-256。執行 `scripts/release.sh protected-linux-handoff` 會在 Linux 離線驗證雙架構的正式簽章、逐檔摘要和對應證據。發布前加 `--check-only` 重新讀回交接目錄，發行使用該目錄內的原檔。[輸入檔名、欄位與操作順序](../linux-protected-acceptance.md#v1880-fresh-claude-candidate)
+
+
 ## 事前準備
 
 **主機。** 每個發行版各一台可丟棄的虛擬機：Ubuntu 22.04、Ubuntu 24.04、Debian 12。需要 root、systemd 為 PID 1、cgroup v2，而且不能是容器。套件：`python3`（3.10 以上）、`util-linux`（`setpriv`）、`passwd`、`openssl`、`ca-certificates`、`coreutils`、`procps`。`/var` 與 `/opt` 約需 2 GB 空間。

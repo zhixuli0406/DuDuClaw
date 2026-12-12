@@ -68,6 +68,8 @@ sudo /opt/duduclaw/bin/duduclaw service upgrade --protected-linux [--version X.Y
 
 ## インストールと準備完了の確認
 
+v1.88.0 の候補については、対象アーキテクチャ用の bootstrap、bundle、3 点の署名ファイルを取得します。実行ファイルの SHA-256 と `--print-root-pin` の出力を、別の経路で入手した発行元の値と照合してください。使い捨てのネイティブ VM で、bundle と署名ファイルを root 所有・0700 の `/root/duduclaw-migrate` に置き、管理者が `duduclaw-bootstrap verify` を実行します。出力された bundle と世代のダイジェストを記録します。cgroup v2、ローカルサービスアカウント、systemd-resolved、対応するストレージが必要です。このホストに紐づくチーム用 `license.json` を同じディレクトリに置き、管理者権限で `duduclaw-bootstrap install --enable-now` と `duduclaw service readiness --protected-linux` を実行します。処理が中断した場合は同じ bundle とオプションで再開できます。サービスから同じ署名済み世代を確認して完了します。両アーキテクチャの署名済み製品検証は未実施です。
+
 管理者自身の端末で、AI セッションの外から操作します。x86_64 または aarch64 の完全なリリースを取得し、root 所有で全祖先が他のアカウントに書き込みを許さないステージング領域で検証してから root で実行してください。Linux アーカイブは個別のコンポーネントバイナリを含みます。`duduclaw` だけをコピーしても、この構成はインストールできません。
 
 完全なインストールには次の状態が必要です。
@@ -85,7 +87,7 @@ sudo /opt/duduclaw/bin/duduclaw service upgrade --protected-linux [--version X.Y
 
 インストーラーは固定パスの完全なコンポーネント群を検証してから、アカウント、ディレクトリ、unit を準備します。Linux 配布物には固定更新ランチャーも含まれ、オフラインツールは署名済み情報とファイルから bootstrap inbox を作成できます。独立に認証された `duduclaw-updated --bootstrap-stage` は、コンパイル時の root 指紋、root 閾値署名、target 署名、全ファイルのハッシュを検証し、**未有効化の世代**を配置します。`current` の選択、trust／state／slots の作成、旧版移行の二重署名検証、サービス有効化は行いません。完全な新規導入の手順はまだ提供していません。
 
-`sudo duduclaw service readiness --protected-linux`（`ops` は同じ入口の別名）は、実行ファイル、システムアカウント、ディレクトリ権限、unit 本文、systemd の実際の属性を読み取り専用で検査し、個別に報告します。I1 の総合検査アダプターは未接続のため、`MissingComposite` が必ず拒否し、社員実行を許可しません。カスタム DNS drop-in は未対応で unit 検査を拒否します。すでに新方式で管理される世代の再インストールは、この読み取り専用検査のみを行い、実行ファイルや unit を書き換えません。
+`sudo duduclaw service readiness --protected-linux`（`ops` は同じ入口の別名）は、実行ファイル、システムアカウント、ディレクトリ権限、unit 本文、systemd の属性を読み取り専用で検査します。管理対象の世代では、署名済み manifest、updater と spawnd の動作証拠、および gateway・spawnd・egress の同一世代の応答を照合します。証拠がそろわなければ準備完了と判定しません。カスタム DNS drop-in は unit 検査を拒否します。
 
 ## v1.79.3 からの移行
 

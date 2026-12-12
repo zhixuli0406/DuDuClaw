@@ -68,6 +68,8 @@ sudo /opt/duduclaw/bin/duduclaw service upgrade --protected-linux [--version X.Y
 
 ## 安裝與就緒檢查
 
+v1.88.0 候選按架構提供 bootstrap、bundle 與三個簽章 sidecar。從獨立管道取得發行者公布的 bootstrap SHA-256 與根指紋，分別核對執行檔雜湊和 `--print-root-pin`。在隔離用的原生測試 VM，將 bundle 與 sidecar 放進 root 擁有、權限為 0700 的 `/root/duduclaw-migrate`，由管理員執行 `duduclaw-bootstrap verify`。驗證會核對 minisign、門檻根簽章、bundle 授權、target 簽章與各元件內容，並輸出 bundle 和世代的雜湊。測試主機須使用 cgroup v2、本機服務身分、systemd-resolved 與支援的儲存。將綁定該主機的團隊授權 `license.json` 放進同一目錄，由管理員執行 `duduclaw-bootstrap install --enable-now` 與 `duduclaw service readiness --protected-linux`。啟用中斷時，以同一個 bundle 和參數重試。交易紀錄及已驗證的設定會保留，服務讀回通過後才會完成安裝。兩種架構的正式簽後驗收仍待執行。
+
 由管理員在自己的終端機執行，不能在 AI 工作階段內操作。取得 x86_64 或 aarch64 的完整發行包，放在 root 擁有、上層目錄不可由其他帳號寫入的暫存區，完成驗證後才以 root 執行。Linux 封存檔含分開的元件執行檔；只複製 `duduclaw` 無法安裝這個架構。
 
 完整安裝需要以下身分與資料：
@@ -85,7 +87,7 @@ sudo /opt/duduclaw/bin/duduclaw service upgrade --protected-linux [--version X.Y
 
 安裝器先驗證固定路徑的完整元件，再準備帳號、目錄與 unit。Linux 發行包已加入凍結的更新啟動器；離線工具可將已簽署的資料與元件組成 bootstrap inbox。經獨立驗證的 `duduclaw-updated --bootstrap-stage` 會檢查編譯時固定的根指紋、根金鑰門檻簽章、target 簽章與全部元件雜湊，再發布**尚未啟用的世代**；不選擇 `current`、不建立 trust／state／slots、不驗證舊版過渡雙簽，也不啟動服務。尚無可直接照做的完整新安裝步驟。
 
-可執行 `sudo duduclaw service readiness --protected-linux`（`ops` 為相同入口的別名），唯讀檢查執行檔、系統帳號、目錄權限、unit 內容與 systemd 實際屬性，並分項回報。I1 的綜合就緒介面尚未接上，`MissingComposite` 一律拒絕，不能因此放行員工執行。自訂 DNS drop-in 尚未納入驗證，目前會使 unit 檢查失敗。已由新版管理的安裝再次執行安裝時，只跑唯讀檢查，不改寫世代執行檔或服務單元。
+可執行 `sudo duduclaw service readiness --protected-linux`（`ops` 為相同入口的別名），唯讀檢查執行檔、系統帳號、目錄權限、unit 內容與 systemd 實際屬性。由更新服務管理的世代，還須驗證安裝的簽章 manifest、updater 與 spawnd 的即時證據，以及 gateway、spawnd、egress 的同世代讀回。缺少任一項會拒絕通過。自訂 DNS drop-in 目前會使 unit 檢查失敗。受管世代再次執行安裝時會跑相同的唯讀檢查。
 
 ## 從 v1.79.3 遷移
 

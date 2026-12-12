@@ -20,6 +20,9 @@ SCRIPT = ROOT / "scripts/package-linux-release.py"
 SPEC = importlib.util.spec_from_file_location("linux_release", SCRIPT)
 PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
+DELIVERY_SPEC = importlib.util.spec_from_file_location("protected_linux_delivery", ROOT / "scripts/protected_linux_delivery.py")
+DELIVERY = importlib.util.module_from_spec(DELIVERY_SPEC)
+DELIVERY_SPEC.loader.exec_module(DELIVERY)
 TARGET = "x86_64-unknown-linux-gnu"
 
 
@@ -56,6 +59,62 @@ class LinuxReleaseTests(unittest.TestCase):
                 self.assertFalse(any("fixture" in name for name in bundle.getnames()))
             self.assertEqual(Path(str(archive) + ".sha256").read_text(),
                              f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+
+    def test_protected_bundle_binds_exact_architecture_and_signed_members(self):
+        for target, (arch, _) in PACKAGE.TARGETS.items():
+            with self.subTest(arch=arch):
+                inbox = self.root / arch
+                (inbox / "artifacts").mkdir(parents=True)
+                names = PACKAGE.INSTALL_BINARIES | PACKAGE.PROTECTED_PROGRAMS
+                names = names | {"egress_forwarder": "duduclaw-egress-forwarder"}
+                artifacts = [{"id": name, "mode": 0o755, "install_target": {"kind": kind}}
+                             for kind, name in names.items()]
+                for registry in sorted(PACKAGE.PROTECTED_RUNTIME_IDS):
+                    artifacts.append({"id": "runtime-" + registry,
+                                      "mode": 0o444 if registry == "isolation-policy-v1" else 0o755,
+                                      "install_target": {"kind": "runtime_entry", "registry_id": registry}})
+                for entry in artifacts:
+                    data = f"{arch}:{entry['id']}".encode()
+                    (inbox / "artifacts" / entry["id"]).write_bytes(data)
+                    entry.update(sha256=list(hashlib.sha256(data).digest()), size_bytes=len(data))
+                manifest = {"arch": arch, "version": PACKAGE.workspace_version(), "artifacts": artifacts,
+                            "migrations": [], "created_at_unix": 10, "expires_at_unix": 90}
+                PACKAGE.protected_targets(manifest)
+                with self.assertRaises(ValueError):
+                    PACKAGE.protected_targets(dict(manifest, artifacts=artifacts[:-1]))
+                for name in PACKAGE.BUNDLE_METADATA:
+                    (inbox / name).write_bytes(b"fixture")
+                (inbox / "manifest.json").write_text(json.dumps(manifest))
+                pin = PACKAGE.sha256(inbox / "root.json")
+                candidate = PACKAGE.protected_inbox_tar(inbox, self.root, target, pin, manifest)
+                with tarfile.open(candidate, "r:") as bundle:
+                    self.assertEqual(bundle.getnames(), list(PACKAGE.BUNDLE_METADATA)
+                                     + ["artifacts/" + entry["id"] for entry in artifacts])
+                    self.assertTrue(all(entry.isreg() and entry.mode == 0o600 for entry in bundle))
+                authorization = PACKAGE.write_authorization_template(candidate, manifest, {"expires_at_unix": 80}, 70)
+                document = json.loads(authorization.read_bytes())
+                self.assertEqual(document["arch"], arch)
+                self.assertEqual(document["bundle_sha256"], list(bytes.fromhex(PACKAGE.sha256(candidate))))
+                self.assertEqual(document["bundle_size"], candidate.stat().st_size)
+                with self.assertRaises(ValueError):
+                    PACKAGE.write_authorization_template(candidate, manifest, {"expires_at_unix": 80}, 81)
+                other = next(key for key in PACKAGE.TARGETS if key != target)
+                with self.assertRaises(ValueError):
+                    PACKAGE.protected_inbox_tar(inbox, self.root, other, pin, manifest)
+
+    def test_protected_build_selects_acceptance_tools_for_both_architectures(self):
+        for target in PACKAGE.TARGETS:
+            with self.subTest(target=target):
+                ordinary = PACKAGE.build_command(target, "cargo")
+                protected = PACKAGE.build_command(target, "cargo", protected=True)
+                for name in (PACKAGE.BOOTSTRAP, PACKAGE.POLICY_TOOL, PACKAGE.DELIVERY_VERIFIER,
+                             *PACKAGE.PROTECTED_PROGRAMS.values()):
+                    self.assertNotIn(name, ordinary)
+                    self.assertIn(name, protected)
+                self.assertIn("duduclaw-spawnd/policy-tool", protected)
+        for pin in ("", "0" * 64, "A" * 64):
+            with self.assertRaises(ValueError):
+                PACKAGE.validate_pin(pin)
 
     def test_missing_component_refused_before_archive_output(self):
         for name in PACKAGE.BIN_PACKAGES:
@@ -449,6 +508,217 @@ class LinuxReleaseTests(unittest.TestCase):
         for workflow in ("release.yml", "release-cache-warm.yml"):
             body = (ROOT / ".github/workflows" / workflow).read_text()
             self.assertIn("package-linux-release.py --target ${{ matrix.target }} --build-only", body)
+
+
+    def test_prepare_then_assemble_exact_detached_target_without_signer(self):
+        manifest = self.manifest()
+        names = PACKAGE.INSTALL_BINARIES | PACKAGE.PROTECTED_PROGRAMS | {"egress_forwarder": "duduclaw-egress-forwarder"}
+        manifest["artifacts"] = [
+            {"id": name, "mode": 0o755, "install_target": {"kind": kind}}
+            for kind, name in names.items()
+        ]
+        for program in PACKAGE.PROTECTED_PROGRAMS.values():
+            (self.binaries / program).write_bytes(b"acceptance-component-fixture")
+            (self.binaries / program).chmod(0o755)
+        for registry in sorted(PACKAGE.PROTECTED_RUNTIME_IDS):
+            manifest["artifacts"].append({"id": f"runtime-{registry}",
+                    "mode": 0o444 if registry == "isolation-policy-v1" else 0o755,
+                    "install_target": {"kind": "runtime_entry", "registry_id": registry}})
+        vendor = self.root / "runtime-vendor-claude"
+        vendor.write_bytes(b"test-fixture")
+        vendor.chmod(0o755)
+        digest = list(hashlib.sha256(vendor.read_bytes()).digest())
+        acceptance = {name: digest for name in DELIVERY.SIGNER.MCP_ACCEPTANCE_DIGESTS}
+        acceptance.update({name: 0 for name in DELIVERY.SIGNER.MCP_ACCEPTANCE_EXITS})
+        acceptance.update(runtime="claude", version="2.0.0", inherited_fd=3)
+        policy = {"domain": DELIVERY.SIGNER.POLICY_DOMAIN_V4, "version": 4,
+                  "dns_probe_name": "example.org",
+                  "runtimes": [{"runtime": "claude", "mcp": True, "pty_allowed": False,
+                                "pinned_version": "2.0.0", "mcp_acceptance": acceptance,
+                                "profile": digest, "network": {"kind": "egress"},
+                                "executable": {"kind": "elf", "entry": "runtime-vendor-claude", "digest": digest}}],
+                  "native": [{"profile": digest, "forwarder": {}}]}
+        (self.root / "runtime-isolation-policy-v1").write_text(json.dumps(policy))
+        template = self.root / "template.json"
+        template.write_text(json.dumps(manifest))
+        prepared = self.root / "prepare"
+        detached = self.root / "signed.signatures.json"
+        detached.write_text('["detached-fixture"]')
+        with patch.object(PACKAGE.subprocess, "run") as subprocess_run:
+            [frozen] = PACKAGE.sign_release(self.binaries, TARGET, prepared, template, None,
+                                            "ssh-keygen", self.root, protected=True, prepare=True)
+            published = PACKAGE.sign_release(self.binaries, TARGET, self.output, frozen, None,
+                                             "ssh-keygen", self.root, protected=True, detached=detached)
+            self.assertEqual(published[0].read_bytes(), frozen.read_bytes())
+            self.assertEqual(published[1].read_bytes(), detached.read_bytes())
+            original = vendor.read_bytes()
+            vendor.write_bytes(original + b"changed")
+            with self.assertRaisesRegex(ValueError, "staged artifact bytes"):
+                PACKAGE.sign_release(self.binaries, TARGET, self.root / "refused", frozen, None,
+                                     "ssh-keygen", self.root, protected=True, detached=detached)
+            subprocess_run.assert_not_called()
+
+
+class ProtectedDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.version = ".".join(str(part) for part in PACKAGE.workspace_version().values())
+        self.commit = "9" * 40
+        self.pin = "f" * 64
+        self.review_path = self.root / "release-review.json"
+        self.output = self.root / "handoff"
+        self.verifier = self.root / PACKAGE.DELIVERY_VERIFIER
+        self.write_elf(self.verifier, "x86_64")
+        self.readbacks = {}
+        self.rows = {}
+        for arch in DELIVERY.ARCHITECTURES:
+            self.make_candidate(arch)
+
+    def sha(self, data):
+        return hashlib.sha256(data).hexdigest()
+
+    def write_elf(self, path, arch):
+        header = bytearray(64)
+        header[:7] = bytes.fromhex("7f454c46020101")
+        header[16:18] = (3).to_bytes(2, "little")
+        header[18:20] = PACKAGE.ELF_MACHINE[arch].to_bytes(2, "little")
+        path.write_bytes(header)
+        path.chmod(0o755)
+
+    def write_json(self, path, value):
+        path.write_text(json.dumps(value, sort_keys=True))
+
+    def make_candidate(self, arch):
+        directory = self.root / f"protected-linux-{arch}"
+        directory.mkdir(mode=0o700)
+        names = DELIVERY.public_names(arch, self.version)
+        bootstrap, bundle = names[0], names[2]
+        self.write_elf(directory / bootstrap, arch)
+        for name in (bundle, *names[4:], *[name for name in DELIVERY.PRIVATE_EVIDENCE if name.endswith(".log")]):
+            (directory / name).write_text(f"{name} {arch} fixture")
+        bootstrap_sha = PACKAGE.sha256(directory / bootstrap)
+        bundle_sha = PACKAGE.sha256(directory / bundle)
+        generation = self.sha(f"{arch}:generation".encode())
+        for name, digest in ((bootstrap, bootstrap_sha), (bundle, bundle_sha)):
+            (directory / f"{name}.sha256").write_text(f"{digest}  {name}\n")
+        transcript_path = directory / "claude-mcp-transcript.json"
+        transcript_path.write_text(f"{arch}: synthetic unit-test input")
+        (directory / "bootstrap-verify.log").write_text(
+            f"bundle sha256 {bundle_sha}\ngeneration sha256 {generation}\n")
+        self.write_json(directory / "postsign-acceptance.json",
+                        {"schema_version": 1, "os": "linux", "native_arch": arch, "version": self.version,
+                         "source_commit": self.commit, "bootstrap_sha256": bootstrap_sha,
+                         "bundle_sha256": bundle_sha, "generation_sha256": generation,
+                         "checks": {check: "passed" for check in DELIVERY.CHECKS}})
+        digests = {name: self.sha(f"{arch}:{name}".encode()) for name in DELIVERY.ARTIFACTS}
+        capture = {"runtime": "claude", "runtime_digest": list(bytes.fromhex(digests["runtime-vendor-claude"])),
+                   "bridge_digest": list(bytes.fromhex(digests["duduclaw-mcp-bridge"])),
+                   "transcript_digest": list(bytes.fromhex(PACKAGE.sha256(transcript_path)))}
+        self.write_json(directory / "claude-policy-readback.json", {
+            "arch": arch, "policy_sha256": list(bytes.fromhex(digests["runtime-isolation-policy-v1"])),
+            "trampoline_sha256": list(bytes.fromhex(digests["duduclaw-run"])), "acceptance": capture})
+        self.readbacks[arch] = {"schema_version": 1, "arch": arch, "version": self.version,
+                                "root_sha256": self.pin, "bundle_sha256": bundle_sha,
+                                "generation_sha256": generation, "artifacts": digests,
+                                "claude_acceptance": capture}
+        self.rows[arch] = {"generation_sha256": generation,
+                           "files": {name: PACKAGE.sha256(directory / name)
+                                     for name in (*names, *DELIVERY.PRIVATE_EVIDENCE)}}
+
+    def review(self):
+        self.write_json(self.review_path, {"schema_version": 1, "version": self.version,
+                        "source_commit": self.commit, "root_sha256": self.pin,
+                        "verifier_sha256": PACKAGE.sha256(self.verifier), "architectures": self.rows})
+        return PACKAGE.sha256(self.review_path)
+
+    def handoff(self, *, review_sha=None, check_only=False, verify=None):
+        if review_sha is None:
+            review_sha = self.review()
+        # Mock only the native verifier boundary. Crypto remains the production
+        # compiled-pin verifier's responsibility and is not asserted by this test.
+        if verify is None:
+            verify = lambda _, arch, __: self.readbacks[arch]
+        with (patch.object(DELIVERY.platform, "system", return_value="Linux"),
+              patch.object(DELIVERY.platform, "machine", return_value="x86_64"),
+              patch.object(DELIVERY, "verify_bundle", side_effect=verify)):
+            return DELIVERY.handoff(self.root, self.review_path, review_sha, self.verifier, self.version,
+                                    self.commit, self.pin, self.output, check_only=check_only)
+
+    def test_handoff_exports_both_exact_original_sets_and_detects_changed_export(self):
+        output = self.handoff()
+        self.assertEqual(output.stat().st_mode & 0o777, 0o700)
+        names = {"SHA256SUMS"}
+        for arch in DELIVERY.ARCHITECTURES:
+            for name in DELIVERY.public_names(arch, self.version):
+                names.add(name)
+                self.assertEqual((output / name).read_bytes(),
+                                 (self.root / f"protected-linux-{arch}" / name).read_bytes())
+        self.assertEqual({path.name for path in output.iterdir()}, names)
+        self.assertEqual(self.handoff(check_only=True), output)
+        changed = output / DELIVERY.public_names("aarch64", self.version)[2]
+        changed.chmod(0o600)
+        changed.write_text("changed after validation")
+        with self.assertRaisesRegex(ValueError, "approved digest differs"):
+            self.handoff(check_only=True)
+
+    def test_missing_architecture_or_official_signature_blocks_entire_handoff(self):
+        row = self.rows.pop("aarch64")
+        with self.assertRaisesRegex(ValueError, "incomplete delivery"):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+        self.rows["aarch64"] = row
+        path = self.root / "protected-linux-aarch64" / DELIVERY.public_names("aarch64", self.version)[-1]
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_signature_verifier_failure_even_if_approved_bytes_are_present(self):
+        def verify(_, arch, __):
+            if arch == "aarch64":
+                raise subprocess.CalledProcessError(1, PACKAGE.DELIVERY_VERIFIER)
+            return self.readbacks[arch]
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.handoff(verify=verify)
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_version_mismatch_even_with_matching_files_and_review(self):
+        self.readbacks["aarch64"]["version"] = "1.83.0"
+        with self.assertRaisesRegex(ValueError, "signed verification differs"):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_transcript_or_owner_review_digest_changes(self):
+        original = self.review()
+        self.review_path.write_text(self.review_path.read_text() + " ")
+        with self.assertRaisesRegex(ValueError, "approved digest differs"):
+            self.handoff(review_sha=original)
+        path = self.root / "protected-linux-aarch64" / "claude-mcp-transcript.json"
+        path.write_text("different transcript")
+        self.rows["aarch64"]["files"][path.name] = PACKAGE.sha256(path)
+        with self.assertRaisesRegex(ValueError, "presign Claude evidence differs"):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_failed_native_acceptance_even_with_correct_file_digests(self):
+        path = self.root / "protected-linux-aarch64" / "postsign-acceptance.json"
+        evidence = json.loads(path.read_text())
+        evidence["checks"]["claude_webchat"] = "failed"
+        self.write_json(path, evidence)
+        self.rows["aarch64"]["files"][path.name] = PACKAGE.sha256(path)
+        with self.assertRaisesRegex(ValueError, "lacks successful native acceptance"):
+            self.handoff()
+        self.assertFalse(self.output.exists())
+
+    def test_release_owner_entry_has_readonly_recheck_mode(self):
+        result = subprocess.run(["bash", str(ROOT / "scripts/release.sh"), "protected-linux-handoff", "--help"],
+                                cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for arg in ("--review-sha256", "--check-only", "--source-commit"):
+            self.assertIn(arg, result.stdout)
 
 
 if __name__ == "__main__":

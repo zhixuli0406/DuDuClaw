@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import stat
@@ -54,6 +55,18 @@ ARCHIVE_ALIASES = {
 }
 # Kept below the generic updater's 768 MiB cap (duduclaw-gateway updater.rs).
 MAX_BINARY_BYTES = 512 * 1024 * 1024
+BOOTSTRAP = "duduclaw-bootstrap"
+POLICY_TOOL = "duduclaw-isolation-policy"
+DELIVERY_VERIFIER = "duduclaw-verify-protected-delivery"
+ROOT_PIN_ENV = "DUDUCLAW_BOOTSTRAP_ROOT_SHA256"
+PROTECTED_RUNTIME_IDS = {"isolation-policy-v1", "vendor-claude"}
+PROTECTED_PROGRAMS = {
+    "trampoline_selftest": "duduclaw-run-selftest",
+    "isolation_probe": "duduclaw-isolation-probe",
+}
+BUNDLE_METADATA = ("root.json", "root.json.signatures.json", "manifest.json", "manifest.json.signatures.json")
+ELF_MACHINE = {"x86_64": 62, "aarch64": 183}
+MAX_BUNDLE_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def workspace_version():
@@ -68,7 +81,15 @@ def workspace_version():
     return dict(zip(("major", "minor", "patch"), map(int, version[1].split("."))))
 
 
-def build_command(target, tool):
+def checked_protected_version(value):
+    parts = workspace_version()
+    expected = ".".join(str(parts[name]) for name in ("major", "minor", "patch"))
+    if value != expected:
+        raise ValueError("explicit protected version must match the release source workspace")
+    return expected
+
+
+def build_command(target, tool, protected=False):
     command = [tool, "build", "--locked", "--release", "--target", target,
                "--no-default-features", "--features",
                "duduclaw-gateway/dashboard,duduclaw-cli/dashboard,"
@@ -78,7 +99,48 @@ def build_command(target, tool):
         command.extend(["-p", package])
     for name in BIN_PACKAGES:
         command.extend(["--bin", name])
+    if protected:
+        command.extend(["--features", "duduclaw-spawnd/policy-tool", "--bin", POLICY_TOOL,
+                        "--bin", BOOTSTRAP, "--bin", DELIVERY_VERIFIER])
+        command.extend(["-p", "duduclaw-isolation"])
+        for program in PROTECTED_PROGRAMS.values():
+            command.extend(["--bin", program])
     return command
+
+
+def native_arch(target):
+    arch = TARGETS[target][0]
+    if platform.system() != "Linux" or platform.machine() != arch:
+        raise ValueError(f"protected inputs require native Linux {arch}")
+    return arch
+
+
+def validate_pin(pin):
+    if re.fullmatch(r"[0-9a-f]{64}", pin) is None or pin == "0" * 64:
+        raise ValueError("expected an explicit production root SHA-256")
+    return pin
+
+
+def validate_native_elf(path, arch):
+    validate_binary(path)
+    with path.open("rb") as source:
+        header = source.read(64)
+    if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+            or int.from_bytes(header[16:18], "little") not in (2, 3)
+            or int.from_bytes(header[18:20], "little") != ELF_MACHINE[arch]):
+        raise ValueError(f"unexpected ELF architecture for {path.name}")
+
+
+def bounded_bytes(path, limit):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        metadata = os.fstat(source.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or not 0 < metadata.st_size <= limit:
+            raise ValueError(f"invalid input file {path.name}")
+        data = source.read(limit + 1)
+        if len(data) != metadata.st_size:
+            raise ValueError(f"input changed while reading {path.name}")
+    return data
 
 
 def release_binary_dir(target):
@@ -184,8 +246,9 @@ def runtime_target(artifact):
     return registry_id
 
 
-def validate_targets(artifacts):
-    if not isinstance(artifacts, list) or not len(REQUIRED_TARGETS) <= len(artifacts) <= 128:
+def validate_targets(artifacts, protected=False):
+    required_targets = REQUIRED_TARGETS | (set(PROTECTED_PROGRAMS) if protected else set())
+    if not isinstance(artifacts, list) or not len(required_targets) <= len(artifacts) <= 128:
         raise ValueError("incomplete bootstrap component set")
     identities = set()
     required = set()
@@ -193,7 +256,7 @@ def validate_targets(artifacts):
         kind = artifact.get("install_target", {}).get("kind")
         if kind == "runtime_entry":
             identity = (kind, runtime_target(artifact))
-        elif kind in REQUIRED_TARGETS and artifact.get("mode") == 0o755:
+        elif kind in required_targets and artifact.get("mode") == 0o755:
             identity = (kind,)
             required.add(kind)
         else:
@@ -201,7 +264,7 @@ def validate_targets(artifacts):
         if identity in identities:
             raise ValueError("duplicate release target")
         identities.add(identity)
-    if required != REQUIRED_TARGETS:
+    if required != required_targets:
         raise ValueError("incomplete bootstrap component set")
 
 
@@ -215,14 +278,175 @@ def runtime_source(artifact, binary_dir, runtime_dir):
     return runtime_dir / ("runtime-" + registry)
 
 
-def sign_release(binary_dir, target, output_dir, template, key, ssh_keygen, runtime_dir=None):
-    if key is None:
+def protected_targets(document):
+    artifacts = document["artifacts"]
+    validate_targets(artifacts, protected=True)
+    runtimes = {runtime_target(artifact) for artifact in artifacts
+                if artifact["install_target"]["kind"] == "runtime_entry"}
+    if runtimes != PROTECTED_RUNTIME_IDS or document.get("migrations") != []:
+        raise ValueError("fresh protected release requires only the signed Claude ELF and policy runtime entries")
+    for artifact in artifacts:
+        kind = artifact["install_target"]["kind"]
+        expected = ("runtime-" + runtime_target(artifact) if kind == "runtime_entry"
+                    else (INSTALL_BINARIES | PROTECTED_PROGRAMS)[kind])
+        if kind == "egress_forwarder":
+            expected = "duduclaw-egress-forwarder"
+        if artifact.get("id") != expected:
+            raise ValueError("protected artifact name differs from its installed target")
+
+
+def protected_inbox_tar(inbox, output_dir, target, pin, manifest):
+    arch = TARGETS[target][0]
+    if manifest.get("arch") != arch or manifest.get("version") != workspace_version():
+        raise ValueError("protected bundle manifest differs from the selected build")
+    version = ".".join(str(manifest["version"][field]) for field in ("major", "minor", "patch"))
+    destination = output_dir / f"duduclaw-isolated-linux-{arch}-{version}.tar"
+    if sha256(inbox / "root.json") != pin:
+        raise ValueError("bootstrap root differs from the independent production pin")
+    members = {name: inbox / name for name in BUNDLE_METADATA}
+    for artifact in manifest["artifacts"]:
+        name = artifact["id"]
+        path = inbox / "artifacts" / name
+        if path.stat().st_size != artifact["size_bytes"] or list(bytes.fromhex(sha256(path))) != artifact["sha256"]:
+            raise ValueError(f"protected bundle artifact changed: {name}")
+        members[f"artifacts/{name}"] = path
+    if sum(path.stat().st_size + 1024 for path in members.values()) + 10240 > MAX_BUNDLE_BYTES:
+        raise ValueError("protected bundle exceeds the bootstrap size limit")
+    with tarfile.open(destination, "x", format=tarfile.USTAR_FORMAT) as archive:
+        for name, path in members.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = path.stat().st_size
+            entry.mode = 0o600
+            with path.open("rb") as source:
+                archive.addfile(entry, source)
+    return destination
+
+
+def write_authorization_template(bundle, manifest, root, expiry):
+    if not manifest["created_at_unix"] < expiry <= min(manifest["expires_at_unix"], root["expires_at_unix"]):
+        raise ValueError("bundle authorization expiry exceeds the reviewed trust or target validity")
+    document = {
+        "schema_version": 1,
+        "product": "duduclaw",
+        "version": manifest["version"],
+        "arch": manifest["arch"],
+        "bundle_sha256": list(bytes.fromhex(sha256(bundle))),
+        "bundle_size": bundle.stat().st_size,
+        "expires_at_unix": expiry,
+    }
+    output = Path(f"{bundle}.authorization-template.json")
+    with output.open("x", encoding="utf-8") as stream:
+        json.dump(document, stream, sort_keys=True, separators=(",", ":"))
+    return output
+
+
+def protected_candidate(binary_dir, args, output_dir):
+    arch = native_arch(args.target)
+    pin = validate_pin(args.protected_root_pin)
+    version = checked_protected_version(args.protected_version)
+    destination = output_dir / f"protected-linux-{arch}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        raise ValueError("protected candidate output already exists")
+    template = bounded_bytes(args.manifest_template, 256 * 1024)
+    # Use the signer's strict JSON deserializer again when signing the identical frozen bytes.
+    protected_targets(json.loads(template))
+    with tempfile.TemporaryDirectory(prefix="protected-release-", dir=output_dir) as temporary:
+        stage = Path(temporary)
+        candidate = stage / "candidate"
+        candidate.mkdir(mode=0o700)
+        bootstrap = candidate / f"duduclaw-bootstrap-linux-{arch}"
+        stage_cargo_binary(release_binary_dir(args.target) / BOOTSTRAP, bootstrap)
+        validate_native_elf(bootstrap, arch)
+        for flag, expected in (("--print-root-pin", f"PRODUCTION {pin}"), ("--version", f"{BOOTSTRAP} {version}")):
+            probe = subprocess.run([str(bootstrap.resolve()), flag], check=True, text=True,
+                                   capture_output=True, timeout=10, env={"PATH": "/usr/bin:/bin", "LANG": "C"})
+            if probe.stdout != expected + "\n" or probe.stderr:
+                raise ValueError("compiled production bootstrap pin or version differs")
+        runtime_inputs = stage / "runtime-inputs"
+        runtime_inputs.mkdir()
+        for name in PROTECTED_PROGRAMS.values():
+            executable = binary_dir / name
+            source = args.platform_artifacts_dir or release_binary_dir(args.target)
+            stage_cargo_binary(source / name, executable)
+            validate_native_elf(executable, arch)
+        for name in ("duduclaw-mcp-bridge", "duduclaw-egress-forwarder"):
+            shutil.copy2(binary_dir / ARCHIVE_ALIASES.get(name, name), runtime_inputs / name)
+        vendor = runtime_inputs / "runtime-vendor-claude"
+        stage_cargo_binary(args.runtime_artifacts_dir / vendor.name, vendor)
+        policy = runtime_inputs / "runtime-isolation-policy-v1"
+        policy.write_bytes(bounded_bytes(args.runtime_artifacts_dir / policy.name, 1024 * 1024))
+        transcript = stage / "claude-mcp-transcript"
+        transcript.write_bytes(bounded_bytes(args.claude_transcript, 16 * 1024 * 1024))
+        for name in INSTALL_BINARIES.values():
+            validate_native_elf(binary_dir / name, arch)
+        tool = stage / POLICY_TOOL
+        stage_cargo_binary(args.policy_tool, tool)
+        validate_native_elf(tool, arch)
+        probe = subprocess.run(
+            [str(tool.resolve()), "verify", str(policy), str(runtime_inputs), str(transcript),
+             str(binary_dir / "duduclaw-run")],
+            check=True, capture_output=True, timeout=30, env={"PATH": "/usr/bin:/bin", "LANG": "C"},
+        )
+        if len(probe.stdout) > 64 * 1024 or probe.stderr:
+            raise ValueError("unexpected native policy readback")
+        evidence = json.loads(probe.stdout)
+        runtime = json.loads(policy.read_bytes())["runtimes"][0]
+        if (evidence.get("arch") != arch
+                or evidence.get("policy_sha256") != list(bytes.fromhex(sha256(policy)))
+                or evidence.get("trampoline_sha256") != list(bytes.fromhex(sha256(binary_dir / "duduclaw-run")))
+                or evidence.get("acceptance") != runtime["mcp_acceptance"]):
+            raise ValueError("native policy readback differs from the candidate bytes")
+        root = stage / "root.json"
+        root.write_bytes(bounded_bytes(args.bootstrap_root, 256 * 1024))
+        if sha256(root) != pin:
+            raise ValueError("bootstrap root differs from the independent production pin")
+        signatures = stage / "root.json.signatures.json"
+        signatures_raw = bounded_bytes(args.bootstrap_root_signatures, 64 * 1024)
+        signatures.write_bytes(signatures_raw)
+        root_document = json.loads(root.read_bytes())
+        root_signatures = json.loads(signatures_raw)
+        if not isinstance(root_signatures, list) or not 2 <= len(root_signatures) <= 6 or any(
+                not isinstance(armor, str) or not armor for armor in root_signatures):
+            raise ValueError("expected offline root threshold signatures")
+        metadata = json.loads(template)
+        if not metadata["created_at_unix"] < args.bundle_expires_at_unix <= min(
+                metadata["expires_at_unix"], root_document["expires_at_unix"]):
+            raise ValueError("bundle authorization expiry exceeds the reviewed trust or target validity")
+        frozen_template = stage / "template.json"
+        frozen_template.write_bytes(template)
+        (candidate / "claude-policy-readback.json").write_bytes(probe.stdout)
+        shutil.copyfile(transcript, candidate / "claude-mcp-transcript.json")
+        sign_release(binary_dir, args.target, candidate, frozen_template, args.signing_key, args.ssh_keygen,
+                     runtime_inputs, protected=True, prepare=args.prepare_protected_target,
+                     detached=args.signed_target_signatures)
+        if args.prepare_protected_target:
+            candidate.rename(destination)
+            print(f"Private target signing inputs: {destination}")
+            return destination
+        inbox = create_bootstrap_inbox(args.target, candidate, root, signatures, protected=True)
+        manifest = json.loads((inbox / "manifest.json").read_bytes())
+        protected_targets(manifest)
+        bundle = protected_inbox_tar(inbox, candidate, args.target, pin, manifest)
+        write_authorization_template(bundle, manifest, root_document, args.bundle_expires_at_unix)
+        (candidate / f"{bootstrap.name}.sha256").write_text(f"{sha256(bootstrap)}  {bootstrap.name}\n", encoding="ascii")
+        (candidate / f"{bundle.name}.sha256").write_text(f"{sha256(bundle)}  {bundle.name}\n", encoding="ascii")
+        candidate.rename(destination)
+    print(f"Protected candidate {destination} needs offline bundle authorization and native acceptance.")
+    return destination
+
+
+def sign_release(binary_dir, target, output_dir, template, key, ssh_keygen, runtime_dir=None, *,
+                 protected=False, prepare=False, detached=None):
+    if (prepare or detached is not None) and (not protected or key is not None or (prepare and detached is not None)):
+        raise ValueError("private preparation and detached signing inputs are exclusive protected modes")
+    if key is None and not prepare and detached is None:
         if template is not None:
             raise ValueError("--manifest-template requires an offline --signing-key")
         print("SKIP protected release manifest: offline target signing key not supplied; "
               "archive signing remains unchanged. Protected updates require separately signed metadata.")
         return []
-    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+    if key is not None and (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")):
         raise ValueError("offline isolation signing keys must never be used in CI")
     if template is None:
         raise ValueError("--signing-key requires a reviewed --manifest-template")
@@ -242,7 +466,10 @@ def sign_release(binary_dir, target, output_dir, template, key, ssh_keygen, runt
             or document.get("schema_version") != 1 or document.get("channel") != "stable"):
         raise ValueError("release template must match this workspace version/product/schema/channel")
     artifacts = document.get("artifacts", [])
-    validate_targets(artifacts)
+    if protected:
+        protected_targets(document)
+    else:
+        validate_targets(artifacts)
     prefix = f"isolated-linux-{arch}-"
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="isolation-release-", dir=output_dir) as temporary:
@@ -256,7 +483,8 @@ def sign_release(binary_dir, target, output_dir, template, key, ssh_keygen, runt
                     or name in (".", "..")):
                 raise ValueError("invalid release artifact ID/mode")
             kind = artifact["install_target"]["kind"]
-            source = runtime_source(artifact, binary_dir, runtime_dir) if kind == "runtime_entry" else binary_dir / INSTALL_BINARIES[kind]
+            source = (runtime_source(artifact, binary_dir, runtime_dir) if kind == "runtime_entry"
+                      else binary_dir / (INSTALL_BINARIES | PROTECTED_PROGRAMS)[kind])
             if artifact["mode"] == 0o755:
                 validate_binary(source)
             else:
@@ -276,14 +504,35 @@ def sign_release(binary_dir, target, output_dir, template, key, ssh_keygen, runt
         names = [manifest_name, manifest_name + ".signatures.json"] + [prefix + a["id"] for a in artifacts]
         if len(set(names)) != len(names) or any((output_dir / name).exists() for name in names):
             raise ValueError("isolation release output already exists or collides")
-        # Sign exactly the template bytes validated above, even if the external
-        # template is edited while the operator touches the hardware key.
-        staged_template = stage / "release-template.json"
-        staged_template.write_bytes(raw)
-        subprocess.run([sys.executable, str(ROOT / "scripts/sign-isolation-manifest.py"),
-                        "--kind", "release", "--template", str(staged_template),
-                        "--artifacts-dir", str(raw_artifacts), "--output", str(stage / manifest_name),
-                        "--key", str(key.resolve()), "--ssh-keygen", ssh_keygen], check=True)
+        if prepare or detached is not None:
+            signer.bind_artifacts(document, raw_artifacts)
+            payload = signer.canonical_bytes(document)
+            if len(payload) > signer.MAX_METADATA_BYTES:
+                raise ValueError("canonical target metadata exceeds size limit")
+            if prepare:
+                with (output_dir / "target-manifest.json").open("xb") as output:
+                    output.write(payload)
+                shutil.copytree(raw_artifacts, output_dir / "target-artifacts")
+                return [output_dir / "target-manifest.json"]
+            # Reject changes between native preparation and detached signing.
+            # Cryptographic authentication is performed by the bootstrap
+            # verifier and the final handoff gate, both with the compiled pin.
+            if raw != payload:
+                raise ValueError("signed target manifest differs from the native staged artifact bytes")
+            signature_bytes = bounded_bytes(detached, 16 * 1024)
+            signatures = json.loads(signature_bytes)
+            if not isinstance(signatures, list) or len(signatures) != 1 or not isinstance(signatures[0], str):
+                raise ValueError("expected one detached target signature")
+            (stage / manifest_name).write_bytes(payload)
+            (stage / (manifest_name + ".signatures.json")).write_bytes(signature_bytes)
+        else:
+            # The signing helper checks exactly the template bytes read above.
+            staged_template = stage / "release-template.json"
+            staged_template.write_bytes(raw)
+            subprocess.run([sys.executable, str(ROOT / "scripts/sign-isolation-manifest.py"),
+                            "--kind", "release", "--template", str(staged_template),
+                            "--artifacts-dir", str(raw_artifacts), "--output", str(stage / manifest_name),
+                            "--key", str(key.resolve()), "--ssh-keygen", ssh_keygen], check=True)
         publication = [(manifest_name, stage / manifest_name),
                        (manifest_name + ".signatures.json", stage / (manifest_name + ".signatures.json"))]
         publication.extend((prefix + artifact["id"], raw_artifacts / artifact["id"]) for artifact in artifacts)
@@ -293,7 +542,7 @@ def sign_release(binary_dir, target, output_dir, template, key, ssh_keygen, runt
         return [output_dir / name for name in names]
 
 
-def create_bootstrap_inbox(target, output_dir, root_path, root_signatures_path):
+def create_bootstrap_inbox(target, output_dir, root_path, root_signatures_path, *, protected=False):
     """Assemble only data for the compiled-pin verifier; never install or trust it.
 
     Inputs are externally signed metadata. The Rust --bootstrap-stage entrypoint
@@ -327,7 +576,7 @@ def create_bootstrap_inbox(target, output_dir, root_path, root_signatures_path):
             or not isinstance(signatures, list) or len(signatures) != 1 or not isinstance(signatures[0], str)):
         raise ValueError("expected canonical signed target manifest")
     artifacts = manifest.get("artifacts", [])
-    validate_targets(artifacts)
+    validate_targets(artifacts, protected=protected)
     with tempfile.TemporaryDirectory(prefix="bootstrap-inbox-", dir=output_dir) as temporary:
         stage = Path(temporary) / "inbox"
         stage.mkdir(mode=0o700)
@@ -368,15 +617,46 @@ def main():
     parser.add_argument("--ssh-keygen", default="ssh-keygen")
     parser.add_argument("--bootstrap-root", type=Path, help="externally signed canonical root metadata for an inactive bootstrap inbox")
     parser.add_argument("--bootstrap-root-signatures", type=Path, help="root threshold signature JSON paired with --bootstrap-root")
+    parser.add_argument("--protected-version", help="explicit stable version of the protected release source")
+    parser.add_argument("--prepare-protected-target", action="store_true",
+                        help="freeze canonical native target inputs for an external signer")
+    parser.add_argument("--signed-target-signatures", type=Path,
+                        help="detached target signature JSON for an already signed --manifest-template")
+    parser.add_argument("--protected-root-pin", help="explicit independent production root SHA-256 for a native protected candidate")
+    parser.add_argument("--policy-tool", type=Path, help="native duduclaw-isolation-policy built from this source")
+    parser.add_argument("--claude-transcript", type=Path, help="raw native MCP acceptance transcript bound by the Claude policy")
+    parser.add_argument("--platform-artifacts-dir", type=Path, help="reviewed native self-test and SSH denial probe executables")
+    parser.add_argument("--bundle-expires-at-unix", type=int, help="explicit expiry for the offline root authorization template")
     args = parser.parse_args()
     if args.build_only and args.skip_build:
         parser.error("--build-only and --skip-build are mutually exclusive")
     if args.signing_key and (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")):
         parser.error("offline isolation signing keys must never be used in CI")
-    if bool(args.bootstrap_root) != bool(args.bootstrap_root_signatures) or (args.bootstrap_root and not args.signing_key):
+    if bool(args.bootstrap_root) != bool(args.bootstrap_root_signatures):
+        parser.error("bootstrap inbox requires both root metadata files")
+    if not args.protected_root_pin and args.bootstrap_root and not args.signing_key:
         parser.error("bootstrap inbox requires both root metadata files and the offline target signing key")
+    if args.protected_root_pin:
+        native_arch(args.target)
+        validate_pin(args.protected_root_pin)
+        checked_protected_version(args.protected_version)
+        if not args.skip_build and args.build_tool != "cargo":
+            parser.error("native protected builds require --build-tool cargo")
+        modes = sum(bool(item) for item in (args.prepare_protected_target, args.signed_target_signatures, args.signing_key))
+        if not args.build_only and (modes != 1 or not all((args.manifest_template, args.runtime_artifacts_dir,
+                args.bootstrap_root, args.bootstrap_root_signatures, args.policy_tool, args.claude_transcript,
+                args.bundle_expires_at_unix))):
+            parser.error("protected candidates require exactly one target mode, native policy evidence and offline trust inputs")
+        if args.build_only and (args.prepare_protected_target or args.signed_target_signatures):
+            parser.error("target input modes package an existing build")
+    elif (args.policy_tool or args.claude_transcript or args.platform_artifacts_dir
+          or args.bundle_expires_at_unix is not None or args.protected_version is not None
+          or args.prepare_protected_target or args.signed_target_signatures):
+        parser.error("native policy evidence requires --protected-root-pin")
     if not args.skip_build:
         build_env = os.environ.copy()
+        if args.protected_root_pin:
+            build_env[ROOT_PIN_ENV] = args.protected_root_pin
         if args.target == "x86_64-unknown-linux-gnu":
             rustflags = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
             if rustflags in build_env:
@@ -387,7 +667,8 @@ def main():
             # members from the workspace root, so the relative map path resolves.
             # Cross.toml forwards this variable into cross's default container.
             build_env[rustflags] = "-C link-arg=-Wl,--version-script=scripts/linux/duduclaw-exports.map"
-        subprocess.run(build_command(args.target, args.build_tool), cwd=ROOT, check=True, env=build_env)
+        subprocess.run(build_command(args.target, args.build_tool, bool(args.protected_root_pin)),
+                       cwd=ROOT, check=True, env=build_env)
     if args.build_only:
         return
     binary_dir = release_binary_dir(args.target)
@@ -400,6 +681,9 @@ def main():
             stage_cargo_binary(binary_dir / name, snapshot / name)
             subprocess.run([sys.executable, str(ROOT / "scripts/check_glibc.py"),
                             str(snapshot / name)], check=True)
+        if args.protected_root_pin:
+            protected_candidate(snapshot, args, args.output_dir)
+            return
         signed = sign_release(snapshot, args.target, args.output_dir,
                               args.manifest_template, args.signing_key, args.ssh_keygen, args.runtime_artifacts_dir)
         archive = create_archive(snapshot, ROOT / "python", args.target, args.output_dir)

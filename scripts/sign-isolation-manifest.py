@@ -19,6 +19,7 @@ NAMESPACES = {
     "release": "duduclaw-release-manifest-v1@dudustudio",
     "runtime": "duduclaw-runtime-manifest-v1@dudustudio",
     "emergency": "duduclaw-emergency-v1@dudustudio",
+    "bundle-authorization": "duduclaw-migration-bundle-v1@dudustudio",
 }
 MAX_METADATA_BYTES = 256 * 1024
 
@@ -80,14 +81,33 @@ def bind_artifacts(document, directory):
 
 
 POLICY_DOMAIN_V2 = "duduclaw-isolation-policy-v2"
+POLICY_DOMAIN_V4 = "duduclaw-isolation-policy-v4"
 HELPER_BINDING_KEYS = {"profile", "slot", "seccomp", "seccomp_digest", "self_only", "memory_bytes", "tasks",
                        "cpu_quota_percent", "open_files", "file_size_bytes", "timeout_ms", "filesystem", "egress"}
 HELPER_FS = {"work", "work_recordings", "system_ro"}
 PRCTL_SELF_ONLY = {1, 2, 3, 4, 7, 16, 21, 27, 30, 38, 39, 42}
+MCP_ACCEPTANCE_DIGESTS = {"runtime_digest", "bridge_digest", "projection_digest", "launch_policy_digest",
+                          "transcript_digest"}
+MCP_ACCEPTANCE_EXITS = {"initialize_exit", "parent_exec_exit", "mcp_child_exec_exit", "exclusive_config_exit"}
 
 
 def _integer(value, low, high):
     return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
+def _digest(value):
+    return (isinstance(value, list) and len(value) == 32 and any(value)
+            and all(_integer(byte, 0, 255) for byte in value))
+
+
+def validate_dns_probe_name(name):
+    if not isinstance(name, str) or len(name) > 253:
+        raise ValueError("invalid signed DNS probe name")
+    labels = name.split(".")
+    if (len(labels) < 2 or any(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) is None
+                               for label in labels)
+            or labels[-1].isdigit() or name.endswith((".local", ".internal", ".localhost"))):
+        raise ValueError("invalid signed DNS probe name")
 
 
 def validate_policy_document(document):
@@ -98,7 +118,7 @@ def validate_policy_document(document):
     release manifest. v2 carries its domain and version in the signed bytes;
     v1 has neither a domain nor a launcher.
     """
-    if not isinstance(document, dict):
+    if not isinstance(document, dict) or not _integer(document.get("version"), 1, 4):
         raise ValueError("policy must be an object")
     version = document.get("version")
     if version == 1:
@@ -107,12 +127,41 @@ def validate_policy_document(document):
     elif version == 2:
         if set(document) != {"domain", "version", "runtimes", "native"} or document["domain"] != POLICY_DOMAIN_V2:
             raise ValueError("v2 policy requires its signed domain")
+    elif version == 4:
+        if (set(document) != {"domain", "version", "runtimes", "native", "dns_probe_name"}
+                or document["domain"] != POLICY_DOMAIN_V4):
+            raise ValueError("v4 policy requires its signed domain and DNS probe name")
+        validate_dns_probe_name(document["dns_probe_name"])
     else:
         raise ValueError("unsupported policy version")
     native = document.get("native")
     if not isinstance(native, list) or not isinstance(document.get("runtimes"), list) \
             or len(native) != len(document["runtimes"]):
         raise ValueError("one native record per runtime")
+    if version == 4:
+        if len(native) != 1 or not isinstance(native[0], dict) or not isinstance(document["runtimes"][0], dict):
+            raise ValueError("v4 policy requires one Claude runtime and native record")
+        runtime = document["runtimes"][0]
+        executable = runtime.get("executable")
+        network = runtime.get("network")
+        acceptance = runtime.get("mcp_acceptance")
+        if (runtime.get("runtime") != "claude" or runtime.get("mcp") is not True
+                or runtime.get("pty_allowed") is not False or "turn_limit" in runtime
+                or not isinstance(executable, dict) or executable.get("kind") != "elf"
+                or executable.get("entry") != "runtime-vendor-claude"
+                or not _digest(runtime.get("profile")) or not _digest(executable.get("digest"))
+                or runtime.get("profile") != native[0].get("profile")
+                or not isinstance(network, dict) or network.get("kind") != "egress"
+                or not isinstance(native[0].get("forwarder"), dict) or native[0].get("vendor_digest") is not None
+                or not isinstance(acceptance, dict)):
+            raise ValueError("v4 policy requires the accepted native Claude profile")
+        if (set(acceptance) != MCP_ACCEPTANCE_DIGESTS | MCP_ACCEPTANCE_EXITS | {"runtime", "version", "inherited_fd"}
+                or acceptance["runtime"] != "claude" or not isinstance(acceptance["version"], str)
+                or acceptance["version"] != runtime.get("pinned_version") or not _integer(acceptance["inherited_fd"], 3, 3)
+                or not all(_integer(acceptance[field], 0, 0) for field in MCP_ACCEPTANCE_EXITS)
+                or not all(_digest(acceptance[field]) for field in MCP_ACCEPTANCE_DIGESTS)
+                or acceptance["runtime_digest"] != executable["digest"]):
+            raise ValueError("invalid Claude MCP acceptance binding")
     for record in native:
         launcher = record.get("launcher") if isinstance(record, dict) else None
         if launcher is None:
@@ -181,6 +230,21 @@ def main():
         bind_artifacts(document, args.artifacts_dir)
     if not 1 <= len(args.key) <= 6 or len(set(args.key)) != len(args.key):
         parser.error("use 1 to 6 distinct signing keys")
+    if args.kind == "bundle-authorization":
+        if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+            parser.error("bundle authorization requires offline root signatures")
+        if not 2 <= len(args.key) == len({key.resolve() for key in args.key}) <= 6 or args.artifacts_dir is not None:
+            parser.error("bundle authorization requires distinct root keys and no artifact directory")
+        if (not isinstance(document, dict) or set(document) != {"schema_version", "product", "version", "arch",
+                "bundle_sha256", "bundle_size", "expires_at_unix"} or document["schema_version"] != 1
+                or document["product"] != "duduclaw" or document["arch"] not in ("x86_64", "aarch64")
+                or not _integer(document["bundle_size"], 1, 2 * 1024 * 1024 * 1024)
+                or not _integer(document["expires_at_unix"], 1, 2 ** 64 - 1)
+                or not isinstance(document["version"], dict) or set(document["version"]) != {"major", "minor", "patch"}
+                or not all(_integer(part, 0, 2 ** 32 - 1) for part in document["version"].values())
+                or not isinstance(document["bundle_sha256"], list) or len(document["bundle_sha256"]) != 32
+                or not all(_integer(byte, 0, 255) for byte in document["bundle_sha256"])):
+            parser.error("invalid bundle authorization template")
     payload = canonical_bytes(document)
     if len(payload) > MAX_METADATA_BYTES:
         parser.error("canonical metadata exceeds limit")
