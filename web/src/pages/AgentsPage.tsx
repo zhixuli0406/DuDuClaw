@@ -309,6 +309,7 @@ function AgentRow({
       <ListGridCell className="gap-3">
         <ActorAvatar
           actorType="agent"
+          agentId={agent.readOnly ? undefined : agent.name}
           size="lg"
           name={agent.display_name}
           src={agent.avatar ?? undefined}

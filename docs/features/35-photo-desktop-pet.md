@@ -12,12 +12,12 @@ The desktop app (v1.46) turns a photo — your cat, your kid's drawing, a plush 
 
 ```text
 photo → EXIF orientation fix → background removal → RGBA cutout
-      → pixel quantization → 8×9 spritesheet bake → pet pack on disk
+      → pixel quantization → 8×11 spritesheet bake → pet pack on disk
 ```
 
 1. **Background removal** (`segmentation.rs`): local ONNX inference with BiRefNet-general-lite (primary) or silueta (low-resource fallback), behind the `onnx` feature. A `PassthroughRemover` is always available — it backs the "I already cut out the background" flow and guarantees generation works with no model installed. Models live in `~/.duduclaw/models/` (shared with the GGUF store) and are downloaded on demand, never at build time. Phone photos get their EXIF `Orientation` tag applied so portraits don't arrive sideways.
 2. **Pixel quantization** (`pixelate.rs`): nearest-neighbour downscale to a 64-pixel-wide canonical grid, hard alpha threshold (pixel art has hard edges), then median-cut color quantization to a 16-color palette — so the result reads as a limited-palette sprite, not a shrunk photo.
-3. **Spritesheet bake** (`sprite_bake.rs`): the single sprite is turned into an 8-column × 9-row grid of animation frames using only deterministic geometric transforms (scale / translate / flip / shear) — no drawing model. Rows follow the openpets / Codex Pets layout (idle, running-right, running-left, waving, jumping, failed, waiting, running, review) with 192×208 frame cells, so a baked sheet drops straight into that ecosystem.
+3. **Pixel sheet**. The local baker fits a cutout into 192×208 cells on a transparent 1536×2288 PNG. The nine motion rows use 6, 8, 8, 4, 5, 8, 6, 6 and 6 frames. Two more rows hold 16 clockwise directions starting at twelve o’clock. The 15 unused cells stay clear. Upper-body shifts approximate gaze from a single cutout. The runtime uses the directional cells while the pointer moves over an idle pet. Existing 9-row packs keep their own timing and skip gaze. To use the new layout, generate a new pixel pack from the original image.
 
 Packs land in `~/.duduclaw/pets/<slug>/` with a `pet.json` manifest (a Codex Pets superset). The original photo is kept verbatim (`source.png`) so a pet can be regenerated later without re-uploading.
 
@@ -26,7 +26,7 @@ Packs land in `~/.duduclaw/pets/<slug>/` with a `pet.json` manifest (a Codex Pet
 | Mode | Source | Animation |
 |---|---|---|
 | `procedural` | one background-removed cutout | WAAPI keyframes + a hand-rolled spring on the single image |
-| `sprite` | baked 8×9 spritesheet | per-state frame stepping on a `<canvas>` with nearest-neighbour scaling |
+| `sprite` | baked 8×11 spritesheet | per-state frame stepping on a `<canvas>` with nearest-neighbour scaling |
 
 The procedural path is the P0 flow (fast, works on any photo); the sprite path is the pixel-art flow. Both are driven by the same runtime and the same interaction state machine.
 
@@ -52,7 +52,11 @@ Any interaction or agent signal interrupts the wander instantly: every behavior 
 
 ## Agent Signals
 
-The pet doubles as a status surface. An agent signal (`working` / `notify` / `idle`) switches its state: `working` plays the busy animation, `notify` raises a placard the user can dismiss (it re-arms when new items arrive). Pending approvals are the first live wiring — outstanding approval requests raise the notify placard; a live agent-status feed for `working` is the planned next hook.
+The main desktop window sends one team signal derived from visible staff and current approvals. A decision takes priority over work. Recent blocked and completed events trigger a brief setback or review. The team signal carries only `notify`, `working`, `review`, `failed` or `idle`. It resets on disconnect or after 30 seconds without an update.
+
+Use Pet Studio to put the built-in pixel cat or a photo pet on the desktop. The tray toggles visibility without changing your selection. Click to wave or open a pending decision, double-click to focus the dashboard, or drag to move the window. Right-click or Shift+F10 opens actions, rest and the native menu. Custom pets retain their existing click, drag and context menu behavior.
+
+In World, select a floor or use arrow keys to walk between departments. Select a teammate to wave, invite them over or open their profile. These gestures are local. Where tasks are enabled, links show visible parent and child assignments. Search the roster by name or department. Reduced motion moves characters directly to the destination. The wardrobe previews eight animal identities with six clothing slots.
 
 ## Pet Studio
 
@@ -64,6 +68,6 @@ The dashboard's pet studio lists all generated packs (name, mode, active flag), 
 |---|---|
 | Pixel grid width | 64 px (canonical) |
 | Palette | 16 colors (median-cut) |
-| Spritesheet | 8 cols × 9 rows, 192×208 px cells |
+| Spritesheet | 8 cols × 11 rows, 192×208 px cells |
 | Cloud calls during generation | none |
 | Background-removal models | BiRefNet-lite / silueta (optional), passthrough always |

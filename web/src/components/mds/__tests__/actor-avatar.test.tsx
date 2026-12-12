@@ -51,3 +51,11 @@ describe('<ActorAvatar>', () => {
     ).toBeNull();
   });
 });
+
+it('uses the stable staff face only for an identified AI employee', () => {
+  const view = renderWithProviders(<ActorAvatar actorType="agent" agentId="work" size="lg" name="A" />);
+  expect(view.container.querySelector('linearGradient')).toBeTruthy();
+  expect(view.container.querySelector('svg')).toHaveAttribute('width', '32');
+  view.rerender(<ActorAvatar actorType="user" agentId="work" name="A" />);
+  expect(view.container.querySelector('linearGradient')).toBeNull();
+});

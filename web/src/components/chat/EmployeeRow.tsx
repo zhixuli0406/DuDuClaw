@@ -1,7 +1,9 @@
 import { useIntl } from 'react-intl';
 import { cn } from '@/lib/utils';
-import { CharacterAvatar, agentPose, type AgentLifecycle } from '@/components/character';
+import { CharacterAvatar, type AgentLifecycle } from '@/components/character';
 import { DuDu } from '@/components/mascot';
+import { useAgentActivityStore } from '@/stores/agent-activity-store';
+import { presenceLook, presenceOf } from '@/lib/staff-presence';
 import { Eye } from 'lucide-react';
 
 /** Minimal agent shape the row needs (a slice of AgentInfo). */
@@ -30,6 +32,8 @@ export function EmployeeRow({
   defaultManagerMayRead?: boolean;
 }) {
   const intl = useIntl();
+  const activity = useAgentActivityStore(s => s.live);
+  const now = Date.now();
 
   return (
     <div
@@ -61,6 +65,9 @@ export function EmployeeRow({
 
       {agents.map((a) => {
         const selected = a.name === selectedId;
+        const state = presenceOf(a, activity, now);
+        const description = [a.display_name || a.name, intl.formatMessage({ id: `agents.glyph.${state}` }),
+          a.manager_may_read && intl.formatMessage({ id: 'teamHistory.notice' })].filter(Boolean).join(' · ');
         return (
           <button
             key={a.name}
@@ -68,7 +75,8 @@ export function EmployeeRow({
             role="radio"
             aria-checked={selected}
             onClick={() => onSelect(a.name)}
-            title={a.manager_may_read ? `${a.display_name} — ${intl.formatMessage({ id: 'teamHistory.notice' })}` : a.display_name}
+            title={description}
+            aria-label={description}
             className={cn(
               'flex shrink-0 items-center rounded-xl p-1 transition-colors',
               'outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
@@ -82,7 +90,7 @@ export function EmployeeRow({
               name={a.display_name}
               size={28}
               variant="avatar"
-              pose={agentPose(a.status)}
+              {...presenceLook(state)}
               animated={false}
             />
             {a.manager_may_read && <Eye className="size-3 text-muted-foreground" aria-label={intl.formatMessage({ id: 'teamHistory.notice' })} />}

@@ -1,3 +1,5 @@
+import { TeamPresence } from '@/components/pet/TeamPresence';
+import { isTauri } from '@/lib/pet';
 import { cn } from '@/lib/utils';
 import { ProductPolicyNotice } from '@/components/ProductPolicyNotice';
 import { Suspense, useEffect } from 'react';
@@ -237,6 +239,7 @@ export function MainLayout() {
 
   return (
     <PanelProvider>
+      {isTauri() && <TeamPresence />}
       <AppShell />
     </PanelProvider>
   );

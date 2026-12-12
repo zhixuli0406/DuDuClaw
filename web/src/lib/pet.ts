@@ -1,3 +1,4 @@
+import type { PetMood } from './staff-presence';
 /**
  * Desktop-pet bridge — typed wrappers over the Tauri `pet_*` commands (WP-P2/P3).
  *
@@ -77,10 +78,11 @@ export interface ModelStatus {
 type TauriGlobal = {
   core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> };
   event?: {
+    emitTo?: (target: string, event: string, payload: PetMood) => Promise<void>;
     listen?: (
       event: string,
       handler: (e: { payload: unknown }) => void
-    ) => Promise<() => void>;
+    ) => Promise<() => void | Promise<void>>;
   };
   window?: {
     getCurrentWindow?: () => { startDragging?: () => Promise<void> };
@@ -124,6 +126,19 @@ export const petActiveGet = () => invoke<PetSummary | null>('pet_active_get');
 /** Activate a pet (or clear with `null`); shows the pet window + broadcasts. */
 export const petActivate = (slug: string | null) => invoke<void>('pet_activate', { slug });
 
+export const petShowBuiltin = () => invoke<void>('pet_activate', { slug: null, builtin: true });
+export const petIsVisible = () => invoke<boolean>('pet_is_visible');
+
+/** Correct only the pointer displacement that the native drag did not consume.
+ * A fast drop can reach WebKit before the OS receives startDragging().
+ * Local coordinates already account for any motion of the window itself. */
+export function finishPetDrag(dx: number, dy: number) {
+  if (Math.hypot(dx, dy) < 4) return;
+  void invoke<boolean>('pet_move_by', { dx, dy }).catch(() => {
+    // Older desktop shells only support the OS drag.
+  });
+}
+
 /** Delete a pet pack. */
 export const petRemove = (slug: string) => invoke<void>('pet_remove', { slug });
 
@@ -155,6 +170,21 @@ export const petGetScale = () => invoke<PetScale>('pet_get_scale');
 /** Show the main window and navigate it to the pet studio. */
 export const petOpenStudio = () => invoke<void>('pet_open_studio');
 
+// Tauri may have already disposed a listener during a fast remount or reload.
+async function subscribePet(event: string, handler: (e: { payload: unknown }) => void) {
+  const listen = tauri()?.event?.listen;
+  if (!listen) return () => {};
+  const stop = await listen(event, handler);
+  let stopped = false;
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    void (async () => stop())().catch(() => {
+      // The webview already dropped this registration.
+    });
+  };
+}
+
 /** Event name broadcast when the active pet changes (matches the Rust const). */
 export const PET_CHANGED_EVENT = 'pet://changed';
 
@@ -163,16 +193,12 @@ export const PET_OPEN_STUDIO_EVENT = 'pet://open-studio';
 
 /** Subscribe to active-pet changes. Returns an unlisten fn (no-op outside Tauri). */
 export async function onPetChanged(handler: () => void): Promise<() => void> {
-  const listen = tauri()?.event?.listen;
-  if (typeof listen !== 'function') return () => {};
-  return listen(PET_CHANGED_EVENT, () => handler());
+  return subscribePet(PET_CHANGED_EVENT, () => handler());
 }
 
 /** Subscribe to "open pet studio" requests from the pet menu (main window). */
 export async function onPetOpenStudio(handler: () => void): Promise<() => void> {
-  const listen = tauri()?.event?.listen;
-  if (typeof listen !== 'function') return () => {};
-  return listen(PET_OPEN_STUDIO_EVENT, () => handler());
+  return subscribePet(PET_OPEN_STUDIO_EVENT, () => handler());
 }
 
 /** Tauri app-event a host can emit to drive the pet's working/notify state. */
@@ -188,14 +214,12 @@ export interface PetAgentSignalPayload {
  * Tauri). The overlay window has no authenticated gateway WS of its own, so a
  * live "agent is working" / "new message" feed must be forwarded here by a host
  * that does (e.g. the gateway or the main window emitting `pet://agent-signal`).
- * The interface is ready; wiring a real emitter is a follow-up.
+ * The main window uses a separate aggregate event for both pet renderers.
  */
 export async function onPetAgentSignal(
   handler: (p: PetAgentSignalPayload) => void
 ): Promise<() => void> {
-  const listen = tauri()?.event?.listen;
-  if (typeof listen !== 'function') return () => {};
-  return listen(PET_AGENT_SIGNAL_EVENT, (e) => handler(e.payload as PetAgentSignalPayload));
+  return subscribePet(PET_AGENT_SIGNAL_EVENT, (e) => handler(e.payload as PetAgentSignalPayload));
 }
 
 /** Try to pop the native pet context menu; swallow errors (best-effort UX). */
@@ -222,4 +246,19 @@ export async function startWindowDrag(): Promise<void> {
       /* window drag can reject if the gesture was already consumed — ignore */
     }
   }
+}
+
+
+const TEAM_MOOD = 'pet://team-mood';
+
+export function sendTeamMood(mood: PetMood) {
+  void tauri()?.event?.emitTo?.('mascot', TEAM_MOOD, mood).catch(() => {
+    // The owner can close the optional mascot window at any time.
+  });
+}
+
+export async function onTeamMood(handler: (mood: PetMood) => void): Promise<() => void> {
+  return subscribePet(TEAM_MOOD, ({ payload }) => {
+    if (payload === 'idle' || payload === 'working' || payload === 'notify' || payload === 'failed' || payload === 'review') handler(payload);
+  });
 }

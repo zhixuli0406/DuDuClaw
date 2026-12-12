@@ -28,6 +28,7 @@
     "allow-pet-generate",
     "allow-pet-active-get",
     "allow-pet-activate",
+    "allow-pet-is-visible",
     "allow-pet-remove",
     "allow-pet-load-active",
     "allow-pet-model-status",

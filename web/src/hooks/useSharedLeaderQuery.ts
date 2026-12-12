@@ -228,6 +228,7 @@ function ensureGroup(
     for (const cb of group.subscribers) cb();
   };
 
+  let destroyed = false;
   const group: Group = {
     core,
     channel,
@@ -241,11 +242,12 @@ function ensureGroup(
     heartbeatTimer: null,
     subscribers: new Set(),
     runQuery: () => {
-      if (!core.isLeader()) return;
+      if (destroyed || !core.isLeader()) return;
       try {
         const out = group.queryFn();
         Promise.resolve(out).then(
           (payload) => {
+            if (destroyed) return;
             group.data = payload;
             group.loaded = true;
             group.error = undefined;
@@ -253,6 +255,7 @@ function ensureGroup(
             notify();
           },
           (err) => {
+            if (destroyed) return;
             group.error = err;
             notify();
           },
@@ -263,6 +266,8 @@ function ensureGroup(
       }
     },
     destroy: () => {
+      destroyed = true;
+      if (channel) channel.onmessage = null;
       if (group.pollTimer) clearInterval(group.pollTimer);
       if (group.heartbeatTimer) clearInterval(group.heartbeatTimer);
       core.leave();
