@@ -7,7 +7,7 @@ import { CompanySettings, validCompanyLogo } from './CompanySettings';
 
 const call = vi.hoisted(() => vi.fn());
 const fetcher = vi.fn();
-vi.mock('@/lib/ws-client', () => ({ client: { call } }));
+vi.mock('@/lib/ws-client', () => ({ client: { call, subscribe: () => () => {} } }));
 
 beforeEach(() => {
   call.mockReset();
