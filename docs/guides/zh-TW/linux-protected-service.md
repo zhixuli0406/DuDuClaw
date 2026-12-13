@@ -1,16 +1,16 @@
 # 原生 Linux 受保護服務
 
-員工個別隔離架構（預計在之後的版本提供）將 gateway、AI 員工、文件解析與特權更新分開。每位經確認的員工有永久的 Linux 身分；每次執行有獨立的程序、檔案系統與網路命名空間。必要隔離元件不可用時，員工執行會被拒絕。
+員工個別隔離架構將 gateway、AI 員工、文件解析與特權更新分開。每位經確認的員工有永久的 Linux 身分；每次執行有獨立的程序、檔案系統與網路命名空間。必要隔離元件不可用時，員工執行會被拒絕。
 
-**開發狀態：** 已實作簽章驗證後的未啟用世代暫存、安裝器遷移轉接、首位管理員設定、唯讀安裝檢查與固定路徑的協調移除。完整新安裝、簽章啟用、遷移平台與 gateway 綜合就緒介面仍未完成；本輪未做 root 實機安裝／移除驗收。服務顯示 `active` 或世代已暫存，都不代表隔離就緒。詳見[實作與驗收紀錄](../../architecture/native-linux-isolation.md)。
+**v1.88.0 新機候選**。下方的 `duduclaw-bootstrap` 簽章新機流程僅供在可重設的 x86_64 與 arm64 原生測試機驗收。兩種架構都通過正式簽後驗收前，請勿部署至客戶主機。請核對 gateway、spawnd 與 egress 回報的簽章世代一致。單看服務顯示 `active` 或世代已暫存，無法判定隔離就緒。既有主機遷移仍需遷移平台介面。詳見[實作與驗收紀錄](../../architecture/native-linux-isolation.md)。
 
-**目前能安裝的內容：** `service install --protected-linux` 不會安裝 spawnd、egress 或獨立更新服務，也沒有任何流程會建立遷移計畫。在隔離架構的新安裝流程完成前（預計在之後的版本提供），受保護服務就是下方「單一執行檔受保護服務（目前版本）」一節說明的 v1.80 單一執行檔 gateway 服務，本指南描述的員工個別隔離不適用。
+**單一執行檔安裝**。`service install --protected-linux` 只安裝單一執行檔受保護 gateway，不會安裝 spawnd、egress 或獨立更新服務，也不會建立遷移計畫。
 
-啟用原生 Linux 員工隔離（預計在之後的版本提供，目前版本無法使用）時，管理員可以直接讀取成員目前 AI 分身的對話與記憶，不必額外輸入密碼或 TOTP 驗證碼，包含對話清單、對話與記憶搜尋，以及相關即時更新。每次管理員讀取都會記錄讀取者、分身、所屬成員與操作；稽核寫入失敗就拒絕讀取。其他成員不會因此取得權限。不是目前分身的個人專屬員工，仍需要五分鐘內的密碼加 TOTP 驗證及 `step_up_csrf`。解除分身、失去有效的擁有者綁定，或讀不到分身狀態時，立即恢復較嚴格的規則。寫入、還原對話、交辦工作、設定、檔案與 Wiki 存取維持原有規則。
+啟用原生 Linux 員工隔離時，管理員可以直接讀取成員目前 AI 分身的對話與記憶，不必額外輸入密碼或 TOTP 驗證碼，包含對話清單、對話與記憶搜尋，以及相關即時更新。每次管理員讀取都會記錄讀取者、分身、所屬成員與操作；稽核寫入失敗就拒絕讀取。其他成員不會因此取得權限。不是目前分身的個人專屬員工，仍需要五分鐘內的密碼加 TOTP 驗證及 `step_up_csrf`。解除分身、失去有效的擁有者綁定，或讀不到分身狀態時，立即恢復較嚴格的規則。寫入、還原對話、交辦工作、設定、檔案與 Wiki 存取維持原有規則。
 
 ## 使用者會遇到的變化
 
-以下變化要等隔離架構提供後才適用，目前的安裝不適用。
+以下變化僅適用於已啟用員工個別隔離的主機。
 
 - 要求隔離時，員工不再使用 gateway 帳號執行。同一位員工一次執行一項工作，其餘對話與排程會排隊。
 - 員工仍讀得到自己的 CLI 登入權杖；隔離執行路徑不提供其他員工的 home 或 gateway 憑證。個人連線需要經確認、只有一位擁有者的 Personal 員工；Shared 員工不能使用個人憑證。
@@ -41,7 +41,7 @@ Kernel 7.0 **目前不接受**：trampoline 會拒絕大於 7 的 Landlock ABI�
 
 ## 單一執行檔受保護服務（目前版本）
 
-在隔離元件可以安裝之前（預計在之後的版本提供），`service install --protected-linux` 安裝的是 v1.80 的單一執行檔受保護 gateway：root 擁有的程式 `/opt/duduclaw/bin/duduclaw`、啟動器 `/usr/local/libexec/duduclaw/protected-launcher`、服務單元 `duduclaw-gateway.service` 及版本下限 `/var/lib/duduclaw-protected/version-floor`。在主機安裝隔離架構之前（預計在之後的版本提供），AI 員工與 v1.80 相同，以 gateway 的服務帳號執行，並套用 v1.80 的憑證保護；員工也與 v1.80 相同，可直接從儀表板建立。本指南描述的隔離執行方式（spawnd 啟動、個人專屬員工、員工配置提案）只會在確實安裝了隔離架構的主機上啟用。
+`service install --protected-linux` 安裝的是 v1.80 的單一執行檔受保護 gateway：root 擁有的程式 `/opt/duduclaw/bin/duduclaw`、啟動器 `/usr/local/libexec/duduclaw/protected-launcher`、服務單元 `duduclaw-gateway.service` 及版本下限 `/var/lib/duduclaw-protected/version-floor`。在主機安裝隔離架構之前，AI 員工與 v1.80 相同，以 gateway 的服務帳號執行，並套用 v1.80 的憑證保護；員工也與 v1.80 相同，可直接從儀表板建立。本指南描述的隔離執行方式（spawnd 啟動、個人專屬員工、員工配置提案）只會在確實安裝了隔離架構的主機上啟用。
 
 **新主機。** 沒有版本下限紀錄時，只有在能確認主機從未安裝過 DuDuClaw 的情況下，安裝才會繼續：沒有 `duduclaw` 帳號，而且下列路徑都不存在：`/var/lib/duduclaw`、`/var/lib/duduclaw-protected/root.key`、`/var/lib/duduclaw-protected/version-floor`、`/var/lib/duduclaw-protected/version-pending`、`/opt/duduclaw/bin/duduclaw`、啟動器、`/etc/systemd/system/duduclaw-gateway.service`、`/etc/duduclaw/migration-import.json`、`/var/lib/duduclaw-migrate`、`/var/lib/duduclaw-updated/state.json`、`/opt/duduclaw-isolated/current`。只要其中任何一項存在或無法確認，缺少的版本下限就可能屬於 v1.79.3 安裝，安裝器會顯示遷移訊息並拒絕。不要為了通過檢查刪除這些路徑，其中可能有資料與金鑰。
 
@@ -89,7 +89,7 @@ bundle 的簽章政策記錄 Claude 固定版本、架構、大小及 SHA-256，
 
 解析器可能留下[安裝參考](../../../crates/duduclaw-parse-worker/README.md)列出的已知空掛載點目錄。遇到其他內容應先調查，不要遞迴清空解析根目錄。Spawnd 負責員工的 SSH、cron、at 與 user manager 封鎖，並驗證主機上的有效狀態；不要手動放寬這些控制來通過檢查。
 
-安裝器先驗證固定路徑的完整元件，再準備帳號、目錄與 unit。Linux 發行包已加入凍結的更新啟動器；離線工具可將已簽署的資料與元件組成 bootstrap inbox。經獨立驗證的 `duduclaw-updated --bootstrap-stage` 會檢查編譯時固定的根指紋、根金鑰門檻簽章、target 簽章與全部元件雜湊，再發布**尚未啟用的世代**；不選擇 `current`、不建立 trust／state／slots、不驗證舊版過渡雙簽，也不啟動服務。尚無可直接照做的完整新安裝步驟。
+安裝器先驗證固定路徑的完整元件，再準備帳號、目錄與 unit。Linux 發行包已加入凍結的更新啟動器；離線工具可將已簽署的資料與元件組成 bootstrap inbox。經獨立驗證的 `duduclaw-updated --bootstrap-stage` 會檢查編譯時固定的根指紋、根金鑰門檻簽章、target 簽章與全部元件雜湊，再發布**尚未啟用的世代**；不選擇 `current`、不建立 trust／state／slots、不驗證舊版過渡雙簽，也不啟動服務。
 
 可執行 `sudo duduclaw service readiness --protected-linux`（`ops` 為相同入口的別名），唯讀檢查執行檔、系統帳號、目錄權限、unit 內容與 systemd 實際屬性。由更新服務管理的世代，還須驗證安裝的簽章 manifest、updater 與 spawnd 的即時證據，以及 gateway、spawnd、egress 的同世代讀回。缺少任一項會拒絕通過。自訂 DNS drop-in 目前會使 unit 檢查失敗。受管世代再次執行安裝時會跑相同的唯讀檢查。
 
@@ -138,7 +138,7 @@ sudo -u duduclaw -H claude auth login
 
 ## 升級與解除安裝
 
-獨立更新服務目前還無法安裝（預計在之後的版本提供）；現有主機請依上方單一執行檔一節升級。完成遷移及更新服務佈署後，Admin 可在儀表板要求正式版更新，或使用已安裝的 CLI：
+單一執行檔安裝請依上方單一執行檔一節升級。若主機已由獨立更新服務管理，管理員可在儀表板要求正式版更新，或使用已安裝的 CLI。
 
 ```sh
 sudo /opt/duduclaw/bin/duduclaw service upgrade --protected-linux --version X.Y.Z

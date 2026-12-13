@@ -41,7 +41,17 @@ This protected Linux handoff needs only the locally built or supplied bytes. It 
 
 ### Initial production root
 
-Obtain three distinct root OpenSSH public-key files in the reviewed order and one distinct hardware target public key. At least one root key is SK-Ed25519 with application `ssh:duduclaw-root`. The other root keys may be Ed25519 or SK-Ed25519 with that same root application. The target is SK-Ed25519 with application `ssh:duduclaw-target`. This ceremony starts at root metadata version 1, with a 2-of-3 root threshold, an explicit future Unix expiry, and an empty revocation list. The root metadata version is separate from the product version.
+Obtain three distinct OpenSSH root public keys in the reviewed order and a separate hardware target public key. Keep all four public keys distinct, even when the credentials share a physical device.
+
+| Role | Permitted key types | Required application |
+| --- | --- | --- |
+| Hardware root (at least one of the three roots) | SK-Ed25519 or SK-ECDSA P-256 | `ssh:duduclaw-root` |
+| Software root | Ed25519 | None |
+| Hardware target | SK-Ed25519 or SK-ECDSA P-256 | `ssh:duduclaw-target` |
+
+The OpenSSH key types for these hardware credentials are `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com`. Both require user presence and user verification when signing. An ordinary ECDSA key cannot fill a hardware role.
+
+Initial root metadata has version 1, a 2-of-3 threshold, an explicit future Unix expiry and an empty revocation list. The threshold counts signatures from distinct root keys. It does not establish how many people or physical devices hold them. The root metadata version is separate from the product version.
 
 ```sh
 python3 scripts/isolation-root-metadata.py prepare --version 1 \
