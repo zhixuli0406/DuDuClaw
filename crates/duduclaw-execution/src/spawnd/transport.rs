@@ -654,7 +654,7 @@ mod tests {
         let run = RunHandle(RunId([1; 16]));
         let other = RunHandle(RunId([2; 16]));
         let request = SpawnRequest::TakeIo { run };
-        let io = |run| SpawnResponse::Io { run, delivery: IoDelivery { mcp: false, pty: false } };
+        let io = |run| SpawnResponse::Io { run, delivery: IoDelivery { sealed_stdin: false, mcp: false, pty: false } };
         assert!(validate_response(&request, &io(run), 0).is_ok());
         assert!(validate_response(&request, &io(other), 0).is_err());
         assert!(validate_response(&request, &SpawnResponse::Ack, 0).is_err());

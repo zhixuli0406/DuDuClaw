@@ -21,7 +21,11 @@
 
 ## v1.88.0 Claude 新機候選
 
-x86_64 與 arm64 各用獨立的原生 VM。正式套件建置時指定正式根指紋。先準備公開初始根草稿，經獨立管道取得已核准的根指紋，再用內建同一正式指紋的 Linux verifier 核對外部簽章。結構核對通過後仍須完成正式驗簽。[初始信任根操作](../linux-protected-acceptance.md#initial-production-root) 簽章前，使用 `duduclaw-isolation-policy prepare` 產出與正式 Claude 啟動契約相符的政策。私有工具的 `preflight` 比對政策與 ELF，`egress-check` 驗證 egress 回應身分及 DNS、登錄與撤銷，`launch-check` 透過固定的私有 supervisor 檢查 B2 暫態啟動與清理。這個啟動檢查不送模型請求，也不產生 MCP 證據。兩架構都取得真實隔離的 MCP 證據後再簽署。[簽前檢查與操作員輸入](../linux-protected-acceptance.md#private-presign-preflight)
+x86_64 與 arm64 各用獨立的原生 VM。正式套件建置時指定正式根指紋。先準備公開初始根草稿，經獨立管道取得已核准的根指紋，再用內建同一正式指紋的 Linux verifier 核對外部簽章。結構核對通過後仍須完成正式驗簽。[初始信任根操作](../linux-protected-acceptance.md#initial-production-root) 簽章前，使用 `duduclaw-isolation-policy prepare` 產出與正式 Claude 啟動契約相符的政策。私有工具的 `preflight` 比對政策與 ELF，`egress-check` 驗證 egress 回應身分及 DNS、登錄與撤銷，`launch-check` 透過固定的私有 supervisor 檢查 B2 暫態啟動與清理。
+
+請在未提供模型憑證、無法存取模型服務的環境執行 `launch-check`。監督程式會在啟動前將固定提示 `Private launch check` 寫入管線，關閉寫入端，並捨棄程式的標準輸出及錯誤輸出。它會比對 MCP 初始化前後的 Claude 程序、橋接程式與通訊端。這個檢查不取得模型授權，也不驗證模型回應或產生簽署所需的 MCP 驗收證據。
+
+Claude 2.1.346 使用 V2 時，簽章政策的 `delivery` 須為 `claude_mcp_socket_v2`，並省略 `inherited_fd`。兩種架構須採用同一種交付方式。驗收時確認提示只送達一次，gateway 沒有取得標準輸入的寫入端。取消、交付缺失或重播舊回執時，工具都不得啟用。兩種架構各自取得真實隔離執行的 MCP 證據後，才能簽署發行目標。[簽前檢查與操作員輸入](../linux-protected-acceptance.md#private-presign-preflight)
 
 有 sshd 的一次性 VM 可以沿用既有 SSH 拒絕連線工具，驗證當次專用本機員工帳號的公鑰登入與轉送限制。私有 `capture-check` 的 collector 會核對同次程序、MCP socket 與模型輸出，供應商授權及遠端撤銷介面接通前會在啟動前拒絕。 原生 `duduclaw-isolation-policy verify` 可離線重驗私有 transcript。兩架構同次授權、遠端撤銷、清理觀測與 manifest 一起納入簽前審查。負責人經獨立管道核准摘要後才能簽署，最終交接再核對同一份簽前摘要。[私有簽前審查](../linux-protected-acceptance.md#private-presign-review)
 

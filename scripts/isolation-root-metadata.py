@@ -20,7 +20,10 @@ import time
 
 ROOT_APPLICATION = "ssh:duduclaw-root"
 TARGET_APPLICATION = "ssh:duduclaw-target"
-ALGORITHMS = {b"ssh-ed25519": "ed25519", b"sk-ssh-ed25519@openssh.com": "sk_ed25519"}
+SK_P256 = b"sk-ecdsa-sha2-nistp256@openssh.com"
+ALGORITHMS = {b"ssh-ed25519": "ed25519", b"sk-ssh-ed25519@openssh.com": "sk_ed25519",
+              SK_P256: "sk_ecdsa_sha2_nistp256"}
+HARDWARE = frozenset(("sk_ed25519", ALGORITHMS[SK_P256]))
 MAX_KEY_BLOB_BYTES = 4096
 MAX_PUBLIC_FILE_BYTES = 16 * 1024
 MAX_SIGNATURES_BYTES = 64 * 1024
@@ -72,17 +75,30 @@ def decode_base64(encoded):
 def public_key(blob, role, declared_algorithm):
     if not 0 < len(blob) <= MAX_KEY_BLOB_BYTES or declared_algorithm not in ALGORITHMS:
         raise ValueError("unsupported public key algorithm or size")
-    hardware = ALGORITHMS[declared_algorithm] == "sk_ed25519"
-    fields = ssh_strings(blob, 3 if hardware else 2)
-    if fields[0] != declared_algorithm or len(fields[1]) != 32:
+    hardware = ALGORITHMS[declared_algorithm] in HARDWARE
+    p256 = declared_algorithm == SK_P256
+    fields = ssh_strings(blob, 4 if p256 else 3 if hardware else 2)
+    raw = fields[2] if p256 else fields[1]
+    if fields[0] != declared_algorithm:
+        raise ValueError("public key algorithm mismatch")
+    if p256:
+        if fields[1] != b"nistp256" or len(raw) != 65 or raw[0] != 4:
+            raise ValueError("expected an uncompressed P-256 point")
+        # SEC 2 secp256r1 has cofactor 1. Reject non-canonical or off-curve points.
+        x, y = int.from_bytes(raw[1:33], "big"), int.from_bytes(raw[33:], "big")
+        prime = (1 << 256) - (1 << 224) + (1 << 192) + (1 << 96) - 1
+        b = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+        if x >= prime or y >= prime or (y*y - x*x*x + 3*x - b) % prime:
+            raise ValueError("invalid P-256 public point")
+    elif len(raw) != 32:
         raise ValueError("malformed Ed25519 public key blob or algorithm mismatch")
-    if hardware and fields[2] != role.encode("ascii"):
+    if hardware and fields[-1] != role.encode("ascii"):
         raise ValueError(f"security-key application must be {role}")
     if not hardware and role != ROOT_APPLICATION:
-        raise ValueError("the target role requires a hardware Ed25519 key")
+        raise ValueError("the target role requires a hardware key")
     document = {"algorithm": ALGORITHMS[declared_algorithm], "application": role if hardware else None,
                 "key_id": list(hashlib.sha256(blob).digest()), "public_blob": list(blob)}
-    return document, fields[1]
+    return document, raw
 
 
 def parse_public_key(raw, role):
@@ -118,8 +134,8 @@ def build_root(roots, target, version, expiry, *, now):
         raise ValueError("exactly three root public keys are required")
     checked = [key_fields(value, ROOT_APPLICATION) for value in roots]
     target_key, target_raw = key_fields(target, TARGET_APPLICATION)
-    if not any(key["algorithm"] == "sk_ed25519" for key, _ in checked):
-        raise ValueError("at least one root key must be hardware Ed25519")
+    if not any(key["algorithm"] in HARDWARE for key, _ in checked):
+        raise ValueError("at least one root key must be hardware")
     if len({raw for _, raw in checked} | {target_raw}) != 4:
         raise ValueError("root and target public keys must all be distinct")
     return {"schema_version": 1, "version": version, "expires_at_unix": expiry, "root_threshold": 2,
@@ -166,12 +182,21 @@ def signature_signer(armor, roots):
     if blob not in roots:
         raise ValueError("signature key is not a root role")
     algorithm = roots[blob]
-    if algorithm == "sk_ed25519":
+    if algorithm in HARDWARE:
         if len(signature) < 5 or signature[-5] != 5:
             raise ValueError("security-key signature must carry both presence and verification flags")
         signature = signature[:-5]
     wire, value = ssh_strings(signature, 2)
-    if ALGORITHMS.get(wire) != algorithm or len(value) != 64:
+    if ALGORITHMS.get(wire) != algorithm:
+        raise ValueError("signature algorithm mismatch")
+    if wire == SK_P256:
+        order = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+        for component in ssh_strings(value, 2):
+            if (not 1 <= len(component) <= 33 or component[0] >= 128
+                    or (component[0] == 0 and (len(component) == 1 or component[1] < 128))
+                    or not 0 < int.from_bytes(component, "big") < order):
+                raise ValueError("invalid P-256 signature component")
+    elif len(value) != 64:
         raise ValueError("invalid Ed25519 SSHSIG payload")
     return blob
 

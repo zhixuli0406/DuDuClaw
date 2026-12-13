@@ -1,6 +1,6 @@
 //! Publication policy shared by offline bootstrap staging and normal updates.
 //! Staging verified bytes does not activate services or establish readiness.
-use duduclaw_isolation::{ids::Sha256Digest, update::*};
+use duduclaw_isolation::{execution::RuntimeKind, ids::Sha256Digest, update::*};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use crate::{Error, Result};
@@ -52,7 +52,7 @@ struct FreshPolicyBinding {
 
 #[derive(Deserialize)]
 struct FreshRuntimeBinding {
-    runtime: String,
+    runtime: RuntimeKind,
     pinned_version: String,
     executable: FreshExecutableBinding,
     mcp_acceptance: FreshAcceptanceBinding,
@@ -67,7 +67,7 @@ struct FreshExecutableBinding {
 
 #[derive(Deserialize)]
 struct FreshAcceptanceBinding {
-    runtime: String,
+    runtime: RuntimeKind,
     version: String,
     runtime_digest: Sha256Digest,
 }
@@ -90,8 +90,8 @@ pub fn verified_external_claude(policy: &[u8], manifest: &ReleaseManifest) -> Re
     let descriptor = binding.external_claude;
     descriptor.validate(manifest.arch, &runtime.pinned_version, runtime.executable.digest)?;
     if binding.version != 4 || binding.domain != "duduclaw-isolation-policy-v4"
-        || runtime.runtime != "claude" || runtime.executable.kind != "elf"
-        || runtime.executable.entry != CLAUDE_ENTRY || runtime.mcp_acceptance.runtime != "claude"
+        || runtime.runtime != RuntimeKind::Claude || runtime.executable.kind != "elf"
+        || runtime.executable.entry != CLAUDE_ENTRY || runtime.mcp_acceptance.runtime != RuntimeKind::Claude
         || runtime.mcp_acceptance.version != descriptor.version
         || runtime.mcp_acceptance.runtime_digest != descriptor.sha256
         || manifest.artifacts.iter().any(|artifact| artifact.sha256 == descriptor.sha256)
@@ -208,6 +208,49 @@ pub(crate) mod tests {
             protocols: ProtocolCompatibility { gateway: 1, spawnd: 1, trampoline: 1, egress: 1,
                 updated: 1, mcp_bridge: 1, parse_worker: 1, importer: 1 }, migrations: vec![] }
     }
+    #[test]
+    fn fresh_policy_uses_spawnd_runtime_kind_in_both_bindings() {
+        let mut manifest = manifest();
+        for target in [InstallTarget::TrampolineSelftest, InstallTarget::IsolationProbe,
+            InstallTarget::RuntimeEntry { registry_id: "isolation-policy-v1".into() }] {
+            manifest.artifacts.push(ReleaseArtifact {
+                id: artifact_name(&target).unwrap(), sha256: Sha256Digest([1; 32]), size_bytes: 64,
+                mode: if matches!(target, InstallTarget::RuntimeEntry { .. }) { 0o444 } else { 0o755 },
+                install_target: target,
+            });
+        }
+        let descriptor = ExternalClaude {
+            source_url: "https://downloads.claude.ai/claude-code-releases/2.1.346/linux-x64/claude".into(),
+            version: "2.1.346".into(), arch: manifest.arch, size_bytes: 128, sha256: Sha256Digest([2; 32]),
+        };
+        let policy = serde_json::json!({
+            "domain": "duduclaw-isolation-policy-v4", "version": 4, "external_claude": descriptor,
+            "runtimes": [{
+                "runtime": RuntimeKind::Claude, "pinned_version": descriptor.version,
+                "executable": {"kind": "elf", "entry": CLAUDE_ENTRY, "digest": descriptor.sha256},
+                "mcp_acceptance": {"runtime": RuntimeKind::Claude, "version": descriptor.version,
+                    "runtime_digest": descriptor.sha256}
+            }]
+        });
+        let mut verify = |value: &serde_json::Value| {
+            let bytes = serde_json::to_vec(value).unwrap();
+            let artifact = manifest.artifacts.last_mut().unwrap();
+            artifact.sha256 = manifest_digest(&bytes);
+            artifact.size_bytes = bytes.len() as u64;
+            verified_external_claude(&bytes, &manifest)
+        };
+        assert_eq!(verify(&policy).unwrap(), descriptor);
+        for path in ["/runtimes/0/runtime", "/runtimes/0/mcp_acceptance/runtime"] {
+            assert_eq!(policy.pointer(path).unwrap(), &serde_json::json!({"kind": "claude"}));
+            for wrong in [serde_json::json!("claude"), serde_json::json!(RuntimeKind::Codex),
+                serde_json::json!({"kind": "claude", "extra": true})] {
+                let mut other = policy.clone();
+                *other.pointer_mut(path).unwrap() = wrong;
+                assert!(verify(&other).is_err());
+            }
+        }
+    }
+
     #[test]
     fn bootstrap_complete_generation_exact_modes_sizes_and_architecture() {
         let good = manifest();

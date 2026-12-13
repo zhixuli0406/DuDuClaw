@@ -18,6 +18,59 @@ describe('PetStudioPage', () => {
     vi.restoreAllMocks();
   });
 
+  function desktopModels(status: Record<string, boolean>, fail = false) {
+    const invoke = vi.fn(async (cmd: string, args?: { variant?: string }) => {
+      if (cmd === 'pet_list') return [];
+      if (cmd === 'pet_model_status') return { ...status };
+      if (cmd === 'pet_model_download') {
+        if (fail) throw new Error('runtime verification failed');
+        status.runtimeReady = true;
+        status[args?.variant === 'silueta' ? 'siluetaPresent' : 'birefnetPresent'] = true;
+      }
+      return null;
+    });
+    (window as unknown as { __TAURI__?: unknown }).__TAURI__ = { core: { invoke } };
+    renderPage();
+    return invoke;
+  }
+
+  it('does not start downloads until a model is chosen on a clean desktop', async () => {
+    const invoke = desktopModels({ runtimeSupported: true, runtimeReady: false });
+    const button = await screen.findByRole('button', { name: 'Download BiRefNet' });
+    expect(screen.getByText(/also downloads ONNX Runtime/)).toBeInTheDocument();
+    expect(invoke.mock.calls.some(([cmd]) => cmd === 'pet_model_download')).toBe(false);
+    fireEvent.click(button);
+    await waitFor(() => expect(button).not.toBeInTheDocument());
+    expect(invoke).toHaveBeenCalledWith('pet_model_download', { variant: 'birefnet' });
+  });
+
+  it.each(['birefnet', 'silueta'])('repairs a missing runtime using the existing %s model', async (variant) => {
+    const invoke = desktopModels({ runtimeSupported: true, runtimeReady: false, [variant + 'Present']: true });
+    const button = await screen.findByRole('button', { name: 'Repair background removal' });
+    expect(screen.queryByText('Download BiRefNet')).not.toBeInTheDocument();
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(button).not.toBeInTheDocument());
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === 'pet_model_download')).toEqual([
+      ['pet_model_download', { variant }],
+    ]);
+  });
+
+  it('keeps the repair action after a failed installation', async () => {
+    const invoke = desktopModels({ runtimeSupported: true, runtimeReady: false, siluetaPresent: true }, true);
+    const button = await screen.findByRole('button', { name: 'Repair background removal' });
+    fireEvent.click(button);
+    await waitFor(() => expect(invoke.mock.calls.filter(([cmd]) => cmd === 'pet_model_status')).toHaveLength(2));
+    expect(button).toBeEnabled();
+  });
+
+  it('explains the transparent PNG option on an unsupported platform without offering downloads', async () => {
+    const invoke = desktopModels({ runtimeSupported: false, runtimeReady: false });
+    expect(await screen.findByText(/Local background removal is unavailable/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Download |Repair background/ })).not.toBeInTheDocument();
+    expect(invoke.mock.calls.some(([cmd]) => cmd === 'pet_model_download')).toBe(false);
+  });
+
   it('shows the desktop-only empty state outside the Tauri shell', () => {
     renderPage();
     expect(screen.getByText('Desktop app only')).toBeInTheDocument();

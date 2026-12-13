@@ -21,7 +21,11 @@
 
 ## v1.88.0 の Claude 新規導入候補
 
-x86_64 と arm64 で別々のネイティブ VM を使います。正式なパッケージのビルドには正式な root 指紋を指定します。公開情報から初期 root を準備し、別経路で承認された指紋を取得します。構造確認の後、同じ正式な指紋を組み込んだ Linux verifier で署名を検証します。[初期 root の手順](../linux-protected-acceptance.md#initial-production-root) 署名前に `duduclaw-isolation-policy prepare` で Claude の起動ポリシーを作ります。非公開ツールの `preflight` でポリシーと ELF、`egress-check` で応答のカーネル認証情報、DNS、登録と取り消しを確認します。`launch-check` は固定の非公開 supervisor を使い、B2 の一時起動と後処理を確認します。この起動確認ではモデルにリクエストを送信せず、MCP の証拠も生成しません。両アーキテクチャで実際の隔離実行から MCP の証拠を得た後で署名します。[事前確認と運用入力](../linux-protected-acceptance.md#private-presign-preflight)
+x86_64 と arm64 で別々のネイティブ VM を使います。正式なパッケージのビルドには正式な root 指紋を指定します。公開情報から初期 root を準備し、別経路で承認された指紋を取得します。構造確認の後、同じ正式な指紋を組み込んだ Linux verifier で署名を検証します。[初期 root の手順](../linux-protected-acceptance.md#initial-production-root) 署名前に `duduclaw-isolation-policy prepare` で Claude の起動ポリシーを作ります。非公開ツールの `preflight` でポリシーと ELF、`egress-check` で応答のカーネル認証情報、DNS、登録と取り消しを確認します。`launch-check` は固定の非公開 supervisor を使い、B2 の一時起動と後処理を確認します。
+
+`launch-check` はモデルの認証情報を渡さず、モデルサービスに接続できない環境で実行します。監督プロセスは起動前に固定の入力 `Private launch check` をパイプに書き込み、書き込み側を閉じます。標準出力と標準エラー出力は破棄します。MCP 初期化の前後で Claude プロセス、ブリッジ、ソケットの同一性を確認します。この確認ではモデルの利用権を取得せず、モデルの応答も検証しません。署名に必要な MCP の受け入れ証跡は生成されません。
+
+Claude 2.1.346 で V2 を使う場合は、署名対象のポリシーで `delivery` を `claude_mcp_socket_v2` に設定し、`inherited_fd` は省略します。両アーキテクチャで同じ引き渡し方式を使います。入力が一度だけ届き、ゲートウェイが標準入力の書き込み側を取得しないことを確認します。キャンセル、引き渡しの失敗、過去の受領記録の再送でツールが有効になってはいけません。両アーキテクチャで実際の隔離実行から MCP の証跡を得てからリリース対象に署名します。[事前確認と運用入力](../linux-protected-acceptance.md#private-presign-preflight)
 
 sshd が動作する使い捨て VM では、既存の SSH プローブを使って、その実行専用のローカル社員アカウントの公開鍵ログインと転送が拒否されることを確認できます。非公開の `capture-check` は同じ実行のプロセス、MCP ソケット、モデル出力を照合します。プロバイダーの認証とリモートでの失効確認が接続されるまで起動を拒否します。 ネイティブの `duduclaw-isolation-policy verify` は非公開 transcript をオフラインで再検証できます。両アーキテクチャの manifest、認証、失効、後処理の観測記録を署名前に照合します。責任者が別経路で承認した同じダイジェストを署名と引き渡しに使用します。[非公開の署名前レビュー](../linux-protected-acceptance.md#private-presign-review)
 

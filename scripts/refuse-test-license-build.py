@@ -33,7 +33,9 @@ COMPILER_SETTINGS = {"rustc", "rustc-wrapper", "rustc-workspace-wrapper", "inclu
 
 
 def markers():
-    values = {}
+    # The private Linux bridge and runner can be packaged separately from
+    # the presign executable. Their lab-only CLI switch survives renaming.
+    values = {"PRIVATE_CLAUDE_HANDOFF_V1": b"--private-claude-handoff-v1"}
     for name, path in MARKER_SOURCES.items():
         pattern = rb'^static ' + name.encode() + rb': &\[u8\] = b"([A-Z0-9_-]{16,})";\r?$'
         found = re.findall(pattern, path.read_bytes(), re.MULTILINE)

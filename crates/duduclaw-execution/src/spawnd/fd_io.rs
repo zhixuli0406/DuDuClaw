@@ -6,8 +6,8 @@ use tokio::io::unix::AsyncFd;
 
 pub(super) enum DeliveredIo { Stdio(RunStdio), Pty(RunPty) }
 
-pub(super) fn make_io(pty: bool, fds: Vec<OwnedFd>, max_bytes: u64, buffer_bytes: u32) -> Result<DeliveredIo, BackendError> {
-    if fds.len() != if pty { 1 } else { 3 } || max_bytes == 0 || buffer_bytes == 0 {
+pub(super) fn make_io(pty: bool, sealed: bool, fds: Vec<OwnedFd>, max_bytes: u64, buffer_bytes: u32) -> Result<DeliveredIo, BackendError> {
+    if (pty && sealed) || fds.len() != if pty { 1 } else if sealed { 2 } else { 3 } || max_bytes == 0 || buffer_bytes == 0 {
         return Err(BackendError::Protocol);
     }
     let mut converted = Vec::with_capacity(fds.len());
@@ -27,8 +27,8 @@ pub(super) fn make_io(pty: bool, fds: Vec<OwnedFd>, max_bytes: u64, buffer_bytes
         }))
     } else {
         Ok(DeliveredIo::Stdio(RunStdio {
-            stdin: Box::new(Writer { fd: Some(first) }),
-            stdout: Box::new(Reader { fd: fds.next().ok_or(BackendError::Protocol)?, budget: budget.clone(), buffer_bytes, pty: false }),
+            stdin: Box::new(Writer { fd: (!sealed).then(|| first.clone()) }),
+            stdout: Box::new(Reader { fd: if sealed { first } else { fds.next().ok_or(BackendError::Protocol)? }, budget: budget.clone(), buffer_bytes, pty: false }),
             stderr: Box::new(Reader { fd: fds.next().ok_or(BackendError::Protocol)?, budget, buffer_bytes, pty: false }),
         }))
     }
@@ -138,7 +138,7 @@ mod tests {
         let (stdin_r, stdin_w) = nix::unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
         let (stdout_r, stdout_w) = nix::unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
         let (stderr_r, stderr_w) = nix::unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
-        let DeliveredIo::Stdio(mut io) = make_io(false, vec![stdin_w, stdout_r, stderr_r], 5, 1024).unwrap() else { panic!() };
+        let DeliveredIo::Stdio(mut io) = make_io(false, false, vec![stdin_w, stdout_r, stderr_r], 5, 1024).unwrap() else { panic!() };
         nix::unistd::write(&stdout_w, b"1234").unwrap();
         nix::unistd::write(&stderr_w, b"abcd").unwrap();
         let mut bytes = [0; 16];
@@ -154,7 +154,7 @@ mod tests {
         let (_stdin_r, stdin_w) = nix::unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
         let (stdout_r, stdout_w) = nix::unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
         let (stderr_r, stderr_w) = nix::unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
-        let DeliveredIo::Stdio(mut io) = make_io(false, vec![stdin_w, stdout_r, stderr_r], 5, 1024).unwrap() else { panic!() };
+        let DeliveredIo::Stdio(mut io) = make_io(false, false, vec![stdin_w, stdout_r, stderr_r], 5, 1024).unwrap() else { panic!() };
         nix::unistd::write(&stdout_w, b"12345").unwrap();
         drop(stdout_w);
         drop(stderr_w);
@@ -164,4 +164,24 @@ mod tests {
         assert_eq!(io.stdout.read(&mut bytes).await.unwrap(), 0);
         assert_eq!(io.stderr.read(&mut bytes).await.unwrap(), 0);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn claude_v2_sealed_delivery_has_only_two_output_readers() {
+    use nix::unistd::{pipe2, write};
+    let (a, aw) = pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (b, bw) = pipe2(OFlag::O_CLOEXEC).unwrap();
+    assert!(make_io(true, true, vec![a.try_clone().unwrap()], 128, 64).is_err());
+    assert!(make_io(false, false, vec![a.try_clone().unwrap(), b.try_clone().unwrap()], 128, 64).is_err());
+    assert!(make_io(false, true, vec![aw.try_clone().unwrap(), a.try_clone().unwrap(), b.try_clone().unwrap()], 128, 64).is_err());
+    let DeliveredIo::Stdio(mut io) = make_io(false, true, vec![a, b], 128, 64).unwrap() else { panic!() };
+    assert!(io.stdin.write(b"duplicate").await.is_err());
+    write(&aw, b"o").unwrap();
+    write(&bw, b"e").unwrap();
+    let mut buf = [0];
+    assert_eq!(io.stdout.read(&mut buf).await.unwrap(), 1);
+    assert_eq!(buf, *b"o");
+    assert_eq!(io.stderr.read(&mut buf).await.unwrap(), 1);
+    assert_eq!(buf, *b"e");
 }

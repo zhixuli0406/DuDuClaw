@@ -175,7 +175,7 @@ mod transport {
         live.0.lock().unwrap().0 = RunStatus::Running;
         let (host, client) = std::os::unix::net::UnixStream::pair().unwrap();
         let reply = duduclaw_isolation::ipc::SpawnResponse::Io { run: res.run,
-            delivery: duduclaw_isolation::ipc::IoDelivery { mcp: true, pty: false } };
+            delivery: duduclaw_isolation::ipc::IoDelivery { sealed_stdin: false, mcp: true, pty: false } };
         let delivery = crate::socket::McpDelivery::from_take_io(&reply, res.control, host).unwrap();
         let connection = boundary.activate(id, &res, delivery, now).unwrap();
         client.set_nonblocking(true).unwrap();
@@ -279,7 +279,7 @@ mod transport {
         live.0.lock().unwrap().0 = RunStatus::Running;
         let (host, _client) = std::os::unix::net::UnixStream::pair().unwrap();
         let reply = SpawnResponse::Io { run: RunHandle(RunId([9; 16])),
-            delivery: IoDelivery { mcp: true, pty: false } };
+            delivery: IoDelivery { sealed_stdin: false, mcp: true, pty: false } };
         let delivery = crate::socket::McpDelivery::from_take_io(&reply, reservation().control, host).unwrap();
         assert!(matches!(boundary.activate(id, &reservation(), delivery, 101),
             Err(VerificationError::BindingMismatch)));

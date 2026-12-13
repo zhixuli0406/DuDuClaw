@@ -302,9 +302,9 @@ mod tests {
             let binding = serde_json::to_vec(&serde_json::json!({
                 "domain": "duduclaw-isolation-policy-v4", "version": 4, "external_claude": claude,
                 "runtimes": [{
-                    "runtime": "claude", "pinned_version": claude.version,
+                    "runtime": duduclaw_isolation::execution::RuntimeKind::Claude, "pinned_version": claude.version,
                     "executable": {"kind": "elf", "entry": CLAUDE_ENTRY, "digest": claude.sha256},
-                    "mcp_acceptance": {"runtime": "claude", "version": claude.version, "runtime_digest": claude.sha256}
+                    "mcp_acceptance": {"runtime": duduclaw_isolation::execution::RuntimeKind::Claude, "version": claude.version, "runtime_digest": claude.sha256}
                 }]
             })).unwrap();
             manifest.artifacts.push(ReleaseArtifact {

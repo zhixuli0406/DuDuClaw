@@ -2,7 +2,6 @@ import { SelfCreatePage } from './pages/SelfCreatePage';
 import { useTaskEntriesVisible } from '@/lib/task-entry-visibility';
 import { useEffect, useRef, lazy, Suspense } from 'react';
 import { Routes, Route, Navigate, useNavigate } from 'react-router';
-import { onPetOpenStudio } from './lib/pet';
 import { client } from './lib/ws-client';
 import { resetCompanyTimeZone, useCompanyTimeStore } from './lib/company-time';
 import { handleDashboardNavigate } from './lib/dashboard-navigate';
@@ -183,21 +182,6 @@ export function App() {
       void useCompanyTimeStore.getState().load();
     }
   }, [initialized, isAuthenticated, connectionState]);
-
-  // The desktop pet's right-click "open studio" item fires a Tauri event on the
-  // main window; navigate there when it arrives (no-op outside Tauri).
-  useEffect(() => {
-    let unlisten = () => {};
-    let alive = true;
-    void onPetOpenStudio(() => navigate('/pet-studio')).then((fn) => {
-      if (alive) unlisten = fn;
-      else fn();
-    });
-    return () => {
-      alive = false;
-      unlisten();
-    };
-  }, [navigate]);
 
   // B5: server-initiated dashboard navigation (`dashboard.navigate` WS event
   // — see `lib/dashboard-navigate.ts` for the cooldown + mid-edit-form guard).

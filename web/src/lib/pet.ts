@@ -69,6 +69,9 @@ export interface GeneratedPet {
 
 /** Which local segmentation models are installed. */
 export interface ModelStatus {
+  /** Older desktop shells do not report shared runtime readiness. */
+  runtimeSupported?: boolean;
+  runtimeReady?: boolean;
   birefnetPresent: boolean;
   siluetaPresent: boolean;
   birefnetUrl: string;

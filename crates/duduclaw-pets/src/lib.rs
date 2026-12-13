@@ -15,6 +15,8 @@ pub mod manifest;
 pub mod pack;
 pub mod pixelate;
 pub mod segmentation;
+#[cfg(feature = "onnx")]
+pub mod setup;
 pub mod slug;
 pub mod sprite_bake;
 

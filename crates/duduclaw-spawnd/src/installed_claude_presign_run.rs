@@ -29,7 +29,7 @@ const PROMPT: &[u8] = b"Private launch check";
 const SYSTEM_PROMPT: &[u8] = b"Wait for input.";
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub(super) struct LeaseBinding {
     pub run: RunHandle,
     pub employee: EmployeeId,
@@ -186,7 +186,15 @@ impl Lifecycle for PrivateRun<'_> {
         check_interrupt()?;
         let (record, native) = claude_policy_records(self.policy)?;
         let runtime = record.to_runtime();
-        let projection = claude_projection(record, self.input.bridge.sha256)?;
+        let mut projection = claude_projection(record, self.input.bridge.sha256)?;
+        let launch_only = self.programs.mode == PresignMode::LaunchCheck;
+        if record.mcp_acceptance.is_some()
+            || !matches!((self.programs.mode, self.document.is_some(), self.lease.is_some()),
+                (PresignMode::LaunchCheck, false, false) | (PresignMode::Capture, true, true)) {
+            return Err(denied());
+        }
+        let delivery = io(duduclaw_mcp_boundary::config::ClaudeBridgeV2::new(projection.registration.clone()))?;
+        projection.files = vec![delivery.file().clone()];
         let [config] = projection.files.as_slice() else { return Err(denied()); };
         if duduclaw_mcp_boundary::config::projection_name(config).map_err(|_| denied())? != "mcp.json" {
             return Err(denied());
@@ -243,12 +251,12 @@ impl Lifecycle for PrivateRun<'_> {
         bootstrap_mounts::verify_mcp_projection(&mounts, &projection)?;
         bootstrap_mounts::verify_fresh_runtime(&mounts, &Path::new(PRIVATE_ROOT).join(RUNTIME),
             &self.input.runtime_artifacts())?;
-        let measurement = if self.document.is_some() {
+        let measurement = {
             let runtime = File::from(mounts.executable.fd.try_clone()?);
             let bridge = bootstrap_mounts::open_verified(mounts.runtime.as_fd(), BRIDGE, self.input.bridge.sha256,
                 true, Instant::now() + Duration::from_secs(15))?;
-            Some((runtime, File::from(bridge.fd)))
-        } else { None };
+            (runtime, File::from(bridge.fd))
+        };
         let forwarder = native.forwarder.as_ref().ok_or_else(denied)?;
         let profile = NativeProfile {
             runtime: native.runtime.clone(), runtime_digest: native.runtime_digest,
@@ -261,18 +269,23 @@ impl Lifecycle for PrivateRun<'_> {
             proc_subset_pid: native.proc_subset_pid, launcher: None,
         };
         let (stdin, hold_stdin) = nix::unistd::pipe2(OFlag::O_CLOEXEC)?;
-        let live_pipes = if self.document.is_some() {
-            let (reader, writer) = nix::unistd::pipe2(OFlag::O_CLOEXEC)?;
-            Some((hold_stdin, reader, writer, mcp.gateway))
-        } else {
-            self.hold_until_stopped.extend([hold_stdin, mcp.gateway]);
+        // Claude waits for EOF before it starts the bridge. Retain only a read
+        // descriptor for identity comparison. The challenge is generated later.
+        if self.prompt().is_empty() || self.prompt().len() > 4096 { return Err(denied()); }
+        File::from(hold_stdin).write_all(self.prompt())?;
+        let live_pipes = if launch_only {
+            self.hold_until_stopped.push(mcp.gateway);
             None
+        } else {
+            let (reader, writer) = nix::unistd::pipe2(OFlag::O_CLOEXEC)?;
+            Some((stdin.try_clone()?, reader, writer, mcp.gateway))
         };
         let inputs = vec![fds::sealed_plan(self.prompt())?, fds::sealed_plan(SYSTEM_PROMPT)?];
         let sealed = io(plan.seal())?;
         let prepared = io(self.trampoline.prepare(plan, sealed, mounts, inputs, Some(stdin),
             Some(mcp.runtime), Some(egress.runtime), profile))?;
         fds::validate_bootstrap(prepared.bootstrap_for_unit.as_fd())?;
+        io(self.trampoline.select_claude_bridge_v2(self.run, &measurement.1, &delivery))?;
         let unit_policy = UnitPolicy::new(self.run.0, employee, &runtime.resources, &runtime.timeouts,
             storage.receipt.device_major, storage.receipt.device_minor)?;
         let sink = fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open("/dev/null")?;
@@ -318,14 +331,32 @@ impl Lifecycle for PrivateRun<'_> {
                 HostProgress::Ended(_) => return Err(io::Error::other("B2 exited before launch readback")),
             }
         }
-        if let (Some((stdin, stdout, writer, mcp)), Some((runtime_file, bridge_file)), Some(document)) =
-            (live_pipes, measurement, self.document.as_mut()) {
+        let bridge_ns_pid = io(self.trampoline.private_bridge_pid(self.run))?;
+        let (runtime_file, bridge_file) = &measurement;
+        if launch_only {
+            let [channel] = self.hold_until_stopped.as_slice() else { return Err(denied()); };
+            live::check_launch(live::LaunchInput {
+                delivery: &delivery,
+                unit, run: self.run, employee, uid, bridge_ns_pid,
+                channel: channel.try_clone()?, runtime_file, bridge_file,
+                deadline, cancelled: &self.cancelled,
+            }, record, &projection, self.input.trampoline.sha256)?;
+            check_interrupt()?;
+            if !matches!(io(self.trampoline.poll(self.run))?, HostProgress::Running { .. })
+                || io(self.trampoline.private_bridge_pid(self.run))? != bridge_ns_pid
+                || crate::installed::fresh_evidence::presign_egress_unit()? != egress_process {
+                return Err(denied());
+            }
+            return Ok(());
+        }
+        if let (Some((stdin, stdout, writer, mcp)), Some(document)) =
+            (live_pipes, self.document.as_mut()) {
             drop(writer);
             let deadline = lease_deadline.ok_or_else(denied)?
                 .min(Instant::now() + Duration::from_millis(runtime.timeouts.runtime_ms.min(90_000)));
             let pending = live::collect(LiveInput {
                 unit, run: self.run, employee, uid, stdin, stdout, mcp,
-                runtime_file: &runtime_file, bridge_file: &bridge_file, cancelled: self.cancelled.clone(), deadline,
+                runtime_file, bridge_file, bridge_ns_pid, cancelled: self.cancelled.clone(), deadline,
             }, self.policy, document, self.input.bridge.sha256, self.input.trampoline.sha256)?;
             loop {
                 check_interrupt()?;

@@ -166,7 +166,7 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
         );
     }
     if mode == "verify" {
-        validate_claude_acceptance(runtime, native, bridge)?;
+        validate_claude_presign(&policy, bridge)?;
         let transcript = bytes(Path::new(input), MAX_EVIDENCE)?;
         let acceptance = runtime.mcp_acceptance.as_ref().ok_or_else(denied)?;
         let trampoline = elf_digest(Path::new(output), arch)?;

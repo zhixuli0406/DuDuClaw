@@ -7,6 +7,9 @@ import stat
 from typing import NamedTuple
 
 FORMAT = "duduclaw-claude-mcp-private-v1"
+FORMAT_V2 = "duduclaw-claude-mcp-private-v2"
+SOCKET_V2 = "claude_mcp_socket_v2"
+SOCKET_VERSION = "2.1.346"
 DOMAIN = "duduclaw-claude-presign-review-v1"
 BUILD_DOMAIN = "duduclaw-claude-presign-build-v1"
 OBSERVATION_DOMAIN = "duduclaw-claude-presign-observations-v1"
@@ -92,6 +95,51 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def capture_format(acceptance):
+    """Select from signed fields only. Explicit nulls and hybrid modes are invalid."""
+    require(isinstance(acceptance, dict), "missing Claude acceptance")
+    if "delivery" in acceptance:
+        require("inherited_fd" not in acceptance and acceptance["delivery"] == SOCKET_V2
+                and acceptance.get("version") == SOCKET_VERSION, "invalid Claude socket delivery")
+        return FORMAT_V2
+    require(integer(acceptance.get("inherited_fd"), 3, 3), "missing Claude FD3 inheritance")
+    return FORMAT
+
+
+def claude_projection_digest(version, runtime_digest, bridge_digest, *, socket_v2=False):
+    """Rebuild the fixed Linux FD3 projection independently of the submitted evidence."""
+    require(isinstance(version, str) and 0 < len(version.encode()) <= 128
+            and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in version),
+            "invalid projection version")
+    raw_hex(runtime_digest)
+    raw_hex(bridge_digest)
+    command = "/runtime/duduclaw-mcp-bridge"
+    timeout_ms = 305_000
+    if socket_v2:
+        require(version == SOCKET_VERSION and runtime_digest != bridge_digest, "invalid V2 registration")
+    config = canonical({"mcpServers": {"duduclaw": {
+        "command": command, "args": ["--claude-mcp-socket-v2"] if socket_v2 else [], "timeout": timeout_ms}}})
+    # Match RuntimeProjection::digest, including the exact embedded file bytes.
+    projection = {
+        "domain": "duduclaw-runtime-mcp-projection-v1", "runtime": {"kind": "claude"},
+        "version": version, "runtime_digest": runtime_digest, "bridge_digest": bridge_digest,
+        "bridge_executable": command, "mcp_fd": 3, "tool_timeout_ms": timeout_ms,
+        "files": [{"destination": "RunConfig", "target": "mcp.json", "contents": config.decode()}],
+        "arguments": ["--strict-mcp-config", "--mcp-config", "/config/mcp.json"],
+    }
+    inner = hashlib.sha256(canonical(projection)).digest()
+    if socket_v2:
+        return list(hashlib.sha256(b"duduclaw-claude-mcp-socket-v2\0" + inner).digest())
+    return list(inner)
+
+
+def verify_claude_projection(acceptance):
+    expected = claude_projection_digest(acceptance["version"], acceptance["runtime_digest"],
+                                        acceptance["bridge_digest"], socket_v2=capture_format(acceptance) == FORMAT_V2)
+    require(raw_hex(acceptance["projection_digest"]) == bytes(expected).hex(),
+            "projection differs from the fixed Claude FD3 configuration")
+
+
 def bounded(path, size):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as source:
@@ -155,20 +203,22 @@ def exchanges(value, nonce):
 def inspect(files, arch, artifacts, acceptance, descriptor):
     raw = files[TRANSCRIPT]
     transcript = document(raw)
-    require(isinstance(transcript, dict) and transcript.get("format") == FORMAT,
+    selected = capture_format(acceptance)
+    v2 = selected == FORMAT_V2
+    require(isinstance(transcript, dict) and transcript.get("format") == selected,
             "v1.88.0 requires the private same-run capture format")
     keys(transcript, ("format", "arch", "boot_id", "trampoline", "runtime", "bridge", "projection",
-                      "launch", "nonce", "witness", "exchanges", "private"))
+                      "launch", "nonce", "witness", "exchanges", "private") + (("handoff",) if v2 else ()))
     readback = keys(document(files[READBACK]), ("arch", "capture_format", "policy_sha256", "trampoline_sha256",
                     "forwarder_sha256", "acceptance", "external_claude"))
     require(arch in ("x86_64", "aarch64") and transcript["arch"] == readback["arch"] == descriptor["arch"] == arch,
             "architecture differs")
-    require(readback["capture_format"] == FORMAT and canonical(readback["acceptance"]) == canonical(acceptance)
+    require(readback["capture_format"] == selected and canonical(readback["acceptance"]) == canonical(acceptance)
             and canonical(readback["external_claude"]) == canonical(descriptor), "native policy replay differs")
     keys(acceptance, (*EXITS, "runtime", "version", "runtime_digest", "bridge_digest", "projection_digest",
-                     "launch_policy_digest", "transcript_digest", "inherited_fd"))
-    require(acceptance["runtime"] == "claude" and acceptance["version"] == descriptor["version"]
-            and integer(acceptance["inherited_fd"], 3, 3) and all(integer(acceptance[key], 0, 0) for key in EXITS),
+                     "launch_policy_digest", "transcript_digest", "delivery" if v2 else "inherited_fd"))
+    require(acceptance["runtime"] == {"kind": "claude"} and acceptance["version"] == descriptor["version"]
+            and all(integer(acceptance[key], 0, 0) for key in EXITS),
             "invalid policy acceptance fields")
     components = {name: digest(artifacts[name]) for name in COMPONENTS}
     require(raw_hex(readback["policy_sha256"]) == components[COMPONENTS[0]]
@@ -179,6 +229,7 @@ def inspect(files, arch, artifacts, acceptance, descriptor):
         require(raw_hex(transcript[key]) == raw_hex(acceptance[value]), "runtime, projection or launch binding differs")
     require(raw_hex(transcript["runtime"]) == raw_hex(descriptor["sha256"])
             and sha(raw) == raw_hex(acceptance["transcript_digest"]), "runtime or transcript digest differs")
+    verify_claude_projection(acceptance)
     nonce = digest(transcript["nonce"], 32)
     boot = transcript["boot_id"]
     require(isinstance(boot, str) and re.fullmatch("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot)
@@ -203,11 +254,20 @@ def inspect(files, arch, artifacts, acceptance, descriptor):
             and all(integer(tick, 1) for tick in ticks) and ticks == sorted(ticks)
             and integer(witness["host_socket"], 1) and integer(witness["runtime_socket"], 1)
             and witness["host_socket"] != witness["runtime_socket"], "B2 or socket witness differs")
+    if v2:
+        handoff = keys(transcript["handoff"], ("status", "bridge_pid", "bridge_ns_pid", "runtime_fd",
+                                               "bridge_fd", "socket_inode"))
+        require(integer(handoff["bridge_ns_pid"], 2, 4_194_304)
+                and integer(handoff["status"], 10, 10)
+                and integer(handoff["runtime_fd"], 3, 3) and integer(handoff["bridge_fd"], 3, 3)
+                and integer(handoff["bridge_pid"]) and handoff["bridge_pid"] == witness["bridge_pid"]
+                and integer(handoff["socket_inode"]) and handoff["socket_inode"] == witness["runtime_socket"],
+                "V2 socket handoff differs from the process witness")
     exchanges(transcript["exchanges"], nonce)
     return {"run": run, "employee": employee, "boot_id": boot, "uid": proof["uid"],
             "nonce_sha256": sha(nonce.encode()), "components": components, "runtime_sha256": raw_hex(descriptor["sha256"]),
             "claude_version": descriptor["version"], "transcript_sha256": sha(raw),
-            "native_readback_sha256": sha(files[READBACK])}
+            "native_readback_sha256": sha(files[READBACK])} | ({"delivery": SOCKET_V2} if v2 else {})
 
 
 def validate_observations(observations, measured):
@@ -251,8 +311,14 @@ def check_review(raw, *, version, source_commit, channel, root_pin):
         keys(row, ("manifest_sha256", "policy_tool_sha256", "measurement", "observations"))
         digest(row["manifest_sha256"])
         digest(row["policy_tool_sha256"])
+        require(isinstance(row["measurement"], dict), "invalid measurement")
+        v2 = "delivery" in row["measurement"]
         measured = keys(row["measurement"], ("run", "employee", "uid", "boot_id", "nonce_sha256",
-                        "components", "runtime_sha256", "claude_version", "transcript_sha256", "native_readback_sha256"))
+                        "components", "runtime_sha256", "claude_version", "transcript_sha256", "native_readback_sha256")
+                        + (("delivery",) if v2 else ()))
+        if v2:
+            require(measured["delivery"] == SOCKET_V2 and measured["claude_version"] == SOCKET_VERSION,
+                    "invalid V2 review")
         verified.append({**measured, **validate_observations(row["observations"], measured)})
     require_distinct_runs(verified)
     require(rows["x86_64"]["manifest_sha256"] != rows["aarch64"]["manifest_sha256"],
@@ -287,5 +353,6 @@ def require_distinct_runs(measurements):
             and all(len({row[key] for row in measurements}) == 2
                     for key in ("boot_id", "run", "nonce_sha256", "transcript_sha256", "runtime_sha256",
                                 "authorization_sha256", "revocation_sha256", "cleanup_sha256"))
-            and len({row["claude_version"] for row in measurements}) == 1,
-            "architectures require distinct live runs and the same reviewed Claude version")
+            and len({row["claude_version"] for row in measurements}) == 1
+            and len({row.get("delivery") for row in measurements}) == 1,
+            "architectures require distinct live runs and the same reviewed Claude version and delivery")

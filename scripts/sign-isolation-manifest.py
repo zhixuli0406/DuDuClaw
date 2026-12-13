@@ -186,7 +186,7 @@ def validate_policy_document(document, *, fresh_arch=None):
         executable = runtime.get("executable")
         network = runtime.get("network")
         acceptance = runtime.get("mcp_acceptance")
-        if (runtime.get("runtime") != "claude" or runtime.get("mcp") is not True
+        if (runtime.get("runtime") != {"kind": "claude"} or runtime.get("mcp") is not True
                 or runtime.get("pty_allowed") is not False or "turn_limit" in runtime
                 or not isinstance(executable, dict) or executable.get("kind") != "elf"
                 or executable.get("entry") != "runtime-vendor-claude"
@@ -196,9 +196,13 @@ def validate_policy_document(document, *, fresh_arch=None):
                 or not isinstance(native[0].get("forwarder"), dict) or native[0].get("vendor_digest") is not None
                 or not isinstance(acceptance, dict)):
             raise ValueError("v4 policy requires the accepted native Claude profile")
-        if (set(acceptance) != MCP_ACCEPTANCE_DIGESTS | MCP_ACCEPTANCE_EXITS | {"runtime", "version", "inherited_fd"}
-                or acceptance["runtime"] != "claude" or not isinstance(acceptance["version"], str)
-                or acceptance["version"] != runtime.get("pinned_version") or not _integer(acceptance["inherited_fd"], 3, 3)
+        v2 = CLAUDE_EVIDENCE.capture_format(acceptance) == CLAUDE_EVIDENCE.FORMAT_V2
+        if v2 and "external_claude" not in document:
+            raise ValueError("V2 requires the signed external Claude descriptor")
+        fields = MCP_ACCEPTANCE_DIGESTS | MCP_ACCEPTANCE_EXITS | {"runtime", "version", "delivery" if v2 else "inherited_fd"}
+        if (set(acceptance) != fields
+                or acceptance["runtime"] != {"kind": "claude"} or not isinstance(acceptance["version"], str)
+                or acceptance["version"] != runtime.get("pinned_version")
                 or not all(_integer(acceptance[field], 0, 0) for field in MCP_ACCEPTANCE_EXITS)
                 or not all(_digest(acceptance[field]) for field in MCP_ACCEPTANCE_DIGESTS)
                 or acceptance["runtime_digest"] != executable["digest"]):
@@ -208,6 +212,7 @@ def validate_policy_document(document, *, fresh_arch=None):
             arch = fresh_arch if fresh_arch is not None else (
                 descriptor.get("arch") if isinstance(descriptor, dict) else None)
             validate_external_claude(descriptor, arch, runtime["pinned_version"], executable["digest"])
+            CLAUDE_EVIDENCE.verify_claude_projection(acceptance)
     for record in native:
         launcher = record.get("launcher") if isinstance(record, dict) else None
         if launcher is None:

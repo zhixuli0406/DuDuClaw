@@ -8,6 +8,10 @@
 
 The desktop app (v1.46) turns a photo — your cat, your kid's drawing, a plush toy — into an animated always-on-top desktop pet. The whole pipeline is local: background removal, pixel-art conversion, and spritesheet baking all run inside the `duduclaw-pets` crate with zero external API calls. The pet then lives in a small transparent window, plays idle animations, wanders across the desktop on its own, and reacts to agent activity.
 
+## Set up local background removal
+
+On an Apple silicon Mac or Windows, choose BiRefNet or the lighter silueta model in Pet Studio. The first download includes ONNX Runtime if needed. The studio checks the files and opens the model before reporting success. Your photo stays on the computer. If the runtime is missing, choose **Repair background removal** to reuse a verified model. On Linux or an Intel Mac, use a transparent PNG with the background already removed or keep the original background.
+
 ## Generation Pipeline
 
 ```text
@@ -47,7 +51,7 @@ Any interaction or agent signal interrupts the wander instantly: every behavior 
 
 - **Drag** — a gesture (mousedown + move past 4 px starts a native window drag), deliberately not `data-tauri-drag-region`, so a plain click still registers as a click (Tauri #9751/#9901). Release triggers a fall animation.
 - **Click** — a reaction animation; 60 s without interaction and the pet dozes off.
-- **Right-click** — native context menu, including "open studio" (navigates the main window to the pet studio) and size selection.
+- **Right-click** to change the pet’s size or open Pet Studio in the main window. The pet stays on the desktop. If you see the gateway picker or sign-in page, finish connecting and signing in, then choose Pet Studio again.
 - **Scale** — small / standard / large (50% / 100% / 150% of the 180 px base). The host resizes the *window*; the pet tracks the viewport so scaling never grows an invisible frame.
 
 ## Agent Signals

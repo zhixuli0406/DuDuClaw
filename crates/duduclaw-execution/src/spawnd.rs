@@ -221,13 +221,14 @@ impl SpawndBackend {
         if !state.started { return Err(BackendError::Denied); }
         let packet = request_checked(entry, SpawnRequest::TakeIo { run }, &[], state.workspace.as_ref()).await?;
         let SpawnResponse::Io { delivery, .. } = &packet.response else { return Err(BackendError::Protocol); };
-        if delivery.pty != state.pty || delivery.mcp != state.mcp {
+        if delivery.pty != state.pty || delivery.mcp != state.mcp
+            || (delivery.sealed_stdin && (delivery.pty || !delivery.mcp)) {
             entry.connection.close().await;
             return Err(BackendError::Protocol);
         }
         let mut fds = packet.fds.into_iter();
         let mcp_fd = if delivery.mcp { fds.next() } else { None };
-        let io = match fd_io::make_io(delivery.pty, fds.collect(), state.output_bytes, state.output_buffer) {
+        let io = match fd_io::make_io(delivery.pty, delivery.sealed_stdin, fds.collect(), state.output_bytes, state.output_buffer) {
             Ok(io) => io,
             Err(error) => { entry.connection.close().await; return Err(error); }
         };
@@ -836,7 +837,7 @@ mod tests {
         entry.state.lock().await.mcp = true;
         assert!(matches!(backend.mcp_receipt(run).await, Err(BackendError::Unavailable)));
         // The real receive_io path stores the validated Io packet verbatim.
-        let response = SpawnResponse::Io { run, delivery: ipc::IoDelivery { pty: false, mcp: true } };
+        let response = SpawnResponse::Io { run, delivery: ipc::IoDelivery { sealed_stdin: false, pty: false, mcp: true } };
         entry.state.lock().await.io_receipt = Some(response.clone());
         let receipt = backend.mcp_receipt(run).await.unwrap();
         assert_eq!(receipt.control, ipc::ControlConnectionId([17; 16]));

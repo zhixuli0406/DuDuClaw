@@ -459,7 +459,8 @@ def protected_candidate(binary_dir, args, output_dir, *, private_test=False, car
         if modern:
             files = {guard.TRANSCRIPT: transcript.read_bytes(), guard.READBACK: probe.stdout}
             tool_sha = sha256(tool)
-            guard.require(evidence.get("capture_format") == guard.FORMAT, "v1.88.0 requires private same-run capture")
+            guard.require(evidence.get("capture_format") == guard.capture_format(runtime["mcp_acceptance"]),
+                          "v1.88.0 requires private same-run capture")
             if approval is not None:
                 presign = (files, approval, tool_sha)
         root = stage / "root.json"

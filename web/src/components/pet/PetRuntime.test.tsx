@@ -167,3 +167,98 @@ it('moves the custom pet on a fast drop without opening the dashboard', () => {
   expect(open).not.toHaveBeenCalled();
   expect(currentState(view.container)).toBe('fall');
 });
+
+describe('custom pet gesture recovery', () => {
+  const finger = { pointerId: 9, button: 0, clientX: 30, clientY: 30 };
+  const moved = { ...finger, clientX: 50 };
+  function begin() {
+    const open = vi.fn();
+    const view = render(<PetRuntime pet={proceduralPet} onActivate={open} />);
+    const root = view.container.querySelector('[data-pet-state]')!;
+    return { root, open, view };
+  }
+  beforeEach(() => {
+    vi.useFakeTimers();
+    finishPetDrag.mockClear();
+    petMoveBy.mockClear();
+    isTauriMock.mockReturnValue(true);
+    vi.spyOn(Math, 'random').mockReturnValue(0.1);
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(['lostpointercapture', 'pointercancel', 'blur', 'timeout'])(
+    'releases the native drag on %s so a queued alert can appear',
+    (reason) => {
+      const { root, view, open } = begin();
+      fireEvent.pointerDown(root, finger);
+      fireEvent.pointerMove(root, moved);
+      view.rerender(<PetRuntime pet={proceduralPet} onActivate={open} mood="notify" />);
+      expect(currentState(view.container)).toBe('drag');
+      if (reason === 'timeout') act(() => vi.advanceTimersByTime(3000));
+      if (reason === 'blur') fireEvent(window, new Event('blur'));
+      if (reason === 'lostpointercapture') fireEvent.lostPointerCapture(root, finger);
+      if (reason === 'pointercancel') fireEvent.pointerCancel(root, finger);
+      expect(currentState(view.container)).toBe('notify');
+      fireEvent.pointerUp(root, moved);
+      expect(open).not.toHaveBeenCalled();
+      expect(finishPetDrag).not.toHaveBeenCalled();
+    },
+  );
+
+  it('ignores a second pointer until the first gesture ends', () => {
+    const { root, open } = begin();
+    fireEvent.pointerDown(root, finger);
+    const other = { ...moved, pointerId: 11 };
+    fireEvent.pointerDown(root, other);
+    fireEvent.pointerMove(root, other);
+    fireEvent.pointerUp(root, other);
+    fireEvent.pointerCancel(root, other);
+    expect(open).not.toHaveBeenCalled();
+    fireEvent.pointerUp(root, finger);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(finishPetDrag).not.toHaveBeenCalled();
+  });
+
+  it('does not let an old landing interrupt the next drag', () => {
+    const { root, view } = begin();
+    fireEvent.pointerDown(root, finger);
+    fireEvent.pointerUp(root, moved);
+    act(() => vi.advanceTimersByTime(100));
+    fireEvent.pointerDown(root, finger);
+    fireEvent.pointerMove(root, moved);
+    act(() => vi.advanceTimersByTime(550));
+    expect(currentState(view.container)).toBe('drag');
+    fireEvent.pointerUp(root, moved);
+    expect(currentState(view.container)).toBe('fall');
+    act(() => vi.advanceTimersByTime(620));
+    expect(currentState(view.container)).toBe('idle');
+  });
+
+  it('stops wandering as soon as the pet is held, even before drag threshold', async () => {
+    const { root, view } = begin();
+    await act(async () => { await vi.advanceTimersByTimeAsync(7000); });
+    expect(currentState(view.container)).toBe('walk-left');
+    const before = petMoveBy.mock.calls.length;
+    fireEvent.pointerDown(root, finger);
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(petMoveBy.mock.calls).toHaveLength(before);
+    expect(currentState(view.container)).toBe('idle');
+  });
+
+  it('does not queue native moves behind a slow step or turn after interruption', async () => {
+    let complete!: (hit: boolean) => void;
+    petMoveBy.mockImplementationOnce(() => new Promise<boolean>((resolve) => { complete = resolve; }));
+    const { view } = begin();
+    await act(async () => { await vi.advanceTimersByTimeAsync(7200); });
+    expect(petMoveBy).toHaveBeenCalledTimes(1);
+    view.rerender(<PetRuntime pet={proceduralPet} mood="working" />);
+    await act(async () => { complete(true); await vi.advanceTimersByTimeAsync(500); });
+    expect(currentState(view.container)).toBe('working');
+    expect(petMoveBy).toHaveBeenCalledTimes(1);
+  });
+});

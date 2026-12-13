@@ -133,25 +133,76 @@ impl RuntimeRecord {
 pub struct EntitlementRecord { pub employee: EmployeeId, pub profiles: Vec<ProfileId> }
 /// Signed exact-runtime acceptance, produced by exercising the CLI's own MCP
 /// child launch. A direct bridge invocation cannot produce this acceptance.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct McpAcceptance {
     pub runtime: RuntimeKind, pub version: String, pub runtime_digest: Sha256Digest,
     pub bridge_digest: Sha256Digest, pub projection_digest: Sha256Digest,
     pub launch_policy_digest: Sha256Digest,
-    pub inherited_fd: i32, pub initialize_exit: i32, pub parent_exec_exit: i32,
+    #[serde(default, deserialize_with = "present_binding", skip_serializing_if = "Option::is_none")]
+    pub inherited_fd: Option<i32>,
+    #[serde(default, deserialize_with = "present_binding", skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<ClaudeDelivery>,
+    pub initialize_exit: i32, pub parent_exec_exit: i32,
     pub mcp_child_exec_exit: i32, pub exclusive_config_exit: i32, pub transcript_digest: Sha256Digest,
 }
+// Keep the V1 wire shape byte-compatible. Neither field permits explicit null.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub enum ClaudeDelivery {
+    #[serde(rename = "claude_mcp_socket_v2")]
+    SocketV2,
+}
+
+impl TryFrom<String> for ClaudeDelivery {
+    type Error = &'static str;
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        match value.as_str() {
+            "claude_mcp_socket_v2" => Ok(Self::SocketV2),
+            _ => Err("unknown Claude delivery mode"),
+        }
+    }
+}
+
+fn present_binding<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(source: D)
+    -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(source).map(Some)
+}
+
 impl McpAcceptance {
+    pub(crate) fn plan(&self, registration: duduclaw_mcp_boundary::config::RuntimeRegistration)
+        -> io::Result<duduclaw_mcp_boundary::config::BridgePlan> {
+        use duduclaw_mcp_boundary::config::{BridgePlan, ClaudeBridgeV2, runtime_projection};
+        match self.delivery {
+            None => {
+                let projection = io(runtime_projection(registration))?;
+                self.validate(&projection)?;
+                Ok(BridgePlan::Inherited(projection))
+            }
+            Some(ClaudeDelivery::SocketV2) => {
+                let projection = io(ClaudeBridgeV2::new(registration))?;
+                self.validate_v2(&projection)?;
+                Ok(BridgePlan::SocketV2(projection))
+            }
+        }
+    }
     fn validate_launch(&self, runtime: &RuntimeRecord, native: &NativeRecord) -> io::Result<()> {
         if self.launch_policy_digest != launch_policy_digest(runtime, native)? { return Err(denied()); }
         Ok(())
     }
     pub fn validate(&self, projection: &duduclaw_mcp_boundary::config::RuntimeProjection) -> io::Result<()> {
-        let r = &projection.registration;
+        if self.inherited_fd != Some(3) || self.delivery.is_some() { return Err(denied()); }
+        self.validate_binding(&projection.registration, projection.digest())
+    }
+    pub fn validate_v2(&self, projection: &duduclaw_mcp_boundary::config::ClaudeBridgeV2) -> io::Result<()> {
+        if self.inherited_fd.is_some() || self.delivery != Some(ClaudeDelivery::SocketV2) { return Err(denied()); }
+        self.validate_binding(projection.registration(), projection.digest())
+    }
+    fn validate_binding(&self, r: &duduclaw_mcp_boundary::config::RuntimeRegistration,
+        digest: Sha256Digest) -> io::Result<()> {
         if self.runtime != r.runtime || self.version != r.version || self.runtime_digest != r.runtime_digest
-            || self.bridge_digest != r.bridge_digest || self.projection_digest != projection.digest()
-            || self.inherited_fd != 3 || self.initialize_exit != 0 || self.parent_exec_exit != 0
+            || self.bridge_digest != r.bridge_digest || self.projection_digest != digest
+            || self.initialize_exit != 0 || self.parent_exec_exit != 0
             || self.mcp_child_exec_exit != 0 || self.exclusive_config_exit != 0 || !nonzero(self.transcript_digest) { return Err(denied()); }
         Ok(())
     }
@@ -159,6 +210,8 @@ impl McpAcceptance {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpRunReceipt {
+    #[serde(default, deserialize_with = "present_binding", skip_serializing_if = "Option::is_none")]
+    pub bridge_ns_pid: Option<u32>,
     pub version: u16, pub generation: Sha256Digest, pub boot_id: String, pub checked_boottime_ms: u64,
     pub employee: EmployeeId,
     #[serde(with = "RunRecord")]
@@ -167,16 +220,42 @@ pub struct McpRunReceipt {
     pub projection_mount_id: u64, pub recursive_readonly: bool, pub root_owned_ancestors: bool,
     pub acceptance: McpAcceptance,
 }
+/// Run-scoped, never serialized until the native supervisor confirms the handoff.
+pub struct PendingBridge {
+    report: McpRunReceipt,
+    pub(crate) file: File,
+    pub(crate) delivery: duduclaw_mcp_boundary::config::ClaudeBridgeV2,
+}
+impl PendingBridge {
+    pub(crate) fn publish(mut self, run: RunHandle, employee: EmployeeId, pid: u32) -> Result<()> {
+        let report = &mut self.report;
+        report.bridge_ns_pid = Some(pid);
+        if report.run != run || report.employee != employee || !report.valid_delivery()
+            || report.projection_digest != self.delivery.digest()
+            || report.boot_id != os(fs::read_to_string("/proc/sys/kernel/random/boot_id"))?.trim()
+            || report.generation != os(committed_generation())?.0 {
+            return Err(ErrorCode::RuntimeDenied);
+        }
+        let (_, gid) = os(crate::server::gateway_identity())?;
+        report.checked_boottime_ms = os(crate::host_state::boottime_ms())?;
+        os(crate::host_state::atomic_json(&mcp_path(run), report, gid, 0o640))
+    }
+}
+
 fn mcp_path(run: RunHandle) -> std::path::PathBuf {
     let hex: String = run.0.0.iter().map(|byte| format!("{byte:02x}")).collect();
     Path::new("/run/duduclaw-spawnd").join(format!("mcp-{hex}.json"))
 }
 impl McpRunReceipt {
+    pub(crate) fn valid_delivery(&self) -> bool {
+        matches!((self.version, self.acceptance.delivery, self.bridge_ns_pid),
+            (1, None, None) | (2, Some(ClaudeDelivery::SocketV2), Some(2..=4_194_304)))
+    }
     pub fn read(run: RunHandle, gateway_gid: u32) -> io::Result<Self> {
         let receipt: Self = crate::host_state::read_json(&mcp_path(run), gateway_gid, 0o640)?;
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
         let now = crate::host_state::boottime_ms()?;
-        if receipt.version != 1 || receipt.run != run || receipt.boot_id != boot.trim() || receipt.projection_mount_id == 0
+        if !receipt.valid_delivery() || receipt.run != run || receipt.boot_id != boot.trim() || receipt.projection_mount_id == 0
             || !receipt.recursive_readonly || !receipt.root_owned_ancestors || now < receipt.checked_boottime_ms
             || now - receipt.checked_boottime_ms >= 60_000 { return Err(denied()); }
         Ok(receipt)
@@ -273,11 +352,11 @@ pub fn signed_policy_dns_probe_name(bytes: &[u8]) -> io::Result<Option<String>> 
 pub fn fresh_claude_profile(bytes: &[u8], manifest: &ReleaseManifest) -> io::Result<ProfileId> {
     io(verified_external_claude(bytes, manifest))?;
     let policy = parse_policy(bytes)?;
-    let (runtime, native) = claude_policy_records(&policy)?;
+    let (runtime, _) = claude_policy_records(&policy)?;
     validate_runtime_artifacts(&policy, manifest)?;
     let bridge = manifest.artifacts.iter().find(|a| a.install_target == InstallTarget::McpBridge).ok_or_else(denied)?;
     if policy.dns_probe_name.is_none() { return Err(denied()); }
-    validate_claude_acceptance(runtime, native, bridge.sha256)?;
+    validate_claude_presign(&policy, bridge.sha256)?;
     match runtime.network { NetworkPolicy::Egress(profile) => Ok(profile), _ => Err(denied()) }
 }
 
@@ -324,6 +403,16 @@ fn claude_projection(runtime: &RuntimeRecord, bridge_digest: Sha256Digest)
     io(duduclaw_mcp_boundary::config::runtime_projection(registration))
 }
 
+fn validate_claude_presign(policy: &SignedPolicy, bridge: Sha256Digest) -> io::Result<()> {
+    let (runtime, native) = claude_policy_records(policy)?;
+    let acceptance = runtime.mcp_acceptance.as_ref().ok_or_else(denied)?;
+    if acceptance.delivery.is_none() { return validate_claude_acceptance(runtime, native, bridge); }
+    if policy.version != 4 || policy.external_claude.is_none() { return Err(denied()); }
+    acceptance.validate_launch(runtime, native)?;
+    let registration = claude_projection(runtime, bridge)?.registration;
+    acceptance.validate_v2(&io(duduclaw_mcp_boundary::config::ClaudeBridgeV2::new(registration))?)
+}
+
 fn validate_claude_acceptance(runtime: &RuntimeRecord, native: &NativeRecord, bridge_digest: Sha256Digest)
     -> io::Result<()> {
     let projection = claude_projection(runtime, bridge_digest)?;
@@ -362,8 +451,16 @@ pub struct GatewayPublication {
 fn is_false(value: &bool) -> bool { !*value }
 impl GatewayPublication {
     pub fn policy(&self) -> Result<RootPolicy> {
-        RootPolicy::from_verified_publication(self.runtimes.iter().map(RuntimeRecord::to_runtime).collect(),
-            self.entitlements.iter().map(|e| EmployeeEntitlement { employee: e.employee, profiles: e.profiles.clone() }).collect())
+        let mut policy = RootPolicy::from_verified_publication(self.runtimes.iter().map(RuntimeRecord::to_runtime).collect(),
+            self.entitlements.iter().map(|e| EmployeeEntitlement { employee: e.employee, profiles: e.profiles.clone() }).collect())?;
+        for record in &self.runtimes {
+            if record.mcp_acceptance.as_ref().is_some_and(|a| a.delivery.is_some()) {
+                if !self.fresh_claude { return Err(ErrorCode::RuntimeDenied); }
+                crate::gateway_mcp::record_plan(record).map_err(|_| ErrorCode::RuntimeDenied)?;
+                policy = policy.with_sealed_claude(record.profile)?;
+            }
+        }
+        Ok(policy)
     }
     pub fn read(gateway_gid: u32) -> io::Result<Self> {
         // The gateway projection uses a dedicated group, not F's root-only reader.
@@ -407,10 +504,9 @@ fn bundle() -> io::Result<Bundle> {
     if policy.native.len() != policy.runtimes.len() { return Err(denied()); }
     validate_runtime_artifacts(&policy, &manifest)?;
     if policy.version == 4 {
-        let (runtime, native) = claude_policy_records(&policy)?;
         let bridge = manifest.artifacts.iter().find(|a| a.install_target == InstallTarget::McpBridge)
             .ok_or_else(denied)?;
-        validate_claude_acceptance(runtime, native, bridge.sha256)?;
+        validate_claude_presign(&policy, bridge.sha256)?;
     }
     let mut ids = std::collections::BTreeSet::new();
     for profile in &policy.native {
@@ -578,10 +674,9 @@ impl crate::host::Publication for InstalledPublication {
         let runtime_digest = match &runtime.executable {
             Executable::Elf { digest, .. } => *digest, Executable::Script { script_digest, .. } => *script_digest,
         };
-        let projection = os(duduclaw_mcp_boundary::config::runtime_projection(duduclaw_mcp_boundary::config::RuntimeRegistration {
+        let projection = os(acceptance.plan(duduclaw_mcp_boundary::config::RuntimeRegistration {
             runtime: runtime.runtime.clone(), version: runtime.pinned_version.as_str().into(), runtime_digest,
             bridge_digest: bridge.sha256, bridge_executable: "/runtime/duduclaw-mcp-bridge".into() }))?;
-        os(acceptance.validate(&projection))?;
         let native = b.policy.native.iter().find(|n| n.profile == runtime.profile).ok_or(ErrorCode::RuntimeDenied)?;
         os(acceptance.validate_launch(record, native))?;
         let anchor = Path::new(ROOT).join("projections");
@@ -596,7 +691,7 @@ impl crate::host::Publication for InstalledPublication {
         os(crate::registry::root_path(&path, true))?;
         os(File::open(&path).and_then(|f| f.set_permissions(fs::Permissions::from_mode(0o755))))?;
         let directory = os(Directory::open(&path))?;
-        let names: Vec<_> = projection.files.iter().map(duduclaw_mcp_boundary::config::projection_name)
+        let names: Vec<_> = projection.files().iter().map(duduclaw_mcp_boundary::config::projection_name)
             .collect::<std::result::Result<_, _>>().map_err(|_| ErrorCode::RuntimeDenied)?;
         for name in ["mcp.json", "codex-home.toml", "grok-home.toml", "grok-project.toml", "project-mcp.json"] {
             if names.contains(&name) { continue; }
@@ -605,8 +700,8 @@ impl crate::host::Publication for InstalledPublication {
                 Err(_) => return Err(ErrorCode::IsolationUnavailable),
             }
         }
-        for file in projection.files {
-            let name = os(duduclaw_mcp_boundary::config::projection_name(&file))?;
+        for file in projection.files() {
+            let name = os(duduclaw_mcp_boundary::config::projection_name(file))?;
             let temporary = format!("{name}.next");
             match directory.remove(&temporary) {
                 Ok(()) => {}, Err(duduclaw_updated::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {},
@@ -621,11 +716,11 @@ impl crate::host::Publication for InstalledPublication {
         Ok(())
     }
     fn record_mcp_projection(&mut self, plan: &crate::bootstrap::BootstrapPlan, runtime: &PublishedRuntime,
-        mounts: &crate::bootstrap_mounts::PreparedMounts) -> Result<()> {
+        mounts: &crate::bootstrap_mounts::PreparedMounts) -> Result<Option<PendingBridge>> {
         let b = self.checked_bundle()?;
         let record = checked_runtime(&b.policy.runtimes, runtime)?;
         check_plan_runtime(plan, runtime)?;
-        if !runtime.mcp { return Ok(()); }
+        if !runtime.mcp { return Ok(None); }
         let acceptance = record.mcp_acceptance.clone().ok_or(ErrorCode::RuntimeDenied)?;
         let bridge = b.manifest.artifacts.iter().find(|a| a.install_target == InstallTarget::McpBridge).ok_or(ErrorCode::RuntimeDenied)?;
         let runtime_digest = match &runtime.executable {
@@ -635,18 +730,17 @@ impl crate::host::Publication for InstalledPublication {
         let registration = duduclaw_mcp_boundary::config::RuntimeRegistration { runtime: runtime.runtime.clone(),
             version: runtime.pinned_version.as_str().into(), runtime_digest, bridge_digest: bridge.sha256,
             bridge_executable: "/runtime/duduclaw-mcp-bridge".into() };
-        let projection = os(duduclaw_mcp_boundary::config::runtime_projection(registration))?;
-        os(acceptance.validate(&projection))?;
+        let projection = os(acceptance.plan(registration))?;
         let native = b.policy.native.iter().find(|n| n.profile == runtime.profile).ok_or(ErrorCode::RuntimeDenied)?;
         os(acceptance.validate_launch(record, native))?;
         let arguments: Vec<_> = runtime.fixed_args.iter().map(|arg| arg.as_str()).collect();
-        let expected: Vec<_> = projection.arguments.iter().map(String::as_str).collect();
+        let expected: Vec<_> = projection.arguments().iter().map(String::as_str).collect();
         if !arguments.ends_with(&expected) { return Err(ErrorCode::RuntimeDenied); }
         // Reject duplicate override flags before the exact, fixed suffix.
         for arg in arguments.iter().take(arguments.len() - expected.len()) {
             if matches!(*arg, "--mcp-config" | "--strict-mcp-config") { return Err(ErrorCode::RuntimeDenied); }
         }
-        let projection_mount_id = os(crate::bootstrap_mounts::verify_mcp_projection(mounts, &projection))?;
+        let projection_mount_id = os(crate::bootstrap_mounts::verify_mcp_files(mounts, projection.files()))?;
         if let Some(descriptor) = &b.policy.external_claude {
             let expected = os(duduclaw_updated::linux::external_runtime::artifacts(descriptor, &b.manifest))?;
             os(crate::bootstrap_mounts::verify_fresh_runtime(mounts, &b.directory, &expected))?;
@@ -654,14 +748,22 @@ impl crate::host::Publication for InstalledPublication {
             os(crate::bootstrap_mounts::open_verified(mounts.runtime.as_fd(), "duduclaw-mcp-bridge", bridge.sha256, true,
                 std::time::Instant::now() + std::time::Duration::from_secs(15)))?;
         }
-        let report = McpRunReceipt { version: 1, generation: b.generation,
+        let report = McpRunReceipt { version: if projection.sealed_stdin() { 2 } else { 1 }, bridge_ns_pid: None, generation: b.generation,
             boot_id: os(fs::read_to_string("/proc/sys/kernel/random/boot_id"))?.trim().into(),
             checked_boottime_ms: os(crate::host_state::boottime_ms())?, employee: plan.employee, run: plan.run,
             runtime: runtime.runtime.clone(), runtime_version: runtime.pinned_version.as_str().into(), runtime_digest,
             bridge_digest: bridge.sha256, projection_digest: projection.digest(), projection_mount_id,
             recursive_readonly: true, root_owned_ancestors: true, acceptance };
+        if let duduclaw_mcp_boundary::config::BridgePlan::SocketV2(delivery) = projection {
+            if b.policy.version != 4 || b.policy.external_claude.is_none() { return Err(ErrorCode::RuntimeDenied); }
+            let verified = os(crate::bootstrap_mounts::open_verified(mounts.runtime.as_fd(),
+                "duduclaw-mcp-bridge", bridge.sha256, true,
+                std::time::Instant::now() + std::time::Duration::from_secs(15)))?;
+            return Ok(Some(PendingBridge { report, delivery, file: File::from(verified.fd) }));
+        }
         let (_, gid) = os(crate::server::gateway_identity())?;
-        os(crate::host_state::atomic_json(&mcp_path(plan.run), &report, gid, 0o640))
+        os(crate::host_state::atomic_json(&mcp_path(plan.run), &report, gid, 0o640))?;
+        Ok(None)
     }
     fn retire_mcp_projection(&mut self, run: RunHandle) -> Result<()> {
         let path = mcp_path(run);
@@ -967,13 +1069,13 @@ mod tests {
         let projection = duduclaw_mcp_boundary::config::runtime_projection(registration).unwrap();
         let mut acceptance = McpAcceptance { runtime: RuntimeKind::Claude, version: "2.0.0".into(),
             runtime_digest: Sha256Digest([1; 32]), bridge_digest: Sha256Digest([2; 32]),
-            projection_digest: projection.digest(), launch_policy_digest: Sha256Digest([4; 32]), inherited_fd: 3,
+            projection_digest: projection.digest(), launch_policy_digest: Sha256Digest([4; 32]), inherited_fd: Some(3), delivery: None,
             initialize_exit: 0, parent_exec_exit: 0, mcp_child_exec_exit: 0, exclusive_config_exit: 0,
             transcript_digest: Sha256Digest([3; 32]) };
         assert!(acceptance.validate(&projection).is_ok());
         acceptance.mcp_child_exec_exit = 1; assert!(acceptance.validate(&projection).is_err());
-        acceptance.mcp_child_exec_exit = 0; acceptance.inherited_fd = 4; assert!(acceptance.validate(&projection).is_err());
-        acceptance.inherited_fd = 3; acceptance.bridge_digest = Sha256Digest([8; 32]); assert!(acceptance.validate(&projection).is_err());
+        acceptance.mcp_child_exec_exit = 0; acceptance.inherited_fd = Some(4); assert!(acceptance.validate(&projection).is_err());
+        acceptance.inherited_fd = Some(3); acceptance.bridge_digest = Sha256Digest([8; 32]); assert!(acceptance.validate(&projection).is_err());
     }
     #[test]
     #[ignore = "iso_root_: disposable Linux VM; verifies root receipt ownership and mode"]

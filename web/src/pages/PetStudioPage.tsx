@@ -91,6 +91,7 @@ export function PetStudioPage() {
     };
   }, [preview]);
   const [downloading, setDownloading] = useState<'birefnet' | 'silueta' | null>(null);
+  const installingRef = useRef(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const desktop = isTauri();
@@ -110,10 +111,25 @@ export function PetStudioPage() {
           setVisible(undefined);
         }
       });
-    void petModelStatus()
-      .then(setModels)
-      .catch(() => setModels(null));
   }, [desktop]);
+
+  // Runtime/model verification reads the files. Keep it off routine pet events.
+  const statusId = useRef(0);
+  const checkModels = useCallback(async () => {
+    const id = ++statusId.current;
+    try {
+      const status = await petModelStatus();
+      if (id === statusId.current) setModels(status);
+    } catch (e) {
+      if (id === statusId.current) toast.error(formatError(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!desktop) return;
+    void checkModels();
+    return () => { statusId.current++; };
+  }, [desktop, checkModels]);
 
   useEffect(() => {
     if (!desktop) return;
@@ -152,7 +168,7 @@ export function PetStudioPage() {
   const busyRef = useRef(false);
 
   const onGenerate = useCallback(async () => {
-    if (!photoDataUrl || busyRef.current) return;
+    if (!photoDataUrl || busyRef.current || installingRef.current) return;
     busyRef.current = true;
     setGenerating(true);
     try {
@@ -161,6 +177,7 @@ export function PetStudioPage() {
       refresh();
       if (result.removerLabel === 'passthrough' && !external) {
         toast.info(t('pet.studio.noModelWarning'));
+        void checkModels();
       }
     } catch (e) {
       toast.error(formatError(e));
@@ -168,7 +185,7 @@ export function PetStudioPage() {
       busyRef.current = false;
       setGenerating(false);
     }
-  }, [photoDataUrl, name, external, pixelate, refresh, t]);
+  }, [photoDataUrl, name, external, pixelate, refresh, checkModels, t]);
 
   const onActivate = useCallback(
     async (slug: string | null) => {
@@ -216,18 +233,21 @@ export function PetStudioPage() {
 
   const onDownloadModel = useCallback(
     async (variant: 'birefnet' | 'silueta') => {
+      if (installingRef.current) return;
+      installingRef.current = true;
       setDownloading(variant);
       try {
         await petModelDownload(variant);
         toast.success(t('pet.studio.modelDownloaded'));
-        refresh();
       } catch (e) {
         toast.error(formatError(e));
       } finally {
+        await checkModels();
+        installingRef.current = false;
         setDownloading(null);
       }
     },
-    [refresh, t],
+    [checkModels, t],
   );
 
   const header = (
@@ -252,45 +272,45 @@ export function PetStudioPage() {
     );
   }
 
-  const noModel = models && !models.birefnetPresent && !models.siluetaPresent;
+  const unsupported = models?.runtimeSupported === false;
+  const existingModel = models?.birefnetPresent ? 'birefnet' : models?.siluetaPresent ? 'silueta' : null;
+  const repair = models?.runtimeReady === false && existingModel;
+  const setup = models && (unsupported || !existingModel || repair);
 
   return (
     <div className="flex flex-1 flex-col overflow-y-auto">
       {header}
       <div className="mx-auto w-full max-w-3xl space-y-5 p-4 sm:p-6">
-        {/* Model setup hint — only when nothing is installed. */}
-        {noModel && (
+        {setup && (
           <Card>
             <CardHeader>
               <CardTitle>{t('pet.studio.modelSetupTitle')}</CardTitle>
-              <CardDescription>{t('pet.studio.modelSetupBody')}</CardDescription>
+              <CardDescription>
+                {t(unsupported ? 'pet.studio.cutoutUnavailable' : repair ? 'pet.studio.repairBody' : 'pet.studio.modelSetupBody')}
+              </CardDescription>
             </CardHeader>
-            <CardContent className="flex flex-wrap gap-2">
-              <Button
-                variant="outline"
-                disabled={downloading !== null}
-                onClick={() => onDownloadModel('birefnet')}
-              >
-                {downloading === 'birefnet' ? (
-                  <Spinner className="size-4" />
-                ) : (
-                  <DownloadIcon className="size-4" />
+            {!unsupported && (
+              <CardContent className="flex flex-wrap gap-2">
+                {(['birefnet', 'silueta'] as const).map((variant) =>
+                  repair && variant !== existingModel ? null : (
+                    <Button
+                      key={variant}
+                      variant="outline"
+                      disabled={downloading !== null || generating}
+                      onClick={() => onDownloadModel(variant)}
+                    >
+                      {downloading === variant ? (
+                        <Spinner className="size-4" />
+                      ) : (
+                        <DownloadIcon className="size-4" />
+                      )}
+                      {t(repair ? 'pet.studio.repairRuntime' : variant === 'birefnet'
+                        ? 'pet.studio.downloadBirefnet' : 'pet.studio.downloadSilueta')}
+                    </Button>
+                  )
                 )}
-                {t('pet.studio.downloadBirefnet')}
-              </Button>
-              <Button
-                variant="outline"
-                disabled={downloading !== null}
-                onClick={() => onDownloadModel('silueta')}
-              >
-                {downloading === 'silueta' ? (
-                  <Spinner className="size-4" />
-                ) : (
-                  <DownloadIcon className="size-4" />
-                )}
-                {t('pet.studio.downloadSilueta')}
-              </Button>
-            </CardContent>
+              </CardContent>
+            )}
           </Card>
         )}
 
@@ -384,7 +404,7 @@ export function PetStudioPage() {
             <div className="flex gap-2">
               <Button
                 variant="brand"
-                disabled={!photoDataUrl || generating}
+                disabled={!photoDataUrl || generating || downloading !== null}
                 onClick={() => void onGenerate()}
               >
                 {generating ? <Spinner className="size-4" /> : <SparklesIcon className="size-4" />}

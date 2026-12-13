@@ -371,8 +371,12 @@ fn verify_projection_entries(directory: BorrowedFd<'_>, expected: &BTreeMap<&str
 /// ancestors are read back separately. Writable native config is never accepted.
 pub(crate) fn verify_mcp_projection(mounts: &PreparedMounts,
     projection: &duduclaw_mcp_boundary::config::RuntimeProjection) -> io::Result<u64> {
+    verify_mcp_files(mounts, &projection.files)
+}
+pub(crate) fn verify_mcp_files(mounts: &PreparedMounts,
+    files: &[duduclaw_mcp_boundary::config::ProjectionFile]) -> io::Result<u64> {
     let mut expected = BTreeMap::new();
-    for entry in &projection.files {
+    for entry in files {
         let name = duduclaw_mcp_boundary::config::projection_name(entry).map_err(|_| invalid())?;
         if expected.insert(name, entry.contents.clone()).is_some() { return Err(invalid()); }
     }

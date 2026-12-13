@@ -182,7 +182,7 @@ def check_evidence(directory, arch, version, source_commit, root_pin, row, verif
     exact_keys(readback, current if PRESIGN.required(version) or set(readback) == set(current) else legacy)
     capture = readback["acceptance"]
     if (not isinstance(capture, dict) or capture != verified["claude_acceptance"]
-            or capture.get("runtime") != "claude"
+            or capture.get("runtime") != {"kind": "claude"}
             or readback["arch"] != arch
             or readback["external_claude"] != verified["external_claude"]
             or digest_bytes(readback["policy_sha256"]) != digests["runtime-isolation-policy-v1"]

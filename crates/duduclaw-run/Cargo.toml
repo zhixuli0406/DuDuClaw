@@ -14,6 +14,7 @@ sha2 = "0.10"
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 landlock = "0.4.5"
+rustix = { version = "1.1.4", features = ["net"] }
 
 [lints]
 workspace = true

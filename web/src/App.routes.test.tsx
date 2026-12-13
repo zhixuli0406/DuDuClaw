@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router';
 import { IntlProvider } from 'react-intl';
 import en from '@/i18n/en.json';
@@ -22,8 +22,8 @@ import type { SystemStatus } from '@/lib/api';
 const AGENTS = [{ name: 'nova', display_name: 'Nova', status: 'active', role: 'main', sandboxed: false }];
 
 function LocationProbe() {
-  const { pathname, search, hash } = useLocation();
-  return <div data-testid="loc">{pathname + search + hash}</div>;
+  const { pathname, search, hash, key } = useLocation();
+  return <div data-testid="loc" data-entry={key}>{pathname + search + hash}</div>;
 }
 
 function renderAppAt(path: string) {
@@ -455,4 +455,72 @@ it('gates approval confirmation on Personal', async () => {
   setEdition('personal');
   await expectLandsOn('/approvals/confirm', '/');
   expect(screen.queryByRole('heading', { name: en['approvalConfirm.title'] })).not.toBeInTheDocument();
+});
+
+describe('desktop pet studio menu', () => {
+  const { firstRunStatus, tryLocalSession } = useAuthStore.getState();
+  const event = 'pet://open-studio';
+  const listeners = new Set<() => void>();
+  let last: (() => void) | undefined;
+
+  beforeEach(() => {
+    useAuthStore.setState({ firstRunStatus: async () => false, tryLocalSession: async () => false });
+    last = undefined;
+    listeners.clear();
+    vi.stubGlobal('__TAURI__', {
+      core: {
+        invoke: async (cmd: string) => {
+          if (cmd === 'pet_list' || cmd === 'gateway_discover') return [];
+          if (cmd === 'pet_model_status') return { runtimeSupported: false };
+          if (cmd === 'gateway_local_status') return { state: 'stopped' };
+          return null;
+        },
+      },
+      event: {
+        listen: async (name: string, callback: () => void) => {
+          if (name === event) {
+            listeners.add(callback);
+            last = callback;
+          }
+          return () => { listeners.delete(callback); };
+        },
+      },
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    useAuthStore.setState({ firstRunStatus, tryLocalSession });
+  });
+
+  it.each(['/mascot-overlay', '/gateway-picker', '/login'])(
+    'leaves %s in place when the native menu fires',
+    async (path) => {
+      useAuthStore.setState({ isAuthenticated: false, user: null });
+      renderAppAt(path);
+      await act(async () => { for (const fire of [...listeners]) fire(); });
+      expect(screen.getByTestId('loc').textContent).toBe(path);
+      expect(listeners.size).toBe(0);
+    },
+  );
+
+  it('navigates the authenticated dashboard once and ignores a delayed event after logout', async () => {
+    renderAppAt('/world');
+    await waitFor(() => expect(listeners.size).toBe(1));
+    await act(async () => { for (const fire of [...listeners]) fire(); });
+    await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/pet-studio'));
+    const entry = screen.getByTestId('loc').dataset.entry;
+    expect(entry).toBeTruthy();
+    const delayed = last!;
+    await act(async () => delayed());
+    expect(screen.getByTestId('loc').dataset.entry).toBe(entry);
+    await act(async () => { useAuthStore.setState({ isAuthenticated: false, user: null }); });
+    await waitFor(() => expect(listeners.size).toBe(0));
+    const loginEntry = screen.getByTestId('loc').dataset.entry;
+    const loggedOut = screen.getByTestId('loc').textContent;
+    expect(loggedOut).toMatch(/^\/login/);
+    await act(async () => delayed());
+    expect(screen.getByTestId('loc').textContent).toBe(loggedOut);
+    expect(screen.getByTestId('loc').dataset.entry).toBe(loginEntry);
+  });
 });

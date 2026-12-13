@@ -117,6 +117,8 @@ pub struct GeneratedPet {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelStatus {
+    pub runtime_supported: bool,
+    pub runtime_ready: bool,
     pub birefnet_present: bool,
     pub silueta_present: bool,
     pub birefnet_url: String,
@@ -359,20 +361,33 @@ fn encode_image_data_url(path: &std::path::Path) -> Option<String> {
     Some(format!("data:{mime};base64,{b64}"))
 }
 
-/// Which local segmentation models are installed.
+/// Hashing a model and the native runtime must not block the UI thread.
 #[tauri::command]
-pub fn pet_model_status() -> ModelStatus {
-    ModelStatus {
-        birefnet_present: BIREFNET_LITE.is_present(),
-        silueta_present: SILUETA.is_present(),
-        birefnet_url: BIREFNET_LITE.url.to_string(),
-        silueta_url: SILUETA.url.to_string(),
-    }
+pub async fn pet_model_status() -> Result<ModelStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "windows"))]
+        let (runtime_supported, runtime_ready, birefnet_present, silueta_present) = {
+            use duduclaw_pets::setup;
+            (setup::supported(), setup::runtime_ready(),
+             setup::model_ready(&BIREFNET_LITE), setup::model_ready(&SILUETA))
+        };
+        #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "windows")))]
+        let (runtime_supported, runtime_ready, birefnet_present, silueta_present) =
+            (false, false, false, false);
+        ModelStatus {
+            runtime_supported,
+            runtime_ready,
+            birefnet_present,
+            silueta_present,
+            birefnet_url: BIREFNET_LITE.url.to_string(),
+            silueta_url: SILUETA.url.to_string(),
+        }
+    })
+    .await
+    .map_err(|e| format!("model status task failed: {e}"))
 }
 
-/// Download a segmentation model to `~/.duduclaw/models/`. `variant` is
-/// `"birefnet"` or `"silueta"`. Returns the downloaded file's SHA-256. Runs on a
-/// blocking thread (network + disk). NOT triggered at build time.
+/// Install or repair the shared runtime and the explicitly selected model.
 #[tauri::command]
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "windows"))]
 pub async fn pet_model_download(variant: String) -> Result<String, String> {
@@ -381,8 +396,9 @@ pub async fn pet_model_download(variant: String) -> Result<String, String> {
         "silueta" => &SILUETA,
         other => return Err(format!("unknown model variant: {other}")),
     };
+    duduclaw_pets::setup::ensure_runtime().await.map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        duduclaw_pets::download_model(spec).map_err(|e| e.to_string())
+        duduclaw_pets::setup::prepare_model(spec).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("download task failed: {e}"))?

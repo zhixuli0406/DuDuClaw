@@ -17,6 +17,7 @@ pub(super) mod private;
 
 const FORMAT: &str = "duduclaw-claude-mcp-live-v1";
 const PRIVATE_FORMAT: &str = "duduclaw-claude-mcp-private-v1";
+const PRIVATE_V2: &str = "duduclaw-claude-mcp-private-v2";
 const TOOL: &str = "release_acceptance_nonce";
 const MAX_LINE: usize = 16 * 1024;
 const RUNTIME: &str = "/runtime/runtime-vendor-claude";
@@ -37,6 +38,21 @@ struct Transcript {
     exchanges: Vec<Exchange>,
     #[serde(default, deserialize_with = "present_private", skip_serializing_if = "Option::is_none")]
     private: Option<PrivateProof>,
+    #[serde(default, deserialize_with = "present_binding", skip_serializing_if = "Option::is_none")]
+    handoff: Option<SocketHandoff>,
+}
+
+// This per-run witness stays private. Only its transcript hash and protocol
+// selection enter the signed policy, never host PIDs or socket inodes.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SocketHandoff {
+    status: u8,
+    bridge_pid: u32,
+    bridge_ns_pid: u32,
+    runtime_fd: i32,
+    bridge_fd: i32,
+    socket_inode: u64,
 }
 
 fn present_private<'de, D: serde::Deserializer<'de>>(source: D) -> std::result::Result<Option<PrivateProof>, D::Error> {
@@ -68,13 +84,15 @@ enum WitnessScope<'a> {
     Installed,
     #[cfg_attr(not(all(feature = "claude-presign", debug_assertions)), allow(dead_code))]
     Private(&'a str, &'a PrivateProof),
+    #[cfg_attr(not(all(feature = "claude-presign", debug_assertions)), allow(dead_code))]
+    PrivateLaunch(&'a str),
 }
 
 impl WitnessScope<'_> {
     fn group(&self, pid: u32) -> io::Result<String> {
         match self {
             Self::Installed => cgroup_for(pid),
-            Self::Private(expected, _) => {
+            Self::Private(expected, _) | Self::PrivateLaunch(expected) => {
                 let text = proc_text(&format!("/proc/{pid}/cgroup"), 4096)?;
                 let group = crate::accounts::unified_cgroup(&text)?.strip_prefix('/').ok_or_else(denied)?;
                 if !matches_private_group(group, expected) { return Err(denied()); }
@@ -140,6 +158,7 @@ pub(super) fn collect(
         witness: None,
         exchanges: Vec::with_capacity(4),
         private: None,
+        handoff: None,
     };
     if !valid_boot_id(&transcript.boot_id) {
         return Err(denied());
@@ -282,6 +301,9 @@ pub(super) fn inspect(
     trampoline: Sha256Digest,
 ) -> io::Result<(McpAcceptance, &'static str)> {
     let value: Transcript = io(serde_json::from_slice(bytes))?;
+    if value.format == PRIVATE_V2 {
+        return Ok((readback_scoped(bytes, runtime, native, bridge, trampoline, true)?, PRIVATE_V2));
+    }
     if value.format == PRIVATE_FORMAT {
         return Ok((readback_scoped(bytes, runtime, native, bridge, trampoline, true)?, PRIVATE_FORMAT));
     }
@@ -298,13 +320,17 @@ fn readback_scoped(
 ) -> io::Result<McpAcceptance> {
     let value: Transcript = io(serde_json::from_slice(bytes))?;
     let projection = claude_projection(runtime, bridge)?;
+    let v2 = value.format == PRIVATE_V2;
+    let digest = if v2 {
+        io(duduclaw_mcp_boundary::config::ClaudeBridgeV2::new(projection.registration.clone()))?.digest()
+    } else { projection.digest() };
     if value.private.is_some() != private || !value.valid_scope()
         || value.arch != std::env::consts::ARCH
         || !valid_boot_id(&value.boot_id)
         || value.trampoline != trampoline
         || value.bridge != bridge
         || value.runtime != projection.registration.runtime_digest
-        || value.projection != projection.digest()
+        || value.projection != digest
         || value.launch != launch_policy_digest(runtime, native)?
         || value.nonce.len() != 32
         || !value
@@ -329,7 +355,8 @@ fn readback_scoped(
         bridge_digest: value.bridge,
         projection_digest: value.projection,
         launch_policy_digest: value.launch,
-        inherited_fd: 3,
+        inherited_fd: (!v2).then_some(3),
+        delivery: v2.then_some(ClaudeDelivery::SocketV2),
         initialize_exit: 0,
         parent_exec_exit: 0,
         mcp_child_exec_exit: 0,
@@ -343,10 +370,17 @@ impl Transcript {
         let Some(witness) = self.witness.as_ref().filter(|witness| witness.valid_identities()) else {
             return false;
         };
+        match (self.format.as_str(), &self.handoff) {
+            (PRIVATE_V2, Some(h)) if h.status == duduclaw_isolation::claude_bridge::STATUS
+                && h.bridge_pid == witness.bridge_pid && (2..=4_194_304).contains(&h.bridge_ns_pid)
+                && h.runtime_fd == 3 && h.bridge_fd == 3 && h.socket_inode == witness.runtime_socket => {}
+            (FORMAT | PRIVATE_FORMAT, None) => {}
+            _ => return false,
+        }
         match (self.format.as_str(), &self.private) {
             (FORMAT, None) => witness.cgroup.rsplit('/').next()
                 .is_some_and(|name| crate::systemd::parse_run_unit(name).is_some()),
-            (PRIVATE_FORMAT, Some(proof)) => {
+            (PRIVATE_FORMAT | PRIVATE_V2, Some(proof)) => {
                 matches_private_group(&witness.cgroup, &private_group(proof.employee, proof.run))
                     && (duduclaw_isolation::ids::EMPLOYEE_UID_MIN..=duduclaw_isolation::ids::EMPLOYEE_UID_MAX).contains(&proof.uid)
                     && crate::storage::valid_employee_uid(proof.uid)

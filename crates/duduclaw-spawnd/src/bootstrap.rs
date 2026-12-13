@@ -249,6 +249,9 @@ pub struct PreparedBootstrap { pub bootstrap_for_unit: std::os::fd::OwnedFd }
 /// every original descriptor; no inherited root fd remains after cleanup.
 #[cfg(target_os = "linux")]
 pub trait Trampoline: Send {
+    fn arm_bridge(&mut self, _: RunHandle, _: &std::fs::File,
+        _: &duduclaw_mcp_boundary::config::ClaudeBridgeV2) -> Result<()> { Err(ErrorCode::IsolationUnavailable) }
+    fn bridge_pid(&self, _: RunHandle) -> Result<u32> { Err(ErrorCode::IsolationUnavailable) }
     fn readiness(&mut self) -> Result<TrampolineReadiness>;
     fn prepare(&mut self, plan: BootstrapPlan, sealed_plan: std::os::fd::OwnedFd, mounts: crate::bootstrap_mounts::PreparedMounts,
         inputs: Vec<std::os::fd::OwnedFd>, stdin: Option<std::os::fd::OwnedFd>, mcp: Option<std::os::fd::OwnedFd>,

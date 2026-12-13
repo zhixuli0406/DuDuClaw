@@ -68,6 +68,43 @@ class InitialRootTests(unittest.TestCase):
                          list(hashlib.sha256(bytes(self.roots[0]["public_blob"])).digest()))
         self.assertEqual(self.raw, META.SIGNER.canonical_bytes(json.loads(self.raw)))
 
+    def test_synthetic_p256_roles_are_distinct_and_require_uv(self):
+        fixtures = ROOT / "crates/duduclaw-updated/tests/fixtures"
+        r1 = META.parse_public_key((fixtures / "synthetic-p256-root.pub").read_bytes(), META.ROOT_APPLICATION)
+        target = META.parse_public_key((fixtures / "synthetic-p256-release.pub").read_bytes(), META.TARGET_APPLICATION)
+        self.assertEqual(r1["algorithm"], "sk_ecdsa_sha2_nistp256")
+        roots = [r1, *self.roots[1:]]
+        doc = META.build_root(roots, target, 1, EXPIRY, now=NOW)
+        self.assertEqual(doc["root_threshold"], 2)
+        self.assertEqual(len(doc["root_keys"]), 3)
+        blob = bytes(r1["public_blob"])
+        sig = (fixtures / "synthetic-p256-root.sig").read_text()
+        self.assertEqual(META.signature_signer(sig, {blob: r1["algorithm"]}), blob)
+        raw = base64.b64decode("".join(sig.splitlines()[1:-1]))
+        for flags in (0, 1, 4, 7, 0x85):
+            data = raw[:-5] + bytes([flags]) + raw[-4:]
+            enc = base64.b64encode(data).decode()
+            changed = "\n".join([sig.splitlines()[0], *[enc[i:i+70] for i in range(0,len(enc),70)], sig.splitlines()[-1]])
+            with self.assertRaisesRegex(ValueError, "presence"):
+                META.signature_signer(changed, {blob: r1["algorithm"]})
+
+    def test_p256_rejects_wrong_curve_role_and_duplicate_point(self):
+        file = ROOT / "crates/duduclaw-updated/tests/fixtures/synthetic-p256-root.pub"
+        key = META.parse_public_key(file.read_bytes(), META.ROOT_APPLICATION)
+        fields = META.ssh_strings(bytes(key["public_blob"]), 4)
+        with self.assertRaisesRegex(ValueError, "application"):
+            META.parse_public_key(file.read_bytes(), META.TARGET_APPLICATION)
+        def other(curve, point):
+            data = b"".join(map(ssh_string, [META.SK_P256, curve, point, META.TARGET_APPLICATION.encode()]))
+            return META.public_key(data, META.TARGET_APPLICATION, META.SK_P256)[0]
+        duplicate = other(fields[1], fields[2])
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            META.build_root([key, *self.roots[1:]], duplicate, 1, EXPIRY, now=NOW)
+        for curve, point in ((b"nistp384", fields[2]), (fields[1], b"\x04" + bytes(64)),
+                             (fields[1], b"\x02" + fields[2][1:33])):
+            with self.assertRaises(ValueError):
+                other(curve, point)
+
     def test_duplicate_root_and_reused_ed25519_point(self):
         with self.assertRaisesRegex(ValueError, "all be distinct"):
             META.build_root([*self.roots[:2], self.roots[1]], self.target, 1, EXPIRY, now=NOW)

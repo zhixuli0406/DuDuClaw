@@ -39,7 +39,7 @@ pub struct EmployeeEntitlement {
 pub struct HelperEntry<'a> { pub index: u8, pub binding: &'a crate::helper_policy::HelperBinding, pub runtime: &'a PublishedRuntime }
 
 #[derive(Clone)]
-pub struct RootPolicy { runtimes: Vec<PublishedRuntime>, employees: BTreeMap<EmployeeId, Vec<ProfileId>>,
+pub struct RootPolicy { sealed_claude: Option<ProfileId>, runtimes: Vec<PublishedRuntime>, employees: BTreeMap<EmployeeId, Vec<ProfileId>>,
     launchers: BTreeMap<[u8; 32], crate::helper_policy::LauncherRecord> }
 impl RootPolicy {
     /// Attach the parent profiles' signed helper allowlists after checks 1–7
@@ -115,7 +115,16 @@ impl RootPolicy {
                 || entitlement.profiles.iter().any(|profile| !profiles.contains(&(profile.0).0) || !assigned.insert((profile.0).0))
                 || employees.insert(entitlement.employee, entitlement.profiles).is_some() { return Err(ErrorCode::RuntimeDenied); }
         }
-        Ok(Self { runtimes, employees, launchers: BTreeMap::new() })
+        Ok(Self { sealed_claude: None, runtimes, employees, launchers: BTreeMap::new() })
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_sealed_claude(mut self, profile: ProfileId) -> Result<Self> {
+        let [runtime] = self.runtimes.as_slice() else { return Err(ErrorCode::RuntimeDenied); };
+        if runtime.runtime != RuntimeKind::Claude || runtime.profile != profile || !runtime.mcp || runtime.pty_allowed {
+            return Err(ErrorCode::RuntimeDenied);
+        }
+        self.sealed_claude = Some(profile);
+        Ok(self)
     }
     pub fn derive(&self, employee: EmployeeId, request: &RuntimeKind, pty: bool) -> Result<(&PublishedRuntime, LaunchPolicy)> {
         let profiles = self.employees.get(&employee).ok_or(ErrorCode::RuntimeDenied)?;
@@ -126,7 +135,7 @@ impl RootPolicy {
         let policy = LaunchPolicy { queue_class: runtime.queue_class, queue_ms: runtime.timeouts.queue_ms,
             startup_ms: runtime.timeouts.startup_ms, runtime_ms: runtime.timeouts.runtime_ms,
             pty_idle_ms: if pty { Some(runtime.timeouts.pty_idle_ms.ok_or(ErrorCode::RuntimeDenied)?) } else { None },
-            ptys: runtime.resources.ptys, pty_size: pty.then_some(duduclaw_isolation::execution::PtySize { rows: 24, columns: 80 }), delivery: IoDelivery { mcp: runtime.mcp, pty } };
+            ptys: runtime.resources.ptys, pty_size: pty.then_some(duduclaw_isolation::execution::PtySize { rows: 24, columns: 80 }), delivery: IoDelivery { sealed_stdin: self.sealed_claude == Some(runtime.profile), mcp: runtime.mcp, pty } };
         policy.validate()?;
         Ok((runtime, policy))
     }

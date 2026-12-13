@@ -425,17 +425,17 @@ duduclaw-cli/secaudit/scanners/mod.rs::run_gitleaks#1|non-security|State/file pu
 duduclaw-cli/secaudit/scanners/mod.rs::run_semgrep#1|non-security|State/file publication; no model or process terminal|ef2f1577c885e444|publication:create=1
 duduclaw-cli/secaudit/scanners/semgrep.rs::create#1|non-security|State/file publication; no model or process terminal|92472aa6736e959c|publication:write=1
 duduclaw-cli/secaudit/scanners/semgrep.rs::drop#1|non-security|State/file publication; no model or process terminal|00e24dac961b2d37|publication:remove_file=1
+duduclaw-cli/service/protected_linux_activation.rs::prepare_gateway_home#1|non-security|Stages local license data and renames the gateway home, no model binding or process dispatch|9a4f80568bd1188a|publication:create_new=1,publication:rename=1,publication:write=1,publication:write_all=1
 duduclaw-cli/service/protected_linux_fresh.rs::clear_pending#1|non-security|State/file publication; no model or process terminal|a5abef14c73c7856|publication:remove_file=1
 duduclaw-cli/service/protected_linux_fresh.rs::mark_pending#1|non-security|State/file publication; no model or process terminal|a2665ffd915dd7be|publication:write_all=1
 duduclaw-cli/service/protected_linux_install.rs::atomic_install#1|non-security|State/file publication; no model or process terminal|a695682c03ec802f|publication:persist=1,publication:write=1
-duduclaw-cli/service/protected_linux_install.rs::install#1|non-security|State/file publication; no model or process terminal|e78f5d32e203d695|publication:copy=2,publication:write_all=2
 duduclaw-cli/service/protected_linux_install.rs::install_isolation_support_if_published#1|non-security|State/file publication; no model or process terminal|a39c2c467dd1025a|publication:write_all=1
 duduclaw-cli/service/protected_linux_install.rs::invalidate_recovery_bound#1|non-security|State/file publication; no model or process terminal|eda5ad453b486656|publication:remove_file=1
 duduclaw-cli/service/protected_linux_install.rs::mkdir#1|non-security|State/file publication; no model or process terminal|0a1bcadcb926c354|publication:create=1
 duduclaw-cli/service/protected_linux_install.rs::prepare_version#1|non-security|State/file publication; no model or process terminal|564c547666c1f0f5|publication:write_all=1
 duduclaw-cli/service/protected_linux_install.rs::record_floor#1|non-security|State/file publication; no model or process terminal|195f1219ecc2d634|publication:remove_file=1,publication:write_all=1
 duduclaw-cli/service/protected_linux_install.rs::reload_and_certify_recovery#1|non-security|State/file publication; no model or process terminal|a27f5773dbd50970|publication:write_all=1
-duduclaw-cli/service/protected_linux_install.rs::uninstall#1|non-security|State/file publication; no model or process terminal|6fad7da5e84df1cb|publication:remove_file=1
+duduclaw-cli/service/protected_linux_install.rs::uninstall#1|non-security|Removes local protected installation files, no model or process dispatch|fbeec5d56296bfcd|publication:remove_file=1
 duduclaw-cli/service/protected_linux_install.rs::update_text_if_different#1|non-security|State/file publication; no model or process terminal|860df536b5b764cf|publication:write_all=1
 duduclaw-cli/service/protected_linux_install.rs::version_lock#1|non-security|State/file publication; no model or process terminal|a11b0e63695e70fd|publication:create=1,publication:truncate=1,publication:write=1
 duduclaw-cli/service/protected_linux_install.rs::write_mode_marker#1|non-security|State/file publication; no model or process terminal|855547e00dd44320|publication:write_all=1
@@ -1366,7 +1366,7 @@ duduclaw-gateway/handlers/migration_authority_artifacts.rs::read_back#1|non-secu
 duduclaw-gateway/handlers/migration_authority_categories.rs::read_back#2|non-security|State/file publication; no model or process terminal|f1812fc7a8db9193|publication:write=1
 duduclaw-gateway/handlers/migration_authority_config_receipt.rs::record_config_file#1|non-security|SQLite execute; database mutation only|6a74474034e03c66|transport:execute=1
 duduclaw-gateway/handlers/migration_authority_data_grants.rs::read_back#1|non-security|State/file publication; no model or process terminal|699598922ef59e2c|publication:write=1
-duduclaw-gateway/handlers/migration_authority_employee.rs::employee_effect#1|non-security|State/file publication; no model or process terminal|b63aecd7efa6f15b|publication:write=1
+duduclaw-gateway/handlers/migration_authority_employee.rs::employee_effect#1|non-security|Seat admission callback for migration receipt and membership changes, not a model binding writer|e469188a5cb8eead|publication:write=1
 duduclaw-gateway/handlers/migration_authority_employee.rs::run#1|non-security|State/file publication; no model or process terminal|ee638a44ac8455da|publication:write=1
 duduclaw-gateway/handlers/migration_authority_employee.rs::save_confirmed_receipt_gated#1|non-security|SQLite execute; database mutation only|c7183e932793ce06|transport:execute=1
 duduclaw-gateway/handlers/migration_confirmations_rpc.rs::handle_migration_confirmations#1|non-security|State/file publication; no model or process terminal|9d392fa749cfe6ea|publication:write=1
@@ -1468,6 +1468,7 @@ duduclaw-gateway/isolation_lifecycle.rs::remove_shared_bindings_under#1|non-secu
 duduclaw-gateway/isolation_mcp.rs::attach#1|non-security|Rust task/thread scheduling; no model or OS process terminal|0d80080338d776d5|transport:spawn=1
 duduclaw-gateway/isolation_mcp.rs::start#1|non-security|Rust task/thread scheduling; no model or OS process terminal|0d07120f99dd7dc8|transport:spawn=1
 duduclaw-gateway/isolation_mcp/boot.rs::prepare_launch#1|non-security|State/file publication; no model or process terminal|01551f2aff9cd062|publication:create=1
+duduclaw-gateway/isolation_mcp/boot_claude_probes.rs::publish_gateway_readiness#1|non-security|Writes a local readiness observation via scratch and rename, status is the isolation cache|c70b399f6d3683c6|publication:create_new=1,publication:remove_file=1,publication:rename=1,publication:write=1,transport:status=1
 duduclaw-gateway/isolation_mcp/runtime.rs::write_prompt#1|non-security|State/file publication; no model or process terminal|930b1285548f3e02|publication:write_all=1
 duduclaw-gateway/isolation_mcp/selectors.rs::apply#1|non-security|State/file publication; no model or process terminal|0a63778232a4c8ba|publication:bind=1
 duduclaw-gateway/isolation_mcp/test_support.rs::ensure_stores#1|non-security|State/file publication; no model or process terminal|bdd67e938c38c196|publication:create=1,publication:create_new=1,publication:write=1
@@ -2167,6 +2168,12 @@ duduclaw-isolation-storage/linux.rs::open#1|non-security|State/file publication;
 duduclaw-isolation-storage/linux.rs::provision#1|non-security|State/file publication; no model or process terminal|19398d3fb353641f|publication:persist=2
 duduclaw-isolation-storage/linux.rs::quarantine#1|non-security|State/file publication; no model or process terminal|2845acff54627370|publication:persist=1
 duduclaw-isolation-storage/linux.rs::resize_steps#1|non-security|State/file publication; no model or process terminal|3954b593b9fb7187|publication:persist=2
+duduclaw-isolation/bin/probe.rs::connect_from#1|non-security|Binds the local source socket for the SSH isolation probe, no model call|cebff6d7d922f033|publication:bind=1
+duduclaw-isolation/bin/probe.rs::create#1|non-security|Creates a mode 0700 scratch directory for the SSH probe|7d45c89dad9aa414|publication:create=1
+duduclaw-isolation/bin/probe.rs::drop#1|non-security|Cleans the SSH probe workspace on drop|6d753913625c322f|publication:remove_file=1
+duduclaw-isolation/bin/probe.rs::free_port#1|non-security|Binds an ephemeral loopback listener for the SSH probe|2cf0ef6ef372a298|publication:bind=1
+duduclaw-isolation/bin/probe.rs::main#3|non-security|Emits the SSH probe success record to stdout|4e83c929c56ae98d|publication:write_all=1
+duduclaw-isolation/bin/probe.rs::output_file#1|non-security|Creates exclusive mode 0600 probe output files|2d3d1be76740f9b2|publication:create_new=1,publication:write=1
 duduclaw-isolation/ipc.rs::encode#1|non-security|State/file publication; no model or process terminal|18a79dd808c965c7|publication:write=1
 duduclaw-knowledge/acl.rs::set_acl#1|non-security|SQLite execute; database mutation only|192ae5b6d67d37f5|transport:execute=3
 duduclaw-knowledge/agent_own.rs::archive#1|non-security|SQLite execute; database mutation only|60a59f13aa98817b|transport:execute=3
@@ -2212,6 +2219,7 @@ duduclaw-knowledge/sources.rs::set_status#1|non-security|SQLite execute; databas
 duduclaw-knowledge/store.rs::create_collection_in#1|non-security|SQLite execute; database mutation only|8c6792e2387e43a2|transport:execute=2
 duduclaw-knowledge/store.rs::delete_collection#1|non-security|SQLite execute; database mutation only|5688b7d1d24f504a|transport:execute=2
 duduclaw-knowledge/store.rs::update_collection_checked#1|non-security|SQLite execute; database mutation only|09c7053da97004d4|transport:execute=1
+duduclaw-license/bin/duduclaw-test-license.rs::write_new#1|non-security|Writes exclusive mode 0600 TEST issuer or license files, no inference or process handoff|033ea52ef8f2f22c|publication:create_new=1,publication:write=1,publication:write_all=1
 duduclaw-license/storage.rs::atomic_write#1|non-security|State/file publication; no model or process terminal|303c66f0e3126e20|publication:write_all=1
 duduclaw-license/storage.rs::open_lock#1|non-security|State/file publication; no model or process terminal|859d94333d201e04|publication:create=1,publication:truncate=1,publication:write=1
 duduclaw-license/storage.rs::persist_temporary#1|non-security|State/file publication; no model or process terminal|ae650f214fa6fd62|publication:persist=2
@@ -2245,7 +2253,6 @@ duduclaw-maint-tools/sanitize.rs::pump_filtered#1|non-security|State/file public
 duduclaw-maint-tools/system.rs::print#1|non-security|State/file publication; no model or process terminal|4e3238e7019f36ec|publication:write_all=1
 duduclaw-maint-tools/system.rs::stream_logs#1|non-security|State/file publication; no model or process terminal|7228d7e5f4f852ff|publication:write_all=1
 duduclaw-maint-tools/system.rs::warn#1|non-security|State/file publication; no model or process terminal|e670782da31ff4be|publication:write_all=1
-duduclaw-mcp-boundary/bin/duduclaw-mcp-bridge.rs::main#1|non-security|Rust task/thread scheduling; no model or OS process terminal|659b31f4d2e32084|publication:copy=1,publication:write_all=1,transport:spawn=1
 duduclaw-mcp-boundary/bindings.rs::add_shared_member#1|non-security|SQLite execute; database mutation only|601775e250083b53|transport:execute=1
 duduclaw-mcp-boundary/bindings.rs::advance_principal#1|non-security|SQLite execute; database mutation only|ad93179379c79eaa|transport:execute=1
 duduclaw-mcp-boundary/bindings.rs::create_employee#1|non-security|SQLite execute; database mutation only|60bf844b92e9fbbd|transport:execute=2
@@ -2277,7 +2284,6 @@ duduclaw-mcp-boundary/forks.rs::request_cancel#1|non-security|SQLite execute; da
 duduclaw-mcp-boundary/forks.rs::select#1|non-security|SQLite execute; database mutation only|478f41ff380f9f8e|transport:execute=2
 duduclaw-mcp-boundary/forks.rs::started#1|non-security|SQLite execute; database mutation only|a9020eb9bf747d64|transport:execute=1
 duduclaw-mcp-boundary/forks.rs::uncertain#1|non-security|SQLite execute; database mutation only|aa0c0194908f7cb3|transport:execute=1
-duduclaw-mcp-boundary/protected_launch.rs::activate#1|non-security|Rust task/thread scheduling; no model or OS process terminal|8c94a8a4ab3ed4ff|transport:spawn=1
 duduclaw-mcp-boundary/recording_jobs.rs::finish#1|non-security|SQLite execute; database mutation only|9dbd6bc708595af2|transport:execute=1
 duduclaw-mcp-boundary/recording_jobs.rs::insert#1|non-security|SQLite execute; database mutation only|8de4c3d747c328b8|transport:execute=3
 duduclaw-mcp-boundary/recording_jobs.rs::mark_stop#1|non-security|SQLite execute; database mutation only|bf15895306d3939c|transport:execute=1
@@ -2485,6 +2491,7 @@ duduclaw-pets/pack.rs::save_procedural_pack#1|non-security|State/file publicatio
 duduclaw-pets/pack.rs::save_sprite_pack#1|non-security|State/file publication; no model or process terminal|18ab55c20d5ff70f|publication:write=2
 duduclaw-pets/pack.rs::set_active_slug#1|non-security|State/file publication; no model or process terminal|2e4c1312857a05fc|publication:write=1
 duduclaw-pets/pack.rs::write_manifest#1|non-security|State/file publication; no model or process terminal|b6e61f720160f52f|publication:write=1
+duduclaw-pets/segmentation/silueta_resize.rs::resize#1|non-security|ONNX ComputeContext.output obtains a local image tensor for bilinear interpolation, without process execution or network I/O|56fa92f423345430|transport:output=1
 duduclaw-redaction/audit.rs::append_line#1|non-security|State/file publication; no model or process terminal|8dc8347b03683b3f|publication:create=1,publication:rename=1,publication:write_all=2
 duduclaw-redaction/dashboard.rs::publish_private#1|non-security|State/file publication; no model or process terminal|bdfa985c9ff18ebe|publication:create_new=1,publication:remove_file=1,publication:rename=1,publication:write=1,publication:write_all=1
 duduclaw-redaction/gc.rs::cancel#1|non-security|In-process channel delivery; no provider HTTP terminal|dcaf4c115222b557|transport:send=1
@@ -2524,8 +2531,11 @@ duduclaw-run/bin/root-fixture.rs::new#1|non-security|State/file publication; no 
 duduclaw-run/bin/root-fixture/helpers.rs::drop#1|non-security|State/file publication; no model or process terminal|5aed0c76de73db8a|publication:write=1
 duduclaw-run/bin/root-fixture/helpers.rs::say#1|non-security|State/file publication; no model or process terminal|fb6f16226c7692ff|publication:write=1
 duduclaw-run/bin/root-fixture/launch.rs::memfd#1|non-security|State/file publication; no model or process terminal|e9a353f976970d50|publication:write_all=1
-duduclaw-run/bin/root-fixture/launch.rs::prepare#1|non-security|State/file publication; no model or process terminal|e2fc7673513bb08e|publication:copy=2,publication:create=1,publication:write=2
+duduclaw-run/bin/root-fixture/launch.rs::prepare#1|non-security|Creates fixture files and copies the test payload and shell interpreter into the isolated runtime directory|31480ffdb0dd59c9|publication:copy=2,publication:create=1,publication:write=2
 duduclaw-run/bin/root-fixture/launch.rs::runtime_cannot_precreate_scratch#1|non-security|State/file publication; no model or process terminal|8c1dbbad2331a649|publication:write=1
+duduclaw-run/bin/selftest.rs::directory#1|non-security|Creates a self-test directory with the requested mode, no model or process dispatch|844ddbeab7eca9da|publication:create=1
+duduclaw-run/bin/selftest.rs::main#3|non-security|Writes the self-test result line to stdout|d015c02e08f5f4a3|publication:write_all=1
+duduclaw-run/bin/selftest.rs::work_area#1|non-security|Writes a fixed hosts file in the self-test work area|03cab5ca1ad16e22|publication:write=1
 duduclaw-run/helper_wire.rs::recv#1|non-security|State/file publication; no model or process terminal|87f7c1d44f437bda|publication:truncate=1
 duduclaw-run/landlock.rs::restrict_rights#1|non-security|State/file publication; no model or process terminal|86adef67c5089e90|publication:create=1
 duduclaw-run/linux/bootstrap.rs::receive#1|non-security|State/file publication; no model or process terminal|44d13df94ba9f5d9|publication:truncate=1
@@ -2607,8 +2617,9 @@ duduclaw-spawnd/helper_cgroup.rs::kill_and_wait#1|non-security|State/file public
 duduclaw-spawnd/helper_cgroup.rs::write#1|non-security|State/file publication; no model or process terminal|a25937db8bd134bf|publication:write=1
 duduclaw-spawnd/helper_cgroup.rs::write_slot_limits#1|non-security|State/file publication; no model or process terminal|c69519d06fd87b00|publication:write=1
 duduclaw-spawnd/host_state.rs::atomic_json#1|non-security|State/file publication; no model or process terminal|b5f19a01f9d344c2|publication:create_new=1,publication:remove_file=1,publication:rename=1,publication:write=1,publication:write_all=1
-duduclaw-spawnd/installed.rs::prepare_mcp_projection#1|non-security|State/file publication; no model or process terminal|921b5396af3ff149|publication:create=2,publication:rename=1,publication:write_all=1
 duduclaw-spawnd/installed.rs::retire_mcp_projection#1|non-security|State/file publication; no model or process terminal|3fbdb80d7e6096d0|publication:remove_file=1
+duduclaw-spawnd/installed_claude_capture.rs::proc_executable#1|non-security|Copies bounded executable bytes into a digest, no file publication|0c78231ff70d0937|publication:copy=1
+duduclaw-spawnd/installed_claude_policy.rs::elf_digest_fd#1|non-security|Streams the ELF remainder into the digest after reading the header, no file publication|accc4cbd4670d2e6|publication:copy=1
 duduclaw-spawnd/registry.rs::initialize_at#1|non-security|State/file publication; no model or process terminal|313a13b36d99f3c7|publication:create=1
 duduclaw-spawnd/registry.rs::open_at#1|non-security|State/file publication; no model or process terminal|064eed353c4624ad|publication:create_new=1,publication:write=2
 duduclaw-spawnd/registry.rs::save_inner#1|non-security|State/file publication; no model or process terminal|85ca5523eeeac92d|publication:create_new=1,publication:remove_file=1,publication:rename=1,publication:write=1,publication:write_all=1
@@ -2616,7 +2627,6 @@ duduclaw-spawnd/storage/adapter.rs::save#1|non-security|State/file publication; 
 duduclaw-spawnd/storage/adapter.rs::with_provider#1|non-security|State/file publication; no model or process terminal|359f0cae9f69e64a|publication:create=1,publication:truncate=1,publication:write=1
 duduclaw-spawnd/transport.rs::bind_fixed#1|non-security|State/file publication; no model or process terminal|f2e3216a59acb3e3|publication:bind=1,publication:remove_file=1
 duduclaw-spawnd/transport.rs::prepare_runtime_directory#1|non-security|State/file publication; no model or process terminal|811b75478f0a2e82|publication:create=1
-duduclaw-spawnd/transport.rs::recv_with_capacity#1|non-security|State/file publication; no model or process terminal|d59c7fa3dbdcb4a7|publication:truncate=1
 duduclaw-spawnd/work_broker.rs::copy_bounded#1|non-security|State/file publication; no model or process terminal|602388a5031588b6|publication:write_all=1
 duduclaw-sysd/client.rs::call_raw#2|non-security|State/file publication; no model or process terminal|883d26440e2022c0|publication:write_all=1
 duduclaw-sysd/dispatch.rs::dispatch_clear_exhausted_update_target#1|non-security|State/file publication; no model or process terminal|d107256ffa59b78a|publication:remove_file=1
@@ -2652,8 +2662,11 @@ duduclaw-tui/read_state.rs::save#1|non-security|State/file publication; no model
 duduclaw-tui/state.rs::start#1|non-security|Rust task/thread scheduling; no model or OS process terminal|f65476da6e57ce8b|transport:spawn=1
 duduclaw-tui/ui/notices.rs::push#1|non-security|State/file publication; no model or process terminal|f811c08ad19201b9|publication:truncate=1
 duduclaw-tui/ui/palette.rs::palette_key#1|non-security|State/file publication; no model or process terminal|62acd2d1add8cdf3|publication:truncate=1
-duduclaw-updated/linux/activation.rs::publish_current#1|non-security|State/file publication; no model or process terminal|4775fe82509e8d48|publication:rename=1
+duduclaw-updated/bin/duduclaw-bootstrap.rs::quiet_panics#1|non-security|Writes a fixed refusal message to stderr|2fe7111b9df65ec5|publication:write_all=1
 duduclaw-updated/linux/bootstrap.rs::publish_generation#1|non-security|State/file publication; no model or process terminal|9157c35a28baf24c|publication:create=2,publication:rename=1,publication:write_all=1
+duduclaw-updated/linux/bootstrap_verify.rs::advance#1|non-security|Persists the fresh installation phase journal, no model binding or process dispatch|ee406f968d216682|publication:write=1
+duduclaw-updated/linux/bootstrap_verify.rs::open_lock#1|non-security|Creates or opens the local bootstrap transaction lock, no model or process dispatch|70d07ed47103e9ff|publication:create=1
+duduclaw-updated/linux/bootstrap_verify.rs::verify_sealed_gateway#1|non-security|Copies bounded gateway bytes into a digest, no file publication|d4d6e3e7c3324d46|publication:copy=1
 duduclaw-updated/linux/files.rs::atomic_json#1|non-security|State/file publication; no model or process terminal|ab28433e32f2ff21|publication:create=1,publication:rename=1,publication:write_all=1
 duduclaw-updated/linux/files.rs::copy_artifact#1|non-security|State/file publication; no model or process terminal|7ec7e5aa18ad6704|publication:write_all=1
 duduclaw-updated/linux/files.rs::lock#1|non-security|State/file publication; no model or process terminal|330b3eb8d1f98b02|publication:create=1

@@ -39,6 +39,9 @@ pub struct TrustedRun {
     pub prompt_bytes: u64,
     pub attachments: Vec<InputFd>,
     pub mcp: bool,
+    /// Only B1 can select the measured bridge in a sealed plan for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_bridge_v2: Option<Identity>,
     pub proc_subset_pid: bool,
     #[serde(default)]
     pub stdin: bool,
@@ -183,6 +186,16 @@ impl TrustedRun {
     }
     pub fn validate(&self) -> Result<()> {
         self.root.validate().map_err(|_| Error::Mount)?;
+        if let Some(bridge) = self.claude_bridge_v2 {
+            if !self.mcp || !self.stdin || self.root.pty || self.launcher.is_some()
+                || self.forwarder.is_none() || self.program.script.is_some()
+                || bridge.mount != self.mounts[3].mount || bridge.inode == 0 || bridge == self.program.identity
+                || self.program.argv.first().map(|s| s.as_bytes()) != Some(b"/runtime/runtime-vendor-claude")
+                || !self.program.argv.iter().rev().take(3).map(|arg|arg.as_bytes()).eq(
+                    [b"/config/mcp.json".as_slice(),b"--mcp-config",b"--strict-mcp-config"]) {
+                return Err(Error::Bootstrap);
+            }
+        }
         if self.pty_size.is_some() != self.root.pty || self.pty_size.is_some_and(|size| size.validate().is_err()) {
             return Err(Error::Descriptors);
         }
@@ -692,9 +705,16 @@ fn child_init(plan: TrustedRun, exec: OwnedFd, script: Option<OwnedFd>, prompt: 
         forwarder_pid = Some(child);
         drop((socket, forward_exec));
     }
+    // PID 1 owns the sole listener, after namespace, UID, Landlock and common filter setup.
+    let handoff = if let Some(bridge) = plan.claude_bridge_v2 {
+        if std::process::id() != 1 { return Err(Error::Namespace); }
+        Some(super::claude_handoff::Handoff::bind(plan.program.identity, bridge,
+            plan.root.employee_uid, plan.root.employee_gid)?)
+    } else { None };
     let runtime = fork()?;
     machine.advance(Stage::Forked)?;
     if runtime == 0 {
+        drop(handoff);
         drop(exec_check);
         let result = execute_runtime(&plan.program, exec, script, prompt, attachments, stdin, mcp, slave, exec_done,
             runtime_procs, &runtime_filter, machine, failure);
@@ -730,8 +750,16 @@ fn child_init(plan: TrustedRun, exec: OwnedFd, script: Option<OwnedFd>, prompt: 
             exit_now(if info.si_code == libc::CLD_EXITED { code } else { 128 + code });
         }
     }
+    if let Some(sender) = handoff {
+        let bridge_ns_pid = sender.deliver(runtime, mcp.as_ref().ok_or(Error::Descriptors)?.as_fd(),
+            std::time::Instant::now()+std::time::Duration::from_secs(8),
+            || HANDOFF_CANCELLED.load(Ordering::Acquire) || super::handoff_cancel::pending())?;
+        if super::handoff_cancel::pending() { return Err(Error::Process); }
+        write_status(status, bootstrap::status(duduclaw_isolation::claude_bridge::STATUS, 0, bridge_ns_pid));
+    }
     // Isolation completion is not an exec-success receipt. Terminal status
     // still revokes the capability if exec fails or the process exits later.
+    if plan.claude_bridge_v2.is_some() && super::handoff_cancel::pending() { return Err(Error::Process); }
     write_status(status, bootstrap::status(7, 0, 0));
     drop((exec, script, prompt, attachments, stdin, mcp, slave));
     let kill = runtime_kill.map(IntoRawFd::into_raw_fd);
@@ -937,7 +965,9 @@ pub(super) fn fork() -> Result<i32> {
 static RUNTIME_PID: AtomicI32 = AtomicI32::new(0);
 static DRAIN_EXPIRED: AtomicBool = AtomicBool::new(false);
 extern "C" fn drain_expired(_signal: i32) { DRAIN_EXPIRED.store(true, Ordering::Relaxed); }
+static HANDOFF_CANCELLED: AtomicBool = AtomicBool::new(false);
 extern "C" fn forward_signal(signal: i32) {
+    HANDOFF_CANCELLED.store(true,Ordering::Release);
     let pid = RUNTIME_PID.load(Ordering::Relaxed);
     if pid > 1 {
         // Async-signal-safe, namespace-local PID selected by the init, never wire input.

@@ -34,7 +34,7 @@ impl Host for Fake {
     fn policy(&mut self, _: EmployeeId, _: &RuntimeKind, _: bool) -> Result<LaunchPolicy> {
         Ok(LaunchPolicy { queue_class: QueueClass::Interactive, queue_ms: 10_000, startup_ms: 1_000,
             runtime_ms: self.runtime_ms.unwrap_or(600_000), pty_idle_ms: None, ptys: 0, pty_size: None,
-            delivery: IoDelivery { mcp: true, pty: false } })
+            delivery: IoDelivery { sealed_stdin: false, mcp: true, pty: false } })
     }
     fn cleanup(&mut self, _: EmployeeId, _: Option<RunHandle>) -> Result<CleanupReadback> { Ok(CLEAN) }
     fn start(&mut self, _: RunHandle, _: EmployeeId, _: &SpawnRequest, _: &LaunchPolicy, _: Input) -> Result<()> { Ok(()) }

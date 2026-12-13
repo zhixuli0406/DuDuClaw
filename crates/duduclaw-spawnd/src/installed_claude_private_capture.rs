@@ -1,5 +1,10 @@
 //! Evidence from inherited live pipes and one run's real MCP connection.
 use super::*;
+#[path = "installed_claude_discovery.rs"]
+mod discovery;
+#[path = "installed_claude_launch_check.rs"]
+mod launch_check;
+pub(in crate::installed::claude_policy) use launch_check::{check_launch, LaunchInput};
 use crate::systemd::linux::StartedUnit;
 use std::{
     os::fd::{AsFd, OwnedFd},
@@ -17,6 +22,7 @@ pub(in crate::installed::claude_policy) struct LiveInput<'a> {
     pub run: RunHandle,
     pub employee: EmployeeId,
     pub uid: u32,
+    pub bridge_ns_pid: u32,
     pub stdin: OwnedFd,
     pub stdout: OwnedFd,
     pub mcp: OwnedFd,
@@ -40,7 +46,7 @@ impl PendingEvidence {
         if io(serde_json::to_vec(expected))? != io(serde_json::to_vec(&actual))? {
             return Err(denied());
         }
-        validate_claude_acceptance(runtime, native, bridge)
+        validate_claude_presign(&policy, bridge)
     }
 
     // Called only after the bound provider revocation and B2/H cleanup.
@@ -111,7 +117,9 @@ pub(in crate::installed::claude_policy) fn collect(
     if proof.stdin == proof.stdout { return Err(denied()); }
     let (runtime, native) = claude_policy_records(policy)?;
     if runtime.mcp_acceptance.is_some() { return Err(denied()); }
-    let projection = claude_projection(runtime, bridge)?;
+    let mut projection = claude_projection(runtime, bridge)?;
+    let delivery = io(duduclaw_mcp_boundary::config::ClaudeBridgeV2::new(projection.registration.clone()))?;
+    projection.files = vec![delivery.file().clone()];
     let nonce: String = crate::server::random_id()?.iter().map(|byte| format!("{byte:02x}")).collect();
     let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_string();
     let scope = WitnessScope::Private(&group, &proof);
@@ -134,15 +142,22 @@ pub(in crate::installed::claude_policy) fn collect(
         });
         let exchanged = (|| {
             check_live(input.deadline, &input.cancelled)?;
-            let mut stdin = stdin;
-            stdin.write_all(PROMPT)?;
-            drop(stdin);
             let mut observations = Vec::with_capacity(4);
             let mut ids = Vec::with_capacity(3);
             let mut witness = None;
             for index in 0..4 {
                 check_live(input.deadline, &input.cancelled)?;
-                let line = read_live_line(&mut mcp_input, input.deadline, &input.cancelled)?;
+                let mut line = read_live_line(&mut mcp_input, input.deadline, &input.cancelled)?;
+                if index == 0 {
+                    if let Some(rejection) = discovery::unsupported(&line)? {
+                        check_live(input.deadline, &input.cancelled)?;
+                        socket.set_write_timeout(Some(input.deadline.checked_duration_since(Instant::now()).ok_or_else(denied)?))?;
+                        ids.push(rejection["id"].clone());
+                        io(serde_json::to_writer(&mut socket, &rejection))?;
+                        socket.write_all(b"\n")?;
+                        line = read_live_line(&mut mcp_input, input.deadline, &input.cancelled)?;
+                    }
+                }
                 let response = reply(index, &line, &nonce)?;
                 let value: Value = io(serde_json::from_str(&line))?;
                 if let Some(id) = value.get("id") {
@@ -152,6 +167,7 @@ pub(in crate::installed::claude_policy) fn collect(
                 if index == 0 || index == 3 {
                     verify_group()?;
                     let bridge_pid = wait_for_pid(&input.unit.cgroup, input.bridge_file, input.uid, &scope, input.deadline, &input.cancelled)?;
+                    launch_check::verify_handoff(runtime_pid, bridge_pid, input.bridge_ns_pid)?;
                     let observed = runtime_witness(runtime, &projection, trampoline, runtime_pid, bridge_pid, host_inode, &scope)?;
                     if observed.runtime_started != runtime_start || witness.as_ref().is_some_and(|prior| prior != &observed) {
                         return Err(denied());
@@ -183,9 +199,14 @@ pub(in crate::installed::claude_policy) fn collect(
     }
     proof.final_nonce_sha256 = final_hash;
     let transcript = Transcript {
-        format: PRIVATE_FORMAT.into(), arch: std::env::consts::ARCH.into(), boot_id,
+        handoff: Some(SocketHandoff {
+            status: duduclaw_isolation::claude_bridge::STATUS, bridge_pid: witness.bridge_pid,
+            bridge_ns_pid: input.bridge_ns_pid, runtime_fd: 3, bridge_fd: 3,
+            socket_inode: witness.runtime_socket,
+        }),
+        format: PRIVATE_V2.into(), arch: std::env::consts::ARCH.into(), boot_id,
         trampoline, runtime: projection.registration.runtime_digest, bridge,
-        projection: projection.digest(), launch: launch_policy_digest(runtime, native)?,
+        projection: delivery.digest(), launch: launch_policy_digest(runtime, native)?,
         nonce, witness: Some(witness), exchanges, private: Some(proof),
     };
     let transcript = io(serde_json::to_vec(&transcript))?;

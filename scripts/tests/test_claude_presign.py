@@ -31,7 +31,7 @@ def digest_bytes(text):
     return list(bytes.fromhex(EVIDENCE.sha(text)))
 
 
-def fixture(arch, *, version="2.1.346", seed=""):
+def fixture(arch, *, version="2.1.346", seed="", socket_v2=False):
     label = (arch + seed).encode()
     run = digest_bytes(b"run" + label)[:16]
     employee = digest_bytes(b"employee" + label)[:16]
@@ -67,7 +67,8 @@ def fixture(arch, *, version="2.1.346", seed=""):
     group = (f"duduclaw.slice/duduclaw-employees.slice/duduclaw-employees-{bytes(employee).hex()}.slice/"
              f"duduclaw-presign-run-{bytes(run).hex()}.service")
     transcript = {"format": EVIDENCE.FORMAT, "arch": arch, "boot_id": boot, "trampoline": trampoline,
-                  "runtime": runtime, "bridge": bridge, "projection": runtime, "launch": runtime,
+                  "runtime": runtime, "bridge": bridge, "launch": runtime,
+                  "projection": EVIDENCE.claude_projection_digest(version, runtime, bridge),
                   "nonce": nonce, "exchanges": exchanges,
                   "witness": {"runtime_pid": 22, "bridge_pid": 23, "launcher_pid": 21,
                               "runtime_started": 3, "bridge_started": 4, "launcher_started": 2,
@@ -75,9 +76,18 @@ def fixture(arch, *, version="2.1.346", seed=""):
                   "private": {"run": run, "employee": employee, "uid": 70000,
                               "cgroup": [0, 7], "stdin": [1, 8], "stdout": [1, 9],
                               "final_nonce_sha256": digest_bytes(nonce.encode())}}
+    if socket_v2:
+        transcript["format"] = EVIDENCE.FORMAT_V2
+        transcript["projection"] = EVIDENCE.claude_projection_digest(version, runtime, bridge, socket_v2=True)
+        transcript["handoff"] = {"status": 10, "bridge_pid": 23, "bridge_ns_pid": 4,
+                                 "runtime_fd": 3, "bridge_fd": 3, "socket_inode": 11}
     raw = EVIDENCE.canonical(transcript)
     policy = base.claude_policy_fixture(arch, vendor, version=version, bridge=bridge,
                                          transcript=digest_bytes(raw))
+    if socket_v2:
+        binding = policy["runtimes"][0]["mcp_acceptance"]
+        del binding["inherited_fd"]
+        binding.update(delivery=EVIDENCE.SOCKET_V2, projection_digest=transcript["projection"])
     inputs[PACKAGE.POLICY_ENTRY] = EVIDENCE.canonical(policy)
     artifacts = []
     for kind, name in targets.items():
@@ -88,7 +98,7 @@ def fixture(arch, *, version="2.1.346", seed=""):
                           "install_target": install, "mode": 0o444 if kind == "runtime_entry" else 0o755})
     acceptance = policy["runtimes"][0]["mcp_acceptance"]
     descriptor = policy["external_claude"]
-    readback = {"arch": arch, "capture_format": EVIDENCE.FORMAT, "acceptance": acceptance,
+    readback = {"arch": arch, "capture_format": transcript["format"], "acceptance": acceptance,
                 "external_claude": descriptor, "policy_sha256": digest_bytes(inputs[PACKAGE.POLICY_ENTRY]),
                 "trampoline_sha256": trampoline, "forwarder_sha256": digest_bytes(inputs["duduclaw-egress-forwarder"])}
     files = {EVIDENCE.TRANSCRIPT: raw, EVIDENCE.READBACK: EVIDENCE.canonical(readback) + b"\n"}
@@ -107,6 +117,92 @@ def fixture(arch, *, version="2.1.346", seed=""):
                 "protocols": dict.fromkeys(("gateway", "spawnd", "trampoline", "egress", "updated",
                                             "mcp_bridge", "parse_worker", "importer"), 1)}
     return manifest, policy, files, inputs, vendor, observation
+
+
+class ProjectionTests(unittest.TestCase):
+    def test_v2_handoff_cannot_be_rebound_or_relabelled(self):
+        for arch in EVIDENCE.ARCHITECTURES:
+            for field, bad in (("status", 9), ("bridge_pid", 22), ("bridge_ns_pid", 1),
+                               ("bridge_ns_pid", 4194305), ("runtime_fd", 4), ("bridge_fd", 0),
+                               ("socket_inode", 10), ("extra", True), ("bridge_fd", None),
+                               ("handoff", None), ("format", EVIDENCE.FORMAT), ("projection", None),
+                               ("capture_format", EVIDENCE.FORMAT)):
+                with self.subTest(arch=arch, field=field, bad=bad):
+                    manifest, policy, files, _, _, _ = fixture(arch, socket_v2=True)
+                    binding = policy["runtimes"][0]["mcp_acceptance"]
+                    transcript = EVIDENCE.document(files[EVIDENCE.TRANSCRIPT])
+                    readback = EVIDENCE.document(files[EVIDENCE.READBACK])
+                    if field == "projection":
+                        binding["projection_digest"] = transcript[field] = EVIDENCE.claude_projection_digest(
+                            binding["version"], binding["runtime_digest"], binding["bridge_digest"])
+                    elif field == "capture_format":
+                        readback[field] = bad
+                    elif field in ("handoff", "format"):
+                        transcript[field] = bad
+                    else:
+                        transcript["handoff"][field] = bad
+                    files[EVIDENCE.TRANSCRIPT] = EVIDENCE.canonical(transcript)
+                    binding["transcript_digest"] = digest_bytes(files[EVIDENCE.TRANSCRIPT])
+                    readback["acceptance"] = binding
+                    readback["policy_sha256"] = digest_bytes(EVIDENCE.canonical(policy))
+                    files[EVIDENCE.READBACK] = EVIDENCE.canonical(readback)
+                    artifacts = EVIDENCE.component_digests(manifest["artifacts"])
+                    artifacts[PACKAGE.POLICY_ENTRY] = EVIDENCE.raw_hex(readback["policy_sha256"])
+                    with self.assertRaises(ValueError):
+                        EVIDENCE.inspect(files, arch, artifacts, binding, policy["external_claude"])
+
+    def test_v2_policy_never_uses_legacy_inheritance(self):
+        for arch in EVIDENCE.ARCHITECTURES:
+            _, policy, *_ = fixture(arch, socket_v2=True)
+            SIGNER.validate_policy_document(policy, fresh_arch=arch)
+            runtime = policy["runtimes"][0]
+            binding = runtime["mcp_acceptance"]
+            for change in ({"inherited_fd": 3}, {"inherited_fd": None}, {"delivery": None},
+                           {"delivery": {"claude_mcp_socket_v2": None}}, {"delivery": "fallback"},
+                           {"delivery": True}, {"mcp_child_exec_exit": 1}):
+                runtime["mcp_acceptance"] = binding | change
+                with self.assertRaises(ValueError):
+                    SIGNER.validate_policy_document(policy, fresh_arch=arch)
+            runtime["mcp_acceptance"] = binding
+            del binding["delivery"]
+            with self.assertRaises(ValueError):
+                SIGNER.validate_policy_document(policy, fresh_arch=arch)
+            binding["inherited_fd"] = 3
+            with self.assertRaises(ValueError):
+                SIGNER.validate_policy_document(policy, fresh_arch=arch)
+            with self.assertRaises(ValueError):
+                fixture(arch, version="2.1.345", socket_v2=True)
+
+    def test_matches_rust_projection_vector(self):
+        expected = "fcc4123a6b66e3fc7e802df1ff295fba3de3da946dc044d7853e14f35f1b768f"
+        actual = EVIDENCE.claude_projection_digest("2.1.346", [1] * 32, [2] * 32)
+        self.assertEqual(bytes(actual).hex(), expected)
+
+    def test_consistently_rebound_projection_is_not_an_inheritance_receipt(self):
+        for arch in EVIDENCE.ARCHITECTURES:
+            manifest, policy, files, _, _, _ = fixture(arch)
+            acceptance = policy["runtimes"][0]["mcp_acceptance"]
+            runtime, bridge = acceptance["runtime_digest"], acceptance["bridge_digest"]
+            for label, substitute in (
+                    ("arbitrary", digest_bytes(b"unexpected configuration")),
+                    ("another version", EVIDENCE.claude_projection_digest("2.1.345", runtime, bridge)),
+                    ("changed runtime", EVIDENCE.claude_projection_digest("2.1.346", [3] * 32, bridge)),
+                    ("changed bridge", EVIDENCE.claude_projection_digest("2.1.346", runtime, [4] * 32))):
+                with self.subTest(arch=arch, change=label):
+                    transcript = EVIDENCE.document(files[EVIDENCE.TRANSCRIPT])
+                    transcript["projection"] = acceptance["projection_digest"] = substitute
+                    files[EVIDENCE.TRANSCRIPT] = EVIDENCE.canonical(transcript)
+                    acceptance["transcript_digest"] = digest_bytes(files[EVIDENCE.TRANSCRIPT])
+                    readback = EVIDENCE.document(files[EVIDENCE.READBACK])
+                    readback["acceptance"] = acceptance
+                    readback["policy_sha256"] = digest_bytes(EVIDENCE.canonical(policy))
+                    files[EVIDENCE.READBACK] = EVIDENCE.canonical(readback)
+                    artifacts = EVIDENCE.component_digests(manifest["artifacts"])
+                    artifacts[PACKAGE.POLICY_ENTRY] = EVIDENCE.raw_hex(readback["policy_sha256"])
+                    with self.assertRaisesRegex(ValueError, "fixed Claude FD3"):
+                        SIGNER.validate_policy_document(policy, fresh_arch=arch)
+                    with self.assertRaisesRegex(ValueError, "fixed Claude FD3"):
+                        EVIDENCE.inspect(files, arch, artifacts, acceptance, policy["external_claude"])
 
 
 class ClaudePresignTests(unittest.TestCase):
@@ -135,8 +231,8 @@ class ClaudePresignTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must match the release source workspace"):
                 module.checked_protected_version("1.87.0")
 
-    def stage(self, arch, *, version="2.1.346", seed=""):
-        row = fixture(arch, version=version, seed=seed)
+    def stage(self, arch, *, version="2.1.346", seed="", socket_v2=False):
+        row = fixture(arch, version=version, seed=seed, socket_v2=socket_v2)
         manifest, _, files, inputs, _, observed = row
         directory = self.prepared / f"protected-linux-{arch}"
         artifacts = directory / "target-artifacts"
@@ -280,12 +376,30 @@ class ClaudePresignTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "distinct live runs"):
             self.proposal()
 
+    def test_v2_signatures_and_handoff_require_same_protocol_on_both_targets(self):
+        self.rows["aarch64"] = self.stage("aarch64", socket_v2=True)
+        with self.assertRaisesRegex(ValueError, "same reviewed Claude"):
+            self.proposal()
+        self.rows["x86_64"] = self.stage("x86_64", socket_v2=True)
+        self.review_raw = self.proposal()
+        self.review.write_bytes(self.review_raw)
+        self.approved_sha = EVIDENCE.sha(self.review_raw)
+        for arch in EVIDENCE.ARCHITECTURES:
+            row = self.authorize(arch, approval=self.approved())
+            self.assertEqual(row["delivery"], EVIDENCE.SOCKET_V2)
+        self.exercise_signatures()
+        for arch in EVIDENCE.ARCHITECTURES:
+            self.exercise_handoff(arch)
+
     def signer_arguments(self, arch):
         return ["--source-commit", SOURCE, "--protected-root-pin", PIN,
                 "--claude-evidence-dir", str(self.prepared / f"protected-linux-{arch}"),
                 "--claude-presign-review", str(self.review), "--claude-presign-review-sha256", self.approved_sha]
 
     def test_actual_existing_target_and_root_signatures_and_dual_arch_tar_inventory(self):
+        self.exercise_signatures()
+
+    def exercise_signatures(self):
         keys = {}
         for role in ("target", "root-one", "root-two"):
             key = self.root / role
@@ -370,8 +484,10 @@ class ClaudePresignTests(unittest.TestCase):
         self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
     def test_handoff_rechecks_same_preapproved_signed_generation(self):
+        self.exercise_handoff("x86_64")
+
+    def exercise_handoff(self, arch):
         delivery = base.DELIVERY
-        arch = "x86_64"
         version = EXPECTED["version"]
         manifest, policy, files, *_ = self.rows[arch]
         names = delivery.public_names(arch, version)

@@ -1,8 +1,8 @@
 import { TeamPresence } from '@/components/pet/TeamPresence';
-import { isTauri } from '@/lib/pet';
+import { isTauri, onPetOpenStudio } from '@/lib/pet';
 import { cn } from '@/lib/utils';
 import { ProductPolicyNotice } from '@/components/ProductPolicyNotice';
-import { Suspense, useEffect } from 'react';
+import { Suspense, useEffect, useEffectEvent } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router';
 import { OutageBanner } from './OutageBanner';
 import { AppSidebar } from './AppSidebar';
@@ -213,6 +213,30 @@ export function MainLayout() {
   const status = useSystemStore((s) => s.status);
   const fetchStatus = useSystemStore((s) => s.fetchStatus);
   const recordVisit = useCommandPaletteStore((s) => s.recordVisit);
+
+  // The native menu broadcasts to every webview. Only the signed-in dashboard
+  // should navigate, leaving the pet overlay and the gateway picker intact.
+  const navigate = useNavigate();
+  const openStudio = useEffectEvent(() => {
+    if (location.pathname !== '/pet-studio') void navigate('/pet-studio');
+  });
+  useEffect(() => {
+    if (!isTauri()) return;
+    let alive = true;
+    let unlisten = () => {};
+    void onPetOpenStudio(() => {
+      if (alive) openStudio();
+    }).then((stop) => {
+      if (alive) unlisten = stop;
+      else stop();
+    }).catch(() => {
+      // The webview may have closed before registration finished.
+    });
+    return () => {
+      alive = false;
+      unlisten();
+    };
+  }, []);
 
   // Keep the document title in sync with the current page and fixed product name.
   useEffect(() => {

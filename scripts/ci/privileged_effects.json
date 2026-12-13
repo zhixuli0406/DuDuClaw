@@ -8089,6 +8089,14 @@
       "rationale": "The disposable-VM root preflight shared by the private operator tool and its supervisor runs checked systemd-detect-virt with fixed VM and container queries, a cleared environment and no inherited stdio. Only the exit status is used."
     },
     {
+      "symbol": "crates/duduclaw-spawnd/src/sealed_prompt.rs::PromptFeed::start",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["thread_spawn"],
+      "identity": "host_service",
+      "migration": "not_process",
+      "rationale": "A Rust thread copies validated sealed input to the existing stdin pipe under a cancellation fence and deadline. It is joined on finish or drop and starts no child process."
+    },
+    {
       "symbol": "crates/duduclaw-spawnd/src/installed_claude_presign_run.rs::UidFence::start",
       "apis": { "terminal_spawn": 1 },
       "effects": ["thread_spawn"],

@@ -4,6 +4,7 @@
 
 pub mod bounded;
 pub mod capability;
+pub mod claude_bridge;
 pub mod egress;
 pub mod execution;
 pub mod ids;

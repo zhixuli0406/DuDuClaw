@@ -10,10 +10,15 @@ pub fn validate_root(root: &RootMetadata, now: u64) -> Result<()> {
     if now >= root.expires_at_unix { return Err(Error::Expired); }
     // At least one hardware root permits future rotations to more hardware keys.
     if !cfg!(duduclaw_test_root)
-        && !root.root_keys.iter().any(|key| key.algorithm == SigningAlgorithm::SkEd25519) {
+        && !root.root_keys.iter().any(|key| matches!(key.algorithm,
+            SigningAlgorithm::SkEd25519 | SigningAlgorithm::SkEcdsaSha2Nistp256)) {
         return Err(Error::Signature);
     }
-    for key in root.root_keys.iter().chain(std::iter::once(&root.target_key)) { validate_key(key)?; }
+    // Application labels change the SSH key ID, not the underlying public point.
+    let mut distinct = BTreeSet::new();
+    for key in root.root_keys.iter().chain(std::iter::once(&root.target_key)) {
+        if !distinct.insert(validate_key(key)?.to_bytes()) { return Err(Error::Signature); }
+    }
     Ok(())
 }
 
@@ -188,6 +193,15 @@ mod tests {
                 size_bytes: 4096, mode: 0o755, install_target: InstallTarget::Gateway }],
             protocols: ProtocolCompatibility { gateway: 1, spawnd: 1, trampoline: 1, egress: 1,
                 updated: 1, mcp_bridge: 1, parse_worker: 1, importer: 1 }, migrations: vec![] }
+    }
+
+    #[test]
+    fn application_labels_do_not_make_a_second_key() {
+        let (mut root, _, _) = root(1);
+        assert!(validate_root(&root, 100).is_ok());
+        root.target_key = key(1, Some(TARGET_SK_APPLICATION)).1;
+        assert_ne!(root.target_key.key_id, root.root_keys[0].key_id);
+        assert!(validate_root(&root, 100).is_err());
     }
 
     #[test]

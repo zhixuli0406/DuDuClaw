@@ -49,6 +49,8 @@ pub fn toggle_mascot_window(app: &AppHandle) -> tauri::Result<bool> {
         let _ = win.hide();
         Ok(false)
     } else {
+        // The tray can be the first show after restart, before pet_activate runs.
+        crate::pet_gen::apply_saved_scale(app);
         let _ = win.show();
         let _ = win.set_focus();
         Ok(true)

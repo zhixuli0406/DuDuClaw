@@ -1,5 +1,6 @@
 //! Strict OpenSSH SSHSIG verification. No subprocess or private-key parsing.
-//! Wire layouts: OpenSSH PROTOCOL.sshsig and PROTOCOL.u2f (Ed25519 section).
+//! Wire layouts: OpenSSH PROTOCOL.sshsig and PROTOCOL.u2f (Ed25519 and P-256).
+use aws_lc_rs::signature::{ParsedPublicKey, ECDSA_P256_SHA256_FIXED};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use duduclaw_isolation::{ids::Sha256Digest, update::*};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -10,6 +11,23 @@ use crate::{Error, Result};
 const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
 const ED25519: &[u8] = b"ssh-ed25519";
 const SK_ED25519: &[u8] = b"sk-ssh-ed25519@openssh.com";
+
+const SK_P256: &[u8] = b"sk-ecdsa-sha2-nistp256@openssh.com";
+
+pub struct ValidatedKey {
+    raw: Vec<u8>,
+    verifier: Verifier,
+}
+
+enum Verifier {
+    Ed(VerifyingKey),
+    P256(ParsedPublicKey),
+}
+
+impl ValidatedKey {
+    /// Compare canonical key material across roles, ignoring the application label.
+    pub fn to_bytes(&self) -> Vec<u8> { self.raw.clone() }
+}
 
 struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
@@ -28,6 +46,24 @@ impl<'a> Reader<'a> {
     fn end(&self) -> Result<()> {
         if self.0.is_empty() { Ok(()) } else { Err(Error::Signature) }
     }
+}
+
+// RFC 4251 mpint: a positive scalar has exactly one sign byte iff needed.
+fn p256_signature(raw: &[u8]) -> Result<[u8; 64]> {
+    let mut input = Reader(raw);
+    let mut fixed = [0u8; 64];
+    for field in fixed.chunks_exact_mut(32) {
+        let bytes = input.string()?;
+        let magnitude = match bytes {
+            [0, first, ..] if *first >= 0x80 => &bytes[1..],
+            [1..=127, ..] => bytes,
+            _ => return Err(Error::Signature),
+        };
+        if magnitude.len() > 32 { return Err(Error::Signature); }
+        field[32 - magnitude.len()..].copy_from_slice(magnitude);
+    }
+    input.end()?;
+    Ok(fixed)
 }
 
 fn ssh_string(out: &mut Vec<u8>, value: &[u8]) {
@@ -83,10 +119,13 @@ impl SshSignature {
 
     /// Returns the authenticated FIDO counter for diagnostics only, never freshness.
     pub fn verify(&self, key: &SigningKey, namespace: &str, message: &[u8]) -> Result<Option<u32>> {
+        self.verify_validated(key, validate_key(key)?, namespace, message)
+    }
+
+    fn verify_validated(&self, key: &SigningKey, public: ValidatedKey, namespace: &str, message: &[u8]) -> Result<Option<u32>> {
         if self.namespace != namespace.as_bytes() || self.public_blob != key.public_blob {
             return Err(Error::Signature);
         }
-        let public = validate_key(key)?;
         let mut signed = b"SSHSIG".to_vec();
         ssh_string(&mut signed, namespace.as_bytes());
         ssh_string(&mut signed, b"");
@@ -94,10 +133,11 @@ impl SshSignature {
         ssh_string(&mut signed, &Sha512::digest(message));
         let mut reader = Reader(&self.signature);
         let algorithm = reader.string()?;
-        let signature = Signature::from_slice(reader.string()?).map_err(|_| Error::Signature)?;
-        let counter = match key.algorithm {
-            SigningAlgorithm::Ed25519 if algorithm == ED25519 => None,
-            SigningAlgorithm::SkEd25519 if algorithm == SK_ED25519 => {
+        let signature = reader.string()?;
+        let counter = match (key.algorithm, algorithm) {
+            (SigningAlgorithm::Ed25519, ED25519) => None,
+            (SigningAlgorithm::SkEd25519, SK_ED25519)
+            | (SigningAlgorithm::SkEcdsaSha2Nistp256, SK_P256) => {
                 let flags = reader.take(1)?[0];
                 // No extension encoding is supported. UP and UV are both mandatory.
                 if flags != REQUIRED_SK_FLAGS { return Err(Error::Signature); }
@@ -113,34 +153,55 @@ impl SshSignature {
             _ => return Err(Error::Signature),
         };
         reader.end()?;
-        public.verify_strict(&signed, &signature).map_err(|_| Error::Signature)?;
+        match public.verifier {
+            Verifier::Ed(ed) => {
+                let sig = Signature::from_slice(signature).map_err(|_| Error::Signature)?;
+                ed.verify_strict(&signed, &sig).map_err(|_| Error::Signature)?;
+            }
+            Verifier::P256(ec) => {
+                let fixed = p256_signature(signature)?;
+                ec.verify_sig(&signed, &fixed).map_err(|_| Error::Signature)?;
+            }
+        }
         Ok(counter)
     }
 }
 
 /// Check blob identity, algorithm, key shape and exact role-specific application.
-/// ECDSA security keys are deliberately unsupported until independently tested.
-pub fn validate_key(key: &SigningKey) -> Result<VerifyingKey> {
+pub fn validate_key(key: &SigningKey) -> Result<ValidatedKey> {
     if key.public_blob.is_empty() || key.public_blob.len() > MAX_KEY_BLOB_BYTES
         || Sha256Digest(Sha256::digest(&key.public_blob).into()) != key.key_id
     { return Err(Error::Signature); }
     let mut reader = Reader(&key.public_blob);
     let algorithm = reader.string()?;
-    let raw: [u8; 32] = reader.string()?.try_into().map_err(|_| Error::Signature)?;
-    match key.algorithm {
-        SigningAlgorithm::Ed25519 if algorithm == ED25519 && key.application.is_none() => {}
-        SigningAlgorithm::SkEd25519 if algorithm == SK_ED25519 => {
-            let application = key.application.as_deref().ok_or(Error::Signature)?;
-            if ![ROOT_SK_APPLICATION, TARGET_SK_APPLICATION].iter().any(|value| *value == application)
-                || reader.string()? != application.as_bytes()
-            { return Err(Error::Signature); }
+    let (raw, verifier) = match (key.algorithm, algorithm) {
+        (SigningAlgorithm::Ed25519, ED25519) | (SigningAlgorithm::SkEd25519, SK_ED25519) => {
+            let bytes = reader.string()?;
+            let public = VerifyingKey::from_bytes(bytes.try_into().map_err(|_| Error::Signature)?)
+                .map_err(|_| Error::Signature)?;
+            if public.is_weak() { return Err(Error::Signature); }
+            (bytes, Verifier::Ed(public))
+        }
+        (SigningAlgorithm::SkEcdsaSha2Nistp256, SK_P256) => {
+            if reader.string()? != b"nistp256" { return Err(Error::Signature); }
+            let point = reader.string()?;
+            if point.len() != 65 || point[0] != 4 { return Err(Error::Signature); }
+            let public = ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
+                .map_err(|_| Error::Signature)?;
+            (point, Verifier::P256(public))
         }
         _ => return Err(Error::Incompatible),
+    };
+    if key.algorithm == SigningAlgorithm::Ed25519 {
+        if key.application.is_some() { return Err(Error::Signature); }
+    } else {
+        let application = key.application.as_deref().ok_or(Error::Signature)?;
+        if ![ROOT_SK_APPLICATION, TARGET_SK_APPLICATION].contains(&application)
+            || reader.string()? != application.as_bytes()
+        { return Err(Error::Signature); }
     }
     reader.end()?;
-    let public = VerifyingKey::from_bytes(&raw).map_err(|_| Error::Signature)?;
-    if public.is_weak() { return Err(Error::Signature); }
-    Ok(public)
+    Ok(ValidatedKey { raw: raw.to_vec(), verifier })
 }
 
 #[cfg(test)]
@@ -293,6 +354,115 @@ mod tests {
         let mut key = fixture_key(); key.public_blob.push(0);
         key.key_id = Sha256Digest(Sha256::digest(&key.public_blob).into());
         assert!(validate_key(&key).is_err());
+    }
+
+    #[test]
+    #[ignore = "Requires the three public files from the offline Idem compatibility test"]
+    fn real_idem_probe_valid_signature_but_not_a_release_key() {
+        let directory = std::path::PathBuf::from(std::env::var_os("DUDUCLAW_IDEM_PUBLIC").unwrap());
+        let expected = b"DuDuClaw P-256 compatibility test only. No release authorization.\n";
+        let namespace = "duduclaw-compatibility-probe-v1@dudustudio";
+        assert_eq!(std::fs::read(directory.join("message")).unwrap(), expected.as_slice());
+        let public = std::fs::read_to_string(directory.join("probe.pub")).unwrap();
+        let mut parts = public.split_whitespace();
+        assert_eq!(parts.next().unwrap().as_bytes(), SK_P256);
+        let blob = STANDARD.decode(parts.next().unwrap()).unwrap();
+        assert!(parts.next().is_none());
+        let mut reader = Reader(&blob);
+        assert_eq!(reader.string().unwrap(), SK_P256);
+        assert_eq!(reader.string().unwrap(), b"nistp256");
+        let raw = reader.string().unwrap().to_vec();
+        assert_eq!(raw.len(), 65);
+        assert_eq!(raw[0], 4);
+        assert_eq!(reader.string().unwrap(), b"ssh:duduclaw-probe");
+        reader.end().unwrap();
+        let key = SigningKey {
+            key_id: Sha256Digest(Sha256::digest(&blob).into()),
+            algorithm: SigningAlgorithm::SkEcdsaSha2Nistp256,
+            public_blob: blob,
+            application: Some("ssh:duduclaw-probe".into()),
+        };
+        let text = std::fs::read_to_string(directory.join("message.sig")).unwrap();
+        let mut sig = SshSignature::parse(&text).unwrap();
+        // Only this test constructs a verifier for the non-production application.
+        let probe = || ValidatedKey {
+            raw: raw.clone(),
+            verifier: Verifier::P256(ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &raw).unwrap()),
+        };
+        assert!(sig.verify_validated(&key, probe(), namespace, expected).unwrap().is_some());
+        assert!(sig.verify_validated(&key, probe(), namespace, b"changed").is_err());
+        assert!(sig.verify(&key, namespace, expected).is_err());
+        for role in [ROOT_SK_APPLICATION, TARGET_SK_APPLICATION] {
+            let mut relabelled = key.clone();
+            relabelled.application = Some(role.into());
+            assert!(validate_key(&relabelled).is_err());
+        }
+        let index = sig.signature.len() - 5;
+        for flag in [0, 1, 4, 7, 0x85] {
+            sig.signature[index] = flag;
+            assert!(sig.verify_validated(&key, probe(), namespace, expected).is_err());
+        }
+    }
+
+    #[test]
+    fn p256_positive_mpints_are_canonical_and_bounded() {
+        let pair = |a: &[u8], b: &[u8]| {
+            let mut bytes = Vec::new();
+            ssh_string(&mut bytes, a);
+            ssh_string(&mut bytes, b);
+            bytes
+        };
+        let valid = pair(&[1], &[0, 128]);
+        let fixed = p256_signature(&valid).unwrap();
+        assert_eq!((fixed[31], fixed[63]), (1, 128));
+        for bad in [&[][..], &[0], &[0, 1], &[128], &[1; 33], &[0, 0, 128]] {
+            assert!(p256_signature(&pair(bad, &[1])).is_err());
+            assert!(p256_signature(&pair(&[1], bad)).is_err());
+        }
+        assert!(p256_signature(&[valid, vec![0]].concat()).is_err());
+    }
+
+    #[test]
+    #[cfg(not(duduclaw_test_root))]
+    fn synthetic_p256_openssh_root_and_target() {
+        for (role, ns, public, armor) in [
+            (ROOT_SK_APPLICATION, ROOT_SSHSIG_NAMESPACE,
+             include_str!("../tests/fixtures/synthetic-p256-root.pub"),
+             include_str!("../tests/fixtures/synthetic-p256-root.sig")),
+            (TARGET_SK_APPLICATION, RELEASE_SSHSIG_NAMESPACE,
+             include_str!("../tests/fixtures/synthetic-p256-release.pub"),
+             include_str!("../tests/fixtures/synthetic-p256-release.sig")),
+        ] {
+            let blob = STANDARD.decode(public.split_whitespace().nth(1).unwrap()).unwrap();
+            let mut key = SigningKey {
+                key_id: Sha256Digest(Sha256::digest(&blob).into()),
+                algorithm: SigningAlgorithm::SkEcdsaSha2Nistp256,
+                public_blob: blob,
+                application: Some(role.into()),
+            };
+            let mut sig = SshSignature::parse(armor).unwrap();
+            assert_eq!(sig.verify(&key, ns, MESSAGE).unwrap(), Some(42));
+            assert!(sig.verify(&key, ns, b"changed").is_err());
+            assert!(sig.verify(&key, "other", MESSAGE).is_err());
+            let offset = sig.signature.len() - 5;
+            for flags in [0, 1, 4, 7, 0x85] {
+                sig.signature[offset] = flags;
+                assert!(sig.verify(&key, ns, MESSAGE).is_err());
+            }
+            sig.signature[offset] = 5;
+            sig.signature[offset + 4] ^= 1;
+            assert!(sig.verify(&key, ns, MESSAGE).is_err());
+            key.application = Some("ssh:duduclaw-probe".into());
+            assert!(validate_key(&key).is_err());
+            key.application = Some(role.into());
+            let mut reader = Reader(&key.public_blob);
+            reader.string().unwrap();
+            reader.string().unwrap();
+            let start = key.public_blob.len() - reader.0.len() + 4;
+            key.public_blob[start+1..start+65].fill(0);
+            key.key_id = Sha256Digest(Sha256::digest(&key.public_blob).into());
+            assert!(validate_key(&key).is_err());
+        }
     }
 
     #[test]

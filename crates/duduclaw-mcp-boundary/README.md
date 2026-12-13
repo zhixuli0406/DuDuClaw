@@ -4,7 +4,8 @@ Gateway-owned MCP connections for isolated Linux employees. The library signs
 the shared contract's canonical capability records, binds each reservation to
 one delivered socket, checks live authority on every request, and opens granted
 workspace files without following links. `duduclaw-mcp-bridge` forwards stdio to
-the inherited unnamed socket at fd 3; it has no secrets or socket pathname.
+the unnamed socket at fd 3. V1 inherits it across exec. A pinned Claude V2
+bridge receives it after exec through the verified supervisor handoff.
 
 This is an integration component, not enabled isolation. Package A must provide
 authenticated reservation/TakeIo readbacks and lifecycle events through the
@@ -23,7 +24,14 @@ boot wiring and live-provider acceptance remain incomplete; see the
 
 Build on Linux with `cargo build -p duduclaw-mcp-boundary`. Run the bridge only
 inside a spawnd-created run with the contract fd layout. Direct invocation
-without the inherited socket fails. Non-Linux invocation fails closed.
+without the authorized socket delivery fails. Non-Linux invocation fails closed.
+
+The host chooses a single bridge plan from the signed runtime record.
+For V2, the installed registry requires a live same-run handoff receipt
+and the V2 projection digest. Activation compares the original reservation
+with the returned plan and the authenticated TakeIo descriptor layout.
+The sealed prompt has already been delivered, so there is no stdin writer
+for the caller. The V1 inheritance proof cannot authorize V2 or vice versa.
 
 `Boundary::issue` consumes trusted host policy, never JSON-RPC arguments.
 `Boundary::activate` consumes the socket from a validated TakeIo response.

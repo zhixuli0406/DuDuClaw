@@ -29,13 +29,19 @@ class ManifestSigningTests(unittest.TestCase):
     def test_v4_claude_policy_requires_explicit_dns_and_runtime_shape(self):
         acceptance = {field: [1] * 32 for field in SIGN.MCP_ACCEPTANCE_DIGESTS}
         acceptance.update({field: 0 for field in SIGN.MCP_ACCEPTANCE_EXITS})
-        acceptance.update(runtime="claude", version="2.0.0", inherited_fd=3)
-        runtime = {"runtime": "claude", "mcp": True, "pty_allowed": False, "mcp_acceptance": acceptance,
+        acceptance.update(runtime={"kind": "claude"}, version="2.0.0", inherited_fd=3)
+        acceptance["projection_digest"] = SIGN.CLAUDE_EVIDENCE.claude_projection_digest(
+            "2.0.0", acceptance["runtime_digest"], acceptance["bridge_digest"])
+        runtime = {"runtime": {"kind": "claude"}, "mcp": True, "pty_allowed": False, "mcp_acceptance": acceptance,
                    "profile": [1] * 32, "pinned_version": "2.0.0", "network": {"kind": "egress", "profile": [2] * 32},
                    "executable": {"kind": "elf", "entry": "runtime-vendor-claude", "digest": [1] * 32}}
         policy = {"domain": SIGN.POLICY_DOMAIN_V4, "version": 4, "dns_probe_name": "api.example.com",
                   "runtimes": [runtime], "native": [{"profile": runtime["profile"], "forwarder": {}}]}
         SIGN.validate_policy_document(policy)
+        for wrong in ("claude", {"kind": "codex"}, {"kind": "claude", "extra": True}):
+            for change in ({"runtime": wrong}, {"mcp_acceptance": acceptance | {"runtime": wrong}}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    SIGN.validate_policy_document(dict(policy, runtimes=[runtime | change]))
         for name in (None, "api.local", "127.0.0.1", "API.example.com", "-api.example.com", "api.example.com."):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 SIGN.validate_policy_document(dict(policy, dns_probe_name=name))

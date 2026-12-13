@@ -64,6 +64,31 @@ class TestTrustRefusalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "renamed-program"):
             GUARD.reject_paths([path])
 
+    def test_private_handoff_is_rejected_without_the_presign_binary(self):
+        # Both helper binaries can be supplied independently of the launcher.
+        payload = b"\x7fELF" + b"A" * (1024 * 1024 - 10) + b"--private-claude-handoff-v1\x00"
+        with self.assertRaisesRegex(ValueError, "TEST trust build refused"):
+            GUARD.reject_binary_stream(io.BytesIO(payload), "runner")
+        for name in ("duduclaw-run", "duduclaw-mcp-bridge", "renamed-asset"):
+            path = self.root / name
+            path.write_bytes(payload)
+            with self.assertRaisesRegex(ValueError, "TEST trust build refused"):
+                GUARD.reject_paths([path])
+        tar = self.root / "bundle.tar"
+        with tarfile.open(tar, "w") as archive:
+            entry = tarfile.TarInfo("bin/renamed-asset")
+            entry.size = len(payload)
+            archive.addfile(entry, io.BytesIO(payload))
+        zip_path = self.root / "release.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("tools/renamed-asset", payload)
+        for path in (tar, zip_path):
+            with self.assertRaisesRegex(ValueError, "renamed-asset"):
+                GUARD.reject_paths([path])
+        clean = io.BytesIO(b"/runtime/duduclaw-mcp-bridge\x00duduclaw-run\x00")
+        GUARD.reject_binary_stream(clean, "regular bridge")
+        self.assertEqual(clean.tell(), 0)
+
     def test_test_config_env_and_indirect_compiler_inputs_are_refused(self):
         baseline = {"CARGO_HOME": str(self.root)}
         GUARD.check_environment(baseline, [self.root])

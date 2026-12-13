@@ -27,6 +27,8 @@ import { DEFAULT_AGENT_GLYPH } from '@/lib/product-identity';
 
 /** Movement (px) before a press becomes a drag rather than a click. */
 const DRAG_THRESHOLD = 4;
+// Match the built-in pet when the native drag loop swallows pointerup.
+const DRAG_RECOVERY_MS = 2800;
 /** Idle time (ms) with no interaction before the pet dozes off. */
 const SLEEP_AFTER_MS = 60_000;
 /**
@@ -155,7 +157,7 @@ export function PetRuntime({ pet, pendingCount = 0, mood = 'idle', hint, onActiv
   stateRef.current = state;
 
   // Gesture bookkeeping.
-  const pressRef = useRef<{ x: number; y: number; dragging: boolean } | null>(null);
+  const pressRef = useRef<{ id: number; x: number; y: number; dragging: boolean } | null>(null);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const idleAnimRef = useRef<Animation | null>(null);
 
@@ -379,6 +381,7 @@ export function PetRuntime({ pet, pendingCount = 0, mood = 'idle', hint, onActiv
     let alive = true;
     let pickTimer: number | null = null;
     let walkTimer: number | null = null;
+    let moving = false;
     let revertTimer: number | null = null;
 
     const schedule = () => {
@@ -405,33 +408,40 @@ export function PetRuntime({ pet, pendingCount = 0, mood = 'idle', hint, onActiv
       const walkStates: PetState[] = ['walk-left', 'walk-right'];
       go(dir < 0 ? 'walk-left' : 'walk-right');
       const until = Date.now() + WALK_MIN_MS + Math.random() * WALK_EXTRA_MS;
-      walkTimer = window.setInterval(() => {
-        if (!alive || Date.now() > until || !walkStates.includes(stateRef.current)) {
-          if (walkTimer !== null) window.clearInterval(walkTimer);
+      const timer = window.setInterval(async () => {
+        if (
+          Date.now() > until || pressRef.current || document.hidden ||
+          prefersReducedMotion() || !walkStates.includes(stateRef.current)
+        ) {
+          window.clearInterval(timer);
           walkTimer = null;
           backToIdle(walkStates);
           return;
         }
-        petMoveBy(dir * WALK_STEP_PX)
-          .then((hitEdge) => {
-            if (!alive || !hitEdge) return;
-            dir = dir < 0 ? 1 : -1; // bounce off the screen edge
-            if (walkStates.includes(stateRef.current)) {
-              go(dir < 0 ? 'walk-left' : 'walk-right');
-            }
-          })
-          .catch(() => {
-            // Not hosted in Tauri — stop moving, finish the walk quietly.
-            if (walkTimer !== null) window.clearInterval(walkTimer);
-            walkTimer = null;
-            backToIdle(walkStates);
-          });
+        if (moving) return;
+        moving = true;
+        try {
+          const hitEdge = await petMoveBy(dir * WALK_STEP_PX);
+          if (alive && walkTimer === timer && hitEdge && !pressRef.current &&
+              walkStates.includes(stateRef.current)) {
+            dir = dir < 0 ? 1 : -1;
+            go(dir < 0 ? 'walk-left' : 'walk-right');
+          }
+        } catch {
+          if (!alive || walkTimer !== timer) return;
+          window.clearInterval(timer);
+          walkTimer = null;
+          backToIdle(walkStates);
+        } finally {
+          moving = false;
+        }
       }, WALK_TICK_MS);
+      walkTimer = timer;
     };
 
     const pick = () => {
       if (!alive) return;
-      if (stateRef.current !== 'idle' || prefersReducedMotion()) {
+      if (stateRef.current !== 'idle' || pressRef.current || document.hidden || prefersReducedMotion()) {
         schedule();
         return;
       }
@@ -508,12 +518,45 @@ export function PetRuntime({ pet, pendingCount = 0, mood = 'idle', hint, onActiv
   }, []);
 
   // ── Pointer gesture: click vs drag ────────────────────────────────────────
+  const cancelPress = useCallback((pointerId?: number) => {
+    const press = pressRef.current;
+    if (!press || (pointerId !== undefined && press.id !== pointerId)) return;
+    pressRef.current = null;
+    setLook(undefined);
+    if (press.dragging) setState('idle');
+    resetIdleTimer();
+  }, [resetIdleTimer]);
+
+  useEffect(() => {
+    const cancel = () => cancelPress();
+    const visibility = () => {
+      if (document.hidden) cancel();
+    };
+    window.addEventListener('blur', cancel);
+    document.addEventListener('visibilitychange', visibility);
+    return () => {
+      window.removeEventListener('blur', cancel);
+      document.removeEventListener('visibilitychange', visibility);
+    };
+  }, [cancelPress]);
+
+  // State-owned deadlines cannot finish a newer gesture after a fast second press.
+  useEffect(() => {
+    if (state !== 'drag' && state !== 'click' && state !== 'fall') return;
+    const timer = window.setTimeout(() => {
+      if (state === 'drag') cancelPress();
+      else setState('idle');
+    }, state === 'drag' ? DRAG_RECOVERY_MS : state === 'click' ? 480 : 620);
+    return () => window.clearTimeout(timer);
+  }, [state, cancelPress]);
+
   const onPointerDown = useCallback(
     (e: React.PointerEvent) => {
-      if (e.button !== 0) return; // let right-click through to contextmenu
+      if (e.button !== 0 || pressRef.current) return;
       e.currentTarget.setPointerCapture?.(e.pointerId);
-      pressRef.current = { x: e.clientX, y: e.clientY, dragging: false };
-      if (stateRef.current === 'sleep') setState('idle');
+      pressRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, dragging: false };
+      setLook(undefined);
+      if (stateRef.current !== 'notify' && stateRef.current !== 'working') setState('idle');
       resetIdleTimer();
     },
     [resetIdleTimer],
@@ -537,7 +580,7 @@ export function PetRuntime({ pet, pendingCount = 0, mood = 'idle', hint, onActiv
         setLook(Math.hypot(x, y) < 6 ? undefined : direction(x, y));
         return;
       }
-      if (press.dragging) return;
+      if (press.id !== e.pointerId || press.dragging) return;
       const dist = Math.hypot(e.clientX - press.x, e.clientY - press.y);
       if (dist > DRAG_THRESHOLD) {
         press.dragging = true;
@@ -551,20 +594,18 @@ export function PetRuntime({ pet, pendingCount = 0, mood = 'idle', hint, onActiv
   const endPress = useCallback((e: React.PointerEvent) => {
     if (e.button !== 0) return;
     const press = pressRef.current;
+    if (!press || press.id !== e.pointerId) return;
     pressRef.current = null;
-    if (!press) return;
     const dx = e.clientX - press.x;
     const dy = e.clientY - press.y;
     if (press.dragging || Math.hypot(dx, dy) > DRAG_THRESHOLD) {
       finishPetDrag(dx, dy);
       setState('fall');
       playLandingSpring();
-      window.setTimeout(() => setState('idle'), 620);
     } else {
       setState('click');
       playClickBounce();
       onActivate?.();
-      window.setTimeout(() => setState('idle'), 480);
     }
     resetIdleTimer();
   }, [onActivate, playClickBounce, playLandingSpring, resetIdleTimer]);
@@ -590,17 +631,13 @@ export function PetRuntime({ pet, pendingCount = 0, mood = 'idle', hint, onActiv
 
   return (
     <div
-      className="flex h-screen w-screen cursor-pointer select-none items-center justify-center bg-transparent"
+      className="flex h-screen w-screen touch-none cursor-pointer select-none items-center justify-center bg-transparent"
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={endPress}
       onPointerLeave={() => setLook(undefined)}
-      onPointerCancel={() => {
-        pressRef.current = null;
-        setLook(undefined);
-        setState('idle');
-        resetIdleTimer();
-      }}
+      onPointerCancel={(e) => cancelPress(e.pointerId)}
+      onLostPointerCapture={(e) => cancelPress(e.pointerId)}
       onContextMenu={onContextMenu}
       onPointerEnter={() => {
         if (stateRef.current === 'sleep') setState('idle');

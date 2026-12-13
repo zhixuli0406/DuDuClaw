@@ -41,15 +41,17 @@ def claude_policy_fixture(arch, vendor, *, version="2.0.0", bridge=None, transcr
     digest = list(hashlib.sha256(vendor).digest())
     acceptance = {name: digest for name in DELIVERY.SIGNER.MCP_ACCEPTANCE_DIGESTS}
     acceptance.update({name: 0 for name in DELIVERY.SIGNER.MCP_ACCEPTANCE_EXITS})
-    acceptance.update(runtime="claude", version=version, inherited_fd=3)
+    acceptance.update(runtime={"kind": "claude"}, version=version, inherited_fd=3)
     if bridge is not None:
         acceptance["bridge_digest"] = bridge
     if transcript is not None:
         acceptance["transcript_digest"] = transcript
+    acceptance["projection_digest"] = DELIVERY.SIGNER.CLAUDE_EVIDENCE.claude_projection_digest(
+        version, digest, acceptance["bridge_digest"])
     platform = DELIVERY.SIGNER.CLAUDE_PLATFORMS[arch]
     external = {"version": version, "arch": arch, "size_bytes": len(vendor), "sha256": digest,
                 "source_url": f"https://downloads.claude.ai/claude-code-releases/{version}/{platform}/claude"}
-    runtime = {"runtime": "claude", "mcp": True, "pty_allowed": False,
+    runtime = {"runtime": {"kind": "claude"}, "mcp": True, "pty_allowed": False,
                "pinned_version": version, "mcp_acceptance": acceptance,
                "profile": digest, "network": {"kind": "egress"},
                "executable": {"kind": "elf", "entry": "runtime-vendor-claude", "digest": digest}}

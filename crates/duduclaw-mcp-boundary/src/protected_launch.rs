@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, os::{fd::OwnedFd, unix::net::UnixStream}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}};
 use duduclaw_execution::{command::{NativeCommandSnapshot, ProtectedLaunch}, SpawndBackend};
 use duduclaw_isolation::{bounded::Text, capability::CapabilityId, execution::*, ids::{EmployeeId, RunId}};
-use crate::{Boundary, GrantPolicy, Reservation, config::{prepare_runtime_bridge, runtime_projection, RuntimeBridgeRegistry},
+use crate::{Boundary, GrantPolicy, Reservation, config::{prepare_runtime_bridge, RuntimeBridgeRegistry},
     server::Dispatcher, socket::McpDelivery};
 
 struct Pending {
@@ -80,12 +80,11 @@ impl ProtectedLaunch for ProtectedMcpLaunch {
             let (plan, guard) = crate::authority::verify_blocking(move || {
                 // Root publication and current gateway authority may perform
                 // blocking I/O. Never hold an async launch/map lock here.
-                let registration = registry.registration(&runtime)?;
-                if registration.runtime != runtime { return Err(crate::VerificationError::BindingMismatch); }
-                let bridge = runtime_projection(registration)?;
+                let bridge = registry.plan(&runtime)?;
+                if bridge.registration().runtime != runtime { return Err(crate::VerificationError::BindingMismatch); }
                 // Only fixed D-owned arguments from the verified projection may
                 // be added. StartRun carries no native argv or environment.
-                for argument in &bridge.arguments {
+                for argument in bridge.arguments() {
                     plan.argv_allowlist.push(Text::new(argument.clone()).map_err(|_| crate::VerificationError::Invalid)?);
                 }
                 plan.run = run;
@@ -116,7 +115,13 @@ impl ProtectedLaunch for ProtectedMcpLaunch {
             let (connection, mut guard) = crate::authority::verify_blocking(move || {
                 if receipt.control != pending.reservation.control { return Err(crate::VerificationError::BindingMismatch); }
                 let bridge = prepare_runtime_bridge(registry.as_ref(), &pending.runtime, run, employee)?;
-                if bridge.projection().digest() != pending.projection_digest { return Err(crate::VerificationError::BindingMismatch); }
+                let duduclaw_isolation::ipc::SpawnResponse::Io { run: delivered, delivery } = &receipt.response
+                    else { return Err(crate::VerificationError::BindingMismatch); };
+                if *delivered != run || bridge.projection().digest() != pending.projection_digest
+                    || delivery.sealed_stdin != bridge.projection().sealed_stdin()
+                    || (delivery.sealed_stdin && delivery.pty) {
+                    return Err(crate::VerificationError::BindingMismatch);
+                }
                 let delivery = McpDelivery::from_take_io(&receipt.response, receipt.control, UnixStream::from(fd))?;
                 let connection = boundary.activate(pending.capability, &pending.reservation, delivery,
                     crate::authority::now_seconds()?)?;
