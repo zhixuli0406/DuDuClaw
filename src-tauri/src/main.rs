@@ -85,6 +85,7 @@ fn main() {
             pet_gen::pet_generate,
             pet_gen::pet_active_get,
             pet_gen::pet_activate,
+            pet_gen::pet_is_visible,
             pet_gen::pet_remove,
             pet_gen::pet_load_active,
             pet_gen::pet_model_status,
@@ -254,6 +255,8 @@ fn build_tray(app: &AppHandle, manager: &Arc<SidecarManager>) -> tauri::Result<(
             "toggle_mascot" => {
                 if let Err(e) = mascot_window::toggle_mascot_window(app) {
                     tracing::warn!("toggle desktop pet failed: {e}");
+                } else {
+                    let _ = tauri::Emitter::emit(app, pet_gen::PET_CHANGED_EVENT, ());
                 }
             }
             "autostart" => {

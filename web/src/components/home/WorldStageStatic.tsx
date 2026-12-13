@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { useIntl } from 'react-intl';
-import { CharacterAvatar, agentPose } from '@/components/ui';
+import { useAgentActivityStore } from '@/stores/agent-activity-store';
+import { presenceLook, presenceOf } from '@/lib/staff-presence';
+import { CharacterAvatar } from '@/components/ui';
 import { getScene, readSceneKey } from '@/components/world/rooms';
 import type { WorldStageAgent } from './WorldStagePlaceholder';
 
@@ -90,6 +92,8 @@ export function WorldStageStatic({
   // The scene choice is set by the interactive stage; mirror it here so the
   // fallback shows the right backdrop + label even without a live canvas.
   const [scene] = useState(() => getScene(readSceneKey()));
+  const live = useAgentActivityStore(s => s.live);
+  const now = Date.now();
   const shown = agents.slice(0, BUST_CAP);
   const overflow = agents.length - shown.length;
   const onlineCount = agents.filter((a) => a.status === 'active').length;
@@ -99,7 +103,7 @@ export function WorldStageStatic({
       {/* Painted backdrop — interior for office/lounge, skyline for town. */}
       <svg
         viewBox="0 0 1000 380"
-        preserveAspectRatio="xMidYMax slice"
+        preserveAspectRatio={variant === 'full' ? 'xMinYMax slice' : 'xMidYMax slice'}
         className="absolute inset-0 h-full w-full"
         aria-hidden="true"
       >
@@ -128,27 +132,31 @@ export function WorldStageStatic({
       </div>
 
       {/* Foreground: real agent busts standing behind desks. */}
-      <div className="absolute inset-x-0 bottom-0 flex items-end justify-evenly gap-2 px-4 pb-3 sm:px-8">
+      <div className={`absolute inset-x-0 bottom-0 flex items-end justify-evenly gap-x-2 px-4 pb-3 sm:px-8 ${
+        variant === 'full'
+          ? 'max-h-[calc(100%-4rem)] flex-wrap gap-y-6 overflow-y-auto pt-3'
+          : 'overflow-x-auto'
+      }`}>
         {shown.length === 0 ? (
           <p className="mb-10 text-center text-sm text-stone-500 dark:text-stone-400">
             {intl.formatMessage({ id: 'home.stage.empty' })}
           </p>
         ) : (
           shown.map((a) => {
-            const live = a.status === 'active';
+            const state = presenceOf(a, live, now);
             return (
-              <div key={a.name} className="flex min-w-0 flex-col items-center">
+              <div key={a.name} className="flex w-24 shrink-0 flex-col items-center">
                 <CharacterAvatar
                   agentId={a.name}
-                  name={a.display_name}
+                  name={a.display_name || a.name}
                   size={72}
                   variant="bust"
-                  pose={agentPose(a.status, live)}
-                  live={live}
+                  animated={false}
+                  {...presenceLook(state)}
                 />
                 <div className="mt-1 h-2.5 w-16 rounded-t-md bg-gradient-to-b from-stone-300/80 to-stone-400/50 dark:from-stone-600/70 dark:to-stone-700/50" />
                 <span className="mt-1 max-w-[5.5rem] truncate text-[11px] font-medium text-stone-600 dark:text-stone-300">
-                  {a.display_name}
+                  {a.display_name || a.name}
                 </span>
               </div>
             );

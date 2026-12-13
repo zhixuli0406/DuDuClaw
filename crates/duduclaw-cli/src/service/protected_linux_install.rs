@@ -6,6 +6,8 @@ mod readiness;
 mod removal;
 #[path = "protected_linux_fresh.rs"]
 mod fresh;
+#[path = "protected_linux_activation.rs"]
+mod activation;
 #[path = "protected_linux_upgrade.rs"]
 mod in_place;
 
@@ -171,7 +173,10 @@ fn parse_runtime_tree(install: bool) -> Result<()> {
     use duduclaw_isolation::update::InstallTarget;
     let state_root = Directory::open(Path::new(duduclaw_updated::linux::STATE_ROOT))
         .map_err(|_| refused("缺少已驗證的隔離安裝狀態，未建立解析執行環境。"))?;
-    let _update_lock = state_root.lock().map_err(|_| refused("隔離更新進行中，稍後再準備解析執行環境。"))?;
+    let fresh_readback = !install && duduclaw_updated::linux::bootstrap_verify::fresh_marker().map_err(refused)?.is_some();
+    let _update_lock = if fresh_readback { None } else {
+        Some(state_root.lock().map_err(|_| refused("隔離更新進行中，稍後再準備解析執行環境。"))?)
+    };
     let state: duduclaw_updated::state::State = state_root.json("state.json").map_err(refused)?;
     state.validate().map_err(refused)?;
     let current = activation::read_current().map_err(refused)?;
@@ -215,6 +220,9 @@ fn parse_runtime_tree(install: bool) -> Result<()> {
     checked("python3", &["-I", "-c", PARSE_RUNTIME_BUILDER,
         "--worker", PARSE_WORKER, "--worker-sha256", &digest,
         "--destination", PARSE_RUNTIME_TREE, if install { "--install" } else { "--verify" }])?;
+    if fresh_readback && activation::read_current().map_err(refused)? != current {
+        return Err(refused("讀回解析執行環境時簽章世代已變更。"));
+    }
     Ok(())
 }
 
@@ -538,16 +546,27 @@ fn write_mode_marker() -> Result<()> {
         |file| { file.write_all(b"native-systemd\n")?; Ok(()) })
 }
 
+fn ensure_legacy_mutation_allowed() -> Result<()> {
+    let journal = Path::new(duduclaw_updated::linux::bootstrap_verify::PROTECTED_ROOT)
+        .join(duduclaw_updated::linux::bootstrap_verify::BOOTSTRAP_JOURNAL);
+    match fs::symlink_metadata(journal) {
+        Ok(_) => Err(refused("簽章新機交易由 duduclaw-bootstrap 管理。請保留原始 bundle 與交易紀錄。")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn install(options: InstallOptions) -> Result<()> {
     gate()?;
     let _lock = version_lock()?;
+    ensure_legacy_mutation_allowed()?;
     write_mode_marker()?;
     let version = duduclaw_gateway::updater::current_version();
     if managed_install()? {
         // The invoking CLI's templates may be older than F's committed
         // generation. A reinstall cannot replace signed service policy.
         parse_runtime_tree(true)?;
-        return readiness::check(&mut readiness::MissingComposite);
+        return readiness::check(&mut readiness::InstalledComposite);
     }
     // The single authoritative probe, under the lock so no concurrent install,
     // upgrade or uninstall can change the answer. The lock file and the mode
@@ -615,9 +634,28 @@ pub(super) fn install(options: InstallOptions) -> Result<()> {
     check_runtimes(uid, gid, options.allow_missing_runtime)
 }
 
+pub(super) fn bootstrap_continue(mode: &str, generation: &str, options: duduclaw_updated::bootstrap_cli::Forwarded)
+    -> Result<()> {
+    use duduclaw_isolation::ids::Sha256Digest;
+    use duduclaw_updated::linux::bootstrap_verify;
+    gate()?;
+    if generation.len() != 64 || !generation.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(refused("簽章世代格式無效。"));
+    }
+    let mut digest = [0; 32];
+    hex::decode_to_slice(generation, &mut digest).map_err(|_| refused("簽章世代格式無效。"))?;
+    let mode = match mode {
+        "install" => bootstrap_verify::BootstrapMode::Install,
+        "rollback" if options.args().is_empty() => bootstrap_verify::BootstrapMode::Rollback,
+        _ => return Err(refused("此流程只允許全新安裝與取消尚未啟用的準備交易。")),
+    };
+    activation::run(mode, Sha256Digest(digest), options)
+}
+
 pub(super) fn uninstall() -> Result<()> {
     gate()?;
     let _lock = version_lock()?;
+    ensure_legacy_mutation_allowed()?;
     // The fresh-install marker goes first, on both the coordinated-removal and
     // the plain path: once a floor or key may be removed, a later install must
     // not continue an earlier fresh install over retained data. Removing it
@@ -663,7 +701,11 @@ pub(super) fn uninstall() -> Result<()> {
 
 pub(super) fn readiness() -> Result<()> {
     gate()?;
-    readiness::check(&mut readiness::MissingComposite)
+    if managed_install()? {
+        readiness::check(&mut readiness::InstalledComposite)
+    } else {
+        readiness::check(&mut readiness::MissingComposite)
+    }
 }
 
 // The route is decided from installed state, under the version lock, before
@@ -716,6 +758,7 @@ pub(super) async fn upgrade(version: Option<&str>, allow_missing_runtime: bool) 
     }
     gate()?;
     let _lock = version_lock()?;
+    ensure_legacy_mutation_allowed()?;
     let managed = managed_install()?;
     let floor = if managed { None } else { read_version_file(VERSION_FLOOR)? };
     let route = upgrade_route(managed, floor.as_deref(), version)?;

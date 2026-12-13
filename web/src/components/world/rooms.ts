@@ -132,13 +132,27 @@ const FALLBACK_PALETTE: RoomPalette = {
 function readCssColor(varName: string, probe: HTMLElement): number | null {
   const raw = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
   if (!raw) return null;
-  // Let the browser resolve oklch()/hsl()/etc. to concrete rgb by round-tripping
-  // through a computed `color`. jsdom returns the input unchanged → we fall back.
   probe.style.color = '';
   probe.style.color = raw;
-  const resolved = getComputedStyle(probe).color; // "rgb(r, g, b)" in real browsers
-  const m = resolved.match(/rgba?\(([^)]+)\)/);
-  if (!m) return null;
+  if (!probe.style.color) return null;
+  const resolved = getComputedStyle(probe).color;
+  const m = resolved.match(/^rgba?\(([^)]+)\)/);
+  // Chromium preserves OKLCH in computed styles. Pixi needs sRGB bytes.
+  if (!m) {
+    if (typeof CanvasRenderingContext2D === 'undefined') return null;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.fillStyle = resolved;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+      return (r << 16) | (g << 8) | b;
+    } catch {
+      return null; // Canvas readback may be disabled.
+    }
+  }
   const parts = m[1].split(',').map((s) => parseFloat(s.trim()));
   if (parts.length < 3 || parts.some((n) => Number.isNaN(n))) return null;
   const [r, g, b] = parts;
@@ -156,8 +170,16 @@ export function resolveRoomPalette(): RoomPalette {
   probe.style.display = 'none';
   document.body.appendChild(probe);
   try {
-    const pick = (varName: string, fallback: number): number =>
-      readCssColor(varName, probe) ?? fallback;
+    // Reserve saturated colours for staff. Keep large surfaces close to the
+    // warm neutral palette even when the theme uses vivid character tokens.
+    const pick = (varName: string, fallback: number): number => {
+      const tint = readCssColor(varName, probe);
+      if (tint === null) return fallback;
+      const channel = (shift: number) => Math.round(
+        ((fallback >> shift) & 255) * 0.8 + ((tint >> shift) & 255) * 0.2,
+      );
+      return (channel(16) << 16) | (channel(8) << 8) | channel(0);
+    };
     return {
       floor: pick('--agent-9a', FALLBACK_PALETTE.floor),
       floorAlt: pick('--agent-9b', FALLBACK_PALETTE.floorAlt),

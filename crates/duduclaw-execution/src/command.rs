@@ -198,6 +198,7 @@ impl RunControl {
 }
 
 pub struct Child {
+    sealed_stdin: bool,
     pub stdin: Option<ChildStdin>,
     pub stdout: Option<ChildStdout>,
     pub stderr: Option<ChildStderr>,
@@ -205,6 +206,7 @@ pub struct Child {
     reaped: bool,
 }
 impl Child {
+    pub fn sealed_stdin(&self) -> bool { self.sealed_stdin }
     pub fn id(&self) -> Option<u32> { if self.reaped { None } else { self.control.local_pid } }
     pub fn control(&self) -> RunControl { self.control.clone() }
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -325,8 +327,11 @@ pub async fn spawn_bound(command: &mut Command, class: ExecutionClass, required:
                 Err(reason) => { rollback(backend.as_ref(), run, lifecycle.as_ref()).await; return Err(error(reason)); },
             };
             activate(&backend, run, lifecycle.as_ref(), prepared.mcp).await?;
+            // A verified sealed delivery has no writable input descriptor.
+            let sealed = prepared.mcp && matches!(backend.mcp_receipt(run).await.map_err(error)?.response,
+                duduclaw_isolation::ipc::SpawnResponse::Io { delivery, .. } if delivery.sealed_stdin);
             prepared.armed = false;
-            return Ok(Child { stdin: Some(writer(streams.stdin)), stdout: Some(reader(streams.stdout)),
+            return Ok(Child { sealed_stdin: sealed, stdin: (!sealed).then(|| writer(streams.stdin)), stdout: Some(reader(streams.stdout)),
                 stderr: Some(reader(streams.stderr)), control: monitor(backend, run, Some(lifecycle), None, None), reaped: false });
         }
         #[cfg(not(target_os = "linux"))]
@@ -344,7 +349,7 @@ pub async fn spawn_bound(command: &mut Command, class: ExecutionClass, required:
     let streams = backend.take_stdio(run).await.map_err(error)?;
     let pid = backend.local_pid(run);
     let errors = backend.native_io_errors(run).ok_or_else(|| error(BackendError::Protocol))?;
-    Ok(Child { stdin: Some(writer(streams.stdin).with_native_error(errors.stdin)),
+    Ok(Child { sealed_stdin: false, stdin: Some(writer(streams.stdin).with_native_error(errors.stdin)),
         stdout: Some(reader(streams.stdout).with_native_error(errors.stdout)),
         stderr: Some(reader(streams.stderr).with_native_error(errors.stderr)), control: monitor(backend, run, None, pid, binding), reaped: false })
 }

@@ -713,13 +713,23 @@ pub enum RunStatus { Reserved { expires_at_unix_ms: u64 }, Queued(QueueStatus), 
 /// Exact gateway fd set in TakeIo, with MCP enabled only by root policy (§4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct IoDelivery { pub mcp: bool, pub pty: bool }
+pub struct IoDelivery {
+    pub mcp: bool,
+    pub pty: bool,
+    // Only signed Claude socket V2 runs consume the sealed prompt before TakeIo.
+    // Omit this field on legacy deliveries to preserve the exact V1 wire bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed_stdin: bool,
+}
 impl IoDelivery {
     pub fn fd_plan(self) -> Vec<FdRole> {
         let mut plan = Vec::new();
         if self.mcp { plan.push(FdRole::McpGateway); }
         if self.pty { plan.push(FdRole::PtyMaster); }
-        else { plan.extend([FdRole::StdinWrite, FdRole::StdoutRead, FdRole::StderrRead]); }
+        else {
+            if !self.sealed_stdin { plan.push(FdRole::StdinWrite); }
+            plan.extend([FdRole::StdoutRead, FdRole::StderrRead]);
+        }
         plan
     }
 }
@@ -1273,7 +1283,7 @@ mod tests {
         assert!(check_work_reply(&anchor, &work_file(), 1).is_err());
         assert!(check_work_reply(&request, &SpawnResponse::Ack, 0).is_err());
         assert!(check_work_reply(&request, &SpawnResponse::Io { run: run3(),
-            delivery: IoDelivery { mcp: false, pty: false } }, 3).is_err());
+            delivery: IoDelivery { sealed_stdin: false, mcp: false, pty: false } }, 3).is_err());
         assert!(check_work_reply(&SpawnRequest::Status { run: run3() }, &work_file(), 1).is_err());
         // Every other reply keeps its existing fd count; only Io and WorkFile carry fds.
         for reply in [SpawnResponse::Ack, refused, anchor_reply(),
@@ -1377,4 +1387,14 @@ mod tests {
             assert!(Draining.transition(Finished, Some(incomplete)).is_err());
         }
     }
+}
+
+#[test]
+fn claude_v2_take_io_preserves_legacy_layout_and_omits_writer() {
+    let legacy = IoDelivery { mcp: true, pty: false, sealed_stdin: false };
+    assert_eq!(serde_json::to_string(&legacy).unwrap(), r#"{"mcp":true,"pty":false}"#);
+    assert_eq!(legacy.fd_plan(), [FdRole::McpGateway, FdRole::StdinWrite, FdRole::StdoutRead, FdRole::StderrRead]);
+    let v2 = IoDelivery { sealed_stdin: true, ..legacy };
+    assert_eq!(v2.fd_plan(), [FdRole::McpGateway, FdRole::StdoutRead, FdRole::StderrRead]);
+    assert_eq!(serde_json::from_slice::<IoDelivery>(&serde_json::to_vec(&v2).unwrap()).unwrap(), v2);
 }

@@ -22,6 +22,7 @@
  * and taps are told apart by a movement threshold so a tap still triggers the
  * clicked prop's route.
  */
+import { truncateGraphemes } from './text';
 import type * as PIXI from 'pixi.js';
 import {
   tileToScreen,
@@ -113,6 +114,7 @@ interface CarNode {
 }
 
 interface AgentNode {
+  appearance: string;
   container: PIXI.Container;
   bob: PIXI.Container;
   emote: PIXI.Text;
@@ -522,8 +524,13 @@ export class WorldScene {
     for (const s of states) {
       seen.add(s.id);
       let node = this.agents.get(s.id);
+      const appearance = JSON.stringify([s.label, s.tintIndex, s.outfit]);
+      if (node && node.appearance !== appearance) {
+        this.removeAgent(s.id, node);
+        node = undefined;
+      }
       if (!node) {
-        node = this.createAgentNode(s);
+        node = this.createAgentNode(s, appearance);
         this.agents.set(s.id, node);
         this.actors.addChild(node.container);
         this.clickTargets.push({ node: node.container, object: 'agent', agentId: s.id });
@@ -547,16 +554,18 @@ export class WorldScene {
       node.bubbleWant = s.say ? 1 : 0;
     }
     for (const [id, node] of this.agents) {
-      if (!seen.has(id)) {
-        node.container.destroy({ children: true });
-        this.agents.delete(id);
-        const i = this.clickTargets.findIndex((t) => t.object === 'agent' && t.agentId === id);
-        if (i >= 0) this.clickTargets.splice(i, 1);
-      }
+      if (!seen.has(id)) this.removeAgent(id, node);
     }
   }
 
-  private createAgentNode(s: WorldAgentState): AgentNode {
+  private removeAgent(id: string, node: AgentNode): void {
+    node.container.destroy({ children: true });
+    this.agents.delete(id);
+    const i = this.clickTargets.findIndex(t => t.object === 'agent' && t.agentId === id);
+    if (i >= 0) this.clickTargets.splice(i, 1);
+  }
+
+  private createAgentNode(s: WorldAgentState, appearance: string): AgentNode {
     const PX = this.PX!;
     const container = new PX.Container();
     const bob = new PX.Container();
@@ -588,13 +597,14 @@ export class WorldScene {
     // Nameplate (always on).
     const nameBg = new PX.Graphics();
     const name = new PX.Text({
-      text: s.label,
+      text: truncateGraphemes(s.label || s.id, 8),
       style: { fontFamily: 'system-ui, sans-serif', fontSize: 12, fontWeight: '600', fill: 0xffffff },
     });
     name.anchor.set(0.5, 0.5);
-    name.position.set(0, -64);
+    const nameY = -77;
+    name.position.set(0, nameY);
     const pad = 6;
-    nameBg.roundRect(-name.width / 2 - pad, -64 - name.height / 2 - 3, name.width + pad * 2, name.height + 6, 6)
+    nameBg.roundRect(-name.width / 2 - pad, nameY - name.height / 2 - 3, name.width + pad * 2, name.height + 6, 6)
       .fill({ color: 0x1c1917, alpha: 0.66 });
     container.addChild(nameBg, name);
 
@@ -603,8 +613,8 @@ export class WorldScene {
       text: s.emote ? EMOTE_GLYPH[s.emote] : '',
       style: { fontFamily: 'system-ui, sans-serif', fontSize: 18, fill: 0xffffff },
     });
-    emote.anchor.set(0.5, 1);
-    emote.position.set(14, -50);
+    emote.anchor.set(0, 0.5);
+    emote.position.set(21, -43);
     emote.visible = !!s.emote;
     container.addChild(emote);
 
@@ -617,7 +627,7 @@ export class WorldScene {
     });
     bubbleText.anchor.set(0.5, 0.5);
     bubble.addChild(bubbleBg, bubbleText);
-    bubble.position.set(0, -84);
+    bubble.position.set(0, -107);
     bubble.visible = false;
     container.addChild(bubble);
 
@@ -626,7 +636,7 @@ export class WorldScene {
     container.zIndex = depthAt(s.x, s.y, 0, LAYER_AGENT);
 
     const node: AgentNode = {
-      container, bob, emote, bubble, bubbleText, bubbleBg,
+      appearance, container, bob, emote, bubble, bubbleText, bubbleBg,
       cur: { x: s.x, y: s.y },
       target: { x: s.x, y: s.y },
       action: s.action,
@@ -666,19 +676,23 @@ export class WorldScene {
         g.roundRect(-6.5, -63, 13, 11.5, 1).fill({ color: OUTFIT_INK });
         g.rect(-6.5, -54.5, 13, 2).fill({ color: OUTFIT_GOLD });
         break;
-      case 'beret':
-        g.ellipse(-1.5, -51, 9.5, 4).fill({ color: OUTFIT_PLUM });
-        g.circle(-1.5, -55.5, 1.2).fill({ color: OUTFIT_PLUM });
+      case 'beret': {
+        const rose = resolveAgentTint(6);
+        g.ellipse(-1.5, -51, 9.5, 4).fill({ color: rose });
+        g.circle(-1.5, -55.5, 1.2).fill({ color: rose });
         break;
+      }
       case 'crown':
         g.poly([-7.5, -50, -7.5, -57, -3.5, -53.5, 0, -58, 3.5, -53.5, 7.5, -57, 7.5, -50]).fill({ color: OUTFIT_GOLD });
         g.circle(0, -51.5, 1).fill({ color: OUTFIT_PINK });
         break;
-      case 'beanie':
-        g.ellipse(0, -51, 11, 5.5).fill({ color: OUTFIT_TEAL });
-        g.rect(-11, -50, 22, 2.5).fill({ color: shadeHex(OUTFIT_TEAL, 0.8) });
-        g.circle(0, -57.5, 1.8).fill({ color: shadeHex(OUTFIT_TEAL, 0.8) });
+      case 'beanie': {
+        const sky = resolveAgentTint(4);
+        g.ellipse(0, -51, 11, 5.5).fill({ color: sky });
+        g.rect(-11, -50, 22, 2.5).fill({ color: shadeHex(sky, 0.8) });
+        g.circle(0, -57.5, 1.8).fill({ color: shadeHex(sky, 0.8) });
         break;
+      }
       case 'helmet':
         g.ellipse(0, -50.5, 11.5, 5.5).fill({ color: OUTFIT_GOLD });
         g.rect(-12.5, -50, 25, 1.6).fill({ color: OUTFIT_GOLD });
@@ -1024,7 +1038,6 @@ const OUTFIT_INK = 0x2a2320;
 const OUTFIT_GOLD = 0xf6c453;
 const OUTFIT_PINK = 0xef7fa2;
 const OUTFIT_PLUM = 0xb185d1;
-const OUTFIT_TEAL = 0x5eb8a6;
 
 /** `shade` under a name that reads right for hex constants. */
 function shadeHex(color: number, factor: number): number {

@@ -403,6 +403,7 @@ function AgentDetailPageContent() {
             <div className="flex min-w-0 items-start gap-4">
               <ActorAvatar
                 actorType="agent"
+                agentId={detail.name}
                 size="2xl"
                 name={detail.display_name}
                 src={detail.avatar ?? undefined}

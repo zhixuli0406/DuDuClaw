@@ -38,8 +38,14 @@ CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 cargo test -p duduclaw-updated real_fido2
 ```
 
 Do not copy the private key handle. Verify PIN and touch are both required.
-`sk-ecdsa-sha2-nistp256@openssh.com` remains unsupported and fails closed; a
-device lacking Ed25519 support cannot sign accepted releases in this package.
+
+The ignored hardware test above is specific to SK-Ed25519. For SK-ECDSA P-256
+(`sk-ecdsa-sha2-nistp256@openssh.com`), the production verifier supports both
+the root and target roles. The test `synthetic_p256_openssh_root_and_target`
+uses synthetic fixtures for those roles. A passing synthetic test does not
+demonstrate a hardware signing ceremony. Follow the
+[initial production root guide](../../../../docs/guides/linux-protected-acceptance.md#initial-production-root)
+for the required applications and independent signature checks.
 
 ## Release tooling
 

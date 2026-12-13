@@ -425,6 +425,37 @@ is SHA-256 of the JSON object with domain
 with `mcp_acceptance: null`) and `native` (the exact native profile). Changing
 arguments, limits, sandbox profile or forwarder invalidates acceptance.
 
+The v4 Linux policy uses the Rust `RuntimeKind` encoding in both
+`runtimes[0].runtime` and `runtimes[0].mcp_acceptance.runtime`. Claude is
+`{"kind":"claude"}` in both places. The offline verifier rebuilds the FD 3
+projection from the pinned version and the measured Claude and bridge hashes.
+Both protocols pin the command to `/runtime/duduclaw-mcp-bridge` and the
+timeout to 305000 ms. The policy selects exactly one protocol.
+
+- V1 requires `inherited_fd` equal to 3, an empty bridge argument list and
+  direct inheritance across exec.
+- V2 requires `delivery` equal to `claude_mcp_socket_v2`, Claude
+  2.1.346 and the sole bridge argument `--claude-mcp-socket-v2`. Hash the
+  canonical projection with those file bytes, then hash the concatenation of
+  `duduclaw-claude-mcp-socket-v2`, one NUL byte and the raw 32-byte digest.
+  The bridge receives the same socket on FD 3 after exec. The private V2
+  transcript binds the handoff status, namespace and host PID, both FD numbers
+  and the socket inode to the live witness.
+
+Explicit nulls, unknown delivery modes and mixed receipts fail validation.
+Only a fresh v4 Claude policy can select V2. The host checks the fixed
+configuration, mounted executable and launch digest. It streams the admitted
+sealed prompt into the one stdin pipe and closes it. TakeIo returns the MCP
+socket and two output readers, without a duplicate stdin writer. V1 keeps
+the original descriptors and wire format.
+
+The V2 mount check alone cannot publish readiness. The host requires the
+same run's supervisor handoff, namespace PID, completed input, isolation
+and child startup. The gateway checks the signed acceptance, generation,
+run, employee and delivery mode before activating MCP. Revocation closes
+the channel and retires the run receipt. Keep signing on hold pending
+real evidence on both architectures.
+
 Before preparing detached mounts, the installed publication atomically writes
 D's exact configuration bytes as root-owned mode-0444 files in a 0755 employee
 projection. After mount preparation it verifies the exact file set and hashes,

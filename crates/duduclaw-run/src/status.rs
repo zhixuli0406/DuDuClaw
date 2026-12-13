@@ -18,6 +18,8 @@ pub enum StatusRecord {
     /// Final fd readback, Landlock and seccomp completed for runtime/forwarder.
     /// Does not prove exec succeeded or that either child remains alive.
     IsolationReady,
+    /// The V2 launcher verified the bridge PID and the received socket in this namespace.
+    ClaudeBridgeV2 { bridge_ns_pid: u32 },
 }
 
 impl StatusRecord {
@@ -47,6 +49,8 @@ impl StatusRecord {
             5 if (1..=64).contains(&value) => Ok(Self::Signalled(value as u8)),
             6 if value == 0 => Ok(Self::SupervisorReady),
             7 if value == 0 => Ok(Self::IsolationReady),
+            duduclaw_isolation::claude_bridge::STATUS if (2..=4_194_304).contains(&value) =>
+                Ok(Self::ClaudeBridgeV2 { bridge_ns_pid: value }),
             _ => Err(Error::Status),
         }
     }
@@ -68,6 +72,7 @@ impl StatusRecord {
             Self::Signalled(signal) => (5, 0, u32::from(signal)),
             Self::SupervisorReady => (6, 0, 0),
             Self::IsolationReady => (7, 0, 0),
+            Self::ClaudeBridgeV2 { bridge_ns_pid } => (duduclaw_isolation::claude_bridge::STATUS, 0, bridge_ns_pid),
         };
         let mut bytes = [0u8; 12];
         bytes[..4].copy_from_slice(b"DCR1");
@@ -125,6 +130,31 @@ mod tests {
             StatusRecord::EmployeeReady { landlock_abi: 8 },
             StatusRecord::Signalled(0), StatusRecord::Signalled(65)] {
             assert_eq!(record.encode(), Err(Error::Status));
+        }
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    #[test]
+    fn claude_v2_exact_frame() {
+        let record=StatusRecord::ClaudeBridgeV2{bridge_ns_pid:23};
+        let bytes=record.encode().unwrap();
+        assert_eq!(bytes.len(),12);
+        let mut old = bytes.clone();
+        old[4] = 9;
+        assert_eq!(StatusRecord::decode(&old, 0), Err(Error::Status));
+        assert_eq!(StatusRecord::decode(&bytes,0),Ok(record));
+        for length in 0..12 { assert_eq!(StatusRecord::decode(&bytes[..length],0),Err(Error::Status)); }
+        assert_eq!(StatusRecord::decode(&bytes,1),Err(Error::Status));
+        for index in 5..8 {
+            let mut bad=bytes.clone();
+            bad[index]=1;
+            assert_eq!(StatusRecord::decode(&bad,0),Err(Error::Status));
+        }
+        for pid in [0,1,4_194_305,u32::MAX] {
+            assert_eq!(StatusRecord::ClaudeBridgeV2{bridge_ns_pid:pid}.encode(),Err(Error::Status));
         }
     }
 }

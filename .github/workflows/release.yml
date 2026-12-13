@@ -99,6 +99,13 @@ jobs:
       - name: Build frontend
         run: cd web && npm ci --legacy-peer-deps && npm run build
 
+      - name: Refuse TEST trust build settings
+        shell: bash
+        run: |
+          python_cmd=python3
+          [[ "${{ runner.os }}" != "Windows" ]] || python_cmd=python
+          "$python_cmd" -I -B scripts/refuse-test-license-build.py --check-environment
+
       - name: Build binary (cross-compile — skip desktop feature, Wayland unavailable in cross)
         if: runner.os == 'Linux'
         run: python3 scripts/package-linux-release.py --target ${{ matrix.target }} --build-only
@@ -116,6 +123,14 @@ jobs:
       - name: Check binary is portable (macOS)
         if: runner.os == 'macOS'
         run: python3 scripts/check_portable_binary.py target/${{ matrix.target }}/release/duduclaw
+
+      - name: Refuse TEST gateway binaries before packaging or signing
+        shell: bash
+        run: |
+          python_cmd=python3
+          suffix=""
+          if [[ "${{ runner.os }}" == "Windows" ]]; then python_cmd=python; suffix=".exe"; fi
+          "$python_cmd" -I -B scripts/refuse-test-license-build.py "target/${{ matrix.target }}/release/duduclaw$suffix"
 
       - name: Check macOS signing secrets
         if: runner.os == 'macOS'
@@ -221,7 +236,29 @@ jobs:
           "$hash  ${{ matrix.artifact }}.zip" | Out-File -Encoding ascii ${{ matrix.artifact }}.zip.sha256
           Remove-Item -Recurse -Force _pkg
 
+      - name: Check the v1.88.0 archives before artifact upload
+        if: (github.event.inputs.tag || github.ref_name) == 'v1.88.0'
+        shell: bash
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            macOS) archives=("$ARTIFACT.tar.gz" "$ARTIFACT.app.zip") ;;
+            Windows) archives=("$ARTIFACT.zip") ;;
+            Linux) archives=("$ARTIFACT.tar.gz") ;;
+            *) exit 1 ;;
+          esac
+          python_cmd=python3
+          [[ "$RUNNER_OS" != Windows ]] || python_cmd=python
+          "$python_cmd" -I -B scripts/release_asset_guards.py archives "${archives[@]}"
+          mkdir checked-unsigned
+          for f in "${archives[@]}"; do
+            mv -- "$f" "$f.sha256" checked-unsigned/
+          done
+
       - name: Preserve unsigned archives and checksums
+        if: (github.event.inputs.tag || github.ref_name) != 'v1.88.0'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: unsigned-${{ matrix.artifact }}
@@ -231,12 +268,20 @@ jobs:
             duduclaw-*.zip
             duduclaw-*.sha256
 
+      - name: Upload only the checked v1.88.0 archives
+        if: (github.event.inputs.tag || github.ref_name) == 'v1.88.0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: unsigned-${{ matrix.artifact }}
+          path: checked-unsigned/*
+          if-no-files-found: error
+
   # Rekor/Fulcio failures must not discard hours of compilation. Unsigned build
   # artifacts remain available after failure; rerun only the failed signing job
   # with `gh run rerun RUN_ID --job SIGN_JOB_ID` (and its downstream dependents).
   # The macOS gateway bundle (.app.zip) is signed here too.
   sign:
-    needs: build
+    needs: [build, delivery-gate]
     name: Sign ${{ matrix.artifact }}
     runs-on: ubuntu-latest
     permissions:
@@ -259,20 +304,26 @@ jobs:
           - artifact: duduclaw-windows-x64
             extension: zip
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.delivery-gate.outputs.commit }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: unsigned-${{ matrix.artifact }}
+          path: ${{ (github.event.inputs.tag || github.ref_name) == 'v1.88.0' && 'sign-inputs' || '.' }}
 
       - name: Install cosign
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac  # v3
 
       - name: Sign and verify archive with retry
         shell: bash
+        working-directory: ${{ (github.event.inputs.tag || github.ref_name) == 'v1.88.0' && 'sign-inputs' || '.' }}
         env:
           ARCHIVE: ${{ matrix.artifact }}.${{ matrix.extension }}
           APP_ZIP: ${{ matrix.artifact }}.app.zip
           APP_BUNDLE: ${{ matrix.app_bundle || 'false' }}
           CERTIFICATE_IDENTITY: https://github.com/${{ github.workflow_ref }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           # Six attempts, with five exponential delays: 30, 60, 120, 240, 480s.
@@ -301,7 +352,12 @@ jobs:
               echo "::error::missing $f or $f.sha256"
               exit 1
             fi
-            sha256sum --check "$f.sha256"
+            if [[ "$RELEASE_TAG" == v1.88.0 ]]; then
+              python3 -I -B "$GITHUB_WORKSPACE/scripts/release_asset_guards.py" archives "$f"
+            else
+              sha256sum --check "$f.sha256"
+              python3 -I -B scripts/refuse-test-license-build.py "$f"
+            fi
             retry cosign sign-blob --yes \
               --output-signature "$f.sig" \
               --output-certificate "$f.pem" \
@@ -313,8 +369,15 @@ jobs:
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               "$f"
           done
+          if [[ "$RELEASE_TAG" == v1.88.0 ]]; then
+            mkdir checked
+            for f in "${files[@]}"; do
+              mv -- "$f" "$f.sha256" "$f.sig" "$f.pem" checked/
+            done
+          fi
 
       - name: Upload verified signed archive
+        if: (github.event.inputs.tag || github.ref_name) != 'v1.88.0'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: ${{ matrix.artifact }}
@@ -327,6 +390,14 @@ jobs:
             duduclaw-*.sig
             duduclaw-*.pem
 
+      - name: Upload only the checked and signed v1.88.0 archives
+        if: (github.event.inputs.tag || github.ref_name) == 'v1.88.0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: sign-inputs/checked/*
+          if-no-files-found: error
+
   release:
     needs: [sign, delivery-gate]
     runs-on: ubuntu-latest
@@ -338,14 +409,43 @@ jobs:
         with:
           pattern: duduclaw-*
           merge-multiple: true
+          path: ${{ (github.event.inputs.tag || github.ref_name) == 'v1.88.0' && 'release-assets' || '.' }}
+
+      - name: Refuse TEST build inputs in release archives
+        if: (github.event.inputs.tag || github.ref_name) != 'v1.88.0'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          python3 -I -B scripts/refuse-test-license-build.py duduclaw-*.tar.gz duduclaw-*.zip
+
+      - name: Install cosign for v1.88.0 release readback
+        if: (github.event.inputs.tag || github.ref_name) == 'v1.88.0'
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac  # v3
+
+      - name: Verify downloaded v1.88.0 bytes and cosign signatures
+        if: (github.event.inputs.tag || github.ref_name) == 'v1.88.0'
+        shell: bash
+        env:
+          CERTIFICATE_IDENTITY: https://github.com/${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/release_asset_guards.py inventory release-assets
+          for f in release-assets/*.tar.gz release-assets/*.zip; do
+            cosign verify-blob --signature "$f.sig" --certificate "$f.pem" \
+              --certificate-identity "$CERTIFICATE_IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
+          done
 
       # The in-app updater (crates/duduclaw-gateway/src/updater.rs) REQUIRES a
       # valid .minisig for every archive — an unsigned release cannot be
       # installed via self-update, so fail the release instead of shipping one.
       - name: Sign release assets with minisign (Ed25519)
+        working-directory: ${{ (github.event.inputs.tag || github.ref_name) == 'v1.88.0' && 'release-assets' || '.' }}
+        shell: bash
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
+          set -euo pipefail
           if [ -z "$MINISIGN_SECRET_KEY" ]; then
             echo "::error::MINISIGN_SECRET_KEY secret is not set — release assets must be signed for self-update to work"
             exit 1
@@ -357,13 +457,14 @@ jobs:
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           for f in duduclaw-*.tar.gz duduclaw-*.zip; do
             [ -f "$f" ] || continue
-            python3 scripts/verify_release_marker.py --tag "$TAG" --archive "$f"
+            python3 "$GITHUB_WORKSPACE/scripts/verify_release_marker.py" --tag "$TAG" --archive "$f"
             minisign -S -s /tmp/minisign.key -m "$f" -t "duduclaw $TAG $f" -x "$f.minisig"
           done
           rm -f /tmp/minisign.key
           ls -l duduclaw-*.minisig
 
       - name: Create GitHub Release
+        if: (github.event.inputs.tag || github.ref_name) != 'v1.88.0'
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64  # v3
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
@@ -375,6 +476,19 @@ jobs:
             duduclaw-*.minisig
             duduclaw-*.sig
             duduclaw-*.pem
+
+      - name: Verify final v1.88.0 release inventory
+        if: (github.event.inputs.tag || github.ref_name) == 'v1.88.0'
+        run: python3 -I -B scripts/release_asset_guards.py inventory --minisign release-assets
+
+      - name: Publish the verified v1.88.0 release directory
+        if: (github.event.inputs.tag || github.ref_name) == 'v1.88.0'
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64  # v3
+        with:
+          tag_name: v1.88.0
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
 
   # Offline bundles of the default knowledge-base embedding model (model
   # files + the pinned ONNX Runtime archive) for machines without internet.
@@ -435,17 +549,30 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: (github.event.inputs.tag || github.ref_name) != 'v1.88.0'
         with:
           pattern: duduclaw-*
           merge-multiple: true
           path: artifacts
+
+      - name: Download the published v1.88.0 originals for npm
+        if: (github.event.inputs.tag || github.ref_name) == 'v1.88.0'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+          gh release download v1.88.0 --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/npm-originals" \
+            --pattern 'duduclaw-*.tar.gz*' --pattern 'duduclaw-*.zip*'
 
       - name: Prepare and publish npm packages
         if: env.HAS_TOKEN == 'true'
         env:
           HAS_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          ARTIFACTS_DIR: ./artifacts
+          ARTIFACTS_DIR: ${{ (github.event.inputs.tag || github.ref_name) == 'v1.88.0' && format('{0}/npm-originals', runner.temp) || './artifacts' }}
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           VERSION="${TAG#v}"

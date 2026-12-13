@@ -39,6 +39,9 @@ pub struct TrustedRun {
     pub prompt_bytes: u64,
     pub attachments: Vec<InputFd>,
     pub mcp: bool,
+    /// Only B1 can select the measured bridge in a sealed plan for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_bridge_v2: Option<Identity>,
     pub proc_subset_pid: bool,
     #[serde(default)]
     pub stdin: bool,
@@ -183,6 +186,16 @@ impl TrustedRun {
     }
     pub fn validate(&self) -> Result<()> {
         self.root.validate().map_err(|_| Error::Mount)?;
+        if let Some(bridge) = self.claude_bridge_v2 {
+            if !self.mcp || !self.stdin || self.root.pty || self.launcher.is_some()
+                || self.forwarder.is_none() || self.program.script.is_some()
+                || bridge.mount != self.mounts[3].mount || bridge.inode == 0 || bridge == self.program.identity
+                || self.program.argv.first().map(|s| s.as_bytes()) != Some(b"/runtime/runtime-vendor-claude")
+                || !self.program.argv.iter().rev().take(3).map(|arg|arg.as_bytes()).eq(
+                    [b"/config/mcp.json".as_slice(),b"--mcp-config",b"--strict-mcp-config"]) {
+                return Err(Error::Bootstrap);
+            }
+        }
         if self.pty_size.is_some() != self.root.pty || self.pty_size.is_some_and(|size| size.validate().is_err()) {
             return Err(Error::Descriptors);
         }
@@ -468,11 +481,7 @@ fn launch(plan: TrustedRun, fds: Vec<OwnedFd>, ready: probe::Readiness, mut mach
     let write = unsafe { OwnedFd::from_raw_fd(pipe[1]) };
     let failure = FailurePage::new()?;
     super::checked(unsafe { libc::unshare(libc::CLONE_NEWPID) }, Error::Namespace)?;
-    let mut pidfd = -1;
-    let mut args = CloneArgs::default(); args.flags = libc::CLONE_PIDFD as u64;
-    args.pidfd = (&mut pidfd as *mut i32) as u64; args.exit_signal = libc::SIGCHLD as u64;
-    let child = unsafe { libc::syscall(libc::SYS_clone3, &args, std::mem::size_of_val(&args)) };
-    if child < 0 { return Err(Error::Process); }
+    let (child, pidfd) = unsafe { clone_pid_namespace_init()? };
     machine.advance(Stage::PidNamespace)?;
     if child > 0 {
         let status = read.into_raw_fd();
@@ -495,11 +504,25 @@ fn launch(plan: TrustedRun, fds: Vec<OwnedFd>, ready: probe::Readiness, mut mach
     }
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct CloneArgs {
-    flags: u64, pidfd: u64, child_tid: u64, parent_tid: u64, exit_signal: u64,
-    stack: u64, stack_size: u64, tls: u64, set_tid: u64, set_tid_size: u64, cgroup: u64,
+/// Fork semantics with an atomic pidfd, using the fixed x86_64/aarch64 ABI.
+/// The new PID namespace comes from the preceding unshare. This clone passes
+/// no namespace flags, and the existing systemd filters can inspect all flags.
+pub unsafe fn clone_pid_namespace_init() -> Result<(libc::pid_t, RawFd)> {
+    let mut pidfd: libc::c_int = -1;
+    let flags = (libc::CLONE_PIDFD | libc::SIGCHLD) as libc::c_ulong;
+    // The final child-tid and TLS slots are both zero on either architecture.
+    let child = unsafe {
+        libc::syscall(libc::SYS_clone, flags, 0usize, &mut pidfd as *mut libc::c_int, 0usize, 0usize)
+    };
+    if child < 0 { return Err(Error::Process); }
+    if child > 0 && pidfd < 0 {
+        // The child is ours and cannot enter the runtime before supervisor release.
+        unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL); }
+        while unsafe { libc::waitpid(child as libc::pid_t, std::ptr::null_mut(), 0) } < 0
+            && super::errno() == libc::EINTR {}
+        return Err(Error::Process);
+    }
+    Ok((child as libc::pid_t, pidfd))
 }
 
 /// A fixed error word bridges the interval after the exact fd sweep and before
@@ -682,9 +705,16 @@ fn child_init(plan: TrustedRun, exec: OwnedFd, script: Option<OwnedFd>, prompt: 
         forwarder_pid = Some(child);
         drop((socket, forward_exec));
     }
+    // PID 1 owns the sole listener, after namespace, UID, Landlock and common filter setup.
+    let handoff = if let Some(bridge) = plan.claude_bridge_v2 {
+        if std::process::id() != 1 { return Err(Error::Namespace); }
+        Some(super::claude_handoff::Handoff::bind(plan.program.identity, bridge,
+            plan.root.employee_uid, plan.root.employee_gid)?)
+    } else { None };
     let runtime = fork()?;
     machine.advance(Stage::Forked)?;
     if runtime == 0 {
+        drop(handoff);
         drop(exec_check);
         let result = execute_runtime(&plan.program, exec, script, prompt, attachments, stdin, mcp, slave, exec_done,
             runtime_procs, &runtime_filter, machine, failure);
@@ -720,8 +750,16 @@ fn child_init(plan: TrustedRun, exec: OwnedFd, script: Option<OwnedFd>, prompt: 
             exit_now(if info.si_code == libc::CLD_EXITED { code } else { 128 + code });
         }
     }
+    if let Some(sender) = handoff {
+        let bridge_ns_pid = sender.deliver(runtime, mcp.as_ref().ok_or(Error::Descriptors)?.as_fd(),
+            std::time::Instant::now()+std::time::Duration::from_secs(8),
+            || HANDOFF_CANCELLED.load(Ordering::Acquire) || super::handoff_cancel::pending())?;
+        if super::handoff_cancel::pending() { return Err(Error::Process); }
+        write_status(status, bootstrap::status(duduclaw_isolation::claude_bridge::STATUS, 0, bridge_ns_pid));
+    }
     // Isolation completion is not an exec-success receipt. Terminal status
     // still revokes the capability if exec fails or the process exits later.
+    if plan.claude_bridge_v2.is_some() && super::handoff_cancel::pending() { return Err(Error::Process); }
     write_status(status, bootstrap::status(7, 0, 0));
     drop((exec, script, prompt, attachments, stdin, mcp, slave));
     let kill = runtime_kill.map(IntoRawFd::into_raw_fd);
@@ -817,7 +855,7 @@ fn arm_drain_alarm(ms: u64) {
     unsafe { libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()); }
 }
 
-fn restrict_filesystem(abi: u32) -> Result<()> {
+pub fn restrict_filesystem(abi: u32) -> Result<()> {
     let policy = Policy::for_abi(abi).map_err(|_| Error::Landlock)?;
     let mut roots = Vec::new();
     // One table: HX publication check 6 is computed against exactly this list.
@@ -927,7 +965,9 @@ pub(super) fn fork() -> Result<i32> {
 static RUNTIME_PID: AtomicI32 = AtomicI32::new(0);
 static DRAIN_EXPIRED: AtomicBool = AtomicBool::new(false);
 extern "C" fn drain_expired(_signal: i32) { DRAIN_EXPIRED.store(true, Ordering::Relaxed); }
+static HANDOFF_CANCELLED: AtomicBool = AtomicBool::new(false);
 extern "C" fn forward_signal(signal: i32) {
+    HANDOFF_CANCELLED.store(true,Ordering::Release);
     let pid = RUNTIME_PID.load(Ordering::Relaxed);
     if pid > 1 {
         // Async-signal-safe, namespace-local PID selected by the init, never wire input.

@@ -33,7 +33,7 @@ impl Host for FakeHost {
     fn policy(&mut self, _: EmployeeId, runtime: &RuntimeKind, pty: bool) -> Result<LaunchPolicy> {
         Ok(LaunchPolicy { queue_class: if *runtime == RuntimeKind::Codex { QueueClass::Interactive } else { QueueClass::Background },
             queue_ms: 10_000, startup_ms: 1000, runtime_ms: 5000, pty_idle_ms: pty.then_some(2000),
-            ptys: if pty { 16 } else { 0 }, pty_size: pty.then_some(PtySize { rows: 24, columns: 80 }), delivery: IoDelivery { mcp: true, pty } })
+            ptys: if pty { 16 } else { 0 }, pty_size: pty.then_some(PtySize { rows: 24, columns: 80 }), delivery: IoDelivery { sealed_stdin: false, mcp: true, pty } })
     }
     fn cleanup(&mut self, _: EmployeeId, _: Option<RunHandle>) -> Result<CleanupReadback> { Ok(self.proof) }
     fn start(&mut self, run: RunHandle, _: EmployeeId, _: &SpawnRequest, _: &LaunchPolicy, _: ()) -> Result<()> {

@@ -271,7 +271,7 @@ function TaskCard({
           <span className="font-mono text-xs tabular-nums text-muted-foreground">{timeAgo(task.updated_at)}</span>
         </div>
         {agent && (
-          <ActorAvatar actorType="agent" size="sm" name={agent.display_name} aria-label={agent.display_name} />
+          <ActorAvatar actorType="agent" size="sm" agentId={agent.name} name={agent.display_name} aria-label={agent.display_name} />
         )}
       </div>
 
@@ -538,7 +538,7 @@ function TaskListRow({
 
       {agent && (
         <span className="hidden shrink-0 sm:inline-flex" title={agent.display_name}>
-          <ActorAvatar actorType="agent" size="sm" name={agent.display_name} aria-label={agent.display_name} />
+          <ActorAvatar actorType="agent" size="sm" agentId={agent.name} name={agent.display_name} aria-label={agent.display_name} />
         </span>
       )}
     </li>
@@ -652,7 +652,7 @@ function FilterMenu({
               onClick={() => setFilterAgent(a.name)}
               className={cn(filterAgent === a.name && 'font-medium text-foreground')}
             >
-              <ActorAvatar actorType="agent" size="xs" name={a.display_name} />
+              <ActorAvatar actorType="agent" size="xs" agentId={a.name} name={a.display_name} />
               <span className="min-w-0 flex-1 truncate">{a.display_name}</span>
               {filterAgent === a.name && <Check className="size-3.5 shrink-0 text-brand" />}
             </DropdownMenuItem>

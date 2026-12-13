@@ -1,5 +1,7 @@
 //! Linux production composition. Missing packages deny admission, never select
 //! an alternate executor. All slow operations run off the control socket thread.
+#[path = "sealed_prompt.rs"]
+mod sealed_prompt;
 use std::{collections::{BTreeMap, BTreeSet}, io, os::fd::{AsFd, OwnedFd}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use duduclaw_isolation::{execution::{RunHandle, RuntimeKind, PtySize, NetworkPolicy}, ids::{EmployeeId, RunId, RequestId}, ipc::{CleanupReadback, ErrorCode, SpawnRequest}};
 use duduclaw_isolation::ipc::{HelperCallId, SpawndFeatures as Features};
@@ -12,7 +14,7 @@ use crate::{Result, admission::{BrokerJob, BrokerReply, BrokerStep, Host, HostPr
     host_state::{RunJournal, RunRecord}, host_worker::{WorkerHost, Scan}, policy::RootPolicy,
     readiness::Readiness, registry::{AccountHost, RegistryStore, EmployeeAccount},
     storage::{Storage, Attachment, UnavailableStorage}, systemd::{UnitPolicy, linux::{Systemd, StartedUnit}}};
-pub use crate::host_state::{EvidenceReport, SpawndFeatures, READINESS_PATH};
+pub use crate::host_state::{EvidenceReport, SpawndFeatures, READINESS_PATH, boottime_ms};
 fn unavailable() -> ErrorCode { ErrorCode::IsolationUnavailable }
 fn os<T>(r: io::Result<T>) -> Result<T> { r.map_err(|_| unavailable()) }
 
@@ -28,8 +30,12 @@ pub trait Publication: Send {
     /// publications may implement their own independent launch contract.
     fn prepare_mcp_projection(&mut self, _: &BootstrapPlan, _: &crate::policy::PublishedRuntime) -> Result<()> { Ok(()) }
     fn record_mcp_projection(&mut self, _: &BootstrapPlan, _: &crate::policy::PublishedRuntime,
-        _: &crate::bootstrap_mounts::PreparedMounts) -> Result<()> { Ok(()) }
+        _: &crate::bootstrap_mounts::PreparedMounts) -> Result<Option<crate::installed::PendingBridge>> { Ok(None) }
     fn retire_mcp_projection(&mut self, _: RunHandle) -> Result<()> { Ok(()) }
+    fn entitle_claude(&mut self, _: EmployeeId, _: &duduclaw_isolation::migration::ConfirmationItem) -> Result<()> {
+        Err(unavailable())
+    }
+    fn revoke_employee(&mut self, _: EmployeeId) -> Result<()> { Ok(()) }
 }
 pub struct MissingPublication;
 impl Publication for MissingPublication {
@@ -44,7 +50,10 @@ pub trait Egress: Send {
     fn register(&mut self, run: RunId, profile: duduclaw_isolation::egress::ProfileId, fd: OwnedFd) -> Result<()>;
     fn unregister(&mut self, run: RunId) -> Result<()>;
 }
-pub trait DnsEvidence: Send { fn verify(&mut self) -> Result<crate::readiness::EgressSecondLayer>; }
+pub trait DnsEvidence: Send {
+    fn verify(&mut self) -> Result<crate::readiness::EgressSecondLayer>;
+    fn signed_probe(&mut self) -> Result<Option<(String, duduclaw_isolation::egress::DnsRoute)>> { Ok(None) }
+}
 pub struct MissingDnsEvidence;
 impl DnsEvidence for MissingDnsEvidence { fn verify(&mut self) -> Result<crate::readiness::EgressSecondLayer> { Err(unavailable()) } }
 pub struct LinuxEgress { dns: Box<dyn DnsEvidence>, client: Option<crate::egress::EgressControlClient> }
@@ -52,14 +61,28 @@ impl LinuxEgress {
     pub fn new(dns: Box<dyn DnsEvidence>) -> Self { Self { dns, client: None } }
     fn client(&mut self) -> Result<&mut crate::egress::EgressControlClient> {
         if self.client.is_none() {
-            let (uid, gid) = os(crate::server::named_identity(c"duduclaw-egress"))?;
-            self.client = Some(os(crate::egress::EgressControlClient::connect(uid, gid))?);
+            self.client = Some(os(crate::egress::EgressControlClient::connect())?);
         }
         self.client.as_mut().ok_or_else(unavailable)
     }
 }
 impl Egress for LinuxEgress {
-    fn readiness(&mut self) -> Result<crate::readiness::EgressSecondLayer> { let _ = self.client()?; self.dns.verify() }
+    fn readiness(&mut self) -> Result<crate::readiness::EgressSecondLayer> {
+        use duduclaw_isolation::egress::EgressControlResponse;
+        let _ = self.client()?;
+        let second_layer = self.dns.verify()?;
+        if let Some((name, expected)) = self.dns.signed_probe()? {
+            let request = RequestId(os(crate::server::random_id())?);
+            let result = self.client()?.probe_dns(request, name);
+            if result.is_err() { self.client = None; }
+            match os(result)? {
+                EgressControlResponse::DnsProbed { route, resolved: true, public_addresses } if route == expected
+                    && (1..=64).contains(&public_addresses) => (),
+                _ => return Err(unavailable()),
+            }
+        }
+        Ok(second_layer)
+    }
     fn register(&mut self, run: RunId, profile: duduclaw_isolation::egress::ProfileId, fd: OwnedFd) -> Result<()> {
         let request = RequestId(os(crate::server::random_id())?);
         let result = os(self.client()?.register_owned(request, run, profile, fd));
@@ -152,6 +175,8 @@ fn idle_report(employee: EmployeeId, uid: u32, known: &[KnownRun], journal: &[Ru
         processes: count(processes), units: count(units) }
 }
 struct LiveRun {
+    sealed: bool, sealed_ready: bool, deferred: Option<crate::installed::PendingBridge>,
+    prompt: Option<sealed_prompt::PromptFeed>,
     employee: EmployeeId, unit: Option<StartedUnit>, attachment: Option<Attachment>,
     revokers: Vec<Arc<ConnectionRevoker>>, gateway_io: Option<Vec<OwnedFd>>,
     relays: Vec<OutputRelay>, egress: bool, pty: bool, pty_taken: bool, closed: bool, started_event: bool, truncated_event: bool,
@@ -469,7 +494,7 @@ impl Host for Core {
         let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let mut accounts = LinuxAccounts { evidence: self.components.installation.as_ref() };
         let result = self.allocator.handle(request, crate::allocation::Env { registry: &mut self.registry, accounts: &mut accounts,
-            storage: self.components.storage.as_mut(), host_busy, idle, now_unix });
+            storage: self.components.storage.as_mut(), publication: self.components.publication.as_mut(), host_busy, idle, now_unix });
         for event in self.allocator.take_events() {
             match event {
                 crate::allocation::AllocationEvent::Retired { employee, detail } =>
@@ -552,12 +577,14 @@ impl Host for Core {
         if !self.cleanup_run(employee, None)?.complete() { return Err(unavailable()); }
         let SpawnRequest::StartRun { runtime_request, pty, prompt_bytes, input_fds, workspace, .. } = request else { return Err(ErrorCode::InvalidRequest); };
         let account = self.account(employee)?;
-        let (runtime, _) = self.policy.as_ref().ok_or_else(unavailable)?.derive(employee, runtime_request, *pty)?;
+        let (runtime, current) = self.policy.as_ref().ok_or_else(unavailable)?.derive(employee, runtime_request, *pty)?;
+        if current.delivery != launch_policy.delivery { return Err(ErrorCode::RuntimeDenied); }
+        let sealed = current.delivery.sealed_stdin;
         let runtime = runtime.clone();
         self.components.storage.usage(employee)?.check(employee, &runtime.resources.disk)?;
         // WAL before any external attachment, endpoint or transient unit exists.
         os(self.journal.add(RunRecord { run: run.0, employee, uid: account.uid })).inspect_err(|_| self.poisoned = true)?;
-        self.runs.insert(run.0, LiveRun { employee, unit: None, attachment: None, revokers: vec![], gateway_io: Some(vec![]),
+        self.runs.insert(run.0, LiveRun { employee, sealed, sealed_ready: false, deferred: None, prompt: None, unit: None, attachment: None, revokers: vec![], gateway_io: Some(vec![]),
             relays: vec![], egress: false, pty: *pty, pty_taken: false, closed: false, started_event: false, truncated_event: false,
             runtime_deadline: Instant::now() + Duration::from_millis(runtime.timeouts.runtime_ms), bootstrap_attempted: false, projection: None,
             broker: crate::work_broker::BrokerRoot::new(None), helper_parent: Some(runtime.clone()), helper: None,
@@ -598,9 +625,16 @@ impl Host for Core {
         let output_budget = Arc::new(std::sync::atomic::AtomicU64::new(runtime.resources.output_total_bytes));
         let (out, stdout, out_reader) = os(OutputRelay::pipes_shared(runtime.resources.output_buffer_bytes as usize, output_budget.clone()))?;
         let (err, stderr, err_reader) = os(OutputRelay::pipes_shared(runtime.resources.output_buffer_bytes as usize, output_budget))?;
+        let mut feed = None;
         let stdin = if *pty { None } else {
             let (reader, writer) = os(nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).map_err(Into::into))?;
-            gateway_io.extend([writer, out_reader, err_reader]); Some(reader)
+            if sealed {
+                let prompt = inputs.first().ok_or(ErrorCode::InvalidFds)?;
+                feed = Some((os(prompt.try_clone())?, writer));
+            } else {
+                gateway_io.push(writer);
+            }
+            gateway_io.extend([out_reader, err_reader]); Some(reader)
         };
         let (supervisor_uid, supervisor_gid) = self.components.publication.supervisor_identity()?;
         let mut nonce = [0; 32]; nonce[..16].copy_from_slice(&os(crate::server::random_id())?); nonce[16..].copy_from_slice(&os(crate::server::random_id())?);
@@ -617,7 +651,8 @@ impl Host for Core {
         self.runs.get_mut(&run.0).ok_or(ErrorCode::NotFound)?.projection = Some(anchors);
         let anchors = self.runs.get(&run.0).and_then(|entry| entry.projection.as_ref()).ok_or_else(unavailable)?;
         let mounts = os(crate::bootstrap_mounts::prepare(&plan, &storage, anchors))?;
-        self.components.publication.record_mcp_projection(&plan, &runtime, &mounts)?;
+        let deferred = self.components.publication.record_mcp_projection(&plan, &runtime, &mounts)?;
+        if deferred.is_some() != sealed { return Err(ErrorCode::RuntimeDenied); }
         self.monitor.check_run(run)?;
         self.runs.get_mut(&run.0).ok_or(ErrorCode::NotFound)?.bootstrap_attempted = true;
         let mut native_profile = self.components.publication.native_profile(&runtime)?;
@@ -644,6 +679,10 @@ impl Host for Core {
         }
         let sealed_plan = plan.seal()?;
         let prepared = self.components.trampoline.prepare(plan, sealed_plan, mounts, inputs, stdin, mcp, egress, native_profile)?;
+        if let Some(pending) = deferred {
+            self.components.trampoline.arm_bridge(run, &pending.file, &pending.delivery)?;
+            self.runs.get_mut(&run.0).ok_or(ErrorCode::NotFound)?.deferred = Some(pending);
+        }
         os(crate::fds::validate_bootstrap(prepared.bootstrap_for_unit.as_fd()))?;
         let policy = os(UnitPolicy::new(run.0, employee, &runtime.resources, &runtime.timeouts, storage.receipt.device_major, storage.receipt.device_minor))?;
         self.monitor.check_run(run)?;
@@ -654,7 +693,13 @@ impl Host for Core {
         self.runs.get_mut(&run.0).ok_or(ErrorCode::NotFound)?.unit = Some(unit);
         let unit = self.runs.get(&run.0).and_then(|r| r.unit.as_ref()).ok_or_else(unavailable)?;
         self.monitor.check_run(run)?;
-        self.components.trampoline.bind_unit(run, unit, self.monitor.cancellation(run)?)?;
+        let fence = self.monitor.cancellation(run)?;
+        self.components.trampoline.bind_unit(run, unit, fence.clone())?;
+        if let Some((input, writer)) = feed {
+            let deadline = Instant::now() + Duration::from_millis(current.startup_ms);
+            let pump = os(sealed_prompt::PromptFeed::start(input, writer, *prompt_bytes, fence, deadline))?;
+            self.runs.get_mut(&run.0).ok_or(ErrorCode::NotFound)?.prompt = Some(pump);
+        }
         drop(prepared); drop(storage); drop(stdout); drop(stderr);
         Ok(())
     }
@@ -662,6 +707,16 @@ impl Host for Core {
         let progress = self.components.trampoline.poll(run)?;
         if matches!(progress, HostProgress::Running { .. } | HostProgress::Ended(_)) {
             let entry = self.runs.get_mut(&run.0).ok_or(ErrorCode::NotFound)?;
+            if entry.sealed && !entry.sealed_ready {
+                if !matches!(progress, HostProgress::Running { .. }) { return Err(unavailable()); }
+                self.monitor.check_run(run)?;
+                if !entry.prompt.as_ref().ok_or_else(unavailable)?.finished() { return Ok(HostProgress::Starting); }
+                os(entry.prompt.take().ok_or_else(unavailable)?.finish())?;
+                let pid = self.components.trampoline.bridge_pid(run)?;
+                entry.deferred.take().ok_or_else(unavailable)?.publish(run, entry.employee, pid)?;
+                self.monitor.check_run(run)?;
+                entry.sealed_ready = true;
+            }
             if entry.pty && !entry.pty_taken {
                 let master = self.components.trampoline.take_pty(run)?;
                 entry.gateway_io.as_mut().ok_or(ErrorCode::AlreadyTaken)?.push(master); entry.pty_taken = true;
@@ -675,11 +730,17 @@ impl Host for Core {
         Ok(progress)
     }
     fn revoke(&mut self, run: RunHandle) -> Result<()> {
-        let Some(entry) = self.runs.get(&run.0) else {
+        let Some(entry) = self.runs.get_mut(&run.0) else {
             return if self.journal.records.iter().any(|r| r.run == run.0) { Err(unavailable()) } else { Ok(()) };
         };
         let mut failed = false;
         for revoker in &entry.revokers { failed |= revoker.revoke().is_err(); }
+        if entry.sealed {
+            entry.sealed_ready = false;
+            entry.prompt = None;
+            entry.deferred = None;
+            failed |= self.components.publication.retire_mcp_projection(run).is_err();
+        }
         if entry.egress { failed |= self.components.egress.unregister(run.0).is_err(); }
         if failed { return Err(unavailable()); }
         emit(&self.audit, Event::Revoked, Some(entry.employee), Some(run.0)); Ok(())
@@ -687,7 +748,7 @@ impl Host for Core {
     fn kill(&mut self, run: RunHandle) -> Result<()> { os(self.systemd.kill_run(run.0)) }
     fn take_io(&mut self, run: RunHandle) -> Result<Self::Io> {
         let entry = self.runs.get_mut(&run.0).ok_or(ErrorCode::NotFound)?;
-        if entry.pty && !entry.pty_taken { return Err(ErrorCode::NotReady); }
+        if (entry.pty && !entry.pty_taken) || (entry.sealed && !entry.sealed_ready) { return Err(ErrorCode::NotReady); }
         entry.gateway_io.take().ok_or(ErrorCode::AlreadyTaken)
     }
     fn resize(&mut self, run: RunHandle, size: PtySize) -> Result<()> { self.components.trampoline.resize(run, size) }

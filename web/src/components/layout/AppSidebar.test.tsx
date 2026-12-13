@@ -5,7 +5,7 @@ import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { mockWsClient } from '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
-import { SidebarProvider } from '@/components/mds';
+import { Sidebar, SidebarProvider, SidebarTrigger } from '@/components/mds';
 import { AppSidebar } from './AppSidebar';
 import { useAuthStore } from '@/stores/auth-store';
 import { useSystemStore } from '@/stores/system-store';
@@ -535,6 +535,39 @@ describe('task entry switch in desktop navigation', () => {
     act(() => useSystemStore.setState({ status: null }));
     expect(screen.getByRole('button', { name: 'New chat' })).toBeInTheDocument();
   });
+});
+
+it('dismisses the mobile drawer after opening World and when selecting it again', async () => {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query === '(max-width: 767px)',
+    media: query,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+    onchange: null,
+  }));
+  try {
+    renderWithProviders(
+      <SidebarProvider>
+        <SidebarTrigger />
+        <Sidebar variant="inset"><AppSidebar /></Sidebar>
+        <MenuLocation />
+      </SidebarProvider>,
+    );
+    for (let visit = 0; visit < 2; visit++) {
+      fireEvent.click(screen.getByRole('button', { name: 'Toggle sidebar' }));
+      const drawer = await screen.findByRole('dialog');
+      const world = drawer.querySelector('a[href="/world"]');
+      expect(world).toBeInTheDocument();
+      fireEvent.click(world!);
+      await waitFor(() => expect(drawer).not.toBeInTheDocument());
+      expect(screen.getByTestId('menu-location')).toHaveTextContent('/world');
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 function MenuLocation() {

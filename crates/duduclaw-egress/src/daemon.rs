@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fs::File, io::Read, os::{fd::{AsRawFd, FromRawF
 use duduclaw_isolation::{bounded::List, egress::*, ids::{RunId, EGRESS_CONTROL_SOCKET, EGRESS_USER}, ipc::{self, Envelope}};
 use serde::Deserialize;
 use tokio::task::JoinSet;
-use crate::{budget::{RunBudget, RunCaps, default_limits}, resolver::{HostResolver, DNS_BROKER_SOCKET}, session::serve_run_limited, transport::{CheckedSocket, socket_info}};
+use crate::{budget::{RunBudget, RunCaps, default_limits}, resolver::{HostResolver, Resolver, DNS_BROKER_SOCKET}, session::serve_run_limited, transport::{CheckedSocket, socket_info}};
 
 pub const CONFIG_PATH: &str = "/etc/duduclaw/egress.json";
 pub const BROKER_CONFIG_PATH: &str = "/etc/duduclaw/dns-broker.json";
@@ -137,6 +137,7 @@ pub async fn serve_control(control: CheckedSocket, config: &Config) -> Result<()
     let mut budget = RunBudget::new(&limits, RunCaps { total_bytes: 1, total_connections: 10000 }, Instant::now())?;
     // Remember run IDs for the control lifetime so re-registration cannot reset budgets.
     let mut seen = std::collections::BTreeSet::new();
+    let mut dns_probe = None;
     let result = async { loop {
         let received = tokio::select! {
             received = control.receive(&mut packets) => received.map_err(io_error)?,
@@ -155,6 +156,10 @@ pub async fn serve_control(control: CheckedSocket, config: &Config) -> Result<()
         budget.frame(Instant::now())?;
         let request = ipc::decode::<EgressControl>(&packets[..size]).map_err(|_| EgressError::InvalidRequest)?;
         if fds.len() != request.message.expected_fd_count() { return Err(EgressError::InvalidRequest); }
+        let reply_deadline = tokio::time::Instant::now() + match &request.message {
+            EgressControl::ProbeDns { .. } => Duration::from_secs(4),
+            _ => Duration::from_millis(ipc::CONTROL_TIMEOUT_MS),
+        };
         let reply = match request.message {
             EgressControl::Register { run_id, profile_id } => {
                 let profile = config.profiles.as_slice().iter().find(|p| p.id == profile_id);
@@ -188,9 +193,10 @@ pub async fn serve_control(control: CheckedSocket, config: &Config) -> Result<()
                 }
                 EgressControlResponse::Unregistered
             }
+            EgressControl::ProbeDns { name } => dns_probe_reply(&mut dns_probe, config, &*resolver, name).await,
         };
         let packet = ipc::encode(&Envelope { version: ipc::PROTOCOL_VERSION, request_id: request.request_id, message: reply }).map_err(io_error)?;
-        tokio::time::timeout(Duration::from_millis(ipc::CONTROL_TIMEOUT_MS), control.send_packet(&packet)).await.map_err(|_| EgressError::Timeout)?.map_err(io_error)?;
+        tokio::time::timeout_at(reply_deadline, control.send_packet(&packet)).await.map_err(|_| EgressError::Timeout)?.map_err(io_error)?;
     }}.await;
     for (cancel, _) in runs.values() { let _ = cancel.send(true); }
     // Do not accept a new controller before old run sockets are gone.
@@ -200,6 +206,37 @@ pub async fn serve_control(control: CheckedSocket, config: &Config) -> Result<()
         }
     }).await.is_err() { return Err(EgressError::Timeout); }
     result
+}
+
+struct DnsObservation { observed: Instant, name: String, reply: EgressControlResponse }
+
+async fn dns_probe_reply(previous: &mut Option<DnsObservation>, config: &Config, resolver: &dyn Resolver,
+    name: String) -> EgressControlResponse {
+    use EgressControlResponse::{DnsProbed, Refused};
+    if validate_dns_probe_name(&name).is_err() { return Refused { code: EgressError::InvalidRequest }; }
+    let profiles = config.profiles.as_slice();
+    let Some(route) = profiles.first().map(|profile| profile.dns_route) else {
+        return Refused { code: EgressError::Unavailable };
+    };
+    if profiles.iter().any(|profile| profile.dns_route != route) {
+        return Refused { code: EgressError::Unavailable };
+    }
+    let observed = Instant::now();
+    if let Some(last) = previous.as_ref().filter(|last| observed.duration_since(last.observed) < Duration::from_secs(10)) {
+        return if last.name == name { last.reply.clone() } else { Refused { code: EgressError::ResourceLimit } };
+    }
+    // Resolve through the configured route. Report no IPs and keep enough of
+    // the 5 s control budget to transmit the response.
+    let result = tokio::time::timeout(Duration::from_secs(3), resolver.resolve(&name, route)).await;
+    let reply = match result {
+        Ok(Ok(answers)) if !answers.is_empty() && answers.len() <= 64 => {
+            let count = answers.iter().filter(|address| crate::policy::is_public_ip(**address)).count();
+            DnsProbed { route, resolved: true, public_addresses: count as u32 }
+        }
+        _ => DnsProbed { route, resolved: false, public_addresses: 0 },
+    };
+    *previous = Some(DnsObservation { observed, name, reply: reply.clone() });
+    reply
 }
 
 fn emit_audit(audit: &crate::session::AuditRecord) {

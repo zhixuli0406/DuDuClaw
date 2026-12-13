@@ -14,12 +14,17 @@ sha2 = "0.10"
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 landlock = "0.4.5"
+rustix = { version = "1.1.4", features = ["net"] }
 
 [lints]
 workspace = true
 
 [features]
 root-test-fixture = []
+
+[[bin]]
+name = "duduclaw-run-selftest"
+path = "src/bin/selftest.rs"
 
 [[bin]]
 name = "duduclaw-run-root-fixture"

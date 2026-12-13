@@ -80,7 +80,8 @@ pub struct LaunchPolicy {
 }
 impl LaunchPolicy {
     pub fn validate(&self) -> Result<()> {
-        if self.pty_size.is_some() != self.delivery.pty || self.pty_size.is_some_and(|size| size.validate().is_err()) {
+        if (self.delivery.sealed_stdin && (!self.delivery.mcp || self.delivery.pty))
+            || self.pty_size.is_some() != self.delivery.pty || self.pty_size.is_some_and(|size| size.validate().is_err()) {
             return Err(ErrorCode::RuntimeDenied);
         }
         if self.queue_ms == 0 || self.queue_ms > 3_600_000 || self.startup_ms == 0

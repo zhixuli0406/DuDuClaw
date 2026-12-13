@@ -2,7 +2,7 @@ import { useSelfCreateAvailable } from '@/hooks/useSelfCreateAvailable';
 import { canSelectAgent, useSelectableCallableAgents } from '@/stores/callable-agents-store';
 import { useTaskEntriesVisible, chatEntryLabel } from '@/lib/task-entry-visibility';
 import { useVisibleAgents } from '@/lib/data-scope';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router';
 import { useIntl } from 'react-intl';
 import {
@@ -534,9 +534,15 @@ export function AppSidebar() {
   const taskEntries = useTaskEntriesVisible();
   const navigate = useNavigate();
   // On the 交辦任務 page the primary button reads as the current page.
-  const pathname = useLocation().pathname;
+  const { pathname, key: locationKey } = useLocation();
   const onAssign = taskEntries && pathname === ASSIGN_PATH;
-  const { state, isMobile } = useSidebar();
+  const { state, isMobile, setOpenMobile } = useSidebar();
+  // The drawer mounts its content on open. Close only on a subsequent navigation.
+  const previousLocation = useRef(locationKey);
+  useEffect(() => {
+    if (isMobile && previousLocation.current !== locationKey) setOpenMobile(false);
+    previousLocation.current = locationKey;
+  }, [isMobile, locationKey, setOpenMobile]);
   const collapsed = state === 'collapsed' && !isMobile;
 
   const orgPeopleCount = useAuthStore((s) => s.orgPeopleCount);

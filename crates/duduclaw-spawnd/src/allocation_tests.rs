@@ -95,7 +95,8 @@ impl Fx{
     /// `idle: None` = a quiet readback for the request's subject, as the host would read it.
     pub(super) fn handle_with(&mut self,request:&Request,host_busy:bool,idle:Option<Result<EmployeeIdleReport>>)->Answer<Reply>{
         let idle=idle.or_else(||self.allocator.subject(request).map(|_|Ok(quiet())));
-        self.allocator.handle(request,Env{registry:self.registry.as_mut(),accounts:&mut self.accounts,storage:&mut self.disk,host_busy,idle,now_unix:1_000})
+        self.allocator.handle(request,Env{registry:self.registry.as_mut(),accounts:&mut self.accounts,storage:&mut self.disk,
+            publication:&mut crate::host::MissingPublication,host_busy,idle,now_unix:1_000})
     }
     /// A daemon restart of the allocator (the journal is re-read from disk).
     pub(super) fn reopen(&mut self){

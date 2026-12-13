@@ -95,7 +95,7 @@ pub(super) fn prepare(root: &Path, scenario: &str) -> (TrustedRun,Vec<OwnedFd>,O
         "launch-pty"=>"pty", "launch-teardown"=>"orphan", "launch-script"=>"script",
         "launch-fast-exit"=>"fast", helper if helper.starts_with("helper-")=>"helpers", _=>"normal",
     };
-    let plan=TrustedRun {pty_size:(scenario=="launch-pty").then_some(duduclaw_isolation::execution::PtySize { rows: 24, columns: 80 }),stdin:false,root:mounts::RootConfig {employee_uid:EMPLOYEE,employee_gid:EMPLOYEE,
+    let plan=TrustedRun { claude_bridge_v2: None, pty_size:(scenario=="launch-pty").then_some(duduclaw_isolation::execution::PtySize { rows: 24, columns: 80 }),stdin:false,root:mounts::RootConfig {employee_uid:EMPLOYEE,employee_gid:EMPLOYEE,
         pty:scenario=="launch-pty",pty_limit:2,work_noexec:true,tmp_noexec:true,
         tmpfs_bytes:4*1024*1024,tmpfs_inodes:256},mounts:identities.try_into().ok().unwrap(),
         supervisor_uid:SUPERVISOR,supervisor_gid:SUPERVISOR,gateway_uid:998,gateway_mount:0,

@@ -21,7 +21,7 @@ pub const MAX_BYTES: usize = 512 * 1024;
 pub const SCHEMA_V2: u16 = 2;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all="snake_case")]
-pub enum Action { Allocate, ReadBack, Disable, Retire }
+pub enum Action { Allocate, ReadBack, Disable, Retire, EntitleClaude }
 /// Root allocation entry phase (spawnd journal schema 3, Response schema 2):
 /// `Planned → Ready → Retiring → Retired`; `Planned | Ready → Disabling →
 /// Disabled` (compensation). `Retiring | Retired` never go to `Disabling` (S6).
@@ -279,6 +279,7 @@ impl Request {
         let allowed = match self.action {
             Action::Allocate => self.item.status == ConfirmationStatus::Applying,
             Action::ReadBack => matches!(self.item.status, ConfirmationStatus::Applying | ConfirmationStatus::Applied),
+            Action::EntitleClaude => self.schema == SCHEMA_V2 && self.item.status == ConfirmationStatus::Applying,
             Action::Disable => matches!(self.item.status, ConfirmationStatus::Failed | ConfirmationStatus::Rejecting | ConfirmationStatus::Rejected),
             Action::Retire => return Err(Error::Invalid),
         };
@@ -329,7 +330,8 @@ pub fn check_response(request: &Request, response: Response) -> Result<Answer, E
                     let same = receipt.binding == request.item.binding && receipt.label == spec.label
                         && receipt.bytes == spec.bytes && receipt.inodes == spec.inodes && receipt.principal_binding == spec.binding;
                     same && match action {
-                        Action::Allocate => phase == Phase::Ready && !receipt.disabled && response.idle.is_none(),
+                        Action::Allocate | Action::EntitleClaude =>
+                            phase == Phase::Ready && !receipt.disabled && response.idle.is_none(),
                         Action::Disable => phase == Phase::Disabled && receipt.disabled && response.idle.is_none(),
                         // Every phase (S5c); `disabled` only in the dead phases; idle only for Ready.
                         _ => receipt.disabled == matches!(phase, Phase::Disabled | Phase::Retired)

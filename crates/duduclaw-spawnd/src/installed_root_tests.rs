@@ -1,7 +1,7 @@
 //! Installed-publication acceptance only. No fixture manifests, acceptance
 //! records, accounts, or run receipts are manufactured by these tests.
 use super::*;
-use duduclaw_mcp_boundary::config::{RuntimeBridgeRegistry, runtime_projection, prepare_runtime_bridge};
+use duduclaw_mcp_boundary::config::{RuntimeBridgeRegistry, prepare_runtime_bridge};
 use crate::{accounts::{InstallationEvidence, LinuxAccounts}, host::DnsEvidence,
     native_trampoline::Installation, registry::AccountHost};
 
@@ -56,13 +56,13 @@ fn iso_root_e2e_installed_publication_signed_policy_and_gateway_consumer() {
             if !record.mcp { continue; }
             let registration = projected_registration(record, &b.manifest);
             assert_eq!(registry.registration(&record.runtime).expect("accepted runtime bridge"), registration);
-            let projection = runtime_projection(registration).unwrap();
+            let projection = registry.plan(&record.runtime).unwrap();
             let acceptance = record.mcp_acceptance.as_ref().expect("real signed runtime MCP acceptance required");
-            acceptance.validate(&projection).expect("exact CLI MCP child acceptance");
+            assert_eq!(acceptance.plan(registration).expect("exact CLI MCP child acceptance"), projection);
             let native = b.policy.native.iter().find(|n| n.profile == *profile).expect("signed native profile");
             acceptance.validate_launch(record, native).expect("acceptance binds actual argv and native sandbox");
             let arguments: Vec<_> = record.fixed_args.iter().map(|a| a.as_str()).collect();
-            let expected: Vec<_> = projection.arguments.iter().map(String::as_str).collect();
+            let expected: Vec<_> = projection.arguments().iter().map(String::as_str).collect();
             assert!(arguments.ends_with(&expected), "root argv must select the exact D config");
             if record.runtime == RuntimeKind::Claude { claude += 1; }
         }

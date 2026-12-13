@@ -1,5 +1,7 @@
-import { describe, it, expect } from 'vitest';
-import { mapAgentToWorldState, emoteForLive, type WorldInputAgent } from './useWorldState';
+import { act, renderHook } from '@testing-library/react';
+import { useAgentActivityStore } from '@/stores/agent-activity-store';
+import { describe, it, expect, vi } from 'vitest';
+import { useWorldState, BUBBLE_TTL_MS, mapAgentToWorldState, emoteForLive, type WorldInputAgent } from './useWorldState';
 import { seatTileFor, coffeeTile, DESK_CAP, getScene } from './rooms';
 import { characterFor } from '@/lib/character-gen';
 
@@ -75,4 +77,29 @@ describe('mapAgentToWorldState (office behaviour map §8.2)', () => {
     const s = mapAgentToWorldState(office, agent(), 0, 'replying', 'hi')!;
     expect(s.say).toBe('hi');
   });
+});
+
+it('shows a bubble on transition, clears it on time and suppresses stale work after pausing', () => {
+  vi.useFakeTimers();
+  const opts = { scene: office, phraseFor: () => 'Working' };
+  const initialProps = [agent()];
+  const view = renderHook((staff) => useWorldState(staff, opts), { initialProps });
+  try {
+    act(() => useAgentActivityStore.getState().bump('scout', 'replying', 60_000));
+    expect(view.result.current[0].say).toBe('Working');
+    act(() => vi.advanceTimersByTime(BUBBLE_TTL_MS + 1000));
+    expect(view.result.current[0].say).toBeUndefined();
+    // A lower priority event cannot preempt a reply or renew its bubble.
+    act(() => useAgentActivityStore.getState().bump('scout', 'tool_running', 60_000));
+    expect(view.result.current[0].say).toBeUndefined();
+    act(() => useAgentActivityStore.getState().bump('scout', 'consolidating', 60_000));
+    expect(view.result.current[0].say).toBe('Working');
+    view.rerender([agent({ status: 'paused' })]);
+    expect(view.result.current[0].say).toBeUndefined();
+    expect(view.result.current[0].emote).toBe('sleeping');
+  } finally {
+    view.unmount();
+    useAgentActivityStore.setState({ live: {} });
+    vi.useRealTimers();
+  }
 });

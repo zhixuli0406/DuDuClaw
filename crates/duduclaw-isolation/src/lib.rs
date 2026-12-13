@@ -4,6 +4,7 @@
 
 pub mod bounded;
 pub mod capability;
+pub mod claude_bridge;
 pub mod egress;
 pub mod execution;
 pub mod ids;
@@ -32,3 +33,8 @@ pub enum ContractError {
     #[error("invalid protocol frame")]
     InvalidFrame,
 }
+
+pub mod ai_session;
+
+pub mod probe_exit;
+pub mod ssh_config;

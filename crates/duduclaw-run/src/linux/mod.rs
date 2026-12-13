@@ -2,6 +2,8 @@
 //! trampoline process only; never load the launcher into the gateway process.
 #![allow(unsafe_code)]
 pub mod bootstrap;
+pub mod claude_handoff;
+mod handoff_cancel;
 pub mod sealed_registry;
 pub mod fd;
 pub(crate) mod launcher;

@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, fs::{self, File, OpenOptions}, io::Read,
     net::{Ipv4Addr, SocketAddr, TcpStream}, os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf}, process::{Command, Stdio}, time::{Duration, Instant}};
 use async_trait::async_trait;
+use duduclaw_isolation::{execution::{RunHandle, RuntimeKind}, ids::RunId, update::InstallTarget};
 use duduclaw_tui::{auth::{AuthClient, LoginMode, LoginPrompt, MfaMethod, PromptField},
     chat::Submission, client::{Client, ClientOptions, ConnectionState}, transport::GatewayUrl};
 use rusqlite::{Connection, OpenFlags, params};
@@ -28,6 +29,7 @@ struct Setup {
     employee_uid: u32,
     agent: String,
     user_id: String,
+    generation_sha256: String,
     gateway_sha256: String,
     claude_sha256: String,
     bridge_sha256: String,
@@ -71,12 +73,27 @@ fn setup() -> Setup {
     assert!(duduclaw_core::is_valid_agent_id(&input.agent)
         && !duduclaw_core::is_reserved_agent_id(&input.agent));
     assert!(!input.user_id.is_empty() && !input.email.is_empty() && !input.password.is_empty());
-    for value in [&input.gateway_sha256, &input.claude_sha256, &input.bridge_sha256] {
+    for value in [&input.generation_sha256, &input.gateway_sha256, &input.claude_sha256, &input.bridge_sha256] {
         assert!(value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "expected signed release digests must be canonical SHA-256");
     }
     assert_ne!(input.claude_sha256, input.bridge_sha256);
     input
+}
+
+fn verify_generation(input: &Setup) {
+    let (generation, manifest) = duduclaw_updated::linux::service::verified_committed_generation()
+        .expect("verify the committed target signature and actual installed artifact bytes");
+    assert_eq!(hex::encode(generation.0), input.generation_sha256);
+    for (target, digest) in [
+        (InstallTarget::Gateway, &input.gateway_sha256),
+        (InstallTarget::McpBridge, &input.bridge_sha256),
+        (InstallTarget::RuntimeEntry { registry_id: "vendor-claude".into() }, &input.claude_sha256),
+    ] {
+        let artifact = manifest.artifacts.iter().find(|artifact| artifact.install_target == target)
+            .expect("required production artifact is present in the committed manifest");
+        assert_eq!(&hex::encode(artifact.sha256.0), digest);
+    }
 }
 
 fn systemctl(args: &[&str]) -> String {
@@ -198,7 +215,7 @@ fn readonly(name: &str) -> Connection {
 #[derive(Default)]
 struct ProcessEvidence { claude: bool, bridge: bool, run_unit: Option<String> }
 impl ProcessEvidence {
-    fn observe(&mut self, input: &Setup, gateway: u32) {
+    fn observe(&mut self, input: &Setup, gateway: u32, gateway_gid: u32) {
         if self.claude && self.bridge { return; }
         for entry in fs::read_dir("/proc").unwrap() {
             let Ok(entry) = entry else { continue; };
@@ -224,6 +241,16 @@ impl ProcessEvidence {
             if let Some(expected) = &self.run_unit {
                 assert_eq!(unit, expected, "Claude and bridge must belong to the same single observed run");
             } else { self.run_unit = Some(unit.into()); }
+            let run = unit.strip_prefix("duduclaw-run-").unwrap().strip_suffix(".service").unwrap();
+            let mut run_id = [0; 16];
+            hex::decode_to_slice(run, &mut run_id).expect("canonical run id from the cgroup");
+            let Ok(receipt) = duduclaw_spawnd::installed::McpRunReceipt::read(RunHandle(RunId(run_id)), gateway_gid) else {
+                continue;
+            };
+            assert_eq!(receipt.runtime, RuntimeKind::Claude);
+            assert_eq!(hex::encode(receipt.generation.0), input.generation_sha256);
+            assert_eq!(hex::encode(receipt.runtime_digest.0), input.claude_sha256);
+            assert_eq!(hex::encode(receipt.bridge_digest.0), input.bridge_sha256);
             let Ok(environment) = fs::read(entry.path().join("environ")) else { continue; };
             let environment = Zeroizing::new(environment);
             for variable in environment.split(|byte| *byte == 0) {
@@ -248,10 +275,16 @@ impl ProcessEvidence {
 async fn iso_root_e2e_claude_production_ingress_product_tool() {
     duduclaw_tui::without_tracing(async {
         let mut input = setup();
+        verify_generation(&input);
         let config: toml::Value = fs::read_to_string(Path::new(HOME).join("config.toml")).unwrap().parse().unwrap();
         assert_eq!(config.get("gateway").and_then(|g| g.get("bind")).and_then(toml::Value::as_str), Some("127.0.0.1"),
             "acceptance gateway must be configured for loopback only");
         let (_service, gateway_pid) = ServiceGuard::start(&input);
+        let status = fs::read_to_string(format!("/proc/{gateway_pid}/status")).expect("live gateway status");
+        let groups: Vec<u32> = status.lines().find_map(|line| line.strip_prefix("Gid:"))
+            .expect("gateway GID readback").split_whitespace().map(|value| value.parse().unwrap()).collect();
+        assert!(groups.len() == 4 && groups[0] != 0 && groups.iter().all(|group| *group == groups[0]));
+        let gateway_gid = groups[0];
         let target = GatewayUrl::parse(&format!("http://127.0.0.1:{}", input.port)).unwrap();
         let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(2)).build().unwrap();
@@ -308,12 +341,15 @@ async fn iso_root_e2e_claude_production_ingress_product_tool() {
         let start = Instant::now();
         let mut observed = ProcessEvidence::default();
         loop {
-            observed.observe(&input, gateway_pid);
+            observed.observe(&input, gateway_pid, gateway_gid);
             let finished = states.borrow().rooms.get(room).is_some_and(|r| r.msg_id.is_some() && !r.running);
             if finished { break; }
             assert!(start.elapsed() < DEADLINE, "real Claude/product tool turn exceeded acceptance deadline");
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        let streamed = states.borrow().rooms.get(room).is_some_and(|turn| turn.completed_streamed_answer());
+        assert!(streamed, "WebChat must receive a nonempty assistant_chunk before assistant_done");
+        verify_generation(&input);
         let tasks = readonly("tasks.db");
         let rows: Vec<(String, String, String, String, String)> = tasks.prepare(
             "SELECT id,assigned_to,created_by,on_behalf_of,created_via FROM tasks WHERE title=?1 AND description=?2")

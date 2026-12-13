@@ -51,6 +51,8 @@ mod native_pty;
 
 #[cfg(target_os = "linux")]
 pub mod installed;
+#[cfg(target_os = "linux")]
+mod owner_inventory;
 
 #[cfg(target_os = "linux")]
 pub mod gateway_mcp;

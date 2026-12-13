@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "mascot-motion",
+  "description": "Only the bundled mascot overlay may move its own window.",
+  "windows": ["mascot"],
+  "permissions": ["allow-pet-move-by"]
+}

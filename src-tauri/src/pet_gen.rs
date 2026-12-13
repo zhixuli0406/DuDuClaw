@@ -117,6 +117,8 @@ pub struct GeneratedPet {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelStatus {
+    pub runtime_supported: bool,
+    pub runtime_ready: bool,
     pub birefnet_present: bool,
     pub silueta_present: bool,
     pub birefnet_url: String,
@@ -243,18 +245,32 @@ pub fn pet_active_get() -> Option<PetSummary> {
     Some(to_summary(&pack, Some(&slug)))
 }
 
+/// The selected pack is retained when the tray hides the window.
+#[tauri::command]
+pub fn pet_is_visible(app: AppHandle) -> bool {
+    app.get_webview_window(mascot_window::MASCOT_LABEL)
+        .and_then(|win| win.is_visible().ok())
+        .unwrap_or(false)
+}
+
 /// Activate a pet (or clear with `null`), show the pet window, and broadcast the
 /// change so an open overlay re-fetches.
 #[tauri::command]
-pub fn pet_activate(app: AppHandle, slug: Option<String>) -> Result<(), String> {
+pub fn pet_activate(
+    app: AppHandle,
+    slug: Option<String>,
+    builtin: Option<bool>,
+) -> Result<(), String> {
     duduclaw_pets::set_active_slug(slug.as_deref()).map_err(|e| e.to_string())?;
-    if slug.is_some() {
+    if slug.is_some() || builtin == Some(true) {
         // Make sure the pet window exists and is visible.
         if let Err(e) = mascot_window::build_mascot_window(&app) {
             tracing::warn!(error = %e, "pet window build failed on activate");
         }
         if let Some(win) = tauri::Manager::get_webview_window(&app, mascot_window::MASCOT_LABEL) {
-            let _ = win.show();
+            win.show().map_err(|e| e.to_string())?;
+        } else {
+            return Err("pet window unavailable".into());
         }
         // Honor the saved size preference each time the pet is put on the desk.
         apply_saved_scale(&app);
@@ -345,20 +361,33 @@ fn encode_image_data_url(path: &std::path::Path) -> Option<String> {
     Some(format!("data:{mime};base64,{b64}"))
 }
 
-/// Which local segmentation models are installed.
+/// Hashing a model and the native runtime must not block the UI thread.
 #[tauri::command]
-pub fn pet_model_status() -> ModelStatus {
-    ModelStatus {
-        birefnet_present: BIREFNET_LITE.is_present(),
-        silueta_present: SILUETA.is_present(),
-        birefnet_url: BIREFNET_LITE.url.to_string(),
-        silueta_url: SILUETA.url.to_string(),
-    }
+pub async fn pet_model_status() -> Result<ModelStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "windows"))]
+        let (runtime_supported, runtime_ready, birefnet_present, silueta_present) = {
+            use duduclaw_pets::setup;
+            (setup::supported(), setup::runtime_ready(),
+             setup::model_ready(&BIREFNET_LITE), setup::model_ready(&SILUETA))
+        };
+        #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "windows")))]
+        let (runtime_supported, runtime_ready, birefnet_present, silueta_present) =
+            (false, false, false, false);
+        ModelStatus {
+            runtime_supported,
+            runtime_ready,
+            birefnet_present,
+            silueta_present,
+            birefnet_url: BIREFNET_LITE.url.to_string(),
+            silueta_url: SILUETA.url.to_string(),
+        }
+    })
+    .await
+    .map_err(|e| format!("model status task failed: {e}"))
 }
 
-/// Download a segmentation model to `~/.duduclaw/models/`. `variant` is
-/// `"birefnet"` or `"silueta"`. Returns the downloaded file's SHA-256. Runs on a
-/// blocking thread (network + disk). NOT triggered at build time.
+/// Install or repair the shared runtime and the explicitly selected model.
 #[tauri::command]
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "windows"))]
 pub async fn pet_model_download(variant: String) -> Result<String, String> {
@@ -367,8 +396,9 @@ pub async fn pet_model_download(variant: String) -> Result<String, String> {
         "silueta" => &SILUETA,
         other => return Err(format!("unknown model variant: {other}")),
     };
+    duduclaw_pets::setup::ensure_runtime().await.map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        duduclaw_pets::download_model(spec).map_err(|e| e.to_string())
+        duduclaw_pets::setup::prepare_model(spec).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("download task failed: {e}"))?
@@ -461,25 +491,29 @@ pub fn pet_get_scale() -> String {
 /// Returns `true` when the move was clamped (hit a screen edge) — the runtime
 /// uses that to turn the walk around.
 #[tauri::command]
-pub fn pet_move_by(app: AppHandle, dx: f64) -> Result<bool, String> {
-    let Some(win) = app.get_webview_window(mascot_window::MASCOT_LABEL) else {
-        return Ok(true); // no window — treat as blocked so the walk stops
+pub fn pet_move_by(window: WebviewWindow, dx: f64, dy: Option<f64>) -> Result<bool, String> {
+    if window.label() != mascot_window::MASCOT_LABEL || !dx.is_finite()
+        || dy.is_some_and(|v| !v.is_finite())
+    {
+        return Err("invalid mascot motion".into());
+    }
+    let Some(mon) = window.current_monitor().map_err(|e| e.to_string())? else {
+        return Ok(true);
     };
-    let pos = win.outer_position().map_err(|e| e.to_string())?;
-    let size = win.outer_size().map_err(|e| e.to_string())?;
-    let scale = win.scale_factor().unwrap_or(1.0);
-    let desired = pos.x + (dx * scale).round() as i32;
-    let clamped = match win.current_monitor().ok().flatten() {
-        Some(mon) => {
-            let min_x = mon.position().x;
-            let max_x = mon.position().x + mon.size().width as i32 - size.width as i32;
-            desired.clamp(min_x, max_x.max(min_x))
-        }
-        None => desired,
+    let pos = window.outer_position().map_err(|e| e.to_string())?;
+    let size = window.outer_size().map_err(|e| e.to_string())?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let step = |position: i32, delta: f64, min: i32, span: u32, extent: u32| {
+        let next = position.saturating_add((delta * scale).round() as i32);
+        let max = min.saturating_add(span.saturating_sub(extent) as i32);
+        (next.clamp(min, max), next)
     };
-    win.set_position(tauri::PhysicalPosition::new(clamped, pos.y))
+    let (x, desired) = step(pos.x, dx, mon.position().x, mon.size().width, size.width);
+    // Walking is horizontal. A quick drop can have residual motion on both axes.
+    let y = dy.map_or(pos.y, |d| step(pos.y, d, mon.position().y, mon.size().height, size.height).0);
+    window.set_position(tauri::PhysicalPosition::new(x, y))
         .map_err(|e| e.to_string())?;
-    Ok(clamped != desired)
+    Ok(x != desired)
 }
 
 /// Show the main window and ask it to navigate to the pet studio.
@@ -569,6 +603,7 @@ pub fn handle_pet_menu_event(app: &AppHandle, id: &str) -> bool {
         "pet_hide" => {
             if let Some(win) = app.get_webview_window(mascot_window::MASCOT_LABEL) {
                 let _ = win.hide();
+                let _ = app.emit(PET_CHANGED_EVENT, ());
             }
             true
         }
@@ -583,7 +618,7 @@ pub fn handle_pet_menu_event(app: &AppHandle, id: &str) -> bool {
         }
         _ if id.starts_with("pet_switch:") => {
             let slug = id["pet_switch:".len()..].to_string();
-            let _ = pet_activate(app.clone(), Some(slug));
+            let _ = pet_activate(app.clone(), Some(slug), None);
             true
         }
         _ => false,

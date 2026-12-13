@@ -12,9 +12,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('<WorldStagePlaceholder> degradation chain', () => {
-  it('falls back to the static scene when WebGL is unavailable (jsdom default)', () => {
-    // jsdom has no WebGL context and no matchMedia → resolveStageMode = static.
+describe('<WorldStagePlaceholder> office', () => {
+  it('renders the department view without WebGL', () => {
     renderWithProviders(<WorldStagePlaceholder agents={AGENTS} />);
     // The static illustrated office is labelled; no <canvas> is mounted.
     expect(screen.getByLabelText('Office scene')).toBeInTheDocument();
@@ -24,8 +23,7 @@ describe('<WorldStagePlaceholder> degradation chain', () => {
     expect(screen.getByText('Ops')).toBeInTheDocument();
   });
 
-  it('hides the stage/list toggle when the stage cannot render at all', () => {
-    // WebGL unavailable ⇒ stage is impossible ⇒ toggle is pointless and hidden.
+  it('has no legacy WebGL mode switch', () => {
     renderWithProviders(<WorldStagePlaceholder agents={AGENTS} />);
     expect(screen.queryByRole('button', { name: /list view|world view/i })).toBeNull();
   });

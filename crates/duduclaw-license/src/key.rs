@@ -11,6 +11,18 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use crate::error::{LicenseError, Result};
 use crate::license::License;
 
+pub const TEST_ISSUER_ID: &str = "test-root";
+
+#[cfg(duduclaw_test_root)]
+pub fn test_license_payload(license: &License) -> Result<Vec<u8>> {
+    if license.public_key_id != TEST_ISSUER_ID {
+        return Err(LicenseError::UnknownPublicKeyId(license.public_key_id.clone()));
+    }
+    let mut payload = b"duduclaw-license-TEST-only-v1\0".to_vec();
+    payload.extend(license.canonical_payload()?);
+    Ok(payload)
+}
+
 /// Verify a license's signature against an Ed25519 public key.
 ///
 /// This is the low-level primitive. Most callers should use
@@ -21,6 +33,10 @@ use crate::license::License;
 ///   or do not decode to a valid Ed25519 point.
 /// - `LicenseError::InvalidSignature` if the signature does not match.
 pub fn verify_license(license: &License, public_key: &[u8]) -> Result<()> {
+    #[cfg(not(duduclaw_test_root))]
+    if license.public_key_id == TEST_ISSUER_ID {
+        return Err(LicenseError::UnknownPublicKeyId(license.public_key_id.clone()));
+    }
     let key_array: [u8; 32] = public_key
         .try_into()
         .map_err(|_| LicenseError::ParseError("public key must be 32 bytes".into()))?;
@@ -34,7 +50,10 @@ pub fn verify_license(license: &License, public_key: &[u8]) -> Result<()> {
         .map_err(|_| LicenseError::InvalidSignature)?;
     let signature = Signature::from_bytes(&sig_array);
 
+    #[cfg(not(duduclaw_test_root))]
     let payload = license.canonical_payload()?;
+    #[cfg(duduclaw_test_root)]
+    let payload = test_license_payload(license)?;
     verifying_key
         .verify(&payload, &signature)
         .map_err(|_| LicenseError::InvalidSignature)?;
@@ -62,7 +81,10 @@ impl PublicKeyRegistry {
 
     /// Add a public key under the given ID.
     pub fn with_key(mut self, id: impl Into<String>, public_key: impl Into<Vec<u8>>) -> Self {
-        self.keys.push((id.into(), public_key.into()));
+        let id = id.into();
+        if (id == TEST_ISSUER_ID) == cfg!(duduclaw_test_root) {
+            self.keys.push((id, public_key.into()));
+        }
         self
     }
 
@@ -120,6 +142,33 @@ mod tests {
     fn sign_for_test(license: &License, signing_key: &SigningKey) -> Vec<u8> {
         let payload = license.canonical_payload().unwrap();
         signing_key.sign(&payload).to_bytes().to_vec()
+    }
+
+    #[test]
+    fn compiled_issuer_lane_rejects_other_issuer() {
+        let mut seed = [0; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        let signing_key = SigningKey::from_bytes(&seed);
+        let public = signing_key.verifying_key().to_bytes();
+        let mut production = make_test_license();
+        production.signature = sign_for_test(&production, &signing_key);
+        let mut disposable = make_test_license();
+        disposable.public_key_id = TEST_ISSUER_ID.into();
+        let mut test_payload = b"duduclaw-license-TEST-only-v1\0".to_vec();
+        test_payload.extend(disposable.canonical_payload().unwrap());
+        disposable.signature = signing_key.sign(&test_payload).to_bytes().to_vec();
+
+        let registry = PublicKeyRegistry::new()
+            .with_key(production.public_key_id.clone(), public.to_vec())
+            .with_key(TEST_ISSUER_ID, public.to_vec());
+        let (allowed, refused) = if cfg!(duduclaw_test_root) {
+            (&disposable, &production)
+        } else {
+            (&production, &disposable)
+        };
+        assert!(registry.verify(allowed).is_ok());
+        assert!(matches!(registry.verify(refused), Err(LicenseError::UnknownPublicKeyId(id)) if id == refused.public_key_id));
+        assert!(matches!(verify_license(refused, &public), Err(LicenseError::UnknownPublicKeyId(id)) if id == refused.public_key_id));
     }
 
     #[test]

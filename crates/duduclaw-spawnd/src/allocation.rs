@@ -58,6 +58,7 @@ pub struct Env<'a> {
     pub registry:&'a mut dyn RegistryOps,
     pub accounts:&'a mut dyn AccountHost,
     pub storage:&'a mut dyn Storage,
+    pub publication:&'a mut dyn crate::host::Publication,
     /// Some run is live on the host (`host.rs` lifecycle gate, §3.12 step 3).
     pub host_busy:bool,
     /// The fresh `EmployeeIdle` readback of [`Allocator::subject`]; any
@@ -154,6 +155,7 @@ impl Allocator {
             // S4: a ReadBack that disagrees with the entry is Inconsistent.
             Err(e)=>return Err(if v2 && request.action==Action::ReadBack{wire::ErrorCode::Inconsistent}else{code(e)}),
             Ok(None)=>{
+                if request.action==Action::EntitleClaude{return Err(wire::ErrorCode::NotFound)}
                 if request.action==Action::ReadBack{
                     return Err(if v2{absence(&self.journal,env.registry.registry(),env.storage.traces(),None)}else{wire::ErrorCode::InvalidRequest});
                 }
@@ -183,9 +185,10 @@ impl Allocator {
                 env.storage.usage(employee).and_then(|usage|usage.check(employee,&quota)).map_err(code)?;
                 self.journal.entries[index].phase=Phase::Ready;self.save().map_err(code)?;
             },
-            Action::ReadBack=>{
+            Action::ReadBack | Action::EntitleClaude=>{
                 let entry=&self.journal.entries[index];
                 if entry.phase!=Phase::Ready{
+                    if request.action==Action::EntitleClaude{return Err(wire::ErrorCode::NotReady)}
                     // S5c: schema 2 answers every phase with the stored receipt.
                     return if v2{Ok(stored(entry))}else{Err(wire::ErrorCode::IsolationUnavailable)};
                 }
@@ -193,12 +196,20 @@ impl Allocator {
                 if account.uid!=entry.receipt.uid{return Err(if v2{wire::ErrorCode::Inconsistent}else{wire::ErrorCode::IsolationUnavailable})}
                 env.accounts.verify_locked(account).map_err(|_|wire::ErrorCode::IsolationUnavailable)?;
                 env.storage.usage(employee).and_then(|usage|usage.check(employee,&quota)).map_err(code)?;
+                if request.action==Action::EntitleClaude{
+                    if entry.receipt.disabled || entry.receipt.principal_binding.is_none(){
+                        return Err(wire::ErrorCode::InvalidRequest)
+                    }
+                    env.publication.entitle_claude(employee,&request.item).map_err(code)?;
+                    return Ok(stored(entry))
+                }
                 // S17: idle only from a complete readback; unknown is not idle.
                 let idle=if v2{match env.idle{Some(Ok(report))=>Some(report.idle()),_=>None}}else{None};
                 return Ok(Reply{receipt:self.journal.entries[index].receipt.clone(),phase:Phase::Ready,idle});
             },
             Action::Disable=>{
                 if !disable_allowed(self.journal.entries[index].phase){return Err(wire::ErrorCode::InvalidRequest)}
+                env.publication.revoke_employee(employee).map_err(code)?;
                 self.journal.entries[index].phase=Phase::Disabling;self.save().map_err(code)?;
                 let account=env.registry.registry().employees.iter().find(|a|a.employee==employee).cloned();
                 if let Some(account)=account{
@@ -246,6 +257,7 @@ impl Allocator {
             }
             // Audit only (the last observed usage); unreadable is not a refusal.
             used=env.storage.usage(spec.employee).ok().map(|usage|(usage.bytes,usage.inodes));
+            env.publication.revoke_employee(spec.employee).map_err(code)?;
             // 5. Retiring, saved before any side effect.
             let entry=&mut self.journal.entries[index];
             entry.phase=Phase::Retiring;entry.retire=Some(retire);

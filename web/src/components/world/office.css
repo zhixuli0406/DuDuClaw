@@ -1,0 +1,342 @@
+.office {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  isolation: isolate;
+  height: 100%;
+  background: #d9b793;
+  color: var(--foreground);
+}
+.office-bar,
+.office-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.office-bar {
+  background: var(--background);
+  min-height: 46px;
+  overflow: auto;
+  padding: 6px 14px;
+  flex: none;
+  white-space: nowrap;
+}
+.office-bar span {
+  align-items: center;
+  gap: 7px;
+  margin-right: auto;
+  color: var(--muted-foreground);
+}
+.office-bar :is(a, button),
+.office-actions :is(a, button) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  cursor: pointer;
+  padding: 6px 9px;
+}
+.office-bar :is(a, button):hover,
+.office-actions :is(a, button):hover,
+.office-bar [aria-pressed='true'] {
+  background: #254463;
+  color: #fff;
+}
+.office-actions button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.office-scroll {
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+  background-color: #f3d3a3;
+  background-image:
+    linear-gradient(#a9744930 1px, transparent 2px), linear-gradient(90deg, #b9825226 1px, transparent 2px);
+  background-size:
+    100% 23px,
+    112px 46px;
+  box-shadow: inset 0 4px 0 #59361025;
+}
+.office-floor {
+  position: relative;
+  margin: auto;
+  cursor: crosshair;
+  user-select: none;
+}
+.office-floor:before {
+  content: '';
+  position: absolute;
+  top: 10px;
+  bottom: 12px;
+  left: 16px;
+  width: 41px;
+  border-radius: 18px;
+  background: #fff0cd75;
+  border: 2px dashed #c2997160;
+}
+.office-zone,
+.office-edges,
+.office-desk,
+.office-rug,
+.office-lane,
+.office-sign,
+.office-walker {
+  position: absolute;
+  pointer-events: none;
+}
+.office-zone {
+  height: 284px;
+}
+.office-zone > svg {
+  position: relative;
+  z-index: 1;
+}
+.office-sign {
+  top: 19px;
+  left: 5%;
+  background: #fff9e9;
+  color: #3f3941;
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 2px solid #63483d;
+  box-shadow: 0 3px #63483d55;
+  font-weight: 750;
+  max-width: 45%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 2;
+}
+.office-sign span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.office-sign small {
+  color: #7d5640;
+  font-size: 11px;
+}
+.office-rug {
+  inset: 67px 5px 77px;
+  border-radius: 4px 4px 21px 21px;
+  border: 2px solid #885b405e;
+  box-shadow:
+    inset 0 0 0 5px #ffffff45,
+    0 3px #905d4338;
+  background-image: repeating-linear-gradient(90deg, transparent 0 13px, #fffcdf26 13px 15px);
+}
+.office-desk {
+  top: 78px;
+  transform: translateX(-50%);
+  z-index: 1;
+}
+.office-lane {
+  left: 0;
+  right: 0;
+  bottom: 27px;
+  border-top: 2px dashed #b082584f;
+}
+.office-edges {
+  inset: 0;
+  z-index: 2;
+}
+.office-walker {
+  top: 0;
+  left: 0;
+  z-index: 3;
+  will-change: transform;
+}
+.office-walker:has(:hover),
+.office-walker:has(:focus-visible),
+.office-walker.walking {
+  z-index: 4;
+}
+.office-staff {
+  position: absolute;
+  left: -40px;
+  bottom: -17px;
+  width: 80px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.office-staff:before {
+  content: '';
+  background: #61402347;
+  position: absolute;
+  bottom: 22px;
+  left: 13px;
+  width: 54px;
+  height: 13px;
+  border-radius: 50%;
+}
+.office-staff:is(:hover, :focus-visible, [aria-pressed='true']):before {
+  outline: 3px solid #fff8e4;
+  background: #58748e;
+}
+.office-me {
+  pointer-events: none;
+  bottom: -21px;
+}
+.office-name {
+  display: block;
+  max-width: 98px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 9px;
+  color: #fff;
+  background: #273345;
+  border-radius: 9px;
+  box-shadow: 0 2px 1px #67483533;
+  font-size: 12px;
+  font-weight: 650;
+}
+.office-name i {
+  display: inline-block;
+  height: 7px;
+  width: 7px;
+  background: #b7c3d1;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: 1px;
+}
+.office-name :is(.replying, .consolidating, .tool_running) {
+  background: #6ce5ac;
+}
+.office-name .awaiting_approval {
+  background: #ffc252;
+}
+.office-me .office-name {
+  background: #fff8e5;
+  color: #663d16;
+  outline: 1px solid #bd8557;
+}
+.office-note,
+.office-welcome {
+  position: absolute;
+  top: -4px;
+  right: -2px;
+  display: grid;
+  place-items: center;
+  min-width: 22px;
+  height: 22px;
+  background: #fffce6;
+  border: 2px solid #644827;
+  color: #70491c;
+  font-size: 14px;
+  border-radius: 12px;
+  font-weight: 800;
+}
+.office-welcome {
+  top: -24px;
+  right: 8px;
+  padding: 0 9px;
+}
+.office-detail {
+  position: absolute;
+  right: 12px;
+  top: 60px;
+  z-index: 6;
+  max-height: calc(100% - 70px);
+  width: min(306px, 100% - 24px);
+  overflow: auto;
+  background: var(--background);
+  border-radius: 18px;
+  box-shadow: 0 7px 30px #4832223b;
+  padding: 16px;
+  font-size: 14px;
+}
+.office-actions {
+  flex-wrap: wrap;
+  margin: 12px 0;
+}
+.office-x {
+  position: absolute;
+  right: 10px;
+  top: 10px;
+  cursor: pointer;
+  padding: 4px;
+}
+.office-detail h3 {
+  font-weight: 650;
+  margin: 8px 0;
+}
+.office-detail :is(small, p) {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.office-task {
+  display: block;
+  padding: 9px 0;
+  border-top: 1px solid var(--surface-border);
+  overflow-wrap: anywhere;
+}
+.office-task span {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+.office-all {
+  display: inline-block;
+  margin-top: 12px;
+  text-decoration: underline;
+}
+.office-empty {
+  padding: 80px;
+  text-align: center;
+  color: #634832;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .walking .animal-left,
+  .walking .animal-right {
+    animation: office-stride 0.36s ease-in-out infinite;
+  }
+  .walking .animal-right {
+    animation-delay: -0.18s;
+  }
+  .walking .animal-head {
+    animation: office-bob 0.18s ease-in-out infinite alternate;
+  }
+  .transferring {
+    animation: office-transfer 0.7s linear infinite;
+  }
+  .office-staff:hover svg {
+    transform: translateY(-3px);
+  }
+}
+@keyframes office-transfer {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+@keyframes office-stride {
+  50% {
+    transform: translateY(-7px);
+  }
+}
+@keyframes office-bob {
+  to {
+    transform: translateY(-3px);
+  }
+}
+
+@media (max-width: 540px) {
+  .office-bar {
+    padding-inline: 6px;
+    gap: 4px;
+    font-size: 12px;
+  }
+  .office-bar :is(button, a) {
+    padding-inline: 6px;
+  }
+  .office-sign {
+    font-size: 14px;
+  }
+}

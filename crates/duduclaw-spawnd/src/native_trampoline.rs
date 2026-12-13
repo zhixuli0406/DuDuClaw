@@ -70,11 +70,33 @@ pub struct MissingInstallation;
 impl Installation for MissingInstallation { fn readback(&mut self) -> Result<TrampolineReadiness> { Err(unavailable()) } }
 
 #[derive(Default)]
-struct Stages { employee: bool, supervisor: bool, init: bool, isolated: bool }
+struct Stages {
+    employee: bool, supervisor: bool, init: bool, isolated: bool,
+    expect_handoff: bool, bridge_ns_pid: Option<u32>, invalid: bool,
+}
 impl Stages {
-    fn ready(&self) -> bool { self.employee && self.supervisor && self.init && self.isolated }
+    fn ready(&self) -> bool {
+        !self.invalid && self.employee && self.supervisor && self.init && self.isolated
+            && self.expect_handoff == self.bridge_ns_pid.is_some()
+    }
     fn record(&mut self, record: StatusRecord) -> Result<Option<RunOutcome>> {
+        if self.invalid { return Err(unavailable()); }
+        if let StatusRecord::ClaudeBridgeV2 { bridge_ns_pid } = record {
+            if !self.expect_handoff || !self.supervisor || !self.employee || self.isolated || self.init
+                || self.bridge_ns_pid.is_some() || !(2..=4_194_304).contains(&bridge_ns_pid) {
+                self.invalid = true;
+                return Err(unavailable());
+            }
+            self.bridge_ns_pid = Some(bridge_ns_pid);
+            return Ok(None);
+        }
+        if self.expect_handoff && matches!(record,StatusRecord::IsolationReady | StatusRecord::ChildrenForked)
+            && (self.bridge_ns_pid.is_none() || (record == StatusRecord::ChildrenForked && !self.isolated)) {
+            self.invalid = true;
+            return Err(unavailable());
+        }
         let bit = match record {
+            StatusRecord::ClaudeBridgeV2 { .. } => return Err(unavailable()),
             StatusRecord::EmployeeReady { .. } => &mut self.employee,
             StatusRecord::SupervisorReady => &mut self.supervisor,
             StatusRecord::ChildrenForked => &mut self.init,
@@ -84,7 +106,7 @@ impl Stages {
             StatusRecord::Error(_) => return Err(unavailable()),
             StatusRecord::Pty | StatusRecord::PtyIdentity { .. } => return Err(unavailable()),
         };
-        if *bit { return Err(unavailable()); }
+        if *bit { self.invalid = true; return Err(unavailable()); }
         *bit = true;
         Ok(None)
     }
@@ -168,9 +190,86 @@ fn launcher_plan(profile: LauncherProfile, control: OwnedFd)
 pub struct NativeTrampoline { installation: Box<dyn Installation>, runs: BTreeMap<RunId, Pending> }
 impl NativeTrampoline {
     pub fn new(installation: Box<dyn Installation>) -> Self { Self { installation, runs: BTreeMap::new() } }
+
+    pub(crate) fn select_claude_bridge_v2(&mut self, run: RunHandle, bridge: &std::fs::File,
+        delivery: &duduclaw_mcp_boundary::config::ClaudeBridgeV2) -> Result<()> {
+        let pending = self.runs.get_mut(&run.0).ok_or(ErrorCode::NotFound)?;
+        if pending.cancelled.is_some() || pending.terminal.is_some() { return Err(unavailable()); }
+        let (plan, _) = pending.manifest.as_mut().ok_or_else(unavailable)?;
+        if plan.claude_bridge_v2.is_some() { return Err(unavailable()); }
+        let registration = delivery.registration();
+        if registration.runtime != duduclaw_isolation::execution::RuntimeKind::Claude
+            || !plan.program.argv.iter().rev().take(delivery.arguments().len())
+                .map(|arg| arg.as_bytes()).eq(delivery.arguments().iter().rev().map(String::as_bytes)) {
+            return Err(unavailable());
+        }
+        let observed = checked(fd::observe(bridge.as_raw_fd()))?;
+        use duduclaw_run::validation::{self, Expected};
+        checked(validation::validate(observed, Expected::Executable {
+            identity: observed.identity, registry_mount: plan.mounts[3].mount,
+        }))?;
+        plan.claude_bridge_v2 = Some(observed.identity);
+        checked(plan.validate())?;
+        pending.stages.expect_handoff = true;
+        Ok(())
+    }
+
+    pub(crate) fn private_bridge_pid(&self, run: RunHandle) -> Result<u32> {
+        let pending = self.runs.get(&run.0).ok_or_else(unavailable)?;
+        if !pending.stages.ready() || !pending.stages.expect_handoff || pending.terminal.is_some()
+            || !pending.cancelled.as_ref().is_some_and(|flag| !flag.load(Ordering::Acquire)) {
+            return Err(unavailable());
+        }
+        pending.stages.bridge_ns_pid.ok_or_else(unavailable)
+    }
+
+    #[cfg(all(feature = "claude-presign", debug_assertions))]
+    pub(crate) fn bind_presign_unit(&mut self, run: RunHandle, unit: &crate::systemd::linux::StartedUnit,
+        cancelled: Arc<AtomicBool>) -> Result<()> {
+        if unit.presign_run() != Some(run.0) { return Err(unavailable()); }
+        self.bind_checked_unit(run, unit, cancelled)
+    }
+
+    fn bind_checked_unit(&mut self, run: RunHandle, unit: &crate::systemd::linux::StartedUnit,
+        cancelled: Arc<AtomicBool>) -> Result<()> {
+        let pending = self.runs.get_mut(&run.0).ok_or(ErrorCode::NotFound)?;
+        if pending.cancelled.is_some()
+            || !unit.cgroup.starts_with("/sys/fs/cgroup") || cancelled.load(Ordering::Acquire) { return Err(unavailable()); }
+        // StartedUnit can only be obtained from Systemd's checked start/adopt.
+        // The monitor has installed this cgroup before releasing the B2 barrier.
+        let challenge = checked(bootstrap::receive_challenge(pending.socket.as_raw_fd()))?;
+        let (mut plan, mut rights) = pending.manifest.take().ok_or_else(unavailable)?;
+        if plan.launcher.is_some() {
+            // The waiting trampoline is the unit's only process: spawnd, as root
+            // outside the unit's mount namespace, builds the HX cgroup leaves now,
+            // before any employee-uid process exists (D8 revision §2.4 [F6]).
+            match crate::helper_cgroup::linux::prepare_run(&unit.cgroup) {
+                Ok((cgroups, fds)) => { rights.extend(fds); pending.cgroups = Some(cgroups); }
+                Err(reason) => {
+                    // Fail closed for helpers only; the run starts without a launcher.
+                    let keep = rights.len().checked_sub(pending.launcher_rights).ok_or_else(unavailable)?;
+                    rights.truncate(keep);
+                    plan.launcher = None;
+                    pending.control = None; pending.helper_table.clear();
+                    pending.helpers = HelperState::Unavailable(reason.as_reason());
+                }
+            }
+        }
+        if cancelled.load(Ordering::Acquire) { return Err(unavailable()); }
+        let raw: Vec<_> = rights.iter().map(AsRawFd::as_raw_fd).collect();
+        if pending.stages.expect_handoff != plan.claude_bridge_v2.is_some() { return Err(unavailable()); }
+        checked(sealed_registry::send(pending.socket.as_raw_fd(), challenge, run.0, plan, &raw))?;
+        pending.cancelled = Some(cancelled);
+        Ok(())
+    }
 }
 impl Default for NativeTrampoline { fn default() -> Self { Self::new(Box::new(MissingInstallation)) } }
 impl Trampoline for NativeTrampoline {
+    fn arm_bridge(&mut self, run: RunHandle, file: &std::fs::File,
+        delivery: &duduclaw_mcp_boundary::config::ClaudeBridgeV2) -> Result<()> {
+        self.select_claude_bridge_v2(run, file, delivery)
+    }
+    fn bridge_pid(&self, run: RunHandle) -> Result<u32> { self.private_bridge_pid(run) }
     fn readiness(&mut self) -> Result<TrampolineReadiness> {
         let result = self.installation.readback()?;
         result.check()?;
@@ -233,7 +332,7 @@ impl Trampoline for NativeTrampoline {
             _ => (None, None, vec![], 0),
         };
         let helpers = if launcher.is_some() { HelperState::Available } else { HelperState::NotPlanned };
-        let trusted = TrustedRun { root: RootConfig { employee_uid: plan.uid, employee_gid: plan.gid,
+        let trusted = TrustedRun { claude_bridge_v2: None,  root: RootConfig { employee_uid: plan.uid, employee_gid: plan.gid,
             pty: plan.pty, pty_limit: plan.max_ptys.max(1), work_noexec: true, tmp_noexec: true,
             tmpfs_bytes: profile.tmpfs_bytes, tmpfs_inodes: profile.tmpfs_inodes },
             mounts: identities.try_into().map_err(|_| unavailable())?, supervisor_uid: plan.supervisor_uid,
@@ -252,34 +351,8 @@ impl Trampoline for NativeTrampoline {
         Ok(PreparedBootstrap { bootstrap_for_unit })
     }
     fn bind_unit(&mut self, run: RunHandle, unit: &crate::systemd::linux::StartedUnit, cancelled: Arc<AtomicBool>) -> Result<()> {
-        let pending = self.runs.get_mut(&run.0).ok_or(ErrorCode::NotFound)?;
-        if pending.cancelled.is_some() || crate::systemd::parse_run_unit(&unit.name) != Some(run.0)
-            || !unit.cgroup.starts_with("/sys/fs/cgroup") || cancelled.load(Ordering::Acquire) { return Err(unavailable()); }
-        // StartedUnit can only be obtained from Systemd's checked start/adopt.
-        // The monitor has installed this cgroup before releasing the B2 barrier.
-        let challenge = checked(bootstrap::receive_challenge(pending.socket.as_raw_fd()))?;
-        let (mut plan, mut rights) = pending.manifest.take().ok_or_else(unavailable)?;
-        if plan.launcher.is_some() {
-            // The waiting trampoline is the unit's only process: spawnd, as root
-            // outside the unit's mount namespace, builds the HX cgroup leaves now,
-            // before any employee-uid process exists (D8 revision §2.4 [F6]).
-            match crate::helper_cgroup::linux::prepare_run(&unit.cgroup) {
-                Ok((cgroups, fds)) => { rights.extend(fds); pending.cgroups = Some(cgroups); }
-                Err(reason) => {
-                    // Fail closed for helpers only; the run starts without a launcher.
-                    let keep = rights.len().checked_sub(pending.launcher_rights).ok_or_else(unavailable)?;
-                    rights.truncate(keep);
-                    plan.launcher = None;
-                    pending.control = None; pending.helper_table.clear();
-                    pending.helpers = HelperState::Unavailable(reason.as_reason());
-                }
-            }
-        }
-        if cancelled.load(Ordering::Acquire) { return Err(unavailable()); }
-        let raw: Vec<_> = rights.iter().map(AsRawFd::as_raw_fd).collect();
-        checked(sealed_registry::send(pending.socket.as_raw_fd(), challenge, run.0, plan, &raw))?;
-        pending.cancelled = Some(cancelled);
-        Ok(())
+        if unit.installed_run() != Some(run.0) { return Err(unavailable()); }
+        self.bind_checked_unit(run, unit, cancelled)
     }
     fn poll(&mut self, run: RunHandle) -> Result<HostProgress> {
         let occupied_mounts: Vec<_> = self.runs.values().filter_map(|pending|
@@ -367,5 +440,50 @@ mod tests {
     #[test]
     fn production_default_never_invents_installation_evidence() {
         assert!(NativeTrampoline::default().readiness().is_err());
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    fn start() -> Stages {
+        let mut s=Stages {expect_handoff:true,..Default::default()};
+        s.record(StatusRecord::SupervisorReady).unwrap();
+        s.record(StatusRecord::EmployeeReady{landlock_abi:5}).unwrap();
+        s
+    }
+    const RECEIPT:StatusRecord=StatusRecord::ClaudeBridgeV2{bridge_ns_pid:22};
+    #[test]
+    fn v2_handoff_requires_ack_before_isolation_and_init() {
+        let mut s=start();
+        s.record(RECEIPT).unwrap();
+        assert!(!s.ready());
+        s.record(StatusRecord::IsolationReady).unwrap();
+        assert!(!s.ready());
+        s.record(StatusRecord::ChildrenForked).unwrap();
+        assert!(s.ready());
+        assert_eq!(s.bridge_ns_pid,Some(22));
+        assert!(s.record(RECEIPT).is_err());
+        assert!(!s.ready());
+    }
+    #[test]
+    fn v2_handoff_missing_extra_and_reordered_ack_fail_closed() {
+        let mut default=Stages::default();
+        assert!(default.record(RECEIPT).is_err());
+        let mut early=Stages {expect_handoff:true,..Default::default()};
+        assert!(early.record(RECEIPT).is_err());
+        for first in [StatusRecord::ChildrenForked,StatusRecord::IsolationReady] {
+            let mut s=start();
+            assert!(s.record(first).is_err());
+            assert!(s.record(RECEIPT).is_err());
+            assert!(!s.ready());
+        }
+        let mut dup=start();
+        dup.record(RECEIPT).unwrap();
+        assert!(dup.record(RECEIPT).is_err());
+        assert!(dup.record(StatusRecord::IsolationReady).is_err());
+        let mut wrong=start();
+        wrong.record(RECEIPT).unwrap();
+        assert!(wrong.record(StatusRecord::ChildrenForked).is_err());
     }
 }

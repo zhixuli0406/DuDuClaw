@@ -157,6 +157,7 @@ pub const PUBKEY_ENV_PREFIX: &str = "DUDUCLAW_LICENSE_PUBKEY_";
 /// liability. It is intentionally NOT in the registry anymore; do not re-add v1.
 /// The replacement v2 keypair is generated on a secure offline machine
 /// (`license-keygen keygen --key-id v2`); only its public half is baked below.
+#[cfg(not(duduclaw_test_root))]
 const PROD_ISSUER_KEY_ID: &str = "v2";
 
 /// The production issuer's Ed25519 **public** key (hex), baked into every stock
@@ -172,6 +173,7 @@ const PROD_ISSUER_KEY_ID: &str = "v2";
 /// `license-keygen keygen --key-id v2` — its private half is held offline and
 /// never ships. This activates the single-binary upgrade path: a stock binary
 /// verifies a v2-signed `license.json` with no env var and no `duduclaw-pro`.
+#[cfg(not(duduclaw_test_root))]
 const PROD_ISSUER_PUBKEY_HEX: &str =
     "942d6abae25dcd782c0586132143940003a10b1efd11e0a0b2f5a86d303476d0";
 
@@ -185,6 +187,7 @@ const PROD_ISSUER_PUBKEY_HEX: &str =
 /// Fail-safe: an empty or malformed baked constant yields an env-only registry
 /// (OpenSource unless an env key is supplied) rather than panicking. The worst
 /// case is "no baked key" ⇒ OpenSource, never a crash of the Apache-2.0 core.
+#[cfg(not(duduclaw_test_root))]
 pub fn production_registry() -> PublicKeyRegistry {
     let registry = embedded_registry_from_env();
     if registry.get(PROD_ISSUER_KEY_ID).is_some() {
@@ -213,6 +216,36 @@ pub fn production_registry() -> PublicKeyRegistry {
             registry
         }
     }
+}
+
+#[cfg(duduclaw_test_root)]
+#[used]
+static TEST_LICENSE_BUILD_MARKER: &[u8] = b"DUDUCLAW-TEST-LICENSE-ISSUER-BUILD";
+
+#[cfg(duduclaw_test_root)]
+fn test_issuer() -> Option<[u8; 32]> {
+    let _ = std::hint::black_box(TEST_LICENSE_BUILD_MARKER);
+    let key = option_env!("DUDUCLAW_TEST_LICENSE_ISSUER_PUBKEY")?;
+    if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+        return None;
+    }
+    let key: [u8; 32] = hex::decode(key).ok()?.try_into().ok()?;
+    ed25519_dalek::VerifyingKey::from_bytes(&key).ok().filter(|point| !point.is_weak())?;
+    Some(key)
+}
+
+/// Never consult an environment issuer or embed a production issuer in TEST.
+#[cfg(duduclaw_test_root)]
+pub fn production_registry() -> PublicKeyRegistry {
+    match test_issuer() {
+        Some(key) => PublicKeyRegistry::new().with_key(duduclaw_license::key::TEST_ISSUER_ID, key.to_vec()),
+        None => PublicKeyRegistry::new(),
+    }
+}
+
+#[cfg(duduclaw_test_root)]
+pub fn test_license_build_identity() -> Option<String> {
+    test_issuer().map(hex::encode)
 }
 
 /// Resolve the control-plane base URL with §10.5 precedence:
@@ -1458,6 +1491,9 @@ pub fn embedded_registry_from_env() -> PublicKeyRegistry {
             continue;
         }
         let key_id = suffix.to_ascii_lowercase();
+        if key_id == duduclaw_license::key::TEST_ISSUER_ID {
+            continue;
+        }
         let v_trim = v.trim();
         let bytes = match hex::decode(v_trim) {
             Ok(b) if b.len() == 32 => b,
@@ -4203,6 +4239,7 @@ pub(crate) mod tests {
 
     // ── Baked production issuer key (single-binary commercial upgrade) ──────
 
+    #[cfg(not(duduclaw_test_root))]
     #[test]
     fn baked_prod_pubkey_is_empty_or_32_byte_hex() {
         // The baked constant is either empty (v2 issuance pending) or a valid
@@ -4216,6 +4253,7 @@ pub(crate) mod tests {
         assert_eq!(bytes.len(), 32, "Ed25519 public key must be 32 bytes");
     }
 
+    #[cfg(not(duduclaw_test_root))]
     #[test]
     fn production_registry_matches_baked_state() {
         // With no env override for the active key id, the registry reflects the

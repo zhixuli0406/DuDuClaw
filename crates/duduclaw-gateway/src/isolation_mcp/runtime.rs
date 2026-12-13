@@ -143,9 +143,12 @@ async fn spawn_plan(authorization: RuntimeAuthorization, plan: duduclaw_isolatio
         })?;
     crate::autonomous_runtime::mark_handoff();
     drop(admission);
-    let stdin = child.child().stdin.take().ok_or_else(refusal)?;
+    // Only a socket V2 activation can return a child with preloaded input.
+    let stdin = child.child().stdin.take();
+    if stdin.is_none() && !child.child().sealed_stdin() { return Err(refusal()); }
     let control = child.child().control();
     let writer = tokio::spawn(async move {
+        let Some(stdin) = stdin else { return Ok(()); };
         let result = write_prompt(stdin, &bytes, Duration::from_secs(30)).await;
         if result.is_err() {
             let _ = control.start_kill();

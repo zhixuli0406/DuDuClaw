@@ -180,9 +180,17 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 // ── ONNX remover (feature-gated) ─────────────────────────────────────────────
 
 #[cfg(feature = "onnx")]
+mod silueta_resize;
+
+#[cfg(feature = "onnx")]
 mod onnx_impl {
     use super::*;
+    use std::io::{Read, Write};
+    use duduclaw_onnx::install;
     use ort::session::{builder::GraphOptimizationLevel, Session};
+
+    // Covers both pinned standalone models, including the 224 MB BiRefNet file.
+    pub(super) const MAX_MODEL_BYTES: u64 = 256 * 1024 * 1024;
 
     /// Local ONNX-based background remover.
     pub struct OnnxRemover {
@@ -212,6 +220,14 @@ mod onnx_impl {
                     spec.url
                 )));
             }
+            // Use the same verified bytes for both the digest and the session.
+            let meta = std::fs::symlink_metadata(&path)?;
+            if !meta.is_file() || meta.len() > MAX_MODEL_BYTES {
+                return Err(PetError::ModelUnavailable(spec.filename.to_owned()));
+            }
+            let mut model = Vec::new();
+            std::fs::File::open(&path)?.take(MAX_MODEL_BYTES + 1).read_to_end(&mut model)?;
+            verify_sha256(&model, spec.expected_sha256)?;
             let threads = std::thread::available_parallelism()
                 .map(|n| n.get().min(4))
                 .unwrap_or(2);
@@ -219,13 +235,25 @@ mod onnx_impl {
             let lib_path = duduclaw_onnx::manifest::ort_lib_path(&ort_root)
                 .ok_or_else(|| "這個平台沒有可用的 ONNX Runtime".to_string()).map_err(PetError::Inference)?;
             duduclaw_onnx::runtime::init_ort(&lib_path).map_err(PetError::Inference)?;
-            let session = duduclaw_onnx::runtime::session_builder()
+            let mut builder = duduclaw_onnx::runtime::session_builder()
                 .map_err(|e| PetError::Inference(format!("session builder: {e}")))?
                 .with_optimization_level(GraphOptimizationLevel::Level3)
                 .map_err(|e| PetError::Inference(format!("optimization: {e}")))?
                 .with_intra_threads(threads)
-                .map_err(|e| PetError::Inference(format!("threads: {e}")))?
-                .commit_from_file(&path)
+                .map_err(|e| PetError::Inference(format!("threads: {e}")))?;
+            // Never register an override on the shared runtime or on BiRefNet.
+            if spec.variant == ModelVariant::Silueta
+                && spec.expected_sha256 == SILUETA.expected_sha256
+            {
+                let domain = ort::operator::OperatorDomain::new("")
+                    .and_then(|d| d.add(super::silueta_resize::SiluetaResize))
+                    .map_err(|e| PetError::Inference(format!("silueta Resize: {e}")))?;
+                builder = builder
+                    .with_operators(domain)
+                    .map_err(|e| PetError::Inference(format!("silueta operators: {e}")))?;
+            }
+            let session = builder
+                .commit_from_memory(&model)
                 .map_err(|e| PetError::Inference(format!("load {}: {e}", path.display())))?;
             Ok(Self {
                 session: std::sync::Mutex::new(session),
@@ -289,50 +317,25 @@ mod onnx_impl {
                 .run(ort::inputs![input_tensor])
                 .map_err(|e| PetError::Inference(format!("run: {e}")))?;
 
-            // BiRefNet exports can emit SEVERAL maps (coarse decoder stages +
-            // the final refined matte). Grabbing the first map yields a blurry
-            // vignette instead of a segmentation — pick the output with the
-            // largest spatial area; on ties prefer the LAST (refinement order).
-            let mut best: Option<(String, Vec<usize>, Vec<f32>)> = None;
-            for (name, value) in outputs.iter() {
-                let Ok((s, d)) = value.try_extract_tensor::<f32>() else {
-                    continue;
-                };
-                let dims: Vec<usize> = s.iter().map(|d| *d as usize).collect();
-                let area = if dims.len() >= 2 {
-                    dims[dims.len() - 2] * dims[dims.len() - 1]
-                } else {
-                    0
-                };
-                let better = match &best {
-                    None => true,
-                    Some((_, bdims, _)) => {
-                        let barea = bdims[bdims.len() - 2] * bdims[bdims.len() - 1];
-                        area >= barea
-                    }
-                };
-                if better {
-                    best = Some((name.to_string(), dims, d.to_vec()));
-                }
-            }
-            let (out_name, shape, flat) =
-                best.ok_or_else(|| PetError::Inference("no f32 output tensor".into()))?;
-            tracing::debug!(output = %out_name, ?shape, "segmentation output selected");
-
-            // The trailing two dims are the mask HxW.
-            let (mh, mw) = match shape.len() {
-                n if n >= 2 => (shape[n - 2], shape[n - 1]),
-                _ => return Err(PetError::Inference(format!("bad mask shape {shape:?}"))),
+            // The pinned silueta graph has seven equal-size outputs. rembg uses
+            // the first (fused) mask, not the final upsampled side prediction.
+            // Select by graph name so iteration order cannot change the result.
+            let out_name = match self.variant {
+                ModelVariant::Silueta => "1959",
+                ModelVariant::Birefnet => "output_image",
             };
-            let want = mh * mw;
-            if flat.len() < want {
-                return Err(PetError::Inference(format!(
-                    "mask data {} < {mh}x{mw}",
-                    flat.len()
-                )));
+            let value = outputs
+                .get(out_name)
+                .ok_or_else(|| PetError::Inference(format!("missing mask {out_name}")))?;
+            let (shape, mask) = value
+                .try_extract_tensor::<f32>()
+                .map_err(|e| PetError::Inference(format!("mask {out_name}: {e}")))?;
+            let size = i64::from(side);
+            if shape.as_ref() != [1, 1, size, size] {
+                return Err(PetError::Inference(format!("bad mask {out_name} shape: {shape:?}")));
             }
-            // Take the last mh*mw values (final map when multiple are concatenated).
-            let mask = &flat[flat.len() - want..];
+            tracing::debug!(output = %out_name, ?shape, "segmentation output selected");
+            let (mh, mw) = (side as usize, side as usize);
 
             // Map scores to [0,1] probabilities. Logit-range outputs go through
             // a sigmoid (min-max normalisation instead turns mid-tones into a
@@ -371,7 +374,6 @@ mod onnx_impl {
                     rgba.put_pixel(x, y, image::Rgba([p[0], p[1], p[2], a]));
                 }
             }
-            let _ = self.variant; // reserved for per-variant post-processing tuning
             encode_png_rgba(&rgba)
         }
 
@@ -383,51 +385,27 @@ mod onnx_impl {
         }
     }
 
-    /// Download a model to `~/.duduclaw/models/` and verify its pinned SHA-256.
-    ///
-    /// Fail-closed: the downloaded bytes are hashed and checked against
-    /// `spec.expected_sha256` BEFORE anything is written under the models dir —
-    /// on mismatch the bytes are dropped, any stale temp file is removed, and a
-    /// hard error is returned. A corrupted or tampered download can never
-    /// become a loadable model file. Never downloads at build time — this is
-    /// an explicit runtime action.
+    /// Explicit, bounded download. Verify the held file before publishing it.
     pub fn download_model(spec: &ModelSpec) -> Result<String> {
         std::fs::create_dir_all(models_dir())?;
+        let error = |e: duduclaw_onnx::OnnxError| PetError::ModelDownload(e.to_string());
+        let _guard = install::InstallLock::acquire(&models_dir()).map_err(error)?;
         let resp = reqwest::blocking::Client::builder()
+            .https_only(true)
             .timeout(std::time::Duration::from_secs(600))
             .build()
-            .map_err(|e| PetError::ModelDownload(e.to_string()))?
-            .get(spec.url)
-            .send()
-            .map_err(|e| PetError::ModelDownload(format!("GET {}: {e}", spec.url)))?;
-        if !resp.status().is_success() {
-            return Err(PetError::ModelDownload(format!(
-                "HTTP {} for {}",
-                resp.status(),
-                spec.url
-            )));
+            .and_then(|client| client.get(spec.url).send())
+            .and_then(|res| res.error_for_status())
+            .map_err(|e| PetError::ModelDownload(e.without_url().to_string()))?;
+        let path = spec.local_path();
+        let mut part = install::new_temp(&path).map_err(error)?;
+        let size = std::io::copy(&mut resp.take(MAX_MODEL_BYTES + 1), &mut part)?;
+        if size > MAX_MODEL_BYTES {
+            return Err(PetError::ModelDownload("model exceeds size limit".into()));
         }
-        let bytes = resp
-            .bytes()
-            .map_err(|e| PetError::ModelDownload(e.to_string()))?;
-        // Verify BEFORE writing anything — bad bytes must never land on disk.
-        let final_path = spec.local_path();
-        let tmp = final_path.with_extension("onnx.tmp");
-        let digest = match verify_sha256(&bytes, spec.expected_sha256) {
-            Ok(d) => d,
-            Err(e) => {
-                // Clean up any stale temp from an earlier interrupted attempt.
-                let _ = std::fs::remove_file(&tmp);
-                return Err(PetError::ModelDownload(format!(
-                    "{} from {}: {e}",
-                    spec.filename, spec.url
-                )));
-            }
-        };
-        // Atomic-ish write: temp then rename.
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &final_path)?;
-        Ok(digest)
+        part.flush()?;
+        install::finish_download(part, &path, size, spec.expected_sha256).map_err(error)?;
+        Ok(spec.expected_sha256.to_string())
     }
 }
 

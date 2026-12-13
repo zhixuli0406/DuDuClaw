@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pet-is-visible"
+description = "Enables the pet_is_visible command without any pre-configured scope."
+commands.allow = ["pet_is_visible"]
+
+[[permission]]
+identifier = "deny-pet-is-visible"
+description = "Denies the pet_is_visible command without any pre-configured scope."
+commands.deny = ["pet_is_visible"]

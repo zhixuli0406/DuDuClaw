@@ -9,10 +9,16 @@ pub fn validate_root(root: &RootMetadata, now: u64) -> Result<()> {
     root.validate()?;
     if now >= root.expires_at_unix { return Err(Error::Expired); }
     // At least one hardware root permits future rotations to more hardware keys.
-    if !root.root_keys.iter().any(|key| key.algorithm == SigningAlgorithm::SkEd25519) {
+    if !cfg!(duduclaw_test_root)
+        && !root.root_keys.iter().any(|key| matches!(key.algorithm,
+            SigningAlgorithm::SkEd25519 | SigningAlgorithm::SkEcdsaSha2Nistp256)) {
         return Err(Error::Signature);
     }
-    for key in root.root_keys.iter().chain(std::iter::once(&root.target_key)) { validate_key(key)?; }
+    // Application labels change the SSH key ID, not the underlying public point.
+    let mut distinct = BTreeSet::new();
+    for key in root.root_keys.iter().chain(std::iter::once(&root.target_key)) {
+        if !distinct.insert(validate_key(key)?.to_bytes()) { return Err(Error::Signature); }
+    }
     Ok(())
 }
 
@@ -46,6 +52,12 @@ fn reject_unknown(signatures: &[SshSignature], roots: &[&RootMetadata]) -> Resul
         return Err(Error::Signature);
     }
     Ok(())
+}
+
+pub(crate) fn verify_bundle_threshold(root: &RootMetadata, armors: &[String], bytes: &[u8]) -> Result<()> {
+    let signatures = signatures(armors)?;
+    reject_unknown(&signatures, &[root])?;
+    threshold(root, &signatures, MIGRATION_BUNDLE_SSHSIG_NAMESPACE, bytes)
 }
 
 /// Initial root must match a fingerprint independently pinned by the bootstrap verifier.
@@ -139,6 +151,38 @@ mod tests {
         indices.iter().map(|index| sign(&secrets[*index], &root.root_keys[*index], ROOT_SSHSIG_NAMESPACE, bytes, 5)).collect()
     }
 
+    #[test]
+    fn compiled_root_lane_rejects_other_root() {
+        const PRODUCTION_NAMESPACE: &str = "duduclaw-root-metadata-v1@dudustudio";
+        const TEST_NAMESPACE: &str = "duduclaw-TEST-root-metadata-v1@dudustudio";
+        let (production, production_secrets, _) = root(1);
+        let disposable_pairs = [key(11, None), key(12, None), key(13, None)];
+        let disposable = RootMetadata {
+            schema_version: 2,
+            root_keys: disposable_pairs.iter().map(|(_, key)| key.clone()).collect(),
+            target_key: key(14, None).1,
+            ..production.clone()
+        };
+        let disposable_secrets: Vec<_> = disposable_pairs.into_iter().map(|(secret, _)| secret).collect();
+        let attempts = [
+            (&production, &production_secrets, PRODUCTION_NAMESPACE, TEST_NAMESPACE),
+            (&disposable, &disposable_secrets, TEST_NAMESPACE, PRODUCTION_NAMESPACE),
+        ];
+        for (fixture, secrets, namespace, other_namespace) in attempts {
+            let bytes = canonical_bytes(fixture).unwrap();
+            let pin = Sha256Digest(Sha256::digest(&bytes).into());
+            let signed = |namespace| {
+                (0..2).map(|index| sign(&secrets[index], &fixture.root_keys[index], namespace, &bytes, 5))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                verify_root(&bytes, &signed(namespace), pin, 100).is_ok(),
+                fixture.schema_version == ROOT_SCHEMA_VERSION,
+            );
+            assert!(verify_root(&bytes, &signed(other_namespace), pin, 100).is_err());
+        }
+    }
+
     fn manifest() -> ReleaseManifest {
         ReleaseManifest { schema_version: 1, product: Product::Duduclaw,
             version: ReleaseVersion { major: 1, minor: 80, patch: 0 },
@@ -149,6 +193,15 @@ mod tests {
                 size_bytes: 4096, mode: 0o755, install_target: InstallTarget::Gateway }],
             protocols: ProtocolCompatibility { gateway: 1, spawnd: 1, trampoline: 1, egress: 1,
                 updated: 1, mcp_bridge: 1, parse_worker: 1, importer: 1 }, migrations: vec![] }
+    }
+
+    #[test]
+    fn application_labels_do_not_make_a_second_key() {
+        let (mut root, _, _) = root(1);
+        assert!(validate_root(&root, 100).is_ok());
+        root.target_key = key(1, Some(TARGET_SK_APPLICATION)).1;
+        assert_ne!(root.target_key.key_id, root.root_keys[0].key_id);
+        assert!(validate_root(&root, 100).is_err());
     }
 
     #[test]

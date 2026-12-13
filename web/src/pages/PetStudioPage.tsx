@@ -1,3 +1,5 @@
+import { PixelFrame } from '@/components/pet/PixelPet';
+import { clips, type Clip } from '@/components/pet/spriteLayout';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import {
@@ -29,6 +31,9 @@ import {
   petGenerate,
   petList,
   petActivate,
+  petIsVisible,
+  petShowBuiltin,
+  onPetChanged,
   petRemove,
   petModelStatus,
   petModelDownload,
@@ -57,9 +62,12 @@ function readAsDataUrl(file: File): Promise<string> {
 
 export function PetStudioPage() {
   const intl = useIntl();
-  const t = (id: string, values?: Record<string, string | number>) =>
-    intl.formatMessage({ id }, values);
+  const t = (id: string, values?: Record<string, string | number>) => intl.formatMessage({ id }, values);
 
+  const [previewAtlas, setPreviewAtlas] = useState<string>();
+  const [motion, setMotion] = useState<Clip>('idle');
+  const [visible, setVisible] = useState<boolean>();
+  const refreshId = useRef(0);
   const [pets, setPets] = useState<PetSummary[]>([]);
   const [models, setModels] = useState<ModelStatus | null>(null);
   const [photoDataUrl, setPhotoDataUrl] = useState<string | null>(null);
@@ -69,20 +77,77 @@ export function PetStudioPage() {
   const [pixelate, setPixelate] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [preview, setPreview] = useState<GeneratedPet | null>(null);
+  useEffect(() => {
+    if (preview?.mode !== 'sprite' || !preview.imageDataUrl) return;
+    const img = new Image();
+    const source = preview.imageDataUrl;
+    img.onload = () => {
+      if (img.naturalWidth === 1536 && img.naturalHeight === 2288) setPreviewAtlas(source);
+    };
+    img.src = source;
+    return () => {
+      img.onload = null;
+      setPreviewAtlas(undefined);
+    };
+  }, [preview]);
   const [downloading, setDownloading] = useState<'birefnet' | 'silueta' | null>(null);
+  const installingRef = useRef(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const desktop = isTauri();
 
   const refresh = useCallback(() => {
     if (!desktop) return;
-    void petList().then(setPets).catch(() => setPets([]));
-    void petModelStatus().then(setModels).catch(() => setModels(null));
+    const id = ++refreshId.current;
+    void Promise.all([petList(), petIsVisible().catch(() => undefined)])
+      .then(([packs, shown]) => {
+        if (id !== refreshId.current) return;
+        setPets(packs);
+        setVisible(shown);
+      })
+      .catch(() => {
+        if (id === refreshId.current) {
+          setPets([]);
+          setVisible(undefined);
+        }
+      });
   }, [desktop]);
 
+  // Runtime/model verification reads the files. Keep it off routine pet events.
+  const statusId = useRef(0);
+  const checkModels = useCallback(async () => {
+    const id = ++statusId.current;
+    try {
+      const status = await petModelStatus();
+      if (id === statusId.current) setModels(status);
+    } catch (e) {
+      if (id === statusId.current) toast.error(formatError(e));
+    }
+  }, []);
+
   useEffect(() => {
+    if (!desktop) return;
+    void checkModels();
+    return () => { statusId.current++; };
+  }, [desktop, checkModels]);
+
+  useEffect(() => {
+    if (!desktop) return;
     refresh();
-  }, [refresh]);
+    let alive = true;
+    let off = () => {};
+    void onPetChanged(refresh).then((stop) => {
+      if (alive) off = stop;
+      else stop();
+    }).catch(() => {});
+    window.addEventListener('focus', refresh);
+    return () => {
+      alive = false;
+      refreshId.current++;
+      off();
+      window.removeEventListener('focus', refresh);
+    };
+  }, [desktop, refresh]);
 
   const onPickFile = useCallback(async (file: File | undefined) => {
     if (!file) return;
@@ -103,7 +168,7 @@ export function PetStudioPage() {
   const busyRef = useRef(false);
 
   const onGenerate = useCallback(async () => {
-    if (!photoDataUrl || busyRef.current) return;
+    if (!photoDataUrl || busyRef.current || installingRef.current) return;
     busyRef.current = true;
     setGenerating(true);
     try {
@@ -112,6 +177,7 @@ export function PetStudioPage() {
       refresh();
       if (result.removerLabel === 'passthrough' && !external) {
         toast.info(t('pet.studio.noModelWarning'));
+        void checkModels();
       }
     } catch (e) {
       toast.error(formatError(e));
@@ -119,14 +185,15 @@ export function PetStudioPage() {
       busyRef.current = false;
       setGenerating(false);
     }
-  }, [photoDataUrl, name, external, pixelate, refresh, t]);
+  }, [photoDataUrl, name, external, pixelate, refresh, checkModels, t]);
 
   const onActivate = useCallback(
-    async (slug: string) => {
+    async (slug: string | null) => {
       if (busyRef.current) return;
       busyRef.current = true;
       try {
-        await petActivate(slug);
+        if (slug === null) await petShowBuiltin();
+        else await petActivate(slug);
         toast.success(t('pet.studio.activated'));
         refresh();
       } catch (e) {
@@ -135,7 +202,7 @@ export function PetStudioPage() {
         busyRef.current = false;
       }
     },
-    [refresh, t]
+    [refresh, t],
   );
 
   const onDeactivate = useCallback(async () => {
@@ -161,23 +228,26 @@ export function PetStudioPage() {
         busyRef.current = false;
       }
     },
-    [refresh]
+    [refresh],
   );
 
   const onDownloadModel = useCallback(
     async (variant: 'birefnet' | 'silueta') => {
+      if (installingRef.current) return;
+      installingRef.current = true;
       setDownloading(variant);
       try {
         await petModelDownload(variant);
         toast.success(t('pet.studio.modelDownloaded'));
-        refresh();
       } catch (e) {
         toast.error(formatError(e));
       } finally {
+        await checkModels();
+        installingRef.current = false;
         setDownloading(null);
       }
     },
-    [refresh, t]
+    [checkModels, t],
   );
 
   const header = (
@@ -202,45 +272,45 @@ export function PetStudioPage() {
     );
   }
 
-  const noModel = models && !models.birefnetPresent && !models.siluetaPresent;
+  const unsupported = models?.runtimeSupported === false;
+  const existingModel = models?.birefnetPresent ? 'birefnet' : models?.siluetaPresent ? 'silueta' : null;
+  const repair = models?.runtimeReady === false && existingModel;
+  const setup = models && (unsupported || !existingModel || repair);
 
   return (
     <div className="flex flex-1 flex-col overflow-y-auto">
       {header}
       <div className="mx-auto w-full max-w-3xl space-y-5 p-4 sm:p-6">
-        {/* Model setup hint — only when nothing is installed. */}
-        {noModel && (
+        {setup && (
           <Card>
             <CardHeader>
               <CardTitle>{t('pet.studio.modelSetupTitle')}</CardTitle>
-              <CardDescription>{t('pet.studio.modelSetupBody')}</CardDescription>
+              <CardDescription>
+                {t(unsupported ? 'pet.studio.cutoutUnavailable' : repair ? 'pet.studio.repairBody' : 'pet.studio.modelSetupBody')}
+              </CardDescription>
             </CardHeader>
-            <CardContent className="flex flex-wrap gap-2">
-              <Button
-                variant="outline"
-                disabled={downloading !== null}
-                onClick={() => onDownloadModel('birefnet')}
-              >
-                {downloading === 'birefnet' ? (
-                  <Spinner className="size-4" />
-                ) : (
-                  <DownloadIcon className="size-4" />
+            {!unsupported && (
+              <CardContent className="flex flex-wrap gap-2">
+                {(['birefnet', 'silueta'] as const).map((variant) =>
+                  repair && variant !== existingModel ? null : (
+                    <Button
+                      key={variant}
+                      variant="outline"
+                      disabled={downloading !== null || generating}
+                      onClick={() => onDownloadModel(variant)}
+                    >
+                      {downloading === variant ? (
+                        <Spinner className="size-4" />
+                      ) : (
+                        <DownloadIcon className="size-4" />
+                      )}
+                      {t(repair ? 'pet.studio.repairRuntime' : variant === 'birefnet'
+                        ? 'pet.studio.downloadBirefnet' : 'pet.studio.downloadSilueta')}
+                    </Button>
+                  )
                 )}
-                {t('pet.studio.downloadBirefnet')}
-              </Button>
-              <Button
-                variant="outline"
-                disabled={downloading !== null}
-                onClick={() => onDownloadModel('silueta')}
-              >
-                {downloading === 'silueta' ? (
-                  <Spinner className="size-4" />
-                ) : (
-                  <DownloadIcon className="size-4" />
-                )}
-                {t('pet.studio.downloadSilueta')}
-              </Button>
-            </CardContent>
+              </CardContent>
+            )}
           </Card>
         )}
 
@@ -283,7 +353,14 @@ export function PetStudioPage() {
 
               {/* Cutout preview */}
               <div className="grid aspect-square place-items-center overflow-hidden rounded-xl border border-surface-border bg-[repeating-conic-gradient(var(--color-muted)_0%_25%,transparent_0%_50%)] bg-[length:16px_16px]">
-                {preview?.imageDataUrl ? (
+                {previewAtlas && preview?.imageDataUrl === previewAtlas ? (
+                  <PixelFrame
+                    source={previewAtlas}
+                    clip={motion}
+                    size={144}
+                    still={window.matchMedia?.('(prefers-reduced-motion: reduce)').matches}
+                  />
+                ) : preview?.imageDataUrl ? (
                   <img
                     src={preview.imageDataUrl}
                     alt={t('pet.studio.cutoutAlt')}
@@ -307,18 +384,14 @@ export function PetStudioPage() {
               <label className="flex items-center justify-between gap-3 text-sm">
                 <span className="flex flex-col">
                   <span>{t('pet.studio.pixelLabel')}</span>
-                  <span className="text-xs text-muted-foreground">
-                    {t('pet.studio.pixelHint')}
-                  </span>
+                  <span className="text-xs text-muted-foreground">{t('pet.studio.pixelHint')}</span>
                 </span>
                 <Switch checked={pixelate} onCheckedChange={setPixelate} />
               </label>
               <label className="flex items-center justify-between gap-3 text-sm">
                 <span className="flex flex-col">
                   <span>{t('pet.studio.externalLabel')}</span>
-                  <span className="text-xs text-muted-foreground">
-                    {t('pet.studio.externalHint')}
-                  </span>
+                  <span className="text-xs text-muted-foreground">{t('pet.studio.externalHint')}</span>
                 </span>
                 <Switch checked={external} onCheckedChange={setExternal} />
               </label>
@@ -326,16 +399,12 @@ export function PetStudioPage() {
           </CardContent>
           <div className="flex items-center justify-between gap-2 border-t border-surface-border px-6 py-4">
             <div className="text-xs text-muted-foreground">
-              {preview && (
-                <span>
-                  {t('pet.studio.removerUsed', { remover: preview.removerLabel })}
-                </span>
-              )}
+              {preview && <span>{t('pet.studio.removerUsed', { remover: preview.removerLabel })}</span>}
             </div>
             <div className="flex gap-2">
               <Button
                 variant="brand"
-                disabled={!photoDataUrl || generating}
+                disabled={!photoDataUrl || generating || downloading !== null}
                 onClick={() => void onGenerate()}
               >
                 {generating ? <Spinner className="size-4" /> : <SparklesIcon className="size-4" />}
@@ -358,10 +427,47 @@ export function PetStudioPage() {
             <CardDescription>{t('pet.studio.myPetsBody')}</CardDescription>
           </CardHeader>
           <CardContent>
+            <div className="mb-4 flex flex-wrap items-center gap-4 rounded-xl border border-surface-border bg-muted/40 p-3">
+              <PixelFrame
+                size={106}
+                clip={motion}
+                still={window.matchMedia?.('(prefers-reduced-motion: reduce)').matches}
+              />
+              <div className="min-w-40 flex-1">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <strong className="text-sm">{t('pixel.name')}</strong>
+                  {typeof visible === 'boolean' && (visible && !pets.some((p) => p.active) ? (
+                    <>
+                      <Badge variant="secondary">{t('pet.studio.activeBadge')}</Badge>
+                      <Button variant="ghost" size="sm" onClick={() => void onDeactivate()}>
+                        {t('pet.studio.dismiss')}
+                      </Button>
+                    </>
+                  ) : (
+                    <Button variant="ghost" size="sm" onClick={() => void onActivate(null)}>
+                      {t('pet.studio.activate')}
+                    </Button>
+                  ))}
+                </div>
+                <label className="flex flex-wrap items-center gap-2 text-xs">
+                  {t('pixel.preview')}
+                  <select
+                    className="rounded-md border border-surface-border bg-background p-1.5"
+                    value={motion}
+                    onChange={(e) => setMotion(e.target.value as Clip)}
+                  >
+                    {Object.keys(clips).map((key) => (
+                      <option key={key} value={key}>
+                        {t('pixel.' + key)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p className="mt-2 text-xs text-muted-foreground">{t('pixel.controls')}</p>
+              </div>
+            </div>
             {pets.length === 0 ? (
-              <p className="py-6 text-center text-sm text-muted-foreground">
-                {t('pet.studio.noPets')}
-              </p>
+              <p className="py-6 text-center text-sm text-muted-foreground">{t('pet.studio.noPets')}</p>
             ) : (
               <ul className="divide-y divide-surface-border">
                 {pets.map((p) => (
@@ -370,7 +476,7 @@ export function PetStudioPage() {
                     <span className="flex-1 truncate text-sm" title={p.displayName}>
                       {p.displayName}
                     </span>
-                    {p.active && (
+                    {p.active && visible !== false && (
                       <>
                         <Badge variant="secondary">{t('pet.studio.activeBadge')}</Badge>
                         <Button variant="ghost" size="sm" onClick={() => void onDeactivate()}>
@@ -378,7 +484,7 @@ export function PetStudioPage() {
                         </Button>
                       </>
                     )}
-                    {!p.active && (
+                    {(!p.active || visible === false) && (
                       <Button variant="ghost" size="sm" onClick={() => void onActivate(p.slug)}>
                         {t('pet.studio.use')}
                       </Button>

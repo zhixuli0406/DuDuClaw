@@ -101,10 +101,10 @@ duduclaw-cli/knowledge_eval_cmd.rs::cpu_model#1|process|Process launch/wait cand
 duduclaw-cli/lib.rs::cmd_audit_export#1|model-transport|Model/HTTP transport candidate; retained for sink review|96dbac55ceb81f0e|publication:write=1,transport:send=1
 duduclaw-cli/lib.rs::cmd_doctor#1|process|Process launch/wait candidate; retained for sink review|7facbe167ceabbed|transport:output=1
 duduclaw-cli/lib.rs::detect_claude_auth#1|process|Process launch/wait candidate; retained for sink review|9f1081572d00c2ba|transport:output=1
-duduclaw-cli/lib.rs::entry_point#1|process|Process launch/wait candidate; retained for sink review|1a0f6f5d204aba9d|transport:status=1
+duduclaw-cli/lib.rs::entry_point#1|process|Employee tool command status goes through execution_gate with EmployeeTool|598d6cf36fa579b2|transport:status=1
 duduclaw-cli/lib.rs::entry_point_blocking#1|process|Process launch/wait candidate; retained for sink review|acabbf0fc86b4ead|transport:spawn=1
 duduclaw-cli/lib.rs::gateway_instance_check#1|process|Process launch/wait candidate; retained for sink review|d4eb898b78f0da3c|transport:status=1
-duduclaw-cli/lib.rs::run#1|model-transport|Model/HTTP transport candidate; retained for sink review|b9ba554f78d65c91|transport:execute=1
+duduclaw-cli/lib.rs::run#1|model-transport|CLI dispatch to discover_cli::execute stays in scope for transport review|3194e900de0af246|transport:execute=1
 duduclaw-cli/license.rs::cmd_rebind#1|model-transport|Model/HTTP transport candidate; retained for sink review|10112f1cb6f6879e|transport:send=1,transport:status=2
 duduclaw-cli/license.rs::cmd_refresh#1|model-transport|Model/HTTP transport candidate; retained for sink review|2f798465e75072a2|transport:send=1,transport:status=1
 duduclaw-cli/license.rs::cmd_subscriptions#1|model-transport|Model/HTTP transport candidate; retained for sink review|0f3c6f6b63383592|transport:send=1,transport:status=1
@@ -196,7 +196,9 @@ duduclaw-cli/service/mod.rs::migrate_bundle#1|process|Process launch/wait candid
 duduclaw-cli/service/mod.rs::restart#1|process|Process launch/wait candidate; retained for sink review|b1a8a58f3a1caca6|transport:output=1
 duduclaw-cli/service/mod.rs::service_status#1|process|Process launch/wait candidate; retained for sink review|292a3c34fde3b942|transport:status=1
 duduclaw-cli/service/mod.rs::stop#2|process|Process launch/wait candidate; retained for sink review|b2f1d68beaf6e76d|transport:status=1
+duduclaw-cli/service/protected_linux_activation.rs::fixed_text#1|process|Atomically installs and verifies fixed launcher and service configuration|306e0ae190098997|publication:write_all=1
 duduclaw-cli/service/protected_linux_install.rs::command#1|process|Process launch/wait candidate; retained for sink review|adc198b21b187923|transport:spawn=1
+duduclaw-cli/service/protected_linux_install.rs::install#1|process|Publishes the protected launcher and systemd unit during installation|eb0f034784a24c69|publication:copy=2,publication:write_all=2
 duduclaw-cli/service/protected_linux_install.rs::request_update#1|model-transport|Model/HTTP transport candidate; retained for sink review|10f55096e7d45cc1|transport:request=1
 duduclaw-cli/service/protected_linux_migrate.rs::rename_no_replace#1|process|Raw OS process/syscall boundary; explicit primitive review|32015b528a9fc2e3|process:syscall:other_or_indirect=1
 duduclaw-container/apple.rs::is_available#1|process|Process launch/wait candidate; retained for sink review|171caa2e4fa5e989|transport:status=1
@@ -247,7 +249,7 @@ duduclaw-db/source.rs::pg_fetch#1|model-transport|Model/HTTP transport candidate
 duduclaw-desktop/activity_monitor.rs::start#1|process|Process launch/wait candidate; retained for sink review|b492efcd541d6bf0|transport:spawn=1
 duduclaw-desktop/capture.rs::run#1|process|Process launch/wait candidate; retained for sink review|27c60cb3c18fb356|transport:output=1
 duduclaw-egress/daemon.rs::harden#1|process|Raw OS process/syscall boundary; explicit primitive review|5cab34006ebdc750|process:syscall:other_or_indirect=1
-duduclaw-egress/daemon.rs::serve_control#1|model-transport|Model/HTTP transport candidate; retained for sink review|ae24ce23a8784e88|transport:send=3,transport:spawn=1
+duduclaw-egress/daemon.rs::serve_control#1|model-transport|Egress control tasks send completion and cancellation over local channels|1497cbca678348db|transport:send=3,transport:spawn=1
 duduclaw-egress/forwarder.rs::client_session#1|model-transport|Model/HTTP transport candidate; retained for sink review|faf5861f62538771|publication:write_all=1,transport:send=2
 duduclaw-egress/forwarder.rs::forward_loop#1|model-transport|Model/HTTP transport candidate; retained for sink review|e9e359fe58832eeb|transport:send=4,transport:spawn=1
 duduclaw-egress/forwarder.rs::run_with_listener#1|model-transport|Model/HTTP transport candidate; retained for sink review|a4d6b7256a4c13a0|transport:send=1,transport:spawn=1
@@ -257,7 +259,7 @@ duduclaw-egress/transport.rs::poll_write#1|model-transport|Model/HTTP transport 
 duduclaw-egress/transport.rs::send#1|model-transport|Model/HTTP transport candidate; retained for sink review|5029985db72ad6d6|transport:send=1
 duduclaw-egress/transport.rs::send_packet#1|model-transport|Model/HTTP transport candidate; retained for sink review|a6e51d86f632dfcd|transport:send=1
 duduclaw-execution/command.rs::protected#1|process|Process launch/wait candidate; retained for sink review|7725e141e1e07a7f|transport:spawn=1
-duduclaw-execution/command.rs::spawn_bound#1|process|Process launch/wait candidate; retained for sink review|b3ea4661b775cfb8|transport:spawn=1
+duduclaw-execution/command.rs::spawn_bound#1|process|Launches through the selected backend and withholds the stdin writer on sealed MCP delivery|41431c83e86a1715|transport:spawn=1
 duduclaw-execution/command.rs::spawn_pty_bound#1|process|Process launch/wait candidate; retained for sink review|78d8462d2f525d33|transport:spawn=1
 duduclaw-execution/command.rs::start_kill#1|process|Process launch/wait candidate; retained for sink review|ef30e87988a4745d|transport:spawn=1
 duduclaw-execution/conpty.rs::read#1|model-transport|Model/HTTP transport candidate; retained for sink review|8f4bc988e488a200|publication:write_all=1,transport:send=1
@@ -691,10 +693,11 @@ duduclaw-gateway/isolation_http.rs::send_authorized#1|model-transport|Model/HTTP
 duduclaw-gateway/isolation_lifecycle.rs::quarantine_agent_dir#1|process|Process launch/wait candidate; retained for sink review|bbde02ff3a63a51e|transport:status=4
 duduclaw-gateway/isolation_lifecycle.rs::read_back#1|model-transport|Model/HTTP transport candidate; retained for sink review|c2fa65866cad3d76|transport:request=1
 duduclaw-gateway/isolation_lifecycle.rs::tombstone_employee#1|process|Process launch/wait candidate; retained for sink review|0002b5cb483134b2|transport:execute=2,transport:status=1
-duduclaw-gateway/isolation_mcp/boot.rs::boot_protected#1|process|Process launch/wait candidate; retained for sink review|a1a933a89ccfb8b7|transport:status=1
+duduclaw-gateway/isolation_mcp/boot.rs::boot_protected#1|process|Protected runtime boot reads isolation status before wiring the owner and connector catalog|b378cb93e012d594|transport:status=1
+duduclaw-gateway/isolation_mcp/boot_claude_probes.rs::install#1|process|Protected readiness thread checks the current generation, parse worker and Claude registration|821695636db261bb|transport:spawn=1
 duduclaw-gateway/isolation_mcp/runtime.rs::collect_native_pty#1|process|Process launch/wait candidate; retained for sink review|01d6e55130780bf3|transport:spawn_pty=1
 duduclaw-gateway/isolation_mcp/runtime.rs::execute_native#1|process|Process launch/wait candidate; retained for sink review|2149d5928aab5ee5|transport:collect_native_pty=1
-duduclaw-gateway/isolation_mcp/runtime.rs::spawn_plan#1|process|Process launch/wait candidate; retained for sink review|64a1850677e6b237|transport:spawn=1,transport:spawn_model_bound=1
+duduclaw-gateway/isolation_mcp/runtime.rs::spawn_plan#1|process|Uses the model-bound launch and writes input only when the child exposes a stdin writer|d7ef7bd02f70972e|transport:spawn=1,transport:spawn_model_bound=1
 duduclaw-gateway/isolation_mcp/test_support.rs::new#1|model-transport|Model/HTTP transport candidate; retained for sink review|c1d44c31b37abd40|transport:execute=1
 duduclaw-gateway/isolation_mcp/test_support.rs::new_personal#1|model-transport|Model/HTTP transport candidate; retained for sink review|c1dda50f1c13e6c4|transport:execute=1
 duduclaw-gateway/isolation_quarantine.rs::strip_agent_dir#1|process|Process launch/wait candidate; retained for sink review|f1839cdd77751cb4|transport:status=6
@@ -1031,6 +1034,9 @@ duduclaw-inference/transcription/pipeline.rs::media_output_with_rss#1|process|Pr
 duduclaw-inference/whisper.rs::transcribe_api#1|model-transport|Model/HTTP transport candidate; retained for sink review|4a183031f507ba61|transport:post=1,transport:send=1,transport:status=2
 duduclaw-inference/whisper.rs::transcribe_api_verbose#1|model-transport|Model/HTTP transport candidate; retained for sink review|401afdc83d71ba52|transport:post=1,transport:send=1
 duduclaw-isolation-storage/linux.rs::run_helper#1|process|Process launch/wait candidate; retained for sink review|d000770dcebd3402|transport:spawn=2
+duduclaw-isolation/bin/probe.rs::probe#1|process|Creates a private workspace for bounded SSH tool checks via run_tool|7f248eba186f851a|publication:create=1
+duduclaw-isolation/bin/probe.rs::run_tool#1|process|Spawns SSH probe tools with cleared environment, captured output and a time limit|466d74241d38c60d|publication:remove_file=2,transport:spawn=1
+duduclaw-isolation/bin/probe.rs::write_all_fd#1|process|Relays bytes between the SSH probe child and socket using file descriptors|2718933c1e4ba5d9|publication:write=1
 duduclaw-knowledge/embed/cloud.rs::call#1|model-transport|Model/HTTP transport candidate; retained for sink review|19c8113f345289ff|transport:request=2
 duduclaw-knowledge/embed/cloud.rs::post_json#1|process|Process launch/wait candidate; retained for sink review|00d954822837ae4d|transport:spawn=1
 duduclaw-knowledge/embed/cloud.rs::send_pinned#1|model-transport|Model/HTTP transport candidate; retained for sink review|da646b3d855be63b|transport:post=1,transport:send=1,transport:status=1
@@ -1072,9 +1078,12 @@ duduclaw-maint-tools/restart.rs::run_systemctl_restart#1|process|Process launch/
 duduclaw-maint-tools/system.rs::capture#1|process|Process launch/wait candidate; retained for sink review|254c7c4e2fbd35f1|transport:spawn=1
 duduclaw-maint-tools/system.rs::record#1|model-transport|Model/HTTP transport candidate; retained for sink review|8dd9a7572176d2e6|transport:send=1
 duduclaw-maint-tools/system.rs::run#1|process|Process launch/wait candidate; retained for sink review|f684fe67847fbf41|transport:spawn=1
+duduclaw-mcp-boundary/bin/claude/handoff.rs::receive#1|model-transport|Acknowledges the received MCP socket after validating the endpoint and runtime ancestry|0e52c89a9dbb1ff7|publication:write_all=1
+duduclaw-mcp-boundary/bin/duduclaw-mcp-bridge.rs::main#1|model-transport|Pumps MCP messages between stdio and a validated inherited or handed-off socket using a Rust input thread|864f73d243171f39|publication:copy=1,publication:write_all=1,transport:spawn=1
 duduclaw-mcp-boundary/fork_queue.rs::enqueue#1|model-transport|Model/HTTP transport candidate; retained for sink review|9d8d6614ef2f1c22|transport:send=1,transport:spawn=1
 duduclaw-mcp-boundary/forks.rs::execute#2|model-transport|Model/HTTP transport candidate; retained for sink review|f8ca246d24ebc250|transport:execute=1
 duduclaw-mcp-boundary/forks.rs::launch_branch#1|process|Process launch/wait candidate; retained for sink review|0d5101087d9dfc15|publication:bind=1,transport:spawn=1
+duduclaw-mcp-boundary/protected_launch.rs::activate#1|model-transport|Checks the reservation and delivery receipt before starting the asynchronous MCP server on the bound endpoint|302fa17fcda6d0e7|transport:spawn=1
 duduclaw-memory/engine.rs::call_claude_summarize#1|process|Process launch/wait candidate; retained for sink review|821d35213fba9839|transport:spawn=1
 duduclaw-memory/engine/forget_source/apply.rs::load_ids#1|model-transport|Model/HTTP transport candidate; retained for sink review|49d9b069ee601b54|transport:execute=3
 duduclaw-memory/engine/forget_source/apply.rs::write_apply#1|model-transport|Model/HTTP transport candidate; retained for sink review|6c0ca9f6b8244325|transport:execute=18
@@ -1118,7 +1127,7 @@ duduclaw-parse-worker/retirement.rs::exchange#1|model-transport|Model/HTTP trans
 duduclaw-parse-worker/retirement_hello.rs::answer#1|process|Raw OS process/syscall boundary; explicit primitive review|02c55ff97596a437|process:syscall:other_or_indirect=1,transport:send=1
 duduclaw-parse-worker/retirement_hello.rs::begin#1|model-transport|Model/HTTP transport candidate; retained for sink review|e4ebf485d10ae9a4|transport:send=1
 duduclaw-parse-worker/sandbox.rs::install_filter#1|process|Raw OS process/syscall boundary; explicit primitive review|62ed11b4006b24a7|process:syscall:other_or_indirect=1
-duduclaw-pets/segmentation.rs::download_model#1|model-transport|Model/HTTP transport candidate; retained for sink review|c3c353f83d5ef037|publication:remove_file=1,publication:rename=1,publication:write=1,transport:send=1,transport:status=2
+duduclaw-pets/segmentation.rs::download_model#1|model-transport|HTTPS model asset download with byte cap and SHA-256 check before publication|4b2ee5f6530b9122|publication:copy=1,transport:send=1
 duduclaw-redaction/ner/runtime.rs::spawn_idle_watchdog#1|process|Process launch/wait candidate; retained for sink review|d3f35354f72f5279|transport:spawn=1
 duduclaw-relay/device_ws.rs::handle_device_socket#1|model-transport|Model/HTTP transport candidate; retained for sink review|7089904bcf4507fa|transport:send=4
 duduclaw-relay/device_ws.rs::send_json#1|model-transport|Model/HTTP transport candidate; retained for sink review|30ce38ea08e158dd|transport:send=1
@@ -1151,6 +1160,10 @@ duduclaw-run/bin/root-fixture/launch.rs::spawn_daemon#1|process|Raw OS process/s
 duduclaw-run/bin/root-fixture/propagation.rs::clone#1|process|Raw OS process/syscall boundary; explicit primitive review|a159fbdb844f988b|process:syscall:other_or_indirect=2
 duduclaw-run/bin/root-fixture/propagation.rs::run#1|process|Raw OS process/syscall boundary; explicit primitive review|6b57abb1d144753b|process:clone=5,publication:write=2,publication:write_all=2,transport:spawn=2
 duduclaw-run/bin/root-fixture/propagation.rs::spawn#1|process|Raw OS process/syscall boundary; explicit primitive review|181c02320451cfc9|process:fork=1
+duduclaw-run/bin/selftest.rs::capability_sets#1|process|Reads Linux capability masks with capget in the isolation self-test|ea04acfd6c24c4e7|process:syscall:other_or_indirect=1
+duduclaw-run/bin/selftest.rs::child_checks#1|process|Exercises permitted writes and Unix socket bind restrictions in the test child|d828871a4e4a9bea|publication:bind=2,publication:write=1
+duduclaw-run/bin/selftest.rs::detached#1|process|Builds detached self-test mounts with open_tree and mount_setattr|09a31eee4120ba82|process:syscall:other_or_indirect=2
+duduclaw-run/bin/selftest.rs::run_unit_capabilities#1|process|Applies the isolation self-test unit capability masks via capset|2aca0ba2af397b21|process:syscall:other_or_indirect=1
 duduclaw-run/landlock.rs::probe_abi#1|process|Raw OS process/syscall boundary; explicit primitive review|8d978642b6cc58d5|process:syscall:other_or_indirect=1
 duduclaw-run/landlock.rs::restrict_raw#1|process|Raw OS process/syscall boundary; explicit primitive review|fdf9492e4e512d20|process:syscall:other_or_indirect=3
 duduclaw-run/linux/bootstrap.rs::error_status#1|process|Process launch/wait candidate; retained for sink review|3056d92292d1e273|transport:status=1
@@ -1173,17 +1186,18 @@ duduclaw-run/linux/mounts.rs::clone_tree#1|process|Raw OS process/syscall bounda
 duduclaw-run/linux/mounts.rs::filesystem#1|process|Raw OS process/syscall boundary; explicit primitive review|1d5ceec201bcb348|process:syscall:other_or_indirect=4
 duduclaw-run/linux/mounts.rs::move_mount#1|process|Raw OS process/syscall boundary; explicit primitive review|40188040cab1f523|process:syscall:other_or_indirect=1
 duduclaw-run/linux/mounts.rs::open_dir#1|process|Raw OS process/syscall boundary; explicit primitive review|03d7fd57e1ad01ba|process:syscall:other_or_indirect=1
+duduclaw-run/linux/mounts.rs::open_dir_path#1|process|Opens a mount directory relative to a parent descriptor via openat2|f652476096ec6beb|process:syscall:other_or_indirect=1
 duduclaw-run/linux/mounts.rs::open_entry#1|process|Raw OS process/syscall boundary; explicit primitive review|ea1ccc71d052b569|process:syscall:other_or_indirect=1
 duduclaw-run/linux/mounts.rs::pivot#1|process|Raw OS process/syscall boundary; explicit primitive review|c8ee3d3d0ff8ff53|process:syscall:other_or_indirect=1
 duduclaw-run/linux/privileges.rs::capabilities#1|process|Raw OS process/syscall boundary; explicit primitive review|409c45b1102023e9|process:syscall:other_or_indirect=1
 duduclaw-run/linux/privileges.rs::clear_capabilities#1|process|Raw OS process/syscall boundary; explicit primitive review|4bead8f54f6eff28|process:syscall:other_or_indirect=1
 duduclaw-run/linux/probe.rs::probe#1|process|Raw OS process/syscall boundary; explicit primitive review|5d009f2bce6feced|process:syscall:SYS_clone3=1,process:syscall:other_or_indirect=1
 duduclaw-run/linux/probe.rs::probe_mount_api#1|process|Raw OS process/syscall boundary; explicit primitive review|7ff3a7c0fb29a20f|process:syscall:other_or_indirect=7
-duduclaw-run/linux/runner.rs::child_init#1|process|Raw OS process/syscall boundary; explicit primitive review|794fcd060ed5ca2e|process:fork=3,transport:status=3
+duduclaw-run/linux/runner.rs::child_init#1|process|Forks isolated children and reports the bridge PID after binding the optional Claude handoff|b7efbab9fd85fe5e|process:fork=3,publication:bind=1,transport:status=4
+duduclaw-run/linux/runner.rs::clone_pid_namespace_init#1|process|PID namespace init uses clone with CLONE_PIDFD and SIGCHLD for supervisor tracking|fae8a04a04a338c5|process:syscall:SYS_clone=1
 duduclaw-run/linux/runner.rs::execute_raw#1|process|Raw OS process/syscall boundary; explicit primitive review|f9782d6e28f8825f|process:syscall:SYS_execveat=1
 duduclaw-run/linux/runner.rs::execute_runtime#1|model-transport|Model/HTTP transport candidate; retained for sink review|af1aaf10a0625941|publication:write=1,transport:execute=1
 duduclaw-run/linux/runner.rs::fork#1|process|Raw OS process/syscall boundary; explicit primitive review|6f7f6962c1efba00|process:syscall:SYS_clone=1
-duduclaw-run/linux/runner.rs::launch#1|process|Raw OS process/syscall boundary; explicit primitive review|df46702c969ea9c1|process:syscall:SYS_clone3=1
 duduclaw-run/seccomp.rs::install#1|process|Raw OS process/syscall boundary; explicit primitive review|5387a49186d4c993|process:syscall:other_or_indirect=1
 duduclaw-sandbox/macos.rs::confine#1|process|Raw OS process/syscall boundary; explicit primitive review|0b8a2da4e1b64082|process:execve=1
 duduclaw-security/credential_protection/mod.rs::authorize#1|process|Process launch/wait candidate; retained for sink review|339f4bb3de0df22e|publication:write=1,transport:status=1
@@ -1211,7 +1225,7 @@ duduclaw-spawnd/bootstrap_mounts.rs::detached_clone#1|process|Raw OS process/sys
 duduclaw-spawnd/bootstrap_mounts.rs::open_verified#1|process|Raw OS process/syscall boundary; explicit primitive review|608fa3357962eeea|process:syscall:other_or_indirect=1
 duduclaw-spawnd/bootstrap_mounts.rs::set_attributes#1|process|Raw OS process/syscall boundary; explicit primitive review|71a79eefa6d7f67b|process:syscall:other_or_indirect=1
 duduclaw-spawnd/bootstrap_mounts.rs::workspace_directory#1|process|Raw OS process/syscall boundary; explicit primitive review|d87ccd774e0fe999|process:syscall:other_or_indirect=1
-duduclaw-spawnd/egress.rs::exchange#1|model-transport|Model/HTTP transport candidate; retained for sink review|ad4b8da8a8ef0d50|transport:send=1
+duduclaw-spawnd/egress.rs::exchange#1|model-transport|Sends an egress control frame and descriptors over the retained control socket|3932a82b9ab8b5d1|transport:send=1
 duduclaw-spawnd/helper_cgroup.rs::open_at#1|process|Raw OS process/syscall boundary; explicit primitive review|cbc96277a9aa816b|process:syscall:other_or_indirect=1
 duduclaw-spawnd/helper_host.rs::send#1|model-transport|Model/HTTP transport candidate; retained for sink review|6a1d404e9bd6928b|transport:send=1
 duduclaw-spawnd/helper_host.rs::service#1|model-transport|Model/HTTP transport candidate; retained for sink review|ec35534ab1885156|transport:send=1
@@ -1219,7 +1233,7 @@ duduclaw-spawnd/helper_host.rs::signal#1|model-transport|Model/HTTP transport ca
 duduclaw-spawnd/helper_host.rs::start#1|model-transport|Model/HTTP transport candidate; retained for sink review|54d007eaa2f4f6e3|transport:send=1
 duduclaw-spawnd/host.rs::cleanup_run#1|model-transport|Model/HTTP transport candidate; retained for sink review|1987834f3d5bebd2|transport:complete=1
 duduclaw-spawnd/host.rs::open#1|process|Process launch/wait candidate; retained for sink review|db8f8fa5b8514f7e|transport:spawn=1
-duduclaw-spawnd/host.rs::start#1|model-transport|Model/HTTP transport candidate; retained for sink review|f37292f4beae8c79|transport:complete=1
+duduclaw-spawnd/host.rs::start#1|model-transport|Starts the isolated unit and schedules sealed prompt delivery for the V2 readiness check|68bfa4507c3ff478|transport:complete=1
 duduclaw-spawnd/host_monitor.rs::start#1|process|Process launch/wait candidate; retained for sink review|f7063929e2ec91fd|transport:spawn=2
 duduclaw-spawnd/host_worker.rs::broker_submit#1|model-transport|Model/HTTP transport candidate; retained for sink review|0f0192696e62f3f5|transport:request=1
 duduclaw-spawnd/host_worker.rs::cleanup#1|model-transport|Model/HTTP transport candidate; retained for sink review|be46c61ddfd4e6fd|transport:request=1
@@ -1231,14 +1245,31 @@ duduclaw-spawnd/host_worker.rs::spawn#1|process|Process launch/wait candidate; r
 duduclaw-spawnd/host_worker.rs::start#1|model-transport|Model/HTTP transport candidate; retained for sink review|8c563e02bafb41a8|transport:request=1
 duduclaw-spawnd/host_worker.rs::take_io#1|model-transport|Model/HTTP transport candidate; retained for sink review|8dc56be586b4a03d|transport:request=1
 duduclaw-spawnd/host_worker.rs::unit#1|model-transport|Model/HTTP transport candidate; retained for sink review|fcdf177c502f059b|transport:request=1
+duduclaw-spawnd/installed.rs::prepare_mcp_projection#1|model-transport|Writes the runtime MCP projection to temporary files and renames them into the employee directory|677ddf9ce643e50e|publication:create=2,publication:rename=1,publication:write_all=1
+duduclaw-spawnd/installed_claude_capture.rs::collect#1|model-transport|Collects the local MCP nonce exchange and writes the transcript before policy generation|5116c0600724c7d4|publication:create=1,publication:write_all=1
+duduclaw-spawnd/installed_claude_capture.rs::write_new#1|model-transport|Exclusively writes captured Claude transcript and candidate policy files|9c2addd3ee5662f8|publication:create_new=1,publication:write=1,publication:write_all=1
+duduclaw-spawnd/installed_claude_launch_check.rs::initialize#1|model-transport|Writes discovery and initialization responses on the validated private MCP socket within the launch deadline|262c13cfbbeccdb8|publication:write_all=1,transport:send=2
+duduclaw-spawnd/installed_claude_policy.rs::run#1|model-transport|Verifies Claude presign evidence or writes the derived isolation policy to an exclusive output|05cf62c8d2b04ed2|publication:create_new=1,publication:write=1,publication:write_all=1
+duduclaw-spawnd/installed_claude_presign.rs::check_egress#1|model-transport|Request IDs for private egress register and unregister, followed by local revocation|44ced8e186aeeeca|transport:request=2
+duduclaw-spawnd/installed_claude_presign.rs::connect_egress#1|model-transport|Generates a request ID for the egress DNS probe and checks service identity|08295ec521506ec1|transport:request=1
+duduclaw-spawnd/installed_claude_presign.rs::virtualization#1|process|Runs fixed systemd-detect-virt with cleared environment after ownership and mode checks|7e3ee76e89972375|transport:status=1
+duduclaw-spawnd/installed_claude_presign_run.rs::launch#1|process|Prepares the MCP projection and bounded stdin pipe for the private transient unit|d5bbddb013f6010c|publication:create=1,publication:write=1,publication:write_all=2
+duduclaw-spawnd/installed_claude_presign_run.rs::run_check#1|process|Creates durable run intent before entering the disposable launch lifecycle|26a70610733b61ff|publication:create=1
+duduclaw-spawnd/installed_claude_presign_run.rs::start#1|process|Starts the presign UID fence thread for the lifetime of the isolated run|3ce585998214258d|transport:spawn=1
+duduclaw-spawnd/installed_claude_private_capture.rs::collect#1|model-transport|Writes private MCP replies and joins a scoped reader for the final nonce result|c40b233af97b5a12|publication:write_all=2,transport:spawn=1
+duduclaw-spawnd/installed_claude_private_capture.rs::publish#1|model-transport|Stages private Claude evidence and renames the directory for publication|449a0540cae42d53|publication:create=1,publication:rename=1,publication:write_all=1
+duduclaw-spawnd/installed_fresh_evidence.rs::readback#1|process|Starts the background self-test observation worker and reads a generation-bound snapshot|bb1d6d03e4faeac4|transport:spawn=1
 duduclaw-spawnd/native_home.rs::attach_data#1|process|Raw OS process/syscall boundary; explicit primitive review|d445f7d02d87c387|process:syscall:other_or_indirect=1
 duduclaw-spawnd/native_home.rs::compose_attached#1|process|Raw OS process/syscall boundary; explicit primitive review|f9eac026f2d9fadd|process:syscall:other_or_indirect=1,transport:spawn=1
 duduclaw-spawnd/native_home.rs::prepare_with#1|process|Raw OS process/syscall boundary; explicit primitive review|5ab2bee150a5e73d|process:syscall:other_or_indirect=5
-duduclaw-spawnd/native_trampoline.rs::bind_unit#1|model-transport|Model/HTTP transport candidate; retained for sink review|61d02f7e574f551a|publication:truncate=1,transport:send=1
+duduclaw-spawnd/native_trampoline.rs::bind_checked_unit#1|model-transport|Transfers the sealed plan and selected descriptors after the trampoline challenge|b7accfb10927c5b1|publication:truncate=1,transport:send=1
+duduclaw-spawnd/owner_inventory.rs::open_same_mount_directory#1|process|Uses openat2 for owner inventory traversal constrained to the same mount|e2f253ae8d45024e|process:syscall:other_or_indirect=1
+duduclaw-spawnd/sealed_prompt.rs::start#1|model-transport|Feeds the validated sealed prompt into the runtime stdin pipe on a cancellable Rust thread|5ddca67a706c65c6|publication:write=1,transport:spawn=1
 duduclaw-spawnd/server.rs::dispatch#1|process|Process launch/wait candidate; retained for sink review|6d7ad2d3c2f02b19|transport:status=1
 duduclaw-spawnd/server.rs::send#1|model-transport|Model/HTTP transport candidate; retained for sink review|81358c08baec2575|transport:send=1
 duduclaw-spawnd/server.rs::serve#1|model-transport|Model/HTTP transport candidate; retained for sink review|bdf42cb5b2ca46b2|transport:send=2
 duduclaw-spawnd/storage/adapter.rs::mounts#1|process|Raw OS process/syscall boundary; explicit primitive review|bbc73c0dd0751187|process:clone=2,process:syscall:other_or_indirect=3
+duduclaw-spawnd/transport.rs::recv_record#1|model-transport|Receives a local descriptor record, checks optional egress credentials and truncates the packet buffer|e1c6871a30a44c81|publication:truncate=1
 duduclaw-spawnd/work_broker.rs::open_beneath#1|process|Raw OS process/syscall boundary; explicit primitive review|1dbef4d136557ae2|process:syscall:other_or_indirect=1
 duduclaw-sysd/dispatch.rs::dispatch#1|process|Process launch/wait candidate; retained for sink review|2c8b2061a7a8a022|transport:status=1
 duduclaw-sysd/dispatch.rs::dispatch_factory_reset#1|process|Process launch/wait candidate; retained for sink review|719e85699b23949d|transport:output=1
@@ -1292,13 +1323,23 @@ duduclaw-tui/ui/timeline.rs::run_rows#1|process|Process launch/wait candidate; r
 duduclaw-updated/client.rs::probe#1|model-transport|Model/HTTP transport candidate; retained for sink review|0a418ba973437d0d|transport:send=1
 duduclaw-updated/client.rs::request#1|model-transport|Model/HTTP transport candidate; retained for sink review|4436243e58a829ee|transport:send=1
 duduclaw-updated/linux/activation.rs::exchange#1|model-transport|Model/HTTP transport candidate; retained for sink review|a91a66bef5ef24da|transport:send=1
+duduclaw-updated/linux/activation.rs::swap_current#1|process|Publishes the selected installation generation by renaming current.next|04285c1f63b05bdd|publication:rename=1
 duduclaw-updated/linux/activation.rs::systemctl#1|process|Process launch/wait candidate; retained for sink review|3338cabd6a83d0bc|transport:spawn=2
-duduclaw-updated/linux/download.rs::url#1|process|Process launch/wait candidate; retained for sink review|69fa4640e2a8c060|transport:spawn=1
+duduclaw-updated/linux/bootstrap_verify.rs::accept_then_create#1|process|Calls the bootstrap creation callback only after lock acquisition and acceptance|eb7731eb6a13f8bb|publication:create=1
+duduclaw-updated/linux/bootstrap_verify.rs::copy_from#1|process|Copies a bounded bootstrap artifact into the staging memfd|ed2f97ecc0e06f09|publication:write_all=1
+duduclaw-updated/linux/bootstrap_verify.rs::exec_sealed#1|process|Marks inherited descriptors close-on-exec and executes the sealed gateway fd via execveat|a3285326a8e68b33|process:syscall:SYS_execveat=1,process:syscall:other_or_indirect=1
+duduclaw-updated/linux/bootstrap_verify.rs::memfd#1|process|Creates a bootstrap memory file using memfd_create with an executable flag fallback|a6f63e1d34f83157|process:syscall:other_or_indirect=2
+duduclaw-updated/linux/bootstrap_verify.rs::open#1|process|Checks the running gateway against the artifact before updating the installation journal|722139bed64490d6|publication:write=1
+duduclaw-updated/linux/bootstrap_verify.rs::stage#1|process|Stages bootstrap artifacts and metadata then renames the generation directory|817f421595075123|publication:create=2,publication:rename=1,publication:write_all=1
+duduclaw-updated/linux/bootstrap_verify.rs::statx#1|process|Reads bootstrap descriptor metadata with statx|1ce0363a3f85514f|process:syscall:other_or_indirect=1
+duduclaw-updated/linux/download.rs::url#1|process|Spawns fixed OS curl for HTTPS after environment clearing and identity drop setup|e3bfc9f5f8632c03|transport:spawn=1
+duduclaw-updated/linux/external_runtime.rs::register#1|process|Verifies the Claude runtime, forwarder and bridge before and after generation rename|c0c4fb5a7a08eea1|publication:create=2,publication:rename=1
 duduclaw-updated/linux/files.rs::open_at#1|process|Raw OS process/syscall boundary; explicit primitive review|d80d10b863488364|process:syscall:other_or_indirect=1
 duduclaw-updated/linux/files.rs::rename#1|process|Raw OS process/syscall boundary; explicit primitive review|fb0a97d98b7ecd0c|process:syscall:other_or_indirect=1
 duduclaw-updated/linux/launcher.rs::launch#1|process|Raw OS process/syscall boundary; explicit primitive review|bef4c0be4211a0dc|process:syscall:SYS_execveat=1
 duduclaw-updated/linux/service.rs::check_latest#1|model-transport|Model/HTTP transport candidate; retained for sink review|d84c620702cb24f0|transport:request=1
 duduclaw-updated/linux/service.rs::download_generation#1|process|Process launch/wait candidate; retained for sink review|c07d6d8474e95291|publication:create=3,publication:rename=1,publication:write_all=2,transport:status=2
-duduclaw-updated/linux/service.rs::run#1|model-transport|Model/HTTP transport candidate; retained for sink review|50220a7755ee6aec|publication:bind=1,transport:send=2,transport:status=2
+duduclaw-updated/linux/service.rs::run#1|model-transport|Updater control socket bind and sends carry readiness and update status, no inference request|22239fc0b57c66ce|publication:bind=1,transport:send=2,transport:status=2
 duduclaw-updated/linux/service.rs::start_worker#1|process|Process launch/wait candidate; retained for sink review|71be6bf9fa1eb34c|transport:spawn=1,transport:status=1
+duduclaw-updated/linux/trust_init.rs::install_slot_a#1|process|Installs the updater in slot A by staged rename and checks the slot receipt|7d1737ee2135b13d|publication:create=1,publication:rename=1
 duduclaw-updated/state.rs::admit#1|process|Process launch/wait candidate; retained for sink review|b399e3fa084343e9|transport:status=1

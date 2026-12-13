@@ -19,6 +19,22 @@
 | G2 | `iso_personal_chain` テストプログラム（root） | 個人用：申請 → 承認 → 割り当て → 所有者の連携で実行 → 停止・保管（実行中の処理も止まる）→ 復元（同じ uid）→ spawnd の状態リセット後に新しい ID で引き継ぎ（新しい uid、古いトークンは拒否）→ 消去と解放（名前を再利用でき、新しい ID と uid）。共有：停止・保管 → 復元 |
 | H15 | `scripts/live-test/linux-protected/package-h-acceptance.sh` ＋ `iso_package_h_chain`（root） | 項目 16–27：ホスト情報、ブローカー経由のファイルツール、公開 Web ツールと拒否、同じ実行内の補助プログラム（305 秒以上のタイムアウト、取り消し）、テスト用スキル配布元と悪意のあるアーカイブ、D8 での委任ツール、録画の開閉、準備状態の理由 |
 
+## v1.88.0 の Claude 新規導入候補
+
+x86_64 と arm64 で別々のネイティブ VM を使います。正式なパッケージのビルドには正式な root 指紋を指定します。公開情報から初期 root を準備し、別経路で承認された指紋を取得します。構造確認の後、同じ正式な指紋を組み込んだ Linux verifier で署名を検証します。[初期 root の手順](../linux-protected-acceptance.md#initial-production-root) 署名前に `duduclaw-isolation-policy prepare` で Claude の起動ポリシーを作ります。非公開ツールの `preflight` でポリシーと ELF、`egress-check` で応答のカーネル認証情報、DNS、登録と取り消しを確認します。`launch-check` は固定の非公開 supervisor を使い、B2 の一時起動と後処理を確認します。
+
+`launch-check` はモデルの認証情報を渡さず、モデルサービスに接続できない環境で実行します。監督プロセスは起動前に固定の入力 `Private launch check` をパイプに書き込み、書き込み側を閉じます。標準出力と標準エラー出力は破棄します。MCP 初期化の前後で Claude プロセス、ブリッジ、ソケットの同一性を確認します。この確認ではモデルの利用権を取得せず、モデルの応答も検証しません。署名に必要な MCP の受け入れ証跡は生成されません。
+
+Claude 2.1.346 で V2 を使う場合は、署名対象のポリシーで `delivery` を `claude_mcp_socket_v2` に設定し、`inherited_fd` は省略します。両アーキテクチャで同じ引き渡し方式を使います。入力が一度だけ届き、ゲートウェイが標準入力の書き込み側を取得しないことを確認します。キャンセル、引き渡しの失敗、過去の受領記録の再送でツールが有効になってはいけません。両アーキテクチャで実際の隔離実行から MCP の証跡を得てからリリース対象に署名します。[事前確認と運用入力](../linux-protected-acceptance.md#private-presign-preflight)
+
+sshd が動作する使い捨て VM では、既存の SSH プローブを使って、その実行専用のローカル社員アカウントの公開鍵ログインと転送が拒否されることを確認できます。非公開の `capture-check` は同じ実行のプロセス、MCP ソケット、モデル出力を照合します。プロバイダーの認証とリモートでの失効確認が接続されるまで起動を拒否します。 ネイティブの `duduclaw-isolation-policy verify` は非公開 transcript をオフラインで再検証できます。両アーキテクチャの manifest、認証、失効、後処理の観測記録を署名前に照合します。責任者が別経路で承認した同じダイジェストを署名と引き渡しに使用します。[非公開の署名前レビュー](../linux-protected-acceptance.md#private-presign-review)
+
+署名後は新しいスナップショットで `duduclaw-bootstrap verify` を実行し、bundle と世代のダイジェストを照合します。`install --enable-now` でサービスを有効化し、同じ世代を確認してから両アーキテクチャで Claude shim と WebChat の検証を実施します。WebChat の非公開 `ISO_PRODUCT_SETUP_FILE` に検証済みの `generation_sha256` と gateway・Claude・bridge のダイジェストを指定し、最終応答より前の `assistant_chunk` と実際の `tasks_create` の DB 記録を確認します。[署名とパッケージの入力](../linux-protected-acceptance.md#v1880-fresh-claude-candidate)
+
+
+両方ともレビュー済みの 1.88.0 ソースからビルドします。`--prepare-protected-target` で署名する manifest とファイルを固定し、署名者が返した対象署名を `--signed-target-signatures` で取り込みます。両アーキテクチャの署名と実機検証が完了したら、リリース責任者が別の経路で `release-review.json` の SHA-256 を承認します。Linux で `scripts/release.sh protected-linux-handoff` を実行して署名、ファイル、証拠を確認します。公開直前に `--check-only` で引き渡し先を再確認し、そのファイルをそのまま使用します。[入力と運用手順](../linux-protected-acceptance.md#v1880-fresh-claude-candidate)
+
+
 ## 事前準備
 
 **ホスト。** ディストリビューションごとに使い捨て VM を 1 台：Ubuntu 22.04、Ubuntu 24.04、Debian 12。root、PID 1 が systemd、cgroup v2、コンテナでないこと。パッケージ：`python3`（3.10 以上）、`util-linux`（`setpriv`）、`passwd`、`openssl`、`ca-certificates`、`coreutils`、`procps`。`/var` と `/opt` に約 2 GB。

@@ -19,6 +19,8 @@ fn main() {
         "pet_generate",
         "pet_active_get",
         "pet_activate",
+        "pet_is_visible",
+        "pet_move_by",
         "pet_remove",
         "pet_load_active",
         "pet_model_status",

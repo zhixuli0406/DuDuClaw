@@ -139,6 +139,42 @@ impl RuntimeProjection {
     }
 }
 
+/// Explicit opt-in configuration for delivery after child exec. No conversion
+/// to RuntimeProjection or FdInheritanceReceipt is exposed. V1 remains unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeBridgeV2(RuntimeProjection);
+
+impl ClaudeBridgeV2 {
+    pub fn new(registration: RuntimeRegistration) -> Result<Self, VerificationError> {
+        use duduclaw_isolation::claude_bridge::{COMMAND, FLAG, VERSION};
+        if registration.runtime != RuntimeKind::Claude || registration.version != VERSION
+            || registration.bridge_executable.as_os_str() != COMMAND
+            || registration.runtime_digest == registration.bridge_digest {
+            return Err(VerificationError::BindingMismatch);
+        }
+        let mut projection = runtime_projection(registration)?;
+        let [file] = projection.files.as_mut_slice() else { return Err(VerificationError::Invalid); };
+        let mut config = serde_json::json!({"mcpServers": {"duduclaw": {
+            "command": COMMAND, "args": [FLAG], "timeout": CLI_TOOL_TIMEOUT_MS,
+        }}});
+        config.sort_all_objects();
+        file.contents = config.to_string();
+        Ok(Self(projection))
+    }
+
+    pub fn registration(&self) -> &RuntimeRegistration { &self.0.registration }
+    pub fn file(&self) -> &ProjectionFile { &self.0.files[0] }
+    pub fn arguments(&self) -> &[String] { &self.0.arguments }
+
+    /// Distinct receipt domain even if the outer commands ever converge.
+    pub fn digest(&self) -> Sha256Digest {
+        let mut h = Sha256::new();
+        h.update(b"duduclaw-claude-mcp-socket-v2\0");
+        h.update(self.0.digest().0);
+        Sha256Digest(h.finalize().into())
+    }
+}
+
 /// Acceptance must exercise the exact runtime's real MCP-child spawn, including
 /// its sandbox/profile. A runtime version is not accepted merely because the
 /// bridge works when directly launched. Root owns these records; no defaults.
@@ -153,6 +189,34 @@ pub struct FdInheritanceReceipt {
     pub config_is_exclusive: bool,
 }
 
+/// Selection comes from a single signed record, never a CLI hint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BridgePlan {
+    Inherited(RuntimeProjection),
+    SocketV2(ClaudeBridgeV2),
+}
+impl BridgePlan {
+    pub fn registration(&self) -> &RuntimeRegistration {
+        match self { Self::Inherited(p) => &p.registration, Self::SocketV2(p) => p.registration() }
+    }
+    pub fn digest(&self) -> Sha256Digest {
+        match self { Self::Inherited(p) => p.digest(), Self::SocketV2(p) => p.digest() }
+    }
+    pub fn arguments(&self) -> &[String] {
+        match self { Self::Inherited(p) => &p.arguments, Self::SocketV2(p) => p.arguments() }
+    }
+    pub fn files(&self) -> &[ProjectionFile] {
+        match self { Self::Inherited(p) => &p.files, Self::SocketV2(p) => std::slice::from_ref(p.file()) }
+    }
+    pub fn sealed_stdin(&self) -> bool { matches!(self, Self::SocketV2(_)) }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeliveryProof {
+    Inherited(FdInheritanceReceipt),
+    SocketV2 { bridge_ns_pid: u32, transcript_digest: Sha256Digest },
+}
+
 /// Publication readback must come from B's authenticated root-owned registry.
 /// It binds the readonly projection and descriptor plan to this particular run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,7 +226,7 @@ pub struct ProjectionReceipt {
     pub projection_digest: Sha256Digest,
     pub recursive_readonly: bool,
     pub root_owned_ancestors: bool,
-    pub inheritance: FdInheritanceReceipt,
+    pub delivery: DeliveryProof,
 }
 
 /// A/B integration seam. Implementations verify manifests, publish atomically,
@@ -171,15 +235,18 @@ pub struct ProjectionReceipt {
 /// registry supplied by default and no gateway-uid or legacy MCP fallback.
 pub trait RuntimeBridgeRegistry: Send + Sync {
     fn registration(&self, runtime: &RuntimeKind) -> Result<RuntimeRegistration, VerificationError>;
+    fn plan(&self, runtime: &RuntimeKind) -> Result<BridgePlan, VerificationError> {
+        runtime_projection(self.registration(runtime)?).map(BridgePlan::Inherited)
+    }
     fn publish_for_run(&self, run: RunHandle, employee: EmployeeId,
-        projection: &RuntimeProjection) -> Result<ProjectionReceipt, VerificationError>;
+        projection: &BridgePlan) -> Result<ProjectionReceipt, VerificationError>;
 }
 
 /// Prepared value has no public constructor: only a fully matched post-start
 /// root readback permits D to activate the run's actual MCP endpoint.
-pub struct PreparedRuntimeBridge { projection: RuntimeProjection, receipt: ProjectionReceipt }
+pub struct PreparedRuntimeBridge { projection: BridgePlan, receipt: ProjectionReceipt }
 impl PreparedRuntimeBridge {
-    pub fn projection(&self) -> &RuntimeProjection { &self.projection }
+    pub fn projection(&self) -> &BridgePlan { &self.projection }
     pub fn receipt(&self) -> &ProjectionReceipt { &self.receipt }
 }
 
@@ -191,20 +258,21 @@ pub fn prepare_runtime_bridge(registry: &dyn RuntimeBridgeRegistry, runtime: &Ru
 
 fn prepare(registry: &dyn RuntimeBridgeRegistry, runtime: &RuntimeKind,
     run: RunHandle, employee: EmployeeId) -> Result<PreparedRuntimeBridge, VerificationError> {
-    let registration = registry.registration(runtime)?;
-    if &registration.runtime != runtime { return Err(VerificationError::BindingMismatch); }
-    let projection = runtime_projection(registration)?;
+    let projection = registry.plan(runtime)?;
+    if &projection.registration().runtime != runtime { return Err(VerificationError::BindingMismatch); }
     let receipt = registry.publish_for_run(run, employee, &projection)?;
-    let inheritance = &receipt.inheritance;
-    if receipt.run != run || receipt.employee != employee
-        || receipt.projection_digest != projection.digest()
-        || !receipt.recursive_readonly || !receipt.root_owned_ancestors
-        || inheritance.registration != projection.registration
-        || inheritance.projection_digest != projection.digest()
-        || inheritance.inherited_fd != MCP_FD || !inheritance.initializes_mcp
-        || !inheritance.survives_parent_exec || !inheritance.survives_mcp_child_exec
-        || !inheritance.config_is_exclusive {
+    if receipt.run != run || receipt.employee != employee || receipt.projection_digest != projection.digest()
+        || !receipt.recursive_readonly || !receipt.root_owned_ancestors {
         return Err(VerificationError::BindingMismatch);
+    }
+    match (&projection, &receipt.delivery) {
+        (BridgePlan::Inherited(p), DeliveryProof::Inherited(h))
+            if h.registration == p.registration && h.projection_digest == p.digest()
+                && h.inherited_fd == MCP_FD && h.initializes_mcp && h.survives_parent_exec
+                && h.survives_mcp_child_exec && h.config_is_exclusive => {}
+        (BridgePlan::SocketV2(_), DeliveryProof::SocketV2 { bridge_ns_pid, transcript_digest })
+            if (2..=4_194_304).contains(bridge_ns_pid) && transcript_digest.0 != [0; 32] => {}
+        _ => return Err(VerificationError::BindingMismatch),
     }
     Ok(PreparedRuntimeBridge { projection, receipt })
 }

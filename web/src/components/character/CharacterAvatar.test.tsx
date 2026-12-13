@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { CharacterAvatar } from './CharacterAvatar';
 import { StatusEmote } from './StatusEmote';
 import { agentPose, agentEmote } from './poses';
@@ -25,7 +25,7 @@ describe('<CharacterAvatar>', () => {
   it('renders the bust variant when size is large', () => {
     const { container } = render(<CharacterAvatar agentId="a1" name="A" size={112} />);
     // Bust body path (mound) present.
-    expect(container.querySelector('path[d^="M6 48"]')).toBeTruthy();
+    expect(container.querySelector('.animal-paw')).toBeTruthy();
   });
 
   it('renders a head-top emote when provided', () => {
@@ -74,4 +74,14 @@ describe('pose mapping', () => {
     expect(agentEmote('active', false)).toBeNull();
     expect(agentEmote('paused')).toBe('sleeping');
   });
+});
+
+it('falls back to the same face on a broken upload and accepts a replacement', () => {
+  const { container, rerender } = render(<CharacterAvatar agentId="a" avatar="data:image/png;base64,AA==" />);
+  fireEvent.error(container.querySelector('img')!);
+  expect(container.querySelector('img')).toBeNull();
+  expect(container.querySelector('linearGradient')).toBeTruthy();
+  rerender(<CharacterAvatar agentId="a" avatar="data:image/png;base64,AQ==" live animated={false} />);
+  expect(container.querySelector('img')).toBeTruthy();
+  expect(container.querySelector('.animate-ping')).toBeNull();
 });

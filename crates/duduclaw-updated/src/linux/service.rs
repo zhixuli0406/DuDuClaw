@@ -46,6 +46,18 @@ pub fn run(slot: UpdateSlot) -> Result<()> {
     if state.arch != host_arch { return Err(Error::Incompatible); }
     let root = load_trust()?;
     super::launcher::verify_executing_slot(&state, slot, &root)?;
+    // The fresh Claude lane has no in-place migration or generation Apply
+    // contract. It may attest the committed package before the other services
+    // start, while normal managed installations keep full recovery and Apply.
+    let bootstrap_only = match super::bootstrap_verify::fresh_marker()? {
+        None => false,
+        Some(expected) => {
+            let (digest, manifest) = verified_state_generation(&state, true)?;
+            if expected != digest || state.selector.trial_slot.is_some() { return Err(Error::Maintenance); }
+            super::external_runtime::registered(digest, &manifest)?;
+            true
+        }
+    };
     // The real first root run checks trust, signed known manifest, writable
     // journal and dir fsync before marking health; no version floor moves here.
     disk.atomic_json("self-test.json", &serde_json::json!({"event":"updater_self_test"}))?;
@@ -56,12 +68,12 @@ pub fn run(slot: UpdateSlot) -> Result<()> {
     use state::DurableState;
     disk.save(&state)?;
     let mut disk = state::FailClosedDisk::new(disk);
-    super::emergency::reconcile(&mut state, &mut disk)?;
+    if !bootstrap_only { super::emergency::reconcile(&mut state, &mut disk)?; }
     let recovery = state.recovery_request()?;
     let shared = Arc::new(Mutex::new(Service { state, disk, working: recovery.is_some() }));
     // The launcher already verified the executing updater. Reconcile the product
     // selector before accepting work, even when the journal has no pending row.
-    recover_committed(&shared)?;
+    if !bootstrap_only { recover_committed(&shared)?; }
     if let Some((id, version)) = recovery { start_worker(Arc::clone(&shared), id, version); }
     loop {
         let fd = match transport::accept(&listener, gateway_uid, gateway_gid) { Ok(fd) => fd, Err(_) => continue };
@@ -96,7 +108,7 @@ pub fn run(slot: UpdateSlot) -> Result<()> {
                 None => UpdateResponseV1::Error { request_id, code: UpdateErrorCode::UnknownRequest },
             },
             UpdateRequestV1::Apply { version, request_id } => {
-                if service.state.maintenance {
+                if bootstrap_only || service.state.maintenance {
                     UpdateResponseV1::Error { request_id, code: UpdateErrorCode::MaintenanceRequired }
                 } else if let Some(record) = service.state.requests.iter().find(|r| r.id == request_id) {
                     if record.version != version {

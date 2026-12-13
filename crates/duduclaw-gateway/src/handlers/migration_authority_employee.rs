@@ -186,6 +186,26 @@ fn exchange(item:&ConfirmationItem,action:Action)->Result<Receipt>{
     }
     #[cfg(not(target_os="linux"))]{let _=(item,action);Err(Error::Denied)}
 }
+
+#[cfg(target_os="linux")]
+fn entitle_fresh_claude(item: &ConfirmationItem, receipt: &Receipt) -> Result<()> {
+    match std::fs::symlink_metadata(duduclaw_isolation::update::FRESH_CLAUDE_MARKER) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(Error::Storage),
+        Ok(_) => (),
+    }
+    let publication = duduclaw_spawnd::installed::GatewayPublication::read(nix::unistd::getegid().as_raw())
+        .map_err(|_| Error::Storage)?;
+    if !publication.fresh_claude { return Err(Error::Denied); }
+    let request = Request { schema: allocation::SCHEMA_V2, nonce: RequestId(*uuid::Uuid::new_v4().as_bytes()),
+        action: Action::EntitleClaude, item: item.clone(), approver: None };
+    match allocation::transport::exchange(&request).map_err(|_| Error::Apply)? {
+        allocation::Answer::Reply(reply) if reply.receipt.employee == receipt.employee
+            && reply.receipt.uid == receipt.uid => Ok(()),
+        _ => Err(Error::Apply),
+    }
+}
+
 impl MigrationAuthorityBackend for EmployeeAuthority {
     fn supports(&self,category:ConfirmationCategory)->bool{cfg!(target_os="linux") && category==ConfirmationCategory::Employee}
     fn validate(&self,item:&ConfirmationItem)->Result<()>{if !self.supports(item.category){return Err(Error::Denied)}self.validate_current(item)}
@@ -205,6 +225,8 @@ impl MigrationAuthorityBackend for EmployeeAuthority {
         };
         let receipt = self.exchange(item,action)?;
         let adopting = crate::isolation_adopt::proposal_ref(item).map_err(|_|Error::Invalid)?.is_some();
+        #[cfg(target_os="linux")]
+        if !adopting && effect == ProposalEffect::Publish { entitle_fresh_claude(item, &receipt)?; }
         // Adoption's member writes use the same ordering as receipt writes.
         // Its root probes, hook installation and rollback recovery stay outside.
         let seat_write = |write: &mut dyn FnMut(&SeatAdmission) -> std::result::Result<(),crate::isolation_adopt::AdoptError>| {
