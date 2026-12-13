@@ -3028,24 +3028,55 @@ async fn m1_cancelled_sender_drops_effect_lease_without_detached_http() {
     let f = d1_fixture(false);
     let wire = m1_wire(false).await;
     let registry = m1_registry(&f, &wire).await;
+    // Mode 3 is stored after the registry handshake (hits == 3). The hung
+    // tools/call is the next request: the server counts it and then sleeps
+    // 10s. Windows CI did not deliver that request inside 200ms. Wait long
+    // enough to see it, and still abort while the sleep holds the call open.
     wire.mode.store(3, std::sync::atomic::Ordering::SeqCst);
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            duduclaw_llm::ToolExecutor::call(&registry, "remote_tool", serde_json::json!({}))
-        )
-        .await
-        .is_err()
-    );
+    // Box::pin, not tokio::pin!: drop() on the pin! reference leaves the
+    // future (and its effect lease) alive until this function returns.
+    let mut call = Box::pin(duduclaw_llm::ToolExecutor::call(
+        &registry,
+        "remote_tool",
+        serde_json::json!({}),
+    ));
+    let waiting = std::time::Instant::now();
+    loop {
+        if wire.hits.load(std::sync::atomic::Ordering::SeqCst) >= 4 {
+            break;
+        }
+        assert!(
+            waiting.elapsed() < std::time::Duration::from_secs(8),
+            "hung tools/call was not received; hits={}",
+            wire.hits.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        tokio::select! {
+            biased;
+            result = &mut call => panic!("tools/call finished before the mode-3 hang: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+    }
+    let seen = std::time::Instant::now();
     assert_eq!(wire.hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+    tokio::select! {
+        biased;
+        result = &mut call => panic!("tools/call finished during the mode-3 hang: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+    }
+    drop(call);
     let lease = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         crate::google_personal::grants::acquire(f.home.path()),
     )
     .await
-    .unwrap()
-    .unwrap();
+    .expect("cancelled call kept the effect lease")
+    .expect("effect lease unavailable after cancel");
     drop(lease);
+    // The server accepts the next connection only after its 10s sleep. A
+    // detached retry waiting on that accept would increment hits.
+    let rest = std::time::Duration::from_secs(11).saturating_sub(seen.elapsed());
+    tokio::time::sleep(rest).await;
+    assert_eq!(wire.hits.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 #[tokio::test]
 async fn m1_owned_proxy_child() {
