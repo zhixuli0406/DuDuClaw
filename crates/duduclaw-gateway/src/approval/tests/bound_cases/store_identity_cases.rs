@@ -49,8 +49,16 @@ async fn begin_execution_waiting_for_sqlite_lock_cannot_cross_binding_ttl() {
     let home = fixture();
     let payload = json!({"side_effect":"once"});
     let broker = ApprovalBroker::open(home.path()).unwrap();
-    let mut bound = binding(home.path(), &payload, "workflow_v1");
-    bound.expires_at = (Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+    // The default 300s binding deadline has to survive request/prepare/decide.
+    // Windows CI spent longer than a 2s expires_at on that setup, so decide_bound
+    // expired before this test reached the lock. operation_contract_immutable
+    // forbids rewriting approval_operations.binding_json, and begin_execution
+    // requires the in-memory binding to match both stored copies. The short
+    // deadline is therefore the approvals row TTL (created_at + ttl_seconds),
+    // written only after the claim. It must fall during the lock wait: long
+    // enough that a begin_execution which does not wait still sees a live row,
+    // short enough that a 3s wait (inside the 5s busy timeout) crosses it.
+    let bound = binding(home.path(), &payload, "workflow_v1");
     let id = broker
         .request_bound(
             RequestKind::Approval,
@@ -67,13 +75,48 @@ async fn begin_execution_waiting_for_sqlite_lock_cannot_cross_binding_ttl() {
         .claim_operation(&operation, &bound, "runner", 30)
         .await
         .unwrap();
-    let blocker = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
+    let created_at = (Utc::now() - chrono::Duration::milliseconds(500)).to_rfc3339();
+    let db = duduclaw_core::private_sqlite::approvals_db_path(home.path());
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(
+            conn.execute(
+                "UPDATE approvals SET created_at=?1, ttl_seconds=2 WHERE id=?2",
+                rusqlite::params![created_at, id.as_str()],
+            )
+            .unwrap(),
+            1
+        );
+        conn.execute_batch("COMMIT").unwrap();
+    }
+    let blocker = Connection::open(&db).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = released.clone();
     let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(2300));
+        std::thread::sleep(std::time::Duration::from_millis(3000));
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
         blocker.execute_batch("ROLLBACK").unwrap();
     });
-    assert!(broker.begin_execution(&claim, &bound).await.is_err());
+    let started = std::time::Instant::now();
+    let err = broker
+        .begin_execution(&claim, &bound)
+        .await
+        .expect_err("execution started after the binding deadline");
+    assert!(
+        released.load(std::sync::atomic::Ordering::SeqCst),
+        "begin_execution returned before the sqlite lock was released: {err}"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(2000),
+        "begin_execution did not wait on the lock: {} ms: {err}",
+        started.elapsed().as_millis()
+    );
+    assert!(
+        err.contains("human operation authority revoked or expired"),
+        "{err}"
+    );
     release.join().unwrap();
     assert_eq!(
         broker.list_operations().await.unwrap()[0].state,
