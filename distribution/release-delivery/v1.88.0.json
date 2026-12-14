@@ -1,0 +1,44 @@
+{
+  "delta_sha256": "fc7f295b6f0391e8db69e4c8c24b7c047088546730906ef4e798efdb668782d9",
+  "expires_at": "2026-12-28T14:49:49.255437+00:00",
+  "issued_at": "2026-12-14T14:49:49.255437+00:00",
+  "items": {
+    "company_site": {
+      "artifact_sha256": "3f6718f98b8194cf580a8033be62d4906a435dbde693d88c152f9759e11eee63",
+      "evidence_sha256": "4ebec2f28b51c541d4e68124d393b7f389ab33c9cef7e604ff5798e3ff9f319d",
+      "reason_sha256": null,
+      "status": "updated"
+    },
+    "it_manual": {
+      "artifact_sha256": "832b322b4a3edaf78b913d381b92ac00c7d0ba587c86f20b0fb4613440f822e2",
+      "evidence_sha256": "b0713e6ebf8615cdd95b78687a6fe84404a1147521487acbb24fabc696c465c3",
+      "reason_sha256": null,
+      "status": "updated"
+    },
+    "os_site": {
+      "artifact_sha256": "e70de7b0076d45c9adbaf1df8e18c8ba0d365cbeabc1296d1ee197a51af7d02e",
+      "evidence_sha256": "71f6eb53e8ce6cfb31fe358fe15e97065f9f2ff095d4f95e08ac93c8b1365705",
+      "reason_sha256": null,
+      "status": "updated"
+    },
+    "product_site": {
+      "artifact_sha256": "ed8c1d99f3f26f0602c66a75c8c8a2cd7ef444ea4332c4a8da0d216339aee8ca",
+      "evidence_sha256": "b06190ef89e97153f5584f6e8c2c82c77cea92a020c9199be10f7fab0ce2ae4b",
+      "reason_sha256": null,
+      "status": "updated"
+    },
+    "user_manual": {
+      "artifact_sha256": "a9d6ddfec44087204c7a7a12da9b6b498257ed363e7f770190a2a0ee5691c321",
+      "evidence_sha256": "952b5ee6dc84f5f32a512f5bf8beca58f0647d67018a8784fa6430d44cd91fb5",
+      "reason_sha256": null,
+      "status": "updated"
+    }
+  },
+  "lane": "full",
+  "previous_tag": "v1.87.0",
+  "private_review_sha256": "54e67d92abbfe4b0b877891ea15f08a597c67a6974f67489fbd0b8ee64c9f1fd",
+  "review_kind": "independent",
+  "schema": 2,
+  "source_commit": "81331d48e617d27d8aa42b4c99ecb0840a6f03a6",
+  "version": "1.88.0"
+}
