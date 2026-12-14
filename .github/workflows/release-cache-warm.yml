@@ -120,7 +120,14 @@ jobs:
         run: python3 scripts/check_glibc.py target/${{ matrix.target }}/release/duduclaw
 
       - name: Check release binary size budget
-        run: python3 scripts/check_update_archive_size.py --binary target/${{ matrix.target }}/release/duduclaw${{ startsWith(matrix.os, 'windows') && '.exe' || '' }} --summary "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        env:
+          BINARY: target/${{ matrix.target }}/release/duduclaw${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+        run: |
+          set -euo pipefail
+          python_cmd=python3
+          [[ "$RUNNER_OS" != Windows ]] || python_cmd=python
+          "$python_cmd" scripts/check_update_archive_size.py --binary "$BINARY" --summary "$GITHUB_STEP_SUMMARY"
 
   desktop-release:
     needs: decide

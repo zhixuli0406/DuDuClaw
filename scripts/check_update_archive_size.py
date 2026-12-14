@@ -63,6 +63,16 @@ def check_binary(path: Path) -> int:
     return size
 
 
+def report_binary_size(name: str, size: int) -> None:
+    warn_mib = BUDGET_WARN_BYTES // (1024 * 1024)
+    fail_mib = BUDGET_FAIL_BYTES // (1024 * 1024)
+    print(
+        f"{name}: {size:,} bytes ({size / (1024 * 1024):.2f} MiB); "
+        f"warn at {warn_mib} MiB, fail at {fail_mib} MiB, "
+        f"legacy limit {LEGACY_BINARY_LIMIT:,} bytes"
+    )
+
+
 def append_summary(path: Path, name: str, size: int) -> None:
     distance = LEGACY_BINARY_LIMIT - size
     status = "FAIL" if size >= BUDGET_FAIL_BYTES else "WARN" if size >= BUDGET_WARN_BYTES else "OK"
@@ -105,14 +115,24 @@ def main() -> int:
     parser.add_argument("archives", type=Path, nargs="*")
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--archive-name", help="label the --binary row as its package archive")
-    parser.add_argument("--summary", type=Path)
+    parser.add_argument("--summary")
     args = parser.parse_args()
+    summary = None
+    if args.summary is not None:
+        if not args.summary.strip():
+            print(
+                "ERROR: --summary is empty; the shell did not expand GITHUB_STEP_SUMMARY "
+                "(in pwsh use $env:GITHUB_STEP_SUMMARY or set shell: bash)",
+                file=sys.stderr,
+            )
+            return 1
+        summary = Path(args.summary)
     try:
         if not args.archives and not args.binary:
             parser.error("provide an archive or --binary")
         for path in args.archives:
             check_archive(path)
-            if args.summary:
+            if summary:
                 members = []
                 if path.name.endswith(".tar.gz"):
                     with tarfile.open(path, "r:gz") as archive:
@@ -127,12 +147,13 @@ def main() -> int:
                     if normalized.split("/")[-1] in BINARY_NAMES and (
                         "/" not in normalized or normalized.startswith("./") and normalized.count("/") == 1
                     ):
-                        append_summary(args.summary, path.name, size)
+                        append_summary(summary, path.name, size)
                         break
         if args.binary:
             size = check_binary(args.binary)
-            if args.summary:
-                append_summary(args.summary, args.archive_name or args.binary.name, size)
+            report_binary_size(args.binary.name, size)
+            if summary:
+                append_summary(summary, args.archive_name or args.binary.name, size)
     except (OSError, EOFError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

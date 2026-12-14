@@ -41,6 +41,49 @@ class UpdateArchiveSizeTests(unittest.TestCase):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 checker.check_member("duduclaw", size, True)
 
+    def test_empty_summary_is_rejected_before_any_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "duduclaw.exe"
+            binary.write_bytes(b"x" * 2048)
+            before = sorted(path.name for path in root.iterdir())
+            binary_mtime = binary.stat().st_mtime_ns
+            for summary in ("", "   "):
+                with self.subTest(summary=summary):
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--binary", str(binary), "--summary", summary],
+                        capture_output=True, text=True, cwd=directory,
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("GITHUB_STEP_SUMMARY", result.stderr)
+                    self.assertNotIn("bytes", result.stdout)
+                    self.assertEqual(sorted(path.name for path in root.iterdir()), before)
+                    self.assertEqual(binary.stat().st_mtime_ns, binary_mtime)
+
+    def test_binary_stdout_reports_measured_size_and_summary_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "duduclaw.exe"
+            payload = b"x" * 1680
+            binary.write_bytes(payload)
+            summary = root / "summary.md"
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--binary", str(binary), "--summary", str(summary)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            size = len(payload)
+            self.assertIn(
+                f"{binary.name}: {size:,} bytes ({size / (1024 * 1024):.2f} MiB); "
+                f"warn at {checker.BUDGET_WARN_BYTES // (1024 * 1024)} MiB, "
+                f"fail at {checker.BUDGET_FAIL_BYTES // (1024 * 1024)} MiB, "
+                f"legacy limit {checker.LEGACY_BINARY_LIMIT:,} bytes",
+                result.stdout,
+            )
+            rows = [line for line in summary.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertIn(f"| duduclaw.exe | {size} |", rows[0])
+
     def test_binary_cli_summary_and_linux_tar_layout(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
