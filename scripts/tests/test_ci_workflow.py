@@ -1134,6 +1134,60 @@ class CiWorkflowTests(unittest.TestCase):
             (ROOT / "distribution/umbrel/duduclaw/umbrel-app.yml").read_text(),
         )
 
+    def test_windows_jobs_expand_runner_variables_in_bash(self):
+        # pwsh does not expand $GITHUB_* / $RUNNER_*. A step that runs on Windows
+        # and references those bash forms must use bash, unless its `if` keeps
+        # it off Windows.
+        bash_var = re.compile(r"(?<![:\w])\$\{?(GITHUB_|RUNNER_)[A-Z_]+")
+        non_windows_if = (
+            "runner.os == 'Linux'",
+            "runner.os == 'macOS'",
+            "matrix.os == 'ubuntu-latest'",
+            "matrix.os == 'macos-latest'",
+        )
+
+        def yaml_strings(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for item in value.values():
+                    yield from yaml_strings(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from yaml_strings(item)
+
+        offenders = []
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+            workflow_shell = ((workflow.get("defaults") or {}).get("run") or {}).get("shell") or ""
+            for job_name, job in (workflow.get("jobs") or {}).items():
+                if not isinstance(job, dict):
+                    continue
+                haystack = "\n".join((
+                    *yaml_strings(job.get("runs-on")),
+                    *yaml_strings((job.get("strategy") or {}).get("matrix")),
+                ))
+                if "windows" not in haystack.lower():
+                    continue
+                job_shell = ((job.get("defaults") or {}).get("run") or {}).get("shell") or workflow_shell
+                for step in job.get("steps") or []:
+                    run = step.get("run") or ""
+                    if not bash_var.search(run):
+                        continue
+                    shell = step.get("shell") or job_shell or ""
+                    if "bash" in shell:
+                        continue
+                    condition = step.get("if") or ""
+                    if any(token in condition for token in non_windows_if) and "windows" not in condition.lower():
+                        continue
+                    step_name = step.get("name") or run.splitlines()[0][:80]
+                    offenders.append(f"{path.name}: job {job_name}: step {step_name}")
+        self.assertEqual(
+            offenders,
+            [],
+            "bash-style runner variables on a Windows job without bash: " + "; ".join(offenders),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,6 +63,7 @@
 - Google Chat 與其他通道的送檔通知不再提到不存在的檔案面板。
 - 技能共享遇到同名技能時不再直接覆蓋，資料夾式技能也能共享。
 - `autopilot_list` 的計數包含停用中的規則。
+- 發版快取預熱的 Windows 大小檢查改用 bash 執行。原本在 PowerShell 下讀不到 `GITHUB_STEP_SUMMARY`，檢查通過後寫摘要時失敗，從 12-03 起每次都失敗；大小預算不變。`--summary` 收到空值時，大小檢查腳本會直接報錯並說明原因；用 `--binary` 檢查時也會印出實際位元組數。新增 CI 檢查：Windows 步驟若用 bash 寫法引用 `$GITHUB_*`／`$RUNNER_*` 變數，就必須指定 bash。
 
 ### Security
 
