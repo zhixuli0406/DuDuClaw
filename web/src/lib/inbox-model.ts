@@ -11,7 +11,7 @@
  */
 import type { RiskLevel } from './approval-risk';
 
-export type InboxItemType = 'approval' | 'install' | 'decision' | 'blocked' | 'budget' | 'failed_run';
+export type InboxItemType = 'approval' | 'install' | 'decision' | 'blocked' | 'budget' | 'failed_run' | 'notification';
 
 export interface InboxItem {
   /** Unique across all types — always prefixed with the type (`approval:<id>`). */
@@ -68,6 +68,7 @@ export const TYPE_URGENCY: Record<InboxItemType, number> = {
   install: 25,
   approval: 20,
   decision: 10,
+  notification: 5,
 };
 
 /** Parse an item timestamp to epoch ms, or null when absent/invalid. */
@@ -131,7 +132,7 @@ export function filterByTab(items: readonly InboxItem[], tab: InboxTab, ctx: Inb
       // current source set that is all types; the value of this tab is the
       // tri-bucket re-organisation (blockedBucket) + stuck-sort, not a narrower
       // population.
-      return items.filter((i) => i.actionable && tsMs(i) != null && (ctx.nowMs ?? Date.now()) - tsMs(i)! >= 24 * 60 * 60 * 1000);
+      return items.filter((i) => i.type !== 'notification' && i.actionable && tsMs(i) != null && (ctx.nowMs ?? Date.now()) - tsMs(i)! >= 24 * 60 * 60 * 1000);
     case 'all':
       return [...items];
   }

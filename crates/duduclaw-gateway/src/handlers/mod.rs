@@ -242,6 +242,7 @@ mod runs_rpc;
 mod runs_live;
 mod chat_sessions_rpc;
 mod chat_threads_rpc;
+mod member_notifications_rpc;
 mod owner_asks_rpc;
 mod bound_history_rpc;
 mod bound_runs_rpc;
@@ -673,6 +674,10 @@ impl MethodHandler {
 
         if method.split('.').next() == Some("owner_asks") {
             return boxed_frame(|| self.handle_owner_asks(method, params, ctx)).await;
+        }
+
+        if method.split('.').next() == Some("member_notifications") {
+            return boxed_frame(|| self.handle_member_notifications(method, params, ctx)).await;
         }
 
         // Migration review is gateway-owned; plugins cannot replace its gates.

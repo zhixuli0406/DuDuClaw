@@ -12,12 +12,15 @@ import {
   Check,
   ExternalLink,
 } from 'lucide-react';
-import { api, type ApprovalItem, type TaskInfo, type DecisionInfo, type InstallRequestInfo, type BudgetIncident, type UnifiedAuditEvent } from '@/lib/api';
+import { api, type ApprovalItem, type TaskInfo, type DecisionInfo, type InstallRequestInfo, type BudgetIncident, type UnifiedAuditEvent, type MemberNotification } from '@/lib/api';
 import { approvalListTitle, parseKnowledgeQuarantine, quarantineResultMessage } from '@/components/inbox/knowledge-quarantine';
 import { useConnectionStore } from '@/stores/connection-store';
 import { selectInboxCount, useApprovalsStore } from '@/stores/approvals-store';
 import { INBOX_INVALIDATIONS, subscribeInvalidations } from '@/lib/live-events';
 import { useAuthStore } from '@/stores/auth-store';
+import { useSystemStore } from '@/stores/system-store';
+import { notificationId } from '@/lib/member-notification-link';
+import { useConversationsStore } from '@/stores/conversations-store';
 import { excludeRecoveredChannelFailures, channelFailureChannel, resolveFailureAgentId, failedRunTitle, failedRunHref, failureRunId } from '@/lib/home-overview';
 import { toast, formatError } from '@/lib/toast';
 import { withBreakGlass } from '@/lib/break-glass';
@@ -46,6 +49,7 @@ import { InstallDetailPanel } from '@/components/inbox/InstallDetailPanel';
 import { NeedsHumanTaskPanel } from '@/components/inbox/NeedsHumanTaskPanel';
 import { DetailShell } from '@/components/inbox/DetailShell';
 import { OpenInChannelButton } from '@/components/inbox/OpenInChannelButton';
+import { SendMemberNotification } from '@/components/inbox/SendMemberNotification';
 import { TYPE_META } from '@/components/inbox/meta';
 import type { InboxRowLabels } from '@/components/inbox/InboxRow';
 import {
@@ -103,7 +107,7 @@ const FAILED_RUN_CAP = 30;
 
 const GROUP_OPTIONS: InboxGroupBy[] = ['none', 'type', 'agent', 'channel'];
 const SORT_OPTIONS: InboxSortBy[] = ['urgency', 'time', 'stuck'];
-const CATEGORY_OPTIONS: (InboxItemType | 'all')[] = ['all', 'approval', 'install', 'decision', 'blocked', 'budget', 'failed_run'];
+const CATEGORY_OPTIONS: (InboxItemType | 'all')[] = ['all', 'approval', 'install', 'decision', 'blocked', 'budget', 'failed_run', 'notification'];
 
 /** Split an array into fixed-size chunks (for concurrency-capped polling). */
 function chunked<T>(arr: readonly T[], size: number): T[][] {
@@ -119,11 +123,19 @@ interface RawEntry {
 }
 
 export function InboxPage() {
+  const userId = useAuthStore(s => s.user?.id);
+  const enterprise = useSystemStore(s => s.status?.edition_profile === 'enterprise');
+  // A different sign-in must never inherit previously projected notifications.
+  return <InboxPageContent key={userId} memberId={enterprise ? userId : undefined} />;
+}
+
+function InboxPageContent({ memberId }: { memberId?: string }) {
   const intl = useIntl();
   const t = useCallback((id: string) => intl.formatMessage({ id }), [intl]);
   const navigate = useNavigate();
   const isMobile = useIsMobile();
   const connectionState = useConnectionStore((s) => s.state);
+  const isAdmin = useAuthStore(s => s.user?.role === 'admin');
   const setInboxItems = useApprovalsStore((s) => s.setItems);
   const inboxCount = useApprovalsStore(selectInboxCount);
 
@@ -132,8 +144,12 @@ export function InboxPage() {
   // loaded entries and never re-reads the URL after that).
   const [searchParams, setSearchParams] = useSearchParams();
   const deepLinkItemRef = useRef(searchParams.get('item'));
+  const includedNotification = useRef(notificationId(deepLinkItemRef.current));
   const deepLinkAppliedRef = useRef(false);
   const [selectionReady, setSelectionReady] = useState(false);
+  const [loadedNotificationScope, setLoadedNotificationScope] = useState<string>();
+  const [notificationBefore, setNotificationBefore] = useState<string>();
+  const [nextNotificationPage, setNextNotificationPage] = useState<string>();
 
   const loadSeq = useRef(0);
   const [entries, setEntries] = useState<RawEntry[]>([]);
@@ -198,7 +214,7 @@ export function InboxPage() {
     const denied = inboxSourcesDeniedFor(useAuthStore.getState().user?.role);
     const unlessDenied = <T,>(src: InboxRoleGatedSource, run: () => Promise<T>) =>
       denied.has(src) ? Promise.resolve(null) : run().catch(note);
-    const [approvalsRes, budgetRes, tasksRes, needsHumanRes, agentsRes, failedRes, installRes] = await Promise.all([
+    const [approvalsRes, budgetRes, tasksRes, needsHumanRes, agentsRes, failedRes, installRes, notificationsRes] = await Promise.all([
       unlessDenied('approvals', () => api.approvals.list()),
       unlessDenied('budget', () => api.budget.incidents()),
       // Non-admins: `tasks.list` fans out over the viewer's bound agents
@@ -214,6 +230,7 @@ export function InboxPage() {
       // Install approval requests actionable by this viewer (manager/admin).
       // Employees are refused by design (Bug#3) — skipped via `unlessDenied`.
       unlessDenied('installs', () => api.installRequests.list()),
+      memberId ? api.memberNotifications.list(notificationBefore ? undefined : includedNotification.current, notificationBefore).catch(note) : null,
     ]);
     // L2: a fanned-out task list can come back partial (one bound agent's
     // request failed) — keep its rows, but say part of the Inbox is missing.
@@ -221,12 +238,29 @@ export function InboxPage() {
     if (needsHumanRes?.partial_error != null) note(needsHumanRes.partial_error);
     if (seq !== loadSeq.current) return firstFailure == null;
     setLoadError(firstFailure);
+    setLoadedNotificationScope(memberId);
+    setNextNotificationPage(notificationsRes?.next_before ?? undefined);
 
     const nameMap: Record<string, string> = {};
     for (const a of agentsRes?.agents ?? []) nameMap[a.name] = a.display_name || a.name;
     setAgentNames(nameMap);
 
     const merged: RawEntry[] = [];
+
+    for (const notification of notificationsRes?.items ?? []) {
+      if (notification.kind !== 'webchat_session') continue;
+      merged.push({
+        raw: notification,
+        item: {
+          id: `notification:${notification.id}`,
+          type: 'notification',
+          title: intl.formatMessage({ id: 'inbox.notification.threadTitle' }),
+          timestamp: notification.written_at,
+          urgency: TYPE_URGENCY.notification,
+          actionable: notification.read_at == null,
+        },
+      });
+    }
 
     for (const a of approvalsRes?.approvals ?? []) {
       merged.push({
@@ -368,7 +402,7 @@ export function InboxPage() {
       setEntries([...merged, ...decisionEntries]);
     }
     return firstFailure == null;
-  }, [intl]);
+  }, [intl, memberId, notificationBefore]);
 
   useEffect(() => {
     if (connectionState !== 'authenticated') return;
@@ -378,14 +412,19 @@ export function InboxPage() {
       ++loadSeq.current;
     });
     const fallback = setInterval(() => { void load(); }, 5 * 60_000);
+    const refreshOnFocus = () => { void load(); };
+    if (memberId) window.addEventListener('focus', refreshOnFocus);
     return () => {
       ++loadSeq.current;
       unsubscribe();
       clearInterval(fallback);
+      if (memberId) window.removeEventListener('focus', refreshOnFocus);
     };
-  }, [connectionState, load]);
+  }, [connectionState, load, memberId]);
 
-  const items = useMemo(() => entries.map((e) => e.item), [entries]);
+  const visibleEntries = useMemo(() => memberId && connectionState === 'authenticated'
+    ? entries : entries.filter(e => e.item.type !== 'notification'), [entries, memberId, connectionState]);
+  const items = useMemo(() => visibleEntries.map((e) => e.item), [visibleEntries]);
   const nonArchived = useMemo(() => excludeArchived(items, archived), [items, archived]);
 
   // Pending badge = actionable, non-archived, not-yet-processed items — a
@@ -394,31 +433,54 @@ export function InboxPage() {
     if (!loading) {
       const current = actionableInboxItems(items, processed, archived);
       // A partial refresh cannot prove that previously seen work disappeared.
-      const missing = loadError == null ? [] : useApprovalsStore.getState().items.filter((old) => !items.some((item) => item.id === old.id));
+      const missing = loadError == null ? [] : useApprovalsStore.getState().items.filter((old) =>
+        old.type !== 'notification' && !items.some((item) => item.id === old.id));
       setInboxItems(actionableInboxItems([...current, ...missing], processed, archived));
     }
   }, [items, archived, processed, loading, loadError, setInboxItems]);
 
-  const findEntry = useCallback((id: string) => entries.find((e) => e.item.id === id), [entries]);
+  const findEntry = useCallback((id: string) => visibleEntries.find((e) => e.item.id === id), [visibleEntries]);
+
+  const setNotificationRead = useCallback(async (ids: readonly string[], value: boolean) => {
+    let failed = false;
+    for (const id of ids) {
+      if (useAuthStore.getState().user?.id !== memberId) return;
+      try { await api.memberNotifications.setRead(id, value); }
+      catch { failed = true; }
+    }
+    if (useAuthStore.getState().user?.id !== memberId) return;
+    if (failed) toast.error(t('inbox.notification.unavailable'));
+    await load();
+  }, [load, memberId, t]);
 
   // ── State mutators ──────────────────────────────────────────────────────────
   const markRead = useCallback((id: string) => {
+    const memberItem = notificationId(id);
+    if (memberItem) {
+      if (findEntry(id)?.item.actionable) void setNotificationRead([memberItem], true);
+      return;
+    }
     setRead((prev) => {
       if (prev.has(id)) return prev;
       const next = withId(prev, id);
       persistIdSet(READ_KEY, next);
       return next;
     });
-  }, []);
+  }, [findEntry, setNotificationRead]);
 
   const markUnread = useCallback((id: string) => {
+    const memberItem = notificationId(id);
+    if (memberItem) {
+      void setNotificationRead([memberItem], false);
+      return;
+    }
     setRead((prev) => {
       if (!prev.has(id)) return prev;
       const next = withoutId(prev, id);
       persistIdSet(READ_KEY, next);
       return next;
     });
-  }, []);
+  }, [setNotificationRead]);
 
   const archive = useCallback(
     (item: InboxItem) => {
@@ -547,15 +609,17 @@ export function InboxPage() {
   // (aggregate) paint is not retried once the deferred decisions poll lands,
   // so it never fights a manual selection made in between.
   useEffect(() => {
-    if (loading || deepLinkAppliedRef.current) return;
+    if (loading || deepLinkAppliedRef.current
+      || (includedNotification.current && (!memberId || loadedNotificationScope !== memberId))) return;
     deepLinkAppliedRef.current = true;
     const param = deepLinkItemRef.current;
     if (param) {
-      const match = entries.find((e) => e.item.id === param || e.item.id.endsWith(`:${param}`));
+      const match = visibleEntries.find((e) => e.item.id === param || (e.item.type !== 'notification' && e.item.id.endsWith(`:${param}`)));
       if (match) select(match.item);
+      else if (includedNotification.current) toast.error(t('inbox.notification.unavailable'));
     }
     setSelectionReady(true);
-  }, [loading, entries, select]);
+  }, [loading, visibleEntries, select, memberId, loadedNotificationScope, t]);
 
   // Mirror the open item back into the URL so the current view is
   // bookmarkable/shareable (H5). `replace: true` avoids stacking a history
@@ -574,15 +638,20 @@ export function InboxPage() {
   }, [selectedId, selectionReady, searchParams, setSearchParams]);
 
   const markAllRead = useCallback(() => {
+    const pending = nonArchived.flatMap(item => {
+      const id = item.actionable ? notificationId(item.id) : undefined;
+      return id ? [id] : [];
+    });
+    if (pending.length > 0) void setNotificationRead(pending, true);
     setRead((prev) => {
       let next = prev;
-      for (const it of nonArchived) if (!next.has(it.id)) next = withId(next, it.id);
+      for (const it of nonArchived) if (it.type !== 'notification' && !next.has(it.id)) next = withId(next, it.id);
       persistIdSet(READ_KEY, next);
       return next;
     });
-  }, [nonArchived]);
+  }, [nonArchived, setNotificationRead]);
 
-  const isUnread = useCallback((item: InboxItem) => !read.has(item.id), [read]);
+  const isUnread = useCallback((item: InboxItem) => item.type === 'notification' ? item.actionable : !read.has(item.id), [read]);
   const isProcessed = useCallback((item: InboxItem) => processed.has(item.id), [processed]);
 
   // ── Tab population + grouping ────────────────────────────────────────────────
@@ -590,7 +659,11 @@ export function InboxPage() {
   // processed item out entirely; every other tab keeps it (sunk to the
   // bottom via `sinkProcessed` below) rather than hiding it outright.
   const tabItems = useMemo(() => {
-    const base = filterByTab(nonArchived, prefs.tab, { readIds: read });
+    const readIds = new Set(read);
+    for (const item of nonArchived) {
+      if (item.type === 'notification' && !item.actionable) readIds.add(item.id);
+    }
+    const base = filterByTab(nonArchived, prefs.tab, { readIds });
     return ACTION_QUEUE_TABS.includes(prefs.tab) ? excludeProcessed(base, processed) : base;
   }, [nonArchived, prefs.tab, read, processed]);
   const filtered = useMemo(() => {
@@ -714,6 +787,23 @@ export function InboxPage() {
 
   const selectedEntry = selectedId ? findEntry(selectedId) : undefined;
 
+  const openNotification = useCallback(async (id: string) => {
+    try {
+      const { source } = await api.memberNotifications.open(id);
+      if (useAuthStore.getState().user?.id !== memberId) return;
+      if (source.kind !== 'webchat_session') throw new Error();
+      const resumed = await useConversationsStore.getState().resume({
+        session_id: source.session_id, agent_id: source.agent_id,
+        title: '', channel: 'webchat', last_active: '', turns: 0, tokens: 0,
+      });
+      if (!resumed) throw new Error();
+      if (useAuthStore.getState().user?.id === memberId) navigate('/chat');
+    } catch {
+      toast.error(t('inbox.notification.unavailable'));
+      void load();
+    }
+  }, [load, memberId, navigate, t]);
+
   // ── Detail pane body ─────────────────────────────────────────────────────────
   const detailBody = useMemo<ReactNode>(() => {
     if (!selectedEntry) return null;
@@ -730,6 +820,12 @@ export function InboxPage() {
       </DetailShell>;
     }
     switch (item.type) {
+      case 'notification':
+        return <DetailShell icon={TYPE_META.notification.icon} title={item.title} typeLabel={typeLabel}>
+          <Button variant="outline" onClick={() => void openNotification((raw as MemberNotification).id)}>
+            {t('inbox.notification.open')}
+          </Button>
+        </DetailShell>;
       case 'approval':
         return (
           <ApprovalDetailPanel
@@ -849,7 +945,7 @@ export function InboxPage() {
           </DetailShell>
         );
     }
-  }, [selectedEntry, agentName, decide, decideErrors, markProcessed, navigate, archive, processed, outcomes, taskOutcomes, intl, t]);
+  }, [selectedEntry, agentName, decide, decideErrors, markProcessed, navigate, archive, processed, outcomes, taskOutcomes, intl, t, openNotification]);
 
   // ── Left column: header + tabs + list ────────────────────────────────────────
   const listColumn = (
@@ -859,6 +955,7 @@ export function InboxPage() {
         <h1 className="truncate text-sm font-medium">{t('inbox.title')}</h1>
         <span className="font-mono text-xs tabular-nums text-muted-foreground">{inboxCount}</span>
         <div className="ml-auto flex items-center gap-1">
+          {memberId && isAdmin && connectionState === 'authenticated' && <SendMemberNotification agents={agentNames} onChange={() => void load()} />}
           {undoStack.length > 0 && (
             <Button variant="ghost" size="icon-sm" onClick={undo} title={t('inbox.undo')} aria-label={t('inbox.undo')}>
               <Undo2 />
@@ -1007,6 +1104,15 @@ export function InboxPage() {
                 <Empty icon={InboxIcon} title={t(inboxCount === 0 ? 'inbox.empty' : 'inbox.emptyTab')} variant="dashed" className="mt-6" />
               }
             />
+            {memberId && prefs.tab === 'all' && (notificationBefore || nextNotificationPage) &&
+              <div className="flex flex-wrap justify-end gap-2 px-2 py-3">
+                {notificationBefore && <Button variant="ghost" size="sm" onClick={() => setNotificationBefore(undefined)}>
+                  {t('inbox.notification.latest')}
+                </Button>}
+                {nextNotificationPage && <Button variant="ghost" size="sm" onClick={() => setNotificationBefore(nextNotificationPage)}>
+                  {t('inbox.notification.older')}
+                </Button>}
+              </div>}
           </>
         )}
       </div>

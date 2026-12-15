@@ -522,6 +522,8 @@ impl SessionManager {
         let _ = conn.execute("ALTER TABLE session_messages ADD COLUMN process_json TEXT NULL", []);
 
         Self::m188_member_threads_v1(conn)?;
+        crate::member_notifications::migrate(conn)
+            .map_err(|e| DuDuClawError::Gateway(format!("member inbox schema: {e}")))?;
 
         Ok(())
     }
