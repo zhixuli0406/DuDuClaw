@@ -32,7 +32,7 @@ type Props = Partial<React.ComponentProps<typeof ToolPermissionMatrix>>;
 
 function renderMatrix(props: Props = {}) {
   const onApply = vi.fn();
-  const utils = render(
+  const view = (current: Props) => (
     <IntlProvider messages={en} locale="en" defaultLocale="en">
       <ToolPermissionMatrix
         agentName="Quote Bot"
@@ -41,11 +41,12 @@ function renderMatrix(props: Props = {}) {
         approvalRequiredTools={[]}
         isAdmin
         onApply={onApply}
-        {...props}
+        {...current}
       />
-    </IntlProvider>,
+    </IntlProvider>
   );
-  return { onApply, ...utils };
+  const utils = render(view(props));
+  return { onApply, ...utils, updateProps: (next: Props) => utils.rerender(view({ ...props, ...next })) };
 }
 
 // Base UI marks a disabled checkbox with `disabled` and/or `aria-disabled`.
@@ -258,6 +259,37 @@ describe('third-party permission groups', () => {
     await user.click(screen.getByRole('button', { name: 'Save' }));
     await user.click(await screen.findByRole('button', { name: 'Confirm and save' }));
     expect(onApply).toHaveBeenCalledWith({ action_rules: [{ tool: 'mcp__crm__put', verdict: 'allow' }] });
+  });
+
+  it('reads back editability after saving and leaves the other tool on the same server blocked', async () => {
+    const blocked = { verdict: 'block', reason: 'rule_tool_exact', editable_ask: false } as const;
+    const otherRule = { tool: 'mcp__crm__get', verdict: 'block' } as const;
+    thirdRows([thirdRow(blocked), thirdRow({ tool: 'get', ...blocked })]);
+    const user = userEvent.setup();
+    const { onApply, updateProps } = renderMatrix({ agentId: 'bot', actionRules: [
+      { tool: 'mcp__crm__put', verdict: 'block' }, otherRule,
+    ] });
+    await screen.findByRole('region', { name: 'Third-party tools · crm' });
+    expect(isDisabled(approval('crm.put'))).toBe(true);
+
+    await user.click(use('crm.put'));
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await user.click(await screen.findByRole('button', { name: 'Confirm and save' }));
+    expect(onApply).toHaveBeenLastCalledWith({ action_rules: [otherRule] });
+    expect(api.tools.thirdPartyRows).toHaveBeenCalledTimes(1);
+
+    thirdRows([thirdRow(), thirdRow({ tool: 'get', ...blocked })]);
+    updateProps({ actionRules: [otherRule], thirdPartyRefreshKey: 1 });
+    await screen.findByRole('region', { name: 'Third-party tools · crm' });
+    expect(api.tools.thirdPartyRows).toHaveBeenCalledTimes(2);
+    expect(approval('crm.put')).toBeChecked();
+    expect(isDisabled(approval('crm.put'))).toBe(false);
+    expect(use('crm.get')).not.toBeChecked();
+
+    await user.click(approval('crm.put'));
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await user.click(await screen.findByRole('button', { name: 'Confirm and save' }));
+    expect(onApply).toHaveBeenLastCalledWith({ action_rules: [otherRule, { tool: 'mcp__crm__put', verdict: 'allow' }] });
   });
 
   it.each(['rule_effect', 'rule_tool_wildcard'] as const)('explains %s locks and never loosens a block', async (reason) => {

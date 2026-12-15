@@ -420,6 +420,7 @@ function EditAgentPageContent() {
   const [permTab, setPermTab] = useState<'matrix' | 'history'>('matrix');
   // Bumped when the table's change was sent, so the history tab reloads.
   const [permHistoryKey, setPermHistoryKey] = useState(0);
+  const [thirdPartyRefreshKey, setThirdPartyRefreshKey] = useState(0);
 
   // DB — configured read-only SQL data sources, for the "可使用的資料庫來源"
   // checkbox list. `null` means either "not loaded yet" or "the operator
@@ -1027,6 +1028,10 @@ function EditAgentPageContent() {
         // navigates away — the header SettingsSaveState is the only feedback.
         if (payload.reports_to && !canSelectAgent(payload.reports_to)) throw new Error(intl.formatMessage({ id: 'common.error' }));
         const res = await updateAgent(agent.name, payload as AgentUpdateParams);
+        if (payload.capabilities?.action_rules !== undefined) {
+          if (!res?.success) throw new Error(intl.formatMessage({ id: 'common.error' }));
+          setThirdPartyRefreshKey((key) => key + 1);
+        }
         sectionsSaved = true;
         if (res?.success && payload.odoo?.allowed_actions) {
           const sentActions = payload.odoo.allowed_actions;
@@ -1506,6 +1511,7 @@ function EditAgentPageContent() {
                   deniedTools={caps.denied_tools}
                   approvalRequiredTools={caps.approval_required_tools}
                   actionRules={caps.action_rules}
+                  thirdPartyRefreshKey={thirdPartyRefreshKey}
                   isAdmin={isAdmin}
                   onApply={(next) => {
                     if (next.action_rules) updateCap('action_rules', next.action_rules);
