@@ -97,6 +97,7 @@ impl Row {
     pub fn deliver(
         mut self,
         conn: &Connection,
+        target: &Target<'_>,
         now: &str,
         mark_read: Option<bool>,
     ) -> rusqlite::Result<Item> {
@@ -108,13 +109,24 @@ impl Row {
                     None
                 };
             }
-            conn.execute(
+            let updated = conn.execute(
                 "UPDATE member_notifications SET
                     delivered_at=COALESCE(delivered_at, ?2),
                     read_at=?3, first_read_at=COALESCE(first_read_at, ?3)
-                 WHERE id=?1",
-                params![self.id, now, self.read_at],
+                 WHERE id=?1 AND tenant_id=?4 AND recipient_id=?5 AND department IS ?6
+                   AND canceled_at IS NULL",
+                params![
+                    self.id,
+                    now,
+                    self.read_at,
+                    target.tenant,
+                    target.recipient,
+                    target.department
+                ],
             )?;
+            if updated == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
         }
         Ok(Item {
             id: self.id,

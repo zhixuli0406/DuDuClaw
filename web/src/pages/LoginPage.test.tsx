@@ -235,6 +235,39 @@ describe('Google sign-in (S-13)', () => {
     expect(screen.getByRole('button', { name: en['login.google.button'] })).toBeEnabled();
   });
 
+  it('keeps only the current notification return and clears it on browser back', async () => {
+    const key = 'duduclaw:login:notification-return';
+    const from = '/inbox?item=notification%3A11111111-1111-4111-8111-111111111111';
+    const authorization_url = 'https://accounts.google.com/o/oauth2/v2/auth?state=fixture';
+    const assign = vi.fn();
+    const returnsAtStart: Array<string | null> = [];
+    vi.stubGlobal('location', { ...window.location, assign });
+    fetchMock.mockImplementation((url: string) => {
+      if (!url.endsWith('/start')) return reply({ google: 'available' });
+      returnsAtStart.push(sessionStorage.getItem(key));
+      return returnsAtStart.length === 1
+        ? reply({}, 429)
+        : reply({ authorization_url });
+    });
+    render(<IntlProvider locale="en" messages={en}><MemoryRouter initialEntries={[{ pathname: '/login', state: { from } }]}>
+      <LoginPage />
+    </MemoryRouter></IntlProvider>);
+    const google = await screen.findByRole('button', { name: en['login.google.button'] });
+    sessionStorage.setItem(key, '/inbox?item=notification%3A22222222-2222-4222-8222-222222222222');
+    fireEvent.click(google);
+    expect(await screen.findByRole('alert')).toHaveTextContent(en['login.google.result.incomplete']);
+    expect(returnsAtStart).toEqual([null]);
+    expect(sessionStorage.getItem(key)).toBeNull();
+
+    fireEvent.click(google);
+    await waitFor(() => expect(assign).toHaveBeenCalledWith(authorization_url));
+    expect(returnsAtStart).toEqual([null, null]);
+    expect(sessionStorage.getItem(key)).toBe(from);
+    fireEvent(window, new PageTransitionEvent('pageshow', { persisted: true }));
+    expect(sessionStorage.getItem(key)).toBeNull();
+    expect(google).toBeEnabled();
+  });
+
   function callback() {
     window.history.replaceState({ usr: { marker: 'preserved' }, key: 'router-key', idx: 2 }, '', '/login?lang=en#gsi=secret_ticket-123');
   }

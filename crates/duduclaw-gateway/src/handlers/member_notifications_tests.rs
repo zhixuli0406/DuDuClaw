@@ -148,6 +148,59 @@ async fn list(gateway: &MethodHandler, who: &UserContext) -> Vec<Value> {
         .clone()
 }
 
+#[test]
+fn member_notifications_delivery_update_rechecks_target_and_cancellation() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    store::migrate(&conn).unwrap();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let target = Target {
+        tenant: "tenant",
+        recipient: "member",
+        department: None,
+    };
+    let source = Source {
+        agent: "sales".into(),
+        id: "session".into(),
+        generation: "created".into(),
+    };
+    let receipt = store::send(&tx, &target, "admin", "event", &source, "written")
+        .unwrap()
+        .unwrap();
+    let get_row = || store::get(&tx, &target, &receipt.id).unwrap().unwrap();
+
+    for (tenant, recipient, department) in [
+        ("other-tenant", target.recipient, target.department),
+        (target.tenant, "other-member", target.department),
+        (target.tenant, target.recipient, Some("other-department")),
+    ] {
+        let wrong = Target {
+            tenant,
+            recipient,
+            department,
+        };
+        assert!(matches!(
+            get_row().deliver(&tx, &wrong, "wrong", Some(true)),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        ));
+    }
+
+    let item = get_row().deliver(&tx, &target, "delivered", None).unwrap();
+    assert_eq!(item.delivered_at, "delivered");
+    assert_eq!(item.read_at, None);
+
+    let row = get_row();
+    store::cancel(&tx, target.tenant, "admin", &receipt.id, "canceled")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        row.deliver(&tx, &target, "after-cancel", Some(true)),
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    ));
+    tx.commit().unwrap();
+}
+
 #[tokio::test]
 async fn member_notifications_explicit_recipient_replay_cancel_and_restart() {
     let f = Fixture::new();

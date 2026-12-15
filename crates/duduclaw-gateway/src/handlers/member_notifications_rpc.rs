@@ -328,7 +328,9 @@ impl MethodHandler {
                         }
                         let source_id = row.source.id.clone();
                         let agent_id = row.source.agent.clone();
-                        let item = row.deliver(tx, &now, mark_read).map_err(|_| UNAVAILABLE)?;
+                        let item = row
+                            .deliver(tx, &target, &now, mark_read)
+                            .map_err(|_| UNAVAILABLE)?;
                         Ok(Some((item, source_id, agent_id)))
                     })
                     .unwrap_or(Ok(None))
