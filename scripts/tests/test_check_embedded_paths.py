@@ -27,8 +27,8 @@ class EmbeddedPathsTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
-    def run_check(self, copies="", stage=None):
-        self.write("Dockerfile", "FROM base AS frontend\nCOPY scripts/ scripts/\n"
+    def run_check(self, copies="", stage=None, web_stage=None, web_copies=""):
+        self.write("Dockerfile", "FROM base AS frontend\nWORKDIR /build/web\nCOPY scripts/ scripts/\n" + web_copies +
                    "FROM base AS rust-builder\nCOPY crates/ crates/\n" + copies +
                    "FROM base AS runtime\nCOPY scripts/ scripts/\n")
         out = io.StringIO()
@@ -36,8 +36,72 @@ class EmbeddedPathsTest(unittest.TestCase):
             args = [str(self.root), str(self.dockerfile)]
             if stage is not None:
                 args.extend(["--stage", stage])
+            if web_stage is not None:
+                args.extend(["--web-stage", web_stage])
             code = check.main(args)
         return code, out.getvalue()
+
+    def test_external_web_import_not_copied_fails(self):
+        self.write("web/src/page.ts", '// source\nimport cases from "../../crates/core/cases.json";')
+        code, out = self.run_check(web_stage="frontend")
+        self.assertEqual(code, 1)
+        self.assertIn("web import not copied into frontend: web/src/page.ts:2 -> crates/core/cases.json", out)
+        self.assertEqual(self.run_check()[0], 0)
+
+    def test_external_web_import_copied_to_matching_path_passes(self):
+        self.write("web/src/page.ts", 'import cases from "../../crates/core/cases.json";')
+        for copy in ("COPY crates/ /build/crates/\n", "COPY crates/ ../crates/\n",
+                     "COPY crates/core/cases.json /build/crates/core/cases.json\n",
+                     "COPY crates/core/cases.json /build/crates/core/\n"):
+            with self.subTest(copy=copy):
+                code, out = self.run_check(web_stage="frontend", web_copies=copy)
+                self.assertEqual(code, 0, out)
+                self.assertIn("OK", out)
+
+    def test_external_web_import_wrong_destination_fails(self):
+        self.write("web/src/page.ts", 'import cases from "../../crates/core/cases.json";')
+        for copy in ("COPY crates/ /wrong/crates/\n", "COPY crates/ crates/\n",
+                     "COPY --from=other crates/ /build/crates/\n",
+                     "COPY crates-other/ /build/crates/\n"):
+            with self.subTest(copy=copy):
+                code, out = self.run_check(web_stage="frontend", web_copies=copy)
+                self.assertEqual(code, 1, out)
+                self.assertIn("web import not copied", out)
+
+    def test_internal_web_imports_are_ignored(self):
+        self.write("web/src/page.ts", 'import local from "./local";\nexport { value } from "../value";')
+        code, out = self.run_check(web_stage="frontend")
+        self.assertEqual(code, 0, out)
+
+    def test_unknown_web_stage_fails(self):
+        code, out = self.run_check(web_stage="unknown")
+        self.assertEqual(code, 1)
+        self.assertIn("Docker stage not found: unknown", out)
+
+    def test_web_import_forms_and_extensions(self):
+        forms = ('import cases from "../../crates/cases.json";',
+                 "export { cases } from '../../crates/cases.json';",
+                 'const cases = import("../../crates/cases.json");',
+                 "const cases = require('../../crates/cases.json');")
+        for extension in ("ts", "tsx", "js", "jsx", "mts", "cts"):
+            self.write(f"web/src/page.{extension}", "\n".join(forms))
+        code, out = self.run_check(web_stage="frontend")
+        self.assertEqual(code, 1)
+        for extension in ("ts", "tsx", "js", "jsx", "mts", "cts"):
+            for line in range(1, 5):
+                self.assertIn(f"web/src/page.{extension}:{line} -> crates/cases.json", out)
+
+    def test_web_comments_and_unrelated_strings_are_ignored(self):
+        self.write("web/src/page.ts", '// import cases from "../../missing";\n'
+                   '/* export { cases } from "../../missing";\n'
+                   'require("../../missing"); */\n'
+                   '`import cases from "../../missing"`;\n'
+                   'const url = "https://example.com";\n'
+                   'import /* comment */ cases from "../../crates/cases.json";')
+        code, out = self.run_check(web_stage="frontend")
+        self.assertEqual(code, 1)
+        self.assertIn("page.ts:6 -> crates/cases.json", out)
+        self.assertNotIn("-> missing", out)
 
     def test_covered_external_include_passes(self):
         self.write("crates/cli/src/main.rs", 'include_str!(\n"../../../scripts/./googlechat/bootstrap.sh"\n);')
