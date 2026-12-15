@@ -117,6 +117,11 @@ def web_import_misses(root, dockerfile, stage):
                 if target == path or (is_dir and target.is_relative_to(path)):
                     actual = posixpath.normpath(posixpath.join(destination, target.relative_to(path).as_posix()))
                     if actual == expected:
+                        # A directory COPY proves the path mapping, not that a
+                        # literal JSON import has a file in the build context.
+                        if target.suffix == ".json" and not target.is_file():
+                            line = text.count("\n", 0, match.start()) + 1
+                            missing.append(f"web import source file missing: {source.relative_to(root)}:{line} -> {relative}")
                         break
             else:
                 line = text.count("\n", 0, match.start()) + 1

@@ -50,6 +50,7 @@ class EmbeddedPathsTest(unittest.TestCase):
 
     def test_external_web_import_copied_to_matching_path_passes(self):
         self.write("web/src/page.ts", 'import cases from "../../crates/core/cases.json";')
+        self.write("crates/core/cases.json", "[]")
         for copy in ("COPY crates/ /build/crates/\n", "COPY crates/ ../crates/\n",
                      "COPY crates/core/cases.json /build/crates/core/cases.json\n",
                      "COPY crates/core/cases.json /build/crates/core/\n"):
@@ -57,6 +58,13 @@ class EmbeddedPathsTest(unittest.TestCase):
                 code, out = self.run_check(web_stage="frontend", web_copies=copy)
                 self.assertEqual(code, 0, out)
                 self.assertIn("OK", out)
+
+    def test_external_json_import_missing_inside_copied_directory_fails(self):
+        self.write("web/src/page.ts", 'import cases from "../../crates/core/cases.json";')
+        (self.root / "crates/core").mkdir()
+        code, out = self.run_check(web_stage="frontend", web_copies="COPY crates/ /build/crates/\n")
+        self.assertEqual(code, 1)
+        self.assertIn("web import source file missing: web/src/page.ts:1 -> crates/core/cases.json", out)
 
     def test_external_web_import_wrong_destination_fails(self):
         self.write("web/src/page.ts", 'import cases from "../../crates/core/cases.json";')
