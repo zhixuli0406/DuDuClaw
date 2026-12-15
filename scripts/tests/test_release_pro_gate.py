@@ -4,9 +4,11 @@ v1.76.1 was cut from a worktree without the private checkout; every
 enterprise step was skipped silently and enterprise installs stayed on
 v1.76.0 (2026-10-27). These tests pin the two blocks that now prevent that.
 """
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -35,12 +37,16 @@ class ReleaseProGateTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.home.mkdir()
         self.bin.mkdir()
+        (self.bin / "python3").symlink_to(sys.executable)
+        self.checker = self.root / "commercial/duduclaw-pro-gateway/check_embedded_paths.py"
+        self.checker_log = self.root / "embedded-paths.log"
 
     def provide_prerequisites(self):
         script = self.root / "commercial/duduclaw-pro-gateway/build-image.sh"
         script.parent.mkdir(parents=True)
         script.write_text("#!/bin/sh\n")
         script.chmod(0o755)
+        self.write_checker()
         key = self.home / ".minisign/duduclaw-pro-release.key"
         key.parent.mkdir()
         key.write_text("key")
@@ -49,6 +55,17 @@ class ReleaseProGateTests(unittest.TestCase):
         self.fake_tool("docker")
         # `gcloud auth list --format=value(account)` prints the active account.
         self.fake_tool("gcloud", "echo deployer@example.iam.gserviceaccount.com")
+
+    def write_checker(self, exit_code=0):
+        message = ("Missing embedded path: tests/fixtures/fingerprint_migration_v1.json"
+                   if exit_code else "Embedded path check OK: test fixture")
+        self.checker.write_text(
+            'import json, sys\n'
+            'with open("embedded-paths.log", "a") as log:\n'
+            '    log.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+            f'print({message!r})\n'
+            f'sys.exit({exit_code})\n'
+        )
 
     def fake_tool(self, name: str, body: str = "exit 0"):
         path = self.bin / name
@@ -71,12 +88,49 @@ class ReleaseProGateTests(unittest.TestCase):
         self.assertNotIn("REACHED_NEXT_STAGE", result.stdout)
         self.assertIn("commercial/duduclaw-pro-gateway", result.stdout)
         self.assertIn("DUDUCLAW_RELEASE_WITHOUT_PRO=1", result.stdout)
+        self.assertNotIn("check_embedded_paths.py", result.stdout)
+        self.assertFalse(self.checker_log.exists())
 
     def test_complete_prerequisites_continue_with_enterprise_on(self):
         self.provide_prerequisites()
         result = self.run_bash(PREFLIGHT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("REACHED_NEXT_STAGE PRO_RELEASE=1", result.stdout)
+        self.assertEqual([json.loads(line) for line in self.checker_log.read_text().splitlines()], [[
+            ".", "commercial/duduclaw-pro-gateway/Dockerfile", "--context-script",
+            "commercial/duduclaw-pro-gateway/build-image.sh",
+        ]])
+
+    def test_embedded_path_miss_stops_before_next_stage(self):
+        self.provide_prerequisites()
+        self.write_checker(exit_code=1)
+        result = self.run_bash(PREFLIGHT)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("REACHED_NEXT_STAGE", result.stdout)
+        self.assertIn("Missing embedded path: tests/fixtures/fingerprint_migration_v1.json", result.stdout)
+        self.assertIn("Error: the enterprise image build context is missing files", result.stdout)
+        self.assertIn("Dockerfile COPY", result.stdout)
+        self.assertIn("DUDUCLAW_RELEASE_WITHOUT_PRO=1", result.stdout)
+
+    def test_present_checkout_without_checker_stops_before_next_stage(self):
+        self.provide_prerequisites()
+        self.checker.unlink()
+        result = self.run_bash(PREFLIGHT)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("REACHED_NEXT_STAGE", result.stdout)
+        self.assertIn("check_embedded_paths.py (update the private checkout", result.stdout)
+        self.assertFalse(self.checker_log.exists())
+
+    def test_missing_prerequisite_stops_before_failing_checker_runs(self):
+        self.provide_prerequisites()
+        self.write_checker(exit_code=1)
+        (self.home / ".minisign/duduclaw-pro-release.key").unlink()
+        result = self.run_bash(PREFLIGHT)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("REACHED_NEXT_STAGE", result.stdout)
+        self.assertIn("enterprise release prerequisites are missing", result.stdout)
+        self.assertIn("Pro signing key", result.stdout)
+        self.assertFalse(self.checker_log.exists())
 
     def test_missing_stripper_stops_before_release_and_override_is_supported(self):
         self.provide_prerequisites()
@@ -102,6 +156,7 @@ class ReleaseProGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("REACHED_NEXT_STAGE PRO_RELEASE=0", result.stdout)
         self.assertIn("NO enterprise assets", result.stdout)
+        self.assertFalse(self.checker_log.exists())
 
     def git(self, *args: str):
         subprocess.run(["git", "-C", str(self.root / "commercial"), *args], check=True,

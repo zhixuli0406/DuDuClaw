@@ -29,7 +29,8 @@
 # Steps (bump mode):
 #   1. Validate arguments and clean working tree
 #   2. Print platform version audit (minor/major only)
-#   3. Preflight main macOS + Windows CI, enterprise prerequisites and branch
+#   3. Preflight main macOS + Windows CI, enterprise prerequisites (incl. the
+#      pro image embedded-path check) and branch
 #   4. Verify/install signed delivery assertion (automatic for hotfix)
 #   5. Bump every manifest, assert versions, move curated CHANGELOG notes
 #   6. cargo check workspace + commercial; re-resolve desktop Cargo.lock
@@ -526,6 +527,10 @@ else
     PRO_MISSING=()
     [[ -x "commercial/duduclaw-pro-gateway/build-image.sh" ]] \
         || PRO_MISSING+=("commercial/duduclaw-pro-gateway checkout (private repository)")
+    if [[ -x "commercial/duduclaw-pro-gateway/build-image.sh" && \
+          ! -f "commercial/duduclaw-pro-gateway/check_embedded_paths.py" ]]; then
+        PRO_MISSING+=("commercial/duduclaw-pro-gateway/check_embedded_paths.py (update the private checkout to include it)")
+    fi
     [[ -f "$HOME/.minisign/duduclaw-pro-release.key" ]] \
         || PRO_MISSING+=("Pro signing key ~/.minisign/duduclaw-pro-release.key")
     # Linux Pro is extracted from an image with its own Cargo profile. Resolve
@@ -598,6 +603,14 @@ sys.exit(0 if d.get("version") == sys.argv[2] and d.get("kind") == sys.argv[3] e
         echo "Error: enterprise release prerequisites are missing:"
         printf '  - %s\n' "${PRO_MISSING[@]}"
         echo "Fix them, or set DUDUCLAW_RELEASE_WITHOUT_PRO=1 for a deliberate CE-only release."
+        exit 1
+    fi
+    # v1.88.0's pro image build failed after the allowlist had been updated,
+    # so production offered a version with no image. Check embedded files
+    # before any build, upload, allowlist update or tag.
+    if ! python3 commercial/duduclaw-pro-gateway/check_embedded_paths.py . commercial/duduclaw-pro-gateway/Dockerfile --context-script commercial/duduclaw-pro-gateway/build-image.sh; then
+        echo "Error: the enterprise image build context is missing files the code embeds at compile time (see the list above). Add them to commercial/duduclaw-pro-gateway/Dockerfile COPY lines and the build-image.sh context tar list, then rerun. Nothing has been changed."
+        echo "DUDUCLAW_RELEASE_WITHOUT_PRO=1 is the only way to release without enterprise assets."
         exit 1
     fi
 fi
