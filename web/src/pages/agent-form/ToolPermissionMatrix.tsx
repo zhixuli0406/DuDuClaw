@@ -38,6 +38,7 @@ interface ToolPermissionMatrixProps {
   deniedTools: ReadonlyArray<string>;
   approvalRequiredTools: ReadonlyArray<string>;
   actionRules?: ReadonlyArray<ActionRule>;
+  thirdPartyRefreshKey?: number;
   /** Only an admin may change anything; everyone else gets the read-only view. */
   isAdmin: boolean;
   /** Receives ONLY the lists that changed, as the `capabilities` payload keys. */
@@ -57,6 +58,7 @@ export function ToolPermissionMatrix({
   deniedTools,
   approvalRequiredTools,
   actionRules,
+  thirdPartyRefreshKey = 0,
   isAdmin,
   onApply,
 }: ToolPermissionMatrixProps) {
@@ -80,12 +82,15 @@ export function ToolPermissionMatrix({
   const [ruleEdits, setRuleEdits] = useState<Array<{ row: ThirdPartyPermissionRow; field: 'use' | 'ask'; checked: boolean } | { server: string }>>([]);
 
   useEffect(() => {
+    setRuleEdits([]);
+  }, [isAdmin, agentId, reloadKey]);
+
+  useEffect(() => {
     let alive = true;
     requestEpoch.current++;
     setRefreshing(null);
     setThird(null);
     setThirdError(false);
-    setRuleEdits([]);
     if (isAdmin && agentId) {
       void (async () => {
         try {
@@ -95,7 +100,7 @@ export function ToolPermissionMatrix({
       })();
     }
     return () => { alive = false; requestEpoch.current++; };
-  }, [isAdmin, agentId, reloadKey]);
+  }, [isAdmin, agentId, reloadKey, thirdPartyRefreshKey]);
 
   const asModel = (row: ThirdPartyPermissionRow): ThirdPartyTool => ({
     tool: `mcp__${row.server}__${row.tool}`,
