@@ -218,7 +218,7 @@ class CiWorkflowTests(unittest.TestCase):
         steps = self.jobs["python"]["steps"]
         commands = (
             "python3 -m unittest discover -s scripts/tests -p 'test_check_embedded_paths.py' -v",
-            "python3 scripts/check_embedded_paths.py . container/Dockerfile.server",
+            "python3 scripts/check_embedded_paths.py . container/Dockerfile.server --web-stage frontend-builder",
             "python3 scripts/check_embedded_paths.py . container/Dockerfile.edition-smoke --stage builder",
         )
         for command in commands:

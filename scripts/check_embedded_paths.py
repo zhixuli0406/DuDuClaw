@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Check literal Rust embedded paths against a Docker build stage's COPY sources.
 
-Usage: python3 scripts/check_embedded_paths.py . container/Dockerfile.server [--stage NAME]
+Usage: python3 scripts/check_embedded_paths.py . container/Dockerfile.server [--stage NAME] [--web-stage NAME]
 """
 
 import argparse
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import sys
@@ -19,6 +20,15 @@ INCLUDE = re.compile(
 # Preserve strings and line numbers while masking comments before scanning.
 RUST_TOKEN = re.compile(
     r'(?P<comment>//[^\n]*|/\*.*?\*/)|r(?P<hashes>\#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"',
+    re.DOTALL,
+)
+WEB_STRING = r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`'''
+WEB_TOKEN = re.compile(
+    r'(?P<comment>//[^\n]*|/\*.*?\*/)|' + WEB_STRING, re.DOTALL,
+)
+WEB_IMPORT = re.compile(
+    r'''\b(?:(?:import|export)\s+(?:(?![;'"`]).)*?\bfrom\s*|(?:import|require)\s*\(\s*)'''
+    r'''(?P<quote>['"])(?P<spec>[^'"\n]+)(?P=quote)|''' + WEB_STRING,
     re.DOTALL,
 )
 
@@ -37,8 +47,9 @@ def decode_path(literal):
     return re.sub(r"\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)", unescape, literal)
 
 
-def copied_paths(root, dockerfile, stage):
+def copied_paths(root, dockerfile, stage, with_destinations=False):
     covered = []
+    workdir = "/"
     in_builder = False
     stage_found = False
     text = re.sub(r"\\\r?\n", " ", dockerfile.read_text(encoding="utf-8"))
@@ -50,18 +61,67 @@ def copied_paths(root, dockerfile, stage):
         if instruction == "FROM":
             in_builder = len(words) >= 4 and words[-2].upper() == "AS" and words[-1].lower() == stage.lower()
             stage_found = stage_found or in_builder
+            if in_builder:
+                workdir = "/"
+        elif in_builder and instruction == "WORKDIR":
+            workdir = posixpath.normpath(posixpath.join(workdir, words[1]))
         elif in_builder and instruction == "COPY":
-            if any(word.startswith("--from=") for word in words[1:]):
+            if any(word == "--from" or word.startswith("--from=") for word in words[1:]):
                 continue
             sources = [word for word in words[1:-1] if not word.startswith("--")]
             for source in sources:
                 path = (root / source).resolve()
-                covered.append((path, source.endswith("/") or path.is_dir()))
+                is_dir = source.endswith("/") or path.is_dir()
+                if with_destinations:
+                    destination = posixpath.normpath(posixpath.join(workdir, words[-1]))
+                    if not is_dir and (words[-1].endswith("/") or len(sources) > 1
+                                       or destination == workdir):
+                        destination = posixpath.join(destination, path.name)
+                    covered.append((path, is_dir, destination))
+                else:
+                    covered.append((path, is_dir))
     if not stage_found:
         raise ValueError(f"Docker stage not found: {stage}")
-    if not covered:
+    if not covered and not with_destinations:
         raise ValueError(f"No COPY sources found in {stage} stage")
+    if with_destinations:
+        return covered, workdir
     return covered
+
+
+def web_import_misses(root, dockerfile, stage):
+    covered, workdir = copied_paths(root, dockerfile, stage, with_destinations=True)
+    if posixpath.basename(workdir) != "web":
+        raise ValueError(f"Expected a web WORKDIR in {stage} stage: {workdir}")
+    container_root = posixpath.dirname(workdir)
+    web = root / "web"
+    missing = []
+    for source in sorted((web / "src").rglob("*")):
+        if source.suffix not in {".ts", ".tsx", ".js", ".jsx", ".mts", ".cts"} or not source.is_file():
+            continue
+        text = WEB_TOKEN.sub(
+            lambda token: re.sub(r"[^\n]", " ", token.group())
+            if token.group("comment") is not None else token.group(),
+            source.read_text(encoding="utf-8"),
+        )
+        for match in WEB_IMPORT.finditer(text):
+            spec = match.group("spec")
+            if spec is None or not spec.startswith(("./", "../")):
+                continue
+            target = (source.parent / spec).resolve()
+            if target.is_relative_to(web):
+                continue
+            relative = os.path.relpath(target, root)
+            expected = posixpath.normpath(posixpath.join(container_root, relative))
+            for path, is_dir, destination in covered:
+                if target == path or (is_dir and target.is_relative_to(path)):
+                    actual = posixpath.normpath(posixpath.join(destination, target.relative_to(path).as_posix()))
+                    if actual == expected:
+                        break
+            else:
+                line = text.count("\n", 0, match.start()) + 1
+                missing.append(f"web import not copied into {stage}: {source.relative_to(root)}:{line} -> {relative}")
+    return missing
 
 
 def main(argv=None):
@@ -69,6 +129,7 @@ def main(argv=None):
     parser.add_argument("repo_root", type=Path)
     parser.add_argument("dockerfile", type=Path)
     parser.add_argument("--stage", default="rust-builder")
+    parser.add_argument("--web-stage")
     args = parser.parse_args(argv)
     root = args.repo_root.resolve()
     crates = root / "crates"
@@ -103,6 +164,11 @@ def main(argv=None):
             print(f"Embedded path check FAILED: add a COPY line to the {args.stage} stage for each target:")
             print("\n".join(missing))
             return 1
+        if args.web_stage:
+            missing = web_import_misses(root, args.dockerfile, args.web_stage)
+            if missing:
+                print("\n".join(missing))
+                return 1
     except (OSError, UnicodeError, ValueError) as error:
         print(f"Embedded path check FAILED: {error}")
         return 1

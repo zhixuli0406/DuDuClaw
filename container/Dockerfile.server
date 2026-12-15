@@ -6,6 +6,8 @@ WORKDIR /build/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --legacy-peer-deps
 COPY web/ ./
+# Web tests import core fixtures outside web/.
+COPY crates/duduclaw-core/tests/fixtures/ /build/crates/duduclaw-core/tests/fixtures/
 RUN npm run build
 
 # Stage 2: Rust compilation
