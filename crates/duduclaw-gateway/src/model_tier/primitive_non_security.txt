@@ -1348,6 +1348,7 @@ duduclaw-gateway/handlers/mcp_keys_rpc.rs::handle_mcp_keys_rename#1|non-security
 duduclaw-gateway/handlers/mcp_oauth.rs::handle_mcp_oauth_start#1|non-security|State/file publication; no model or process terminal|d1b64bfa2120caee|publication:write=1
 duduclaw-gateway/handlers/mcp_rpc.rs::handle_mcp_update#1|non-security|Rust task/thread scheduling; no model or OS process terminal|77757ff011c4f9c3|transport:spawn=1
 duduclaw-gateway/handlers/me_tools_rpc.rs::handle_me_tools_rpc#1|non-security|State/file publication; no model or process terminal|61e4bc98c22a0b76|publication:write=3
+duduclaw-gateway/handlers/member_notifications_rpc.rs::member_notifications#1|non-security|Call to the local SQLite notification store; no model or outbound transport|b4c06f6a520739ae|transport:send=1
 duduclaw-gateway/handlers/migration_authority.rs::create_private_dir#1|non-security|State/file publication; no model or process terminal|76256ab2fe6c0170|publication:create=1
 duduclaw-gateway/handlers/migration_authority.rs::create_private_file#1|non-security|State/file publication; no model or process terminal|6cec3137df450212|publication:create_new=1,publication:write=1
 duduclaw-gateway/handlers/migration_authority.rs::key_file#1|non-security|State/file publication; no model or process terminal|07080903f2ee88c0|publication:create_new=1,publication:write=1,publication:write_all=1
@@ -1614,6 +1615,8 @@ duduclaw-gateway/meeting_uploads/selection.rs::issue#1|non-security|SQLite execu
 duduclaw-gateway/meeting_uploads/store.rs::create#1|non-security|SQLite execute; database mutation only|230bf3e62a07bfaa|transport:execute=4
 duduclaw-gateway/meeting_uploads/store.rs::expire#1|non-security|SQLite execute; database mutation only|6fe40f1aa4539f67|transport:execute=3
 duduclaw-gateway/meeting_uploads/store.rs::record_chunk#1|non-security|SQLite execute; database mutation only|6510b3d5bdc6abfd|transport:execute=3
+duduclaw-gateway/member_notifications.rs::deliver#1|non-security|SQLite UPDATE of a receipt scoped to tenant, recipient, and department; no model or outbound transport|1723a986afa1ef7f|transport:execute=1
+duduclaw-gateway/member_notifications.rs::send#1|non-security|SQLite INSERT of an installation-local notification receipt; no model or outbound transport|558890f38d81a1d3|transport:execute=1
 duduclaw-gateway/member_thread/live.rs::emit#1|non-security|In-process thread update broadcast; no provider HTTP terminal|3527a861aef126e7|transport:send=1
 duduclaw-gateway/member_thread/mod.rs::ensure_thread#1|non-security|SQLite execute; database mutation only|710497edc3f8259d|transport:execute=1
 duduclaw-gateway/member_thread/mod.rs::presence#1|non-security|SQLite execute; database mutation only|322b5cb072550d5e|transport:execute=1
@@ -1879,6 +1882,7 @@ duduclaw-gateway/session.rs::create_continued_session#1|non-security|SQLite exec
 duduclaw-gateway/session.rs::erase_sessions_for_contact#1|non-security|SQLite execute; database mutation only|1e27ff147d22f7e0|transport:execute=4
 duduclaw-gateway/session.rs::get_ccr_saved_results#1|non-security|SQLite execute; database mutation only|b4205d91f90f006c|transport:execute=1
 duduclaw-gateway/session.rs::hide_message#1|non-security|SQLite execute; database mutation only|8e5ba8aa310ed591|transport:execute=1
+duduclaw-gateway/session.rs::init_tables#1|non-security|Session SQLite initialization and migrations, including member inbox DDL; no model or process transport|99bf49cf89c7b69f|transport:execute=24
 duduclaw-gateway/session.rs::label_unlabelled_archives#1|non-security|SQLite execute; database mutation only|443f2889644e4696|transport:execute=3
 duduclaw-gateway/session.rs::load_pinned_task#1|non-security|SQLite execute; database mutation only|665acf76289b4b62|transport:execute=1
 duduclaw-gateway/session.rs::m188_member_threads_v1#1|non-security|SQLite execute; database mutation only|ca81ecec3946b96b|transport:execute=1

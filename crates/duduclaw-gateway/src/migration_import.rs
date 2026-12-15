@@ -743,6 +743,7 @@ mod tests {
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-live-state-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-goal-receipts-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-member-threads-v188.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/session-member-notifications-v189.sql")).unwrap();
         // The pinned text is the gateway's own schema.
         assert!(include_str!("../../duduclaw-import/src/session-origin-proofs-v182.sql")
             .replace("\r\n", "\n")
@@ -887,13 +888,14 @@ mod tests {
         let live=include_str!("../../duduclaw-import/src/session-live-state-v187.sql");
         let goals=include_str!("../../duduclaw-import/src/session-goal-receipts-v187.sql");
         let threads=include_str!("../../duduclaw-import/src/session-member-threads-v188.sql");
+        let notifications=include_str!("../../duduclaw-import/src/session-member-notifications-v189.sql");
         let continued="ALTER TABLE sessions ADD COLUMN continued_from TEXT;";
-        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),continued,proofs,refs,channel,receipts,live,goals,threads]);
+        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),continued,proofs,refs,channel,receipts,live,goals,threads,notifications]);
         let from_v181=catalog(&[include_str!("../../duduclaw-import/src/session-v181.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads,notifications]);
         let from_v181_upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v181-upgraded.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads]);
-        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v187.sql"),proofs,refs,channel,receipts,live,goals,threads]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads,notifications]);
+        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v187.sql"),proofs,refs,channel,receipts,live,goals,threads,notifications]);
         for (release,start,expected) in [("v1.80.x",include_str!("../../duduclaw-import/src/session-v180.sql"),&upgraded),
             ("v1.79.3",include_str!("../../duduclaw-import/src/session-v1793.sql"),&upgraded),
             ("v1.81 fresh",include_str!("../../duduclaw-import/src/session-v181.sql"),&from_v181),
@@ -904,7 +906,7 @@ mod tests {
             drop(crate::session::SessionManager::new(&path).unwrap());
             drop(crate::channel_settings::ChannelSettingsManager::from_session_db(&path).unwrap());
             let actual=schema(&Connection::open(&path).unwrap());
-            assert_eq!(actual,*expected,"{release} store upgraded to v1.88");
+            assert_eq!(actual,*expected,"{release} store upgraded to v1.89");
             assert_ne!(actual,fresh,"{release}");
             // Reopening (the next start) changes nothing.
             drop(crate::session::SessionManager::new(&path).unwrap());

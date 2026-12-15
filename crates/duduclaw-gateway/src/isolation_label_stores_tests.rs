@@ -183,10 +183,88 @@ fn label_keyed_stores_registry_complete() {
         }
     }
     for (file, table, column) in [("memory.db", "memories", "agent_id"), ("memory.db", "key_facts", "agent_id"),
-        ("sessions.db", "sessions", "agent_id"), ("tasks.db", "tasks", "assigned_to"),
+        ("sessions.db", "sessions", "agent_id"), ("sessions.db", "member_notifications", "source_agent"),
+        ("tasks.db", "tasks", "assigned_to"),
         ("tasks.db", "responsibilities", "owner_agent_id"), ("cron_tasks.db", "cron_tasks", "agent_id")] {
         let keyed = sqlite::keyed_columns(&Connection::open(home.join(file)).unwrap()).unwrap();
         assert!(keyed.contains(&(table.to_owned(), column.to_owned())), "{file}: {table}.{column}");
+    }
+    member_notification_label_lifecycle(home);
+}
+
+fn member_notification_label_lifecycle(home: &Path) {
+    use crate::member_notifications::{self as notifications, Source, Target};
+
+    let _mode = Mode::protected(true);
+    let db = Connection::open(home.join("sessions.db")).unwrap();
+    let tasks_db = Connection::open(home.join("tasks.db")).unwrap();
+    let unrelated = [(&db, "notification_metadata"), (&tasks_db, "member_notifications")];
+    for (conn, table) in unrelated {
+        conn.execute_batch(&format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, source_agent TEXT, note TEXT);"
+        )).unwrap();
+        conn.execute(&format!("INSERT INTO {table} VALUES (1, ?1, 'original')"), [LABEL]).unwrap();
+        assert!(!sqlite::keyed_columns(conn).unwrap().contains(&(table.to_owned(), "source_agent".into())));
+    }
+    install_store_gate(&db, "sessions").unwrap();
+    install_store_gate(&tasks_db, "tasks").unwrap();
+    let local = Target { tenant: "tenant-a", recipient: "member", department: Some("sales") };
+    let foreign = Target { tenant: "tenant-b", ..local };
+    let source = Source { agent: LABEL.to_owned(), id: "source".into(), generation: NOW.into() };
+    let other = Source { agent: OTHER.to_owned(), id: source.id.clone(), generation: source.generation.clone() };
+    let seed = |target, key, source| notifications::send(&db, target, "admin", key, source, NOW)
+        .unwrap().unwrap().id;
+    let local_id = seed(&local, "event", &source);
+    let foreign_id = seed(&foreign, "event", &source);
+    let other_id = seed(&local, "other-event", &other);
+    let sessions = store("sessions");
+    let tasks = store("tasks");
+    assert_eq!(sessions.count_under(home, LABEL), Ok(2));
+    assert_eq!(sessions.mark_under(home, LABEL), Ok(2));
+    assert_eq!(tasks.count_under(home, LABEL), Ok(0));
+    assert_eq!(tasks.mark_under(home, LABEL), Ok(0));
+    assert!(notifications::get(&db, &local, &foreign_id).unwrap().is_none());
+    quarantine_row(home, LABEL, 9, "sealed");
+    duduclaw_memory::label_gate::invalidate_cached_answers();
+    for (conn, table) in unrelated {
+        assert_eq!(conn.execute(&format!("INSERT INTO {table} VALUES (2, ?1, 'new')"), [LABEL]).unwrap(), 1);
+        assert_eq!(conn.execute(&format!("UPDATE {table} SET note='edited' WHERE id=1"), []).unwrap(), 1);
+    }
+    assert!(notifications::send(&db, &local, "admin", "new", &source, NOW).is_err());
+    let row = notifications::get(&db, &local, &local_id).unwrap().unwrap();
+    assert!(row.deliver(&db, &local, NOW, None).is_err());
+    assert!(notifications::cancel(&db, foreign.tenant, "admin", &local_id, NOW).unwrap().is_none());
+    assert!(notifications::cancel(&db, local.tenant, "other-admin", &local_id, NOW).unwrap().is_none());
+    assert_eq!(notifications::cancel(&db, local.tenant, "admin", &local_id, NOW).unwrap().as_deref(), Some(NOW));
+    assert_eq!(db.execute("UPDATE member_notifications SET canceled_at=NULL WHERE id=?1", [&local_id]).unwrap(), 0);
+
+    let held = quarantine_key(EmployeeId([9; 16]), 0);
+    assert!(!duduclaw_core::is_valid_agent_id(&held));
+    assert_eq!(tasks.rekey(home, LABEL, &held), Ok(0));
+    assert_eq!(sessions.rekey(home, LABEL, &held), Ok(2));
+    assert_eq!(sessions.rekey(home, LABEL, &held), Ok(0));
+    assert_eq!(sessions.count_under(home, LABEL), Ok(0));
+    assert_eq!(sessions.count_under(home, &held), Ok(2));
+    assert!(notifications::get(&db, &local, &local_id).unwrap().is_none());
+    assert!(notifications::get(&db, &local, &foreign_id).unwrap().is_none());
+    let row = notifications::get(&db, &foreign, &foreign_id).unwrap().unwrap();
+    assert_eq!((row.source.agent.as_str(), row.source.id.as_str(), row.source.generation.as_str()),
+        (held.as_str(), source.id.as_str(), source.generation.as_str()));
+    assert_eq!(sessions.purge(home, &held), Ok(2));
+    assert_eq!(sessions.purge(home, LABEL), Ok(0));
+    assert_eq!(tasks.purge(home, LABEL), Ok(0));
+    assert_eq!(sessions.count_under(home, &held), Ok(0));
+    assert!(notifications::get(&db, &foreign, &foreign_id).unwrap().is_none());
+    assert!(notifications::get(&db, &local, &other_id).unwrap().is_some());
+    for (conn, table) in unrelated {
+        let rows: Vec<(String, String)> = conn.prepare(&format!(
+            "SELECT source_agent, note FROM {table} ORDER BY id"
+        )).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+            .collect::<Result<_, _>>().unwrap();
+        assert_eq!(rows, vec![
+            (LABEL.to_owned(), "edited".to_owned()),
+            (LABEL.to_owned(), "new".to_owned()),
+        ]);
     }
 }
 

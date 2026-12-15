@@ -61,6 +61,20 @@ const APPLY_DB: &str = "apply.db";
 /// `owner_agent_id`: tasks.db `responsibilities` (P2-A).
 pub(crate) const AGENT_COLUMNS: [&str; 6] = ["agent_id", "assigned_to", "owner_agent_id", "agent", "agent_name", "agent_label"];
 
+/// Database-local label columns and write rules, shared by lifecycle and triggers.
+fn sqlite_gate_rules(db: &Connection) -> duduclaw_memory::label_gate::GateRules<'static> {
+    use duduclaw_memory::label_gate::GateRules;
+    if db.path().and_then(|path| Path::new(path).file_name()).is_some_and(|file| file == "sessions.db") {
+        return GateRules {
+            table_labels: &[("member_notifications", "source_agent")],
+            // The producer can still revoke a reminder on a held label.
+            close_once: &[("member_notifications", "canceled_at")],
+            ..GateRules::default()
+        };
+    }
+    GateRules::default()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StoreError {
     /// The store exists but could not be read or written. Never zero.
@@ -365,13 +379,13 @@ pub(crate) fn install_memory_gate() {
 /// The decision is [`memory_write_gate`] (home = the database file's
 /// directory; `Ok` outside protected mode). Call once the schema exists.
 pub(crate) fn install_store_gate(db: &Connection, store: &str) -> rusqlite::Result<usize> {
-    use duduclaw_memory::label_gate::{install_write_triggers, GateRules, ParentKey};
+    use duduclaw_memory::label_gate::{install_write_triggers, ParentKey};
     let parent = LABEL_KEYED_STORES.iter().find(|entry| entry.name == store).and_then(|entry| match &entry.backend {
         Backend::Sqlite { parent: Some(parent) } =>
             Some(ParentKey { table: parent.table, id: parent.id, label: parent.label, child: parent.child }),
         _ => None,
     });
-    install_write_triggers(db, memory_write_gate, &AGENT_COLUMNS, parent, GateRules::default())
+    install_write_triggers(db, memory_write_gate, &AGENT_COLUMNS, parent, sqlite_gate_rules(db))
 }
 
 // ── Registry (S9) ───────────────────────────────────────────────────────
@@ -406,7 +420,7 @@ pub(crate) struct Parent {
 
 pub(crate) enum Backend {
     /// A home SQLite database; the label columns are discovered by name
-    /// ([`AGENT_COLUMNS`]) in every table.
+    /// ([`AGENT_COLUMNS`]) in every table or by exact database/table/column.
     Sqlite { parent: Option<Parent> },
     /// A config map: `count` and `detach` (strip / remove / re-root), used by
     /// purge. `hold` (when present) is the tombstone and re-key form: it
@@ -644,7 +658,7 @@ fn member_binding_purge(home: &Path, label: &str) -> Result<Vec<String>, StoreEr
 
 pub(crate) mod sqlite {
     //! Generic label-column operations over one home SQLite database.
-    use super::{Parent, StoreError, AGENT_COLUMNS};
+    use super::{Parent, StoreError, AGENT_COLUMNS, sqlite_gate_rules};
     use crate::fs_safe::sqlite::Access;
     use rusqlite::{Connection, TransactionBehavior};
     use std::path::Path;
@@ -680,12 +694,13 @@ pub(crate) mod sqlite {
         names
     }
 
-    /// Every `(table, column)` whose column name is in [`AGENT_COLUMNS`].
+    /// Every registered `(table, column)` on this database.
     pub(crate) fn keyed_columns(db: &Connection) -> Result<Vec<(String, String)>, StoreError> {
+        let rules = sqlite_gate_rules(db);
         let mut keyed = Vec::new();
         for table in tables(db)? {
             for column in columns(db, &table)? {
-                if AGENT_COLUMNS.contains(&column.as_str()) { keyed.push((table.clone(), column)); }
+                if rules.is_label_column(&AGENT_COLUMNS, &table, &column) { keyed.push((table.clone(), column)); }
             }
         }
         Ok(keyed)

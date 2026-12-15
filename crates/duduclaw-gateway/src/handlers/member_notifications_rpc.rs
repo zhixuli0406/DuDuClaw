@@ -167,10 +167,11 @@ fn web_source(
     }))
 }
 
-fn personal_allowed(home: &std::path::Path, user: &str, agent: &str) -> bool {
-    !crate::runtime_readiness::isolation_active()
-        || crate::personal_visibility::live_personal_owner(home, agent)
-            .is_ok_and(|owner| owner.is_none_or(|owner| owner == user))
+fn source_allowed(home: &std::path::Path, user: &str, agent: &str) -> bool {
+    crate::isolation_label_stores::check_label_writable(home, agent).is_ok()
+        && (!crate::runtime_readiness::isolation_active()
+            || crate::personal_visibility::live_personal_owner(home, agent)
+                .is_ok_and(|owner| owner.is_none_or(|owner| owner == user)))
 }
 
 async fn target_policy(
@@ -179,7 +180,8 @@ async fn target_policy(
     user: &str,
     agent: &str,
 ) -> Option<TargetPolicy> {
-    if rc.registry.read().await.get(agent).is_none() {
+    // Adoption rekeys old references to an internal quarantine key.
+    if !duduclaw_core::is_valid_agent_id(agent) || rc.registry.read().await.get(agent).is_none() {
         return None;
     }
     authorize_resume_target(rc, db, user, agent).await.ok()
@@ -318,7 +320,7 @@ impl MethodHandler {
                 policy
                     .with_current(|| {
                         if !row.is_webchat_session()
-                            || !personal_allowed(&self.home_dir, &account.id, &row.source.agent)
+                            || !source_allowed(&self.home_dir, &account.id, &row.source.agent)
                             || crate::history_privacy::mode(&self.home_dir, ctx, &row.source.agent)
                                 .is_err()
                             || web_source(tx, &account.id, &row.source.agent, Some(&row.source))?
@@ -353,8 +355,8 @@ impl MethodHandler {
                         send_policies.as_ref().ok_or(UNAVAILABLE)?;
                     // The Admin may address a member's shared employee. The
                     // sender receipt never discloses the source ID or content.
-                    if !personal_allowed(&self.home_dir, &ctx.user_id, &send.source_agent)
-                        || !personal_allowed(&self.home_dir, &recipient.id, &send.source_agent)
+                    if !source_allowed(&self.home_dir, &ctx.user_id, &send.source_agent)
+                        || !source_allowed(&self.home_dir, &recipient.id, &send.source_agent)
                     {
                         return Err(UNAVAILABLE);
                     }
