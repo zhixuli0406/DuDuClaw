@@ -10,6 +10,9 @@ on:
       commit:
         value: ${{ jobs.validate.outputs.commit }}
         description: Exact commit validated for publishing
+      asset_guard_tag:
+        value: ${{ jobs.validate.outputs.asset_guard_tag }}
+        description: Verified public release tag when exact asset guards apply
 
 permissions:
   contents: read
@@ -19,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.verify.outputs.commit }}
+      asset_guard_tag: ${{ steps.verify.outputs.asset_guard_tag }}
     steps:
       - name: Validate tag syntax
         env:
@@ -39,4 +43,12 @@ jobs:
           VERSION="${DELIVERY_TAG#desktop-}"
           VERSION="${VERSION#v}"
           python3 scripts/release_delivery.py --version "$VERSION" --release-ref "$DELIVERY_TAG" --require-main
+          # The assertion has already validated canonical version syntax. Keep desktop
+          # deliveries on their separate desktop asset workflow.
+          python3 - "$DELIVERY_TAG" >> "$GITHUB_OUTPUT" <<'PY'
+          import sys
+          tag = sys.argv[1]
+          guarded = tag if tag.startswith("v") and tuple(map(int, tag[1:].split("."))) >= (1, 88, 0) else ""
+          print(f"asset_guard_tag={guarded}")
+          PY
           echo "commit=$(git --no-replace-objects rev-parse HEAD)" >> "$GITHUB_OUTPUT"

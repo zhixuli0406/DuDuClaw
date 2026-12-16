@@ -1,4 +1,4 @@
-"""Offline fixtures for v1.88.0 cross-job and repack publication guards."""
+"""Offline fixtures for exact cross-job and repack publication guards."""
 import base64
 import hashlib
 import importlib.util
@@ -6,6 +6,8 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
+import textwrap
 import tarfile
 import tempfile
 import unittest
@@ -49,14 +51,14 @@ class ReleaseWorkflowGuardsTests(unittest.TestCase):
         path.with_name(name + ".sha256").write_text(f"{digest}  {name}\n")
         return path
 
-    def full_set(self, *, minisign=False):
+    def full_set(self, *, minisign=False, tag=GUARD.TAG):
         for name in GUARD.ARCHIVES:
-            self.archive(name)
+            self.archive(name, version=tag[1:])
             for suffix in (".sig", ".pem"):
                 (self.directory / (name + suffix)).write_text("offline fixture")
             if minisign:
                 (self.directory / (name + ".minisig")).write_text(
-                    f"untrusted comment: fixture\nfixture\ntrusted comment: duduclaw {GUARD.TAG} {name}\nfixture\n")
+                    f"untrusted comment: fixture\nfixture\ntrusted comment: duduclaw {tag} {name}\nfixture\n")
 
     def test_archive_rejects_wrong_tag_test_marker_or_sidecar_for_other_name(self):
         name = "duduclaw-linux-arm64.tar.gz"
@@ -97,6 +99,61 @@ class ReleaseWorkflowGuardsTests(unittest.TestCase):
         with patch.object(GUARD.subprocess, "run") as runner, self.assertRaisesRegex(ValueError, "signed minisign identity"):
             GUARD.verify_set(self.directory, minisign=True)
         runner.assert_not_called()
+
+    def test_189_rejects_previous_archive_marker_and_signature_identity(self):
+        tag = "v1.89.0"
+        self.full_set(minisign=True, tag=tag)
+        with patch.object(GUARD.subprocess, "run") as runner:
+            GUARD.verify_set(self.directory, minisign=True, tag=tag)
+            self.assertEqual(runner.call_count, len(GUARD.ARCHIVES))
+        name = GUARD.ARCHIVES[0]
+        self.archive(name, version="1.88.0")
+        with patch.object(GUARD.subprocess, "run") as runner:
+            with self.assertRaisesRegex(ValueError, "does not match release tag"):
+                GUARD.verify_set(self.directory, minisign=True, tag=tag)
+            runner.assert_not_called()
+
+        self.archive(name, version=tag[1:])
+        signature = self.directory / (name + ".minisig")
+        signature.write_text(signature.read_text().replace(tag, GUARD.TAG))
+        with patch.object(GUARD.subprocess, "run") as runner:
+            with self.assertRaisesRegex(ValueError, "signed minisign identity"):
+                GUARD.verify_set(self.directory, minisign=True, tag=tag)
+            runner.assert_not_called()
+
+    def test_three_line_minisign_still_requires_the_expected_identity_and_verification(self):
+        tag = "v1.89.0"
+        archive = self.archive(GUARD.ARCHIVES[0], version=tag[1:])
+        signature = archive.with_name(archive.name + ".minisig")
+        signature.write_text(f"untrusted comment: fixture\nsignature\ntrusted comment: duduclaw {tag} {archive.name}\n")
+        with patch.object(GUARD.subprocess, "run") as runner:
+            GUARD.verify_minisign(archive, tag=tag)
+            runner.assert_called_once()
+            self.assertTrue(runner.call_args.kwargs["check"])
+        with patch.object(GUARD.subprocess, "run") as runner:
+            with self.assertRaisesRegex(ValueError, "signed minisign identity"):
+                GUARD.verify_minisign(archive, tag=GUARD.TAG)
+            runner.assert_not_called()
+
+    def test_signed_gate_and_npm_classify_guarded_public_versions_consistently(self):
+        workflow = (ROOT / ".github/workflows/release-delivery-gate.yml").read_text()
+        marker = ">> \"$GITHUB_OUTPUT\" <<'PY'\n"
+        prefix, code = workflow.split(marker, 1)
+        code = textwrap.dedent(code.split("\n          PY", 1)[0])
+        self.assertIn("release_delivery.py", prefix)
+        self.assertIn("value: ${{ jobs.validate.outputs.asset_guard_tag }}", workflow)
+
+        cases = (("v1.87.2", ""), ("v1.88.0", "v1.88.0"), ("v1.89.0", "v1.89.0"),
+                 ("v1.100.0", "v1.100.0"), ("v2.0.0", "v2.0.0"), ("desktop-v1.89.0", ""))
+        for tag, expected in cases:
+            with self.subTest(tag=tag):
+                output = subprocess.check_output([sys.executable, "-c", code, tag], text=True)
+                self.assertEqual(output, f"asset_guard_tag={expected}\n")
+                if not tag.startswith("desktop-"):
+                    self.assertEqual(GUARD.guarded_tag(tag), expected)
+        for invalid in ("v1.89", "v1.089.0", "v1.89.0-rc.1"):
+            with self.assertRaisesRegex(ValueError, "invalid release tag"):
+                GUARD.guarded_tag(invalid)
 
     def test_exact_npm_pack_rejects_absent_extra_tampered_and_test_payloads(self):
         stage = self.directory / "stage"
@@ -161,14 +218,18 @@ class ReleaseWorkflowGuardsTests(unittest.TestCase):
         self.assertLess(release.index("cosign verify-blob"), release.index("minisign -S"))
         self.assertLess(release.index("inventory --minisign release-assets"), release.index("Publish the verified"))
         self.assertIn("files: release-assets/*", release)
-        self.assertLess(npm.index("gh release download v1.88.0"), npm.index("./npm/scripts/publish.sh"))
+        self.assertIn("tag_name: ${{ needs.delivery-gate.outputs.asset_guard_tag }}", release)
+        self.assertNotIn("v1.88.0", workflow)
+        for job in (build, sign, release, npm):
+            self.assertIn("DUDUCLAW_RELEASE_ASSET_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}", job)
+        self.assertLess(npm.index('gh release download "$DUDUCLAW_RELEASE_ASSET_TAG"'), npm.index("./npm/scripts/publish.sh"))
         script = (ROOT / "npm/scripts/publish.sh").read_text()
         self.assertLess(script.index("inventory --minisign"), script.index("npm pack --ignore-scripts"))
         self.assertLess(script.index("npm-pack"), script.index('publish_pkg "$name" "${packed[$dir]}"'))
         self.assertLess(script.index("npm-registry"), script.index('publish_pkg "$name" "${packed[$dir]}"'))
         image = (ROOT / ".github/workflows/docker-image.yml").read_text()
         self.assertIn("RELEASE_TEST_TRUST_CHECK=", image)
-        self.assertLess(image.index("release_asset_guards.py image-digests"), image.index('imagetools create -t "${IMAGE}:v1.88.0"'))
+        self.assertLess(image.index("release_asset_guards.py image-digests"), image.index('imagetools create -t "${IMAGE}:$DUDUCLAW_RELEASE_ASSET_TAG"'))
         dockerfile = (ROOT / "container/Dockerfile.server").read_text()
         self.assertLess(dockerfile.index("COPY --from=rust-builder /build/target/release/duduclaw"),
                         dockerfile.index("refuse-test-license-build.py /usr/local/bin/duduclaw"))
