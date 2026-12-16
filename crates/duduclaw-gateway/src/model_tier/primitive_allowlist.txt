@@ -877,7 +877,7 @@ duduclaw-gateway/runtime_models.rs::pty_capture_model_menu#1|process|Process lau
 duduclaw-gateway/runtime_models.rs::run_probe_with_env#1|process|Process launch/wait candidate; retained for sink review|dff0f510013941be|transport:spawn=1
 duduclaw-gateway/server.rs::handle_first_run_network_status#1|process|Process launch/wait candidate; retained for sink review|2ab2b746df641ea5|transport:status=1
 duduclaw-gateway/server.rs::handle_socket#1|model-transport|Model/HTTP transport candidate; retained for sink review|8a8d311b40a1bffb|transport:send=31,transport:spawn=4
-duduclaw-gateway/server.rs::start_gateway#1|process|Process launch/wait candidate; retained for sink review|79792dc00ec6cee2|publication:bind=1,publication:remove_file=2,publication:write=1,transport:post=113,transport:send=4,transport:spawn=56
+duduclaw-gateway/server.rs::start_gateway#1|process|Process launch/wait candidate; retained for sink review|723d295571552f16|publication:bind=1,publication:remove_file=2,publication:write=1,transport:post=113,transport:send=4,transport:spawn=56
 duduclaw-gateway/server/files_snapshot.rs::office_preview#1|process|Process launch/wait candidate; retained for sink review|e526e2b3d7bcd4f2|transport:status=1
 duduclaw-gateway/server_company.rs::upload_route#1|model-transport|Model/HTTP transport candidate; retained for sink review|9b41c39f52f4a2c3|transport:post=1
 duduclaw-gateway/setup_token_wizard.rs::spawn_session#1|process|Process launch/wait candidate; retained for sink review|5c57d3253684b641|transport:spawn=2,transport:status=1
