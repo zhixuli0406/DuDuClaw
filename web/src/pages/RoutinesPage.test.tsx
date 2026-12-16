@@ -287,14 +287,16 @@ it('uses each server action flag for a department manager', async () => {
 });
 
 const member = { id: 's21-member', email: 'member@example.invalid', display_name: 'Member', role: 'employee' as const, status: 'active' };
+const delegatedPrompt = 'Review {{task.title}}.\nKeep <em>this example</em> in plain text.';
 const affectingRule = {
   id: 'private-rule-id', name: 'Escalation', enabled: true, trigger_event: 'channel_message',
   conditions: { field: 'text', op: 'contains', value: 'return' },
   action_kinds: ['delegate', 'run_skill', 'notify'], target_agents: ['private-agent-id', 'hidden-agent-id'],
-  actions: [{ type: 'delegate', target_agent: 'private-agent-id', require_approval: true, prompt: 'private-prompt' },
+  actions: [{ type: 'delegate', target_agent: 'private-agent-id', require_approval: true, prompt: delegatedPrompt },
     { type: 'notify', channel: 'private-channel', text: 'private-notification' }],
   require_approval: true, owner_department: null, creator_access_lost: null,
-  history: [{ triggered_at: '2026-11-26T09:00:00Z', result: 'private-result' }, { triggered_at: '2026-11-27T09:00:00Z', result: 'awaiting_approval' }],
+  history: [{ triggered_at: '2026-11-26T09:00:00Z', result: 'private-result', details: 'private-history-details' },
+    { triggered_at: '2026-11-27T09:00:00Z', result: 'awaiting_approval' }],
 };
 
 function mockAffecting(rules: unknown[] = [affectingRule]) {
@@ -343,7 +345,7 @@ describe('S-21 automation tabs', () => {
     expect(screen.getAllByRole('switch').every(s => s.getAttribute('aria-checked') === 'true')).toBe(true);
   });
 
-  it('shows safe translated columns and expands sorted history', async () => {
+  it('expands the visible delegated template as read-only text alongside sorted history', async () => {
     mockAffecting();
     await openAffecting();
     await screen.findByRole('button', { name: 'Escalation' });
@@ -358,17 +360,47 @@ describe('S-21 automation tabs', () => {
     expect(screen.getByText('Yes')).toBeInTheDocument();
     expect(screen.getByText(/Waiting for approval/)).toBeInTheDocument();
     expect(screen.queryByText('Last 20 triggers')).not.toBeInTheDocument();
+    expect(screen.queryByText('What the AI employee should do')).not.toBeInTheDocument();
     const row = screen.getByRole('button', { name: 'Escalation' });
     expect(row).toHaveAttribute('aria-expanded', 'false');
     await userEvent.click(row);
     expect(row).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('heading', { name: 'What the AI employee should do' })).toBeInTheDocument();
+    const template = screen.getByText(delegatedPrompt, { normalizer: text => text });
+    expect(template.closest('li')).toHaveTextContent('Sales assistant');
+    expect(template.querySelector('em')).toBeNull();
     expect(screen.getByText('Last 20 triggers')).toBeInTheDocument();
     expect(screen.getByText(/Not completed/)).toBeInTheDocument();
     expect(screen.getAllByText(/Waiting for approval/)).toHaveLength(2);
-    for (const secret of ['private-rule-id', 'private-agent-id', 'hidden-agent-id', 'private-prompt', 'private-channel', 'private-notification', 'private-result']) expect(document.body).not.toHaveTextContent(secret);
+    for (const secret of ['private-rule-id', 'private-agent-id', 'hidden-agent-id', 'private-channel', 'private-notification', 'private-result', 'private-history-details']) expect(document.body).not.toHaveTextContent(secret);
     expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(mockWsClient.call.mock.calls.filter(([method]) => method.startsWith('autopilot.')))
+      .toEqual([['autopilot.affecting_me', {}]]);
     await userEvent.click(row);
+    expect(template).not.toBeInTheDocument();
     expect(screen.queryByText('Last 20 triggers')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { label: 'missing actions', actions: undefined },
+    { label: 'unavailable templates', actions: [
+      { type: 'delegate', target_agent: 'outside-projection', prompt: 'unavailable-target-template' },
+      { type: 'notify', target_agent: 'private-agent-id', prompt: 'private-notification-template' },
+      { type: 'run_skill', target_agent: 'private-agent-id', prompt: 'private-skill-template' },
+      { type: 'delegate', target_agent: 'private-agent-id' },
+      { type: 'delegate', target_agent: 'private-agent-id', prompt: ' \n ' },
+    ] },
+  ])('shows history without a template section for $label', async ({ actions }) => {
+    mockAffecting([{ ...affectingRule, actions }]);
+    await openAffecting();
+    await userEvent.click(await screen.findByRole('button', { name: 'Escalation' }));
+
+    expect(screen.getByRole('heading', { name: 'Last 20 triggers' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'What the AI employee should do' })).not.toBeInTheDocument();
+    for (const text of ['unavailable-target-template', 'private-notification-template', 'private-skill-template']) {
+      expect(document.body).not.toHaveTextContent(text);
+    }
   });
 
   it('shows the member empty state', async () => {
