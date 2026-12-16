@@ -39,7 +39,7 @@ MCP bridge         ─┘                                   1. 事件相符？  
 
 ## 事件型別
 
-規則可以訂閱十四種 `AutopilotEvent`。每種都攜帶一個 payload，會被攤平成一個欄位映射供條件比對：
+規則可訂閱下列 `AutopilotEvent`。每種都攜帶一個 payload，會被攤平成一個欄位映射供條件比對：
 
 | 事件 | `event_name` | 觸發時機 | 關鍵欄位 |
 |------|--------------|----------|----------|
@@ -57,8 +57,16 @@ MCP bridge         ─┘                                   1. 事件相符？  
 | **SecurityEvent** | `security_event` | warning 或 critical 等級的稽核事件，或安全態勢改變（只接受閘道內部產生的事件，見「只限閘道內部的事件」） | `severity`、`event_type`、`agent_id`、`source` |
 | **OdooEvent** | `odoo_event` | Odoo 輪詢或 `POST /webhook/odoo` 回報 ERP 變更 | `event_type`、`model`、`record_id`、`record`（其頂層純量欄位也會攤平） |
 | **DriveFileEvent** | `drive_file` | 監看中的公司雲端硬碟資料夾有檔案新增、修改或刪除（v1.88.0，見下方「雲端硬碟資料夾監看」） | `watch_id`、`file_id`、`name`、`mime_type`、`kind`（created / modified / removed）、`modified_time`、`web_link` |
+| **ApprovalLifecycle** | `approval_created` | Broker 持久寫入新的待決審批 | `event_id`, `approval_id`, `agent_id`, `status` |
+| **ApprovalLifecycle** | `approval_resolved` | Broker 持久寫入審批決定 | `event_id`, `approval_id`, `agent_id`, `status` |
 
-規則會宣告它關心哪個 `trigger_event`，因此 `channel_message` 規則不會看到 `task_created`。`autopilot.create` 接受 `cron_tick` 以外的十三個名稱；`autopilot.update` 只在規則原本就是 `cron_tick` 時接受它，讓這種已存規則能照常儲存；把其他規則改成 `cron_tick` 會和建立時一樣被拒絕。要定時執行的工作請交給排程器（「例行工作」頁，或帶 `schedule` 的 `tasks_create`）。除了 `drive_file`，其他名稱仍都是 `sequence` 規則合法的 `first` / `then` 事件。引擎另有一個內部事件 `cep_trigger`，由序列比對器發出以觸發已比對成功的規則，不能當 `trigger_event` 使用。
+規則會宣告它關心哪個 `trigger_event`，因此 `channel_message` 規則不會看到 `task_created`。`autopilot.create` 接受表中 `cron_tick` 以外的觸發事件；`autopilot.update` 只在規則原本就是 `cron_tick` 時接受它，讓這種已存規則能照常儲存；把其他規則改成 `cron_tick` 會和建立時一樣被拒絕。要定時執行的工作請交給排程器（「例行工作」頁，或帶 `schedule` 的 `tasks_create`）。除了 `drive_file`、`approval_created` 和 `approval_resolved`，其他名稱都是 `sequence` 規則合法的 `first` / `then` 事件。引擎另有一個內部事件 `cep_trigger`，由序列比對器發出以觸發已比對成功的規則，不能當 `trigger_event` 使用。
+
+### 審批生命週期（v1.89.0）
+
+選擇「建立審批」或「審批結案」，即可委派 AI 員工、執行技能或加入等待步驟。建立時的 `status` 為 `pending`。結案可依 `approved`、`denied`、`expired` 或 `cancelled` 篩選。WebChat 最後一個有效來源取消並撤回待決審批時，狀態為 `cancelled`。一般撤回沿用 `denied`。
+
+閘道處理升級後建立的審批，並重查規則編寫者的審批讀取權及目標員工操作權。部門規則同時檢查審批來源和目標是否在管轄範圍。規則接收該版本儲存後的事件，每個事件對同一規則最多啟動一次執行。最後一個有效來源撤回審批後，尚未領取的建立事件工作失去授權，取消事件仍可觸發規則。斷路器開啟或執行容量已滿時會延後接收。步驟入列後等候派發結果才會繼續。已確認失敗記為 `delivery_failed`。已領取但重啟後無法確認結果的工作記為 `handoff_unknown`，不會重送。
 
 ### 雲端硬碟資料夾監看（v1.88.0）
 

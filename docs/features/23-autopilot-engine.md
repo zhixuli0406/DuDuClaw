@@ -39,7 +39,7 @@ The bus has a capacity of 8,192 — enough to absorb a burst of events without a
 
 ## The Event Types
 
-A rule can subscribe to fourteen kinds of `AutopilotEvent`. Each carries a payload that is flattened into a field map the conditions can match against:
+A rule can subscribe to these kinds of `AutopilotEvent`. Each carries a payload that is flattened into a field map the conditions can match against:
 
 | Event | `event_name` | Fired when | Key fields |
 |-------|--------------|------------|------------|
@@ -57,8 +57,16 @@ A rule can subscribe to fourteen kinds of `AutopilotEvent`. Each carries a paylo
 | **SecurityEvent** | `security_event` | A warning- or critical-level audit event, or a security posture change (emitted inside the gateway only; see "Gateway-only events") | `severity`, `event_type`, `agent_id`, `source` |
 | **OdooEvent** | `odoo_event` | The Odoo poller or `POST /webhook/odoo` reports an ERP change | `event_type`, `model`, `record_id`, `record` (its top-level scalar keys are also flattened) |
 | **DriveFileEvent** | `drive_file` | A watched company Google Drive folder gains, changes or loses a file (v1.88.0; see "Google Drive folder watch" below) | `watch_id`, `file_id`, `name`, `mime_type`, `kind` (created / modified / removed), `modified_time`, `web_link` |
+| **ApprovalLifecycle** | `approval_created` | The broker commits a new pending approval | `event_id`, `approval_id`, `agent_id`, `status` |
+| **ApprovalLifecycle** | `approval_resolved` | The broker records an approval decision | `event_id`, `approval_id`, `agent_id`, `status` |
 
-A rule declares which `trigger_event` it cares about, so a `channel_message` rule never sees a `task_created`. `autopilot.create` accepts the thirteen names other than `cron_tick`; `autopilot.update` accepts `cron_tick` only when the stored rule already has it, so such a rule can still be saved; changing another rule to `cron_tick` is refused with the same message as on create. Work that should run on a schedule belongs to the cron scheduler (the 例行工作 / Routines page, or `tasks_create` with `schedule`). Every name except `drive_file` is still a legal `first` / `then` event of a `sequence` rule. The engine also carries an internal `cep_trigger` event that the sequence matcher emits to fire a matched rule; it is not a valid `trigger_event`.
+A rule declares which `trigger_event` it cares about, so a `channel_message` rule never sees a `task_created`. `autopilot.create` accepts the listed triggers other than `cron_tick`; `autopilot.update` accepts `cron_tick` only when the stored rule already has it, so such a rule can still be saved; changing another rule to `cron_tick` is refused with the same message as on create. Work that should run on a schedule belongs to the cron scheduler (the 例行工作 / Routines page, or `tasks_create` with `schedule`). Every name except `drive_file`, `approval_created`, and `approval_resolved` is a legal `first` / `then` event of a `sequence` rule. The engine also carries an internal `cep_trigger` event that the sequence matcher emits to fire a matched rule; it is not a valid `trigger_event`.
+
+### Approval lifecycle (v1.89.0)
+
+Use **Approval created** or **Approval resolved** with delegate, run-skill, and wait steps. Filter `status` to `pending` on creation or `approved`, `denied`, `expired`, or `cancelled` on resolution. `cancelled` covers WebChat cancellation that withdraws a pending approval after its last active turn ends. A generic withdrawal is recorded as `denied`.
+
+The gateway processes receipts for approvals filed after the upgrade. It checks the rule author's current approval visibility and target access. Department rules also require the source and targets to be in scope. Rules start with events observed after the rule revision, and each event can start at most one run per rule. When the last active turn withdraws an approval, any unclaimed creation work loses authority and the cancellation event stays eligible. Circuit and run-capacity refusals defer admission. An enqueued step waits for a dispatcher result before advancing. A confirmed failure is recorded as `delivery_failed`. A claim without a confirmed result after restart is recorded as `handoff_unknown` and is never replayed.
 
 ### Google Drive folder watch (v1.88.0)
 

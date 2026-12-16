@@ -495,16 +495,69 @@ impl MessageQueue {
     /// Look up a single message by ID.
     pub async fn get_by_id(&self, message_id: &str) -> Result<Option<QueueMessage>, String> {
         let conn = self.conn.lock().await;
+        Self::message_by_id(&conn, message_id, None)
+    }
+
+    /// Recovery candidates come from the open queue, so completed history is
+    /// not scanned on each Autopilot resume.
+    pub(crate) async fn open_approval_handoff_ids(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM message_queue WHERE status IN ('pending','acked')
+             AND id >= ?1 AND id < ?1 || char(1114111)",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([crate::autopilot_scope::APPROVAL_QUEUE_PREFIX], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
+    }
+
+    fn message_by_id(
+        conn: &Connection, message_id: &str, status: Option<MessageStatus>,
+    ) -> Result<Option<QueueMessage>, String> {
         conn.query_row(
             "SELECT id, sender, target, payload, status, retry_count, delegation_depth, \
              origin_agent, sender_agent, error, response, created_at, acked_at, completed_at, \
              reply_channel, turn_id, session_id, upstream_unknown, lane, on_behalf_of, autopilot_department, autopilot_rule_id \
-             FROM message_queue WHERE id = ?1",
-            params![message_id],
+             FROM message_queue WHERE id = ?1 AND (?2 IS NULL OR status = ?2)",
+            params![message_id, status.map(|state| state.as_str())],
             |row| Self::row_to_message(row),
         )
         .optional()
         .map_err(|e| format!("get_by_id: {e}"))
+    }
+
+    /// Keep the actual row stable across an approval handoff decision.
+    /// When both ledgers are needed, lock the Autopilot writer first.
+    pub(crate) async fn with_approval_row<T>(
+        &self, snapshot: &QueueMessage,
+        apply: impl FnOnce(&rusqlite::Transaction<'_>, QueueMessage) -> Result<T, String> + Send,
+    ) -> Result<Option<T>, String> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("lock approval queue row: {e}"))?;
+        let Some(current) = Self::message_by_id(&tx, &snapshot.id, Some(snapshot.status))? else {
+            return Ok(None);
+        };
+        if current.retry_count != snapshot.retry_count || current.acked_at != snapshot.acked_at
+            || crate::execution_source::queue_material(&current) != crate::execution_source::queue_material(snapshot)
+        {
+            return Ok(None);
+        }
+        let result = apply(&tx, current)?;
+        tx.commit().map_err(|e| format!("commit approval queue row: {e}"))?;
+        Ok(Some(result))
+    }
+
+    pub(crate) async fn claim_approval_pending(&self, snapshot: &QueueMessage) -> Result<Option<QueueMessage>, String> {
+        if snapshot.status != MessageStatus::Pending { return Ok(None); }
+        self.with_approval_row(snapshot, |tx, mut current| {
+            let now = Utc::now().to_rfc3339();
+            tx.execute("UPDATE message_queue SET status='acked', acked_at=?2 WHERE id=?1 AND status='pending'",
+                params![current.id, now]).map_err(|e| format!("claim approval queue row: {e}"))?;
+            current.status = MessageStatus::Acked;
+            current.acked_at = Some(now);
+            Ok(current)
+        }).await
     }
 
     /// Boot-only: messages with this id prefix that a previous process

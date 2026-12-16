@@ -125,8 +125,8 @@ pub(crate) async fn validate_department_rule(
     if !duduclaw_core::is_valid_department(department)
         || view.is_some_and(|v| v.is_empty()
             || !v.departments_for(GrantGroup::Automation).iter().any(|d| d == department))
-        || !matches!(row.trigger_event.as_str(), "task_created" | "task_updated"
-            | "task_status_changed")
+        || !(matches!(row.trigger_event.as_str(), "task_created" | "task_updated"
+            | "task_status_changed") || crate::approval::lifecycle::is_trigger(&row.trigger_event))
         || row.sequence.is_some() || row.metadata.is_some()
     { return Err(DENIED.into()); }
     let admin_targets;
@@ -197,6 +197,7 @@ pub(crate) fn dept_rule_contained(
     let subject = match rule.trigger_event.as_str() {
         "task_created" | "task_updated" | "task_status_changed" =>
             fields.get("task").and_then(|v| v.get("assigned_to")),
+        event if crate::approval::lifecycle::is_trigger(event) => fields.get("agent_id"),
         _ => return Err("trigger_unsupported".into()),
     }.and_then(Value::as_str).ok_or("subject_missing")?;
     if !duduclaw_core::is_valid_agent_id(subject) {

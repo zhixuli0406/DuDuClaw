@@ -512,6 +512,24 @@ fn v187_import_approvals_discards_owner_decisions() {
 }
 
 #[test]
+fn v189_import_approvals_discards_lifecycle_outbox() {
+    let catalog = APPROVALS_V189_LIFECYCLE;
+    assert_eq!(detected(catalog, Store::Approvals, None).version, SchemaVersion::V180);
+    let file = store(catalog, "INSERT INTO approvals(id,agent_id,action_kind,summary,created_at)
+        VALUES ('approval-fixture','sales','fixture','fixture','now');
+        INSERT INTO approval_rule_receipts (generation,approval_id,agent_id,phase,status,occurred_at)
+        VALUES ('private-generation','approval-fixture','sales','created','pending','now');");
+    let proposals = extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].category, C::LegacyApproval);
+    let encoded = serde_json::to_string(&proposals).unwrap();
+    assert!(!encoded.contains("approval-fixture") && !encoded.contains("private-generation"));
+    let tampered = store(catalog, "ALTER TABLE approval_rule_receipts ADD COLUMN unexpected TEXT;");
+    assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&tampered), None).err(),
+        Some(Error::Schema));
+}
+
+#[test]
 fn rm143_import_v186_approvals_discards_chat_admin_evidence() {
     assert_eq!(detected(APPROVALS_V186, Store::Approvals, None).version, SchemaVersion::V180);
     let rows = "INSERT INTO approvals(id,agent_id,action_kind,summary,status,created_at,decided_by)

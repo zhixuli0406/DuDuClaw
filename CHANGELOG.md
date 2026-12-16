@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- 自動化規則可在審批建立或結案時委派具權限的 AI 員工、執行技能或安排等待。規則可依結案狀態篩選，並在執行前重查審批、員工及部門權限。
+
 ### Fixed
 
 - v1.88.0 的伺服器 Docker 映像（GHCR）建不起來：網頁測試引用了 `crates/duduclaw-core/tests/fixtures/` 的資料，但 `container/Dockerfile.server` 的前端建置階段只複製 `web/`，`tsc -b` 找不到檔案。現在前端階段會複製這個目錄；CI 的內嵌路徑檢查也會核對前端階段，引用 `web/` 以外檔案卻沒複製進去時直接失敗。

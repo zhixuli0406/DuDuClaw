@@ -55,11 +55,13 @@ pub const RUN_PENDING: &str = "pending";
 pub const RUN_RUNNING: &str = "running";
 pub const RUN_WAITING: &str = "waiting";
 pub const RUN_AWAITING_APPROVAL: &str = "awaiting_approval";
+pub const RUN_AWAITING_HANDOFF: &str = "awaiting_handoff";
 /// Reserved for a future executor; this release never writes it.
 pub const RUN_DEFERRED: &str = "deferred";
 pub const RUN_SETTLED: &str = "settled";
 pub const STEP_PENDING: &str = "pending";
 pub const STEP_RUNNING: &str = "running";
+pub(super) const STEP_ENQUEUED: &str = "enqueued";
 pub const STEP_DONE: &str = "done";
 pub const STEP_FAILED: &str = "failed";
 pub const STEP_SKIPPED: &str = "skipped";
@@ -68,7 +70,7 @@ pub const MAX_UNSETTLED_RUNS_TOTAL: i64 = 1000;
 pub const RUN_LEASE_SECS: i64 = 60;
 
 pub fn is_known_run_state(state: &str) -> bool {
-    matches!(state, RUN_PENDING | RUN_RUNNING | RUN_WAITING | RUN_AWAITING_APPROVAL | RUN_DEFERRED | RUN_SETTLED)
+    matches!(state, RUN_PENDING | RUN_RUNNING | RUN_WAITING | RUN_AWAITING_APPROVAL | RUN_AWAITING_HANDOFF | RUN_DEFERRED | RUN_SETTLED)
 }
 
 /// Fixed-width UTC timestamps keep SQLite TEXT comparisons chronological.
@@ -116,6 +118,19 @@ impl AutopilotRunRow {
         if self.gateway_origin { crate::autopilot_engine::EventOrigin::gateway() }
         else { crate::autopilot_engine::EventOrigin::external() }
     }
+
+    pub(crate) fn verify_approval_replay(
+        &self, run_id: &str, rule_id: &str, event_name: &str, event_ref: &str, fields_json: &str,
+    ) -> Result<(), String> {
+        if self.gateway_origin && self.run_id == run_id && self.dedupe_key == run_id
+            && self.rule_id == rule_id && self.event_name == event_name && self.event_ref == event_ref
+            && self.fields_json == fields_json
+        {
+            Ok(())
+        } else {
+            Err("approval replay does not match its durable run".into())
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -139,6 +154,7 @@ pub enum RunInsertOutcome {
     RuleLimit,
     GlobalLimit,
     FieldsTooLarge,
+    CircuitDeferred,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,7 +174,7 @@ pub fn step_idempotency_key(run_id: &str, step_index: i64) -> String {
     hex::encode(Sha256::digest(format!("autopilot-step:v1:{run_id}:{step_index}").as_bytes()))
 }
 
-const RUN_COLUMNS: &str = "run_id, rule_id, rule_name, rule_hash, event_name, event_ref,
+pub(super) const RUN_COLUMNS: &str = "run_id, rule_id, rule_name, rule_hash, event_name, event_ref,
     dedupe_key, fields_json, state, step_index, step_count, next_at, lease_owner,
     lease_until, owner_department, outcome, detail, created_at, updated_at,
     notice_pending, notice_push_state, notice_push_attempts, notice_push_next_at, gateway_origin";
@@ -240,6 +256,13 @@ impl AutopilotStore {
     pub async fn insert_run(
         &self, run: &AutopilotRunRow, steps: &[AutopilotRunStepRow], now: DateTime<Utc>,
     ) -> Result<RunInsertOutcome, String> {
+        self.insert_run_with_admission(run, steps, now, || Ok(true)).await
+    }
+
+    pub(crate) async fn insert_run_with_admission(
+        &self, run: &AutopilotRunRow, steps: &[AutopilotRunStepRow], now: DateTime<Utc>,
+        admit: impl FnOnce() -> Result<bool, String> + Send,
+    ) -> Result<RunInsertOutcome, String> {
         let conn = self.conn.lock().await;
         let mut duplicate = false;
         let result = in_immediate_tx(&conn, "insert run", |conn| {
@@ -259,15 +282,26 @@ impl AutopilotStore {
             }
             // A replay consumes no capacity, even when the rule is already at
             // its limit. Keep this read inside the same immediate transaction.
-            let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM autopilot_runs WHERE dedupe_key=?1)",
-                params![run.dedupe_key], |r| r.get(0)).map_err(|e| format!("check run dedupe: {e}"))?;
-            if exists { return Ok(RunInsertOutcome::Duplicate); }
+            if crate::approval::lifecycle::is_trigger(&run.event_name) {
+                let existing = conn.query_row(&format!("SELECT {RUN_COLUMNS} FROM autopilot_runs WHERE dedupe_key=?1"),
+                    params![run.dedupe_key], row_to_run).optional().map_err(|e| format!("check run dedupe: {e}"))?;
+                if let Some(existing) = existing {
+                    existing.verify_approval_replay(
+                        &run.run_id, &run.rule_id, &run.event_name, &run.event_ref, &run.fields_json)?;
+                    return Ok(RunInsertOutcome::Duplicate);
+                }
+            } else {
+                let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM autopilot_runs WHERE dedupe_key=?1)",
+                    params![run.dedupe_key], |r| r.get(0)).map_err(|e| format!("check run dedupe: {e}"))?;
+                if exists { return Ok(RunInsertOutcome::Duplicate); }
+            }
             if count_unsettled(conn, Some(&run.rule_id))? >= MAX_UNSETTLED_RUNS_PER_RULE {
                 return Ok(RunInsertOutcome::RuleLimit);
             }
             if count_unsettled(conn, None)? >= MAX_UNSETTLED_RUNS_TOTAL {
                 return Ok(RunInsertOutcome::GlobalLimit);
             }
+            if !admit()? { return Ok(RunInsertOutcome::CircuitDeferred); }
             let now = run_ts(now);
             // Target only the dedupe constraint: other uniqueness errors roll back.
             // A conflict rolls the transaction back before returning Duplicate.
@@ -298,6 +332,7 @@ impl AutopilotStore {
         });
         if duplicate { Ok(RunInsertOutcome::Duplicate) } else { result }
     }
+
 
     pub async fn get_run(&self, run_id: &str) -> Result<Option<AutopilotRunRow>, String> {
         let conn = self.conn.lock().await;
@@ -346,7 +381,7 @@ impl AutopilotStore {
     pub async fn list_unsupported_runs(&self, limit: i64) -> Result<Vec<AutopilotRunRow>, String> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(&format!("SELECT {RUN_COLUMNS} FROM autopilot_runs
-            WHERE state NOT IN ('pending','running','waiting','awaiting_approval','deferred','settled')
+            WHERE state NOT IN ('pending','running','waiting','awaiting_approval','awaiting_handoff','deferred','settled')
             ORDER BY created_at, run_id LIMIT ?1"))
             .map_err(|e| format!("prepare unsupported runs: {e}"))?;
         let rows = stmt.query_map(params![limit.max(0)], row_to_run)
@@ -496,11 +531,21 @@ impl AutopilotStore {
             if !is_known_run_state(&state) && outcome != "unsupported_state" {
                 return Err("unknown run states must be settled as unsupported_state".into());
             }
-            if state == RUN_AWAITING_APPROVAL {
+            if state == RUN_AWAITING_HANDOFF {
+                let claimed: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM autopilot_approval_queue q JOIN autopilot_runs r
+                     ON r.run_id=q.run_id AND r.step_index=q.step_index WHERE r.run_id=?1 AND q.claimed=1)",
+                    [run_id], |row| row.get(0),
+                ).map_err(|e| e.to_string())?;
+                if claimed { return Ok(false); }
+            }
+            if matches!(state.as_str(), RUN_AWAITING_APPROVAL | RUN_AWAITING_HANDOFF) {
                 conn.execute("UPDATE autopilot_run_steps SET state='failed', finished_at=?1, detail=?2
-                    WHERE run_id=?3 AND state='running'
+                    WHERE run_id=?3 AND state=?4
                     AND step_index=(SELECT step_index FROM autopilot_runs WHERE run_id=?3)",
-                    params![run_ts(now), detail, run_id]).map_err(|e| format!("fail approval step: {e}"))?;
+                    params![run_ts(now), detail, run_id,
+                        if state == RUN_AWAITING_HANDOFF { STEP_ENQUEUED } else { STEP_RUNNING }])
+                    .map_err(|e| format!("fail approval step: {e}"))?;
             }
             let n = conn.execute("UPDATE autopilot_runs SET state='settled', outcome=?1, detail=?2,
                 notice_pending=1,
@@ -539,6 +584,16 @@ impl AutopilotStore {
         let conn = self.conn.lock().await;
         conn.execute("UPDATE autopilot_runs SET notice_pending=0 WHERE run_id=?1 AND state='settled'",
             params![run_id]).map_err(|e| format!("clear run notice: {e}"))?;
+        Ok(())
+    }
+
+    /// Approval-triggered runs expose their outcome in the run ledger only.
+    pub(crate) async fn retire_local_run_notice(&self, run_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().await;
+        conn.execute("UPDATE autopilot_runs SET notice_pending=0,
+            notice_push_state=NULL, notice_push_next_at=NULL
+            WHERE run_id=?1 AND state='settled'", params![run_id])
+            .map_err(|e| format!("retire local run notice: {e}"))?;
         Ok(())
     }
 
@@ -603,7 +658,7 @@ fn list_run_ids(conn: &Connection, sql: &str, now: DateTime<Utc>, limit: i64) ->
     Ok(rows)
 }
 
-fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutopilotRunRow> {
+pub(super) fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutopilotRunRow> {
     Ok(AutopilotRunRow {
         run_id: r.get(0)?, rule_id: r.get(1)?, rule_name: r.get(2)?, rule_hash: r.get(3)?,
         event_name: r.get(4)?, event_ref: r.get(5)?, dedupe_key: r.get(6)?, fields_json: r.get(7)?,

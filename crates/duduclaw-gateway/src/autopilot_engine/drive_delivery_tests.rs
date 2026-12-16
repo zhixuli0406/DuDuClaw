@@ -185,7 +185,10 @@ async fn drive_outbox_full_run_queue_keeps_unaccepted_row() {
     let event = drive_row_to_event(h.home.path(), &h.pending()[0]).unwrap();
     let rule = h.store.get_rule("drive-rule").await.unwrap().unwrap();
     for id in 100..120 {
-        engine.accept_drive_run(EventOrigin::gateway(), &rule, "drive_file", &event.to_fields(), chrono::Utc::now(), id).await.unwrap();
+        engine.start_run_delivery(
+            EventOrigin::gateway(), &rule, "drive_file", &event.to_fields(),
+            chrono::Utc::now(), Some(DurableDelivery::Drive(id)),
+        ).await.unwrap();
     }
     assert!(engine.process_drive_outbox().await.is_err());
     assert_eq!(h.pending().len(), 1);

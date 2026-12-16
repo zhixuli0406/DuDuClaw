@@ -29,6 +29,7 @@ const SERVER_CREATE_TRIGGERS = [
   'task_created', 'task_updated', 'task_status_changed', 'activity_new',
   'channel_message', 'agent_idle', 'run_at_risk', 'os_file',
   'os_frontmost', 'tick', 'security_event', 'odoo_event', 'mcp_event', 'drive_file',
+  'approval_created', 'approval_resolved',
 ];
 const SERVER_LEGACY_TRIGGERS = ['cron_tick'];
 const SERVER_KNOWN_TRIGGERS = [...SERVER_CREATE_TRIGGERS, ...SERVER_LEGACY_TRIGGERS];
@@ -133,6 +134,11 @@ describe('buildCreatePayload — every offered trigger × action', () => {
     for (const actionType of FORM_ACTION_TYPES) {
       it(`${trigger} → ${actionType} is accepted by the server`, () => {
         const { payload, issues } = buildCreatePayload(filledForm(trigger, actionType), { driveWatchIds: DRIVE_WATCH_IDS });
+        if ((trigger === 'approval_created' || trigger === 'approval_resolved') && actionType === 'notify') {
+          expect(payload).toBeNull();
+          expect(issues).toEqual([{ kind: 'approvalQueueStep', step: 0 }]);
+          return;
+        }
         expect(issues).toEqual([]);
         expect(payload).not.toBeNull();
         expect(serverAccepts(payload as unknown as Record<string, unknown>)).toBeNull();

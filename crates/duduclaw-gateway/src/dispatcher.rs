@@ -200,7 +200,7 @@ pub fn start_agent_dispatcher_with_crypto(
                 }
                 // Sweep stale messages every 12 ticks (~60 seconds)
                 if tick % 12 == 0 {
-                    if let Err(e) = sweep_stale_messages(mq).await {
+                    if let Err(e) = sweep_stale_messages(&home_dir, mq).await {
                         warn!("Stale message sweep error: {e}");
                     }
                 }
@@ -448,6 +448,8 @@ pub(crate) async fn poll_and_dispatch_sqlite(
     prediction_engine: Option<&Arc<crate::prediction::engine::PredictionEngine>>,
     gvu_ctx: Option<&Arc<crate::prediction::subagent_prediction::GvuTriggerCtx>>,
 ) -> Result<(), String> {
+    use crate::autopilot_scope::{APPROVAL_QUEUE_PREFIX, QueueGate, approval_queue_gate};
+    use crate::autopilot_store::approval_queue::{HandoffResult, HandoffUpdate};
     Box::pin(async {
     let mut messages = Vec::new();
     let mut cursor: Option<(String, String)> = None;
@@ -461,6 +463,20 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         let Some(last) = page.last() else { break };
         cursor = Some((last.created_at.clone(), last.id.clone()));
         for msg in page {
+            if msg.id.starts_with(APPROVAL_QUEUE_PREFIX) {
+                match Box::pin(approval_queue_gate(home_dir, &msg, None)).await? {
+                    QueueGate::Ready => {}
+                    QueueGate::Denied => {
+                        update_approval_queue(home_dir, queue, &msg, HandoffUpdate::Reject(AUTOPILOT_SCOPE_DENIED)).await?;
+                        continue;
+                    }
+                    QueueGate::Claimed => {
+                        update_approval_queue(home_dir, queue, &msg, HandoffUpdate::ReconcileQueue).await?;
+                        continue;
+                    }
+                    QueueGate::Wait | QueueGate::Dispatch(_) => continue,
+                }
+            }
             let allowed = if let Some(allowed) = eligibility.get(&msg.target) {
                 *allowed
             } else {
@@ -485,9 +501,9 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         "SQLite queue: dispatching pending messages"
     );
 
-    for msg in messages {
-        // Check tags before sender-specific routing or readiness can bypass them.
-        if refuse_department_message(home_dir, queue, &msg).await? { continue; }
+    for mut msg in messages {
+        let approval_work = msg.id.starts_with(APPROVAL_QUEUE_PREFIX);
+        if !approval_work && refuse_department_message(home_dir, queue, &msg).await? { continue; }
         // R-M1: workflow messages belong to the gateway holding this home's
         // instance lock; a second gateway leaves them untouched (not acked).
         if crate::workflow::queue_task::is_workflow_message(&msg)
@@ -501,8 +517,11 @@ pub(crate) async fn poll_and_dispatch_sqlite(
                 msg.origin_agent.as_deref()).await.is_err() {
             continue; // Do not claim it: resume can pick up the pending message.
         }
-        // ACK immediately to prevent double-pickup
-        if !queue.claim_pending(&msg.id).await? {
+        // ACK immediately to prevent double-pickup.
+        if approval_work {
+            let Some(current) = queue.claim_approval_pending(&msg).await? else { continue; };
+            msg = current;
+        } else if !queue.claim_pending(&msg.id).await? {
             continue;
         }
         // ── v1.81 P1g fire-time check ─────────────────────────────────────
@@ -512,6 +531,10 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         // runs, so rows queued before the upgrade or before an ownership
         // change cannot make another person's Personal employee work.
         if let Some(reason) = fire_time_personal_refusal(home_dir, &msg).await {
+            if approval_work {
+                update_approval_queue(home_dir, queue, &msg, HandoffUpdate::Reject(reason)).await?;
+                continue;
+            }
             warn!(msg_id = %msg.id, "SQLite queue: Personal employee job refused at fire time");
             queue.fail(&msg.id, reason).await?;
             forward_delegation_response(home_dir, &msg.id, reason, &msg.target).await;
@@ -591,6 +614,10 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         .await;
         if let crate::delegation_gate::GateOutcome::Deny(denied) = gate {
             let notice = crate::delegation_gate::denial_notice(&denied);
+            if approval_work {
+                update_approval_queue(home_dir, queue, &msg, HandoffUpdate::Reject(&notice)).await?;
+                continue;
+            }
             queue.fail(&msg.id, &notice).await?;
             // Consume any delegation callback so the requester sees the
             // refusal instead of waiting for a reply that will never come.
@@ -655,6 +682,10 @@ pub(crate) async fn poll_and_dispatch_sqlite(
             Ok(v) => v,
             Err(reason) => {
                 warn!(msg_id = %msg.id, agent = %msg.target, reason = %reason, "SQLite queue: explore-lane run refused");
+                if approval_work {
+                    update_approval_queue(home_dir, queue, &msg, HandoffUpdate::Reject(&reason)).await?;
+                    continue;
+                }
                 queue.fail(&msg.id, &reason).await?;
                 if msg.id.starts_with("goal:") {
                     crate::responsibility::return_unrun_round(home_dir, &msg.id).await;
@@ -669,7 +700,15 @@ pub(crate) async fn poll_and_dispatch_sqlite(
             || check_dispatch_sources(home_dir, registry,
                 msg.sender_agent.as_deref().or(Some(msg.sender.as_str())),
                 msg.origin_agent.as_deref()).await.is_err() {
-            queue.defer_to_pending(&msg.id).await?;
+            if approval_work {
+                queue.with_approval_row(&msg, |tx, current| {
+                    tx.execute("UPDATE message_queue SET status='pending',acked_at=NULL WHERE id=?1 AND status='acked'",
+                        [&current.id]).map_err(|e| e.to_string())?;
+                    Ok(())
+                }).await?;
+            } else {
+                queue.defer_to_pending(&msg.id).await?;
+            }
             continue;
         }
 
@@ -825,7 +864,19 @@ pub(crate) async fn poll_and_dispatch_sqlite(
             continue;
         }
         // Last check before the runtime future is polled (and can spawn).
-        if refuse_department_message(home_dir, queue, &msg).await? { continue; }
+        let approval_claim = if approval_work {
+            match Box::pin(approval_queue_gate(home_dir, &msg, Some(queue))).await? {
+                QueueGate::Dispatch(claim) => Some(claim),
+                QueueGate::Ready | QueueGate::Wait | QueueGate::Claimed => continue,
+                QueueGate::Denied => {
+                    update_approval_queue(home_dir, queue, &msg, HandoffUpdate::Reject(AUTOPILOT_SCOPE_DENIED)).await?;
+                    continue;
+                }
+            }
+        } else {
+            if refuse_department_message(home_dir, queue, &msg).await? { continue; }
+            None
+        };
         let dispatch_fut = cancellable_dispatch(downstream.as_ref(), dispatch_fut);
         let class = if msg.sender == crate::responsibility::HEARTBEAT_SENDER {
             duduclaw_core::execution_gate::ExecutionClass::Heartbeat
@@ -871,6 +922,17 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         };
         drop(typing_guard);
         if !matches!(&result, Err(DispatchError::OriginStopped)) { drop(downstream.take()); }
+        if let Some(claim) = approval_claim {
+            let (outcome, detail) = match result {
+                Ok(response) => (HandoffResult::Delivered, response),
+                Err(DispatchError::OriginStopped) => (HandoffResult::Unknown, crate::downstream_runs::STOPPED.into()),
+                Err(error) => (HandoffResult::Rejected, error.host_text()),
+            };
+            if !update_approval_queue(home_dir, queue, &msg, HandoffUpdate::Runtime(&claim, outcome, &detail)).await? {
+                return Err("approval runtime result lost its handoff fence".into());
+            }
+            continue;
+        }
         if matches!(&result, Err(DispatchError::AutonomyPaused(_))) {
             queue.defer_to_pending(&msg.id).await?;
             continue;
@@ -1160,12 +1222,27 @@ fn short_failure_label(reason: crate::channel_reply::FailureReason) -> &'static 
     }
 }
 
-/// Reset stale acked messages back to pending, or fail them if retries exhausted.
+async fn update_approval_queue(
+    home: &Path, queue: &crate::message_queue::MessageQueue, msg: &crate::message_queue::QueueMessage,
+    update: crate::autopilot_store::approval_queue::HandoffUpdate<'_>,
+) -> Result<bool, String> {
+    if !duduclaw_core::gateway_instance::held(home) { return Ok(false); }
+    crate::autopilot_store::AutopilotStore::open(home)?
+        .update_approval_handoff(queue, msg, update, Utc::now()).await
+}
+
+/// Recover stale queue rows without repeating a previously claimed approval.
 async fn sweep_stale_messages(
+    home: &Path,
     queue: &Arc<crate::message_queue::MessageQueue>,
 ) -> Result<(), String> {
     let stale = queue.stale_messages(60).await?;
     for msg in stale {
+        if msg.id.starts_with(crate::autopilot_scope::APPROVAL_QUEUE_PREFIX) {
+            update_approval_queue(home, queue, &msg,
+                crate::autopilot_store::approval_queue::HandoffUpdate::ReconcileQueue).await?;
+            continue;
+        }
         if msg.retry_count < 3 {
             queue.reset_to_pending(&msg.id).await?;
             warn!(
