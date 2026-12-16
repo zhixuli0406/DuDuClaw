@@ -50,7 +50,7 @@ pub struct LivechatConfig {
     /// session Odoo assigns to the bot user.
     pub livechat_channel_ids: Vec<i64>,
     pub poll_interval_seconds: u64,
-    /// AI employee used when no audience rule matches. Empty ⇒ main agent.
+    /// AI employee used when no audience rule matches. Empty leaves the traffic unrouted.
     pub default_agent: String,
     /// Posted once when the bot first sees a new session. Empty ⇒ none.
     pub greeting: String,
@@ -341,7 +341,7 @@ pub struct VisitorProfile {
 /// Outcome of routing one session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RouteDecision {
-    /// Configured agent name; empty ⇒ the gateway's main agent.
+    /// Configured employee name, or empty for unrouted traffic.
     pub agent: String,
     /// Matched rule name, `None` when the default applied.
     pub rule: Option<String>,

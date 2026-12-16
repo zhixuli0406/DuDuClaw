@@ -166,6 +166,7 @@ mod a2a;
 pub mod access_control;
 pub mod group_context;
 pub mod agent_binding;
+pub mod channel_routes;
 pub mod agent_hook_installer;
 pub mod auth;
 pub mod review_evidence;

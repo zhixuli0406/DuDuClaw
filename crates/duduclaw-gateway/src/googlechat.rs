@@ -578,16 +578,32 @@ async fn http_dm_decision(state: &Arc<GoogleChatState>, event: &serde_json::Valu
 pub(crate) async fn process_pubsub_event(state: &Arc<GoogleChatState>, event: &serde_json::Value) {
     if pubsub_control_message(event) { return; }
     if let Ok(conversation) = resolve_conversation(state, event).await {
-        process_pubsub_conversation(state, event, &conversation).await;
+        if let Some(route) = admit_message(state, event, &conversation).await {
+            process_pubsub_conversation(state, event, &conversation, route).await;
+        }
     }
 }
 
+pub(crate) async fn admit_message(
+    state: &Arc<GoogleChatState>,
+    event: &serde_json::Value,
+    conversation: &crate::googlechat_conversation::GoogleChatConversation,
+) -> Option<crate::channel_routes::InboundRoute> {
+    let message = event.get("message")?;
+    if !is_human_message(message) { return None; }
+    let sender = message.pointer("/sender/name")?.as_str()?;
+    crate::channel_routes::admit(&state.ctx, "googlechat", state.creds.client_email(),
+        conversation.session_key(), sender).await
+        .filter(|route| state.agent.as_deref().is_none_or(|agent| agent == route.agent()))
+}
+
 /// Only the Pub/Sub worker supplies this event, rebuilt from spaces.messages.get.
-pub(crate) async fn process_pubsub_conversation(state: &Arc<GoogleChatState>, event: &serde_json::Value, conversation: &crate::googlechat_conversation::GoogleChatConversation) {
+pub(crate) async fn process_pubsub_conversation(state: &Arc<GoogleChatState>, event: &serde_json::Value, conversation: &crate::googlechat_conversation::GoogleChatConversation, admission: crate::channel_routes::InboundRoute) {
     if pubsub_control_message(event) { return; }
+    if !admission.current(&state.ctx).await { return; }
     let space = event_space(event);
     crate::agent_channels::gchat_spaces::record(&state.ctx.home_dir, &space, state.agent.as_deref());
-    handle_message(state, event, conversation, false).await;
+    handle_message(state, event, conversation, false, Some(admission)).await;
 }
 
 async fn dispatch_transport_event(state: Arc<GoogleChatState>, body: Bytes) -> axum::response::Response {
@@ -623,9 +639,8 @@ async fn dispatch_transport_event(state: Arc<GoogleChatState>, body: Bytes) -> a
     let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
     // Verified event: remember which app is in this space, so sends with no
     // explicit sender (approvals, goals, reminders) use an app that is there.
-    if let Some(space) = event
-        .pointer("/space/name")
-        .or_else(|| event.pointer("/message/space/name"))
+    if let Some(space) = (event_type != "MESSAGE").then(|| event.pointer("/space/name")).flatten()
+        .or_else(|| (event_type != "MESSAGE").then(|| event.pointer("/message/space/name")).flatten())
         .and_then(|v| v.as_str())
     {
         crate::agent_channels::gchat_spaces::record(&state.ctx.home_dir, space, state.agent.as_deref());
@@ -657,6 +672,14 @@ async fn dispatch_transport_event(state: Arc<GoogleChatState>, body: Bytes) -> a
                 let text = result.unwrap_or_else(|e| e);
                 return (StatusCode::OK, axum::Json(serde_json::json!({"text": text}))).into_response();
             }
+            let admission = admit_message(&state, &event, &verified_conversation).await;
+            if admission.is_none() {
+                // Known owner and goal feedback keep their independent proof
+                // paths; this call stops before ordinary work or persistence.
+                handle_message(&state, &event, &verified_conversation, true, None).await;
+                return (StatusCode::OK, axum::Json(serde_json::json!({}))).into_response();
+            }
+            crate::agent_channels::gchat_spaces::record(&state.ctx.home_dir, &space, state.agent.as_deref());
             let st = state.clone();
             let queued = event.clone();
             let queued_conversation = verified_conversation.clone();
@@ -666,7 +689,7 @@ async fn dispatch_transport_event(state: Arc<GoogleChatState>, body: Bytes) -> a
                 state.ctx.home_dir, state.agent, state.creds.client_email(), name
             ]).to_string());
             let accepted = enqueue_once(dedupe_key.as_deref(), || state.ctx.googlechat_queue
-                .submit_in(&group, &conversation, async move { handle_message(&st, &queued, &queued_conversation, true).await }).is_ok());
+                .submit_in(&group, &conversation, async move { handle_message(&st, &queued, &queued_conversation, true, admission).await }).is_ok());
             if !accepted
             {
                 notify_queue_full(&state, &group, &conversation, &space, verified_conversation.delivery_thread());
@@ -1069,6 +1092,7 @@ impl<'a> SenderAttachment<'a> {
 async fn handle_message(
     state: &Arc<GoogleChatState>, event: &serde_json::Value,
     conversation: &crate::googlechat_conversation::GoogleChatConversation, verified_http: bool,
+    admission: Option<crate::channel_routes::InboundRoute>,
 ) {
     // Pub/Sub may suppress a quoted owner card but never claim its edit reply.
     if googlechat_owner_edit_reply(state, event, conversation, verified_http).await.is_some() { return; }
@@ -1122,6 +1146,15 @@ async fn handle_message(
         return;
     }
 
+    let Some(admission) = admission else {
+        if verified_http && conversation.is_dm()
+            && crate::channel_routes::setup_notice(&state.ctx, conversation.session_key(), principal).await
+        {
+            let _ = post_message(&state.creds, conversation.space(), conversation.delivery_thread(), crate::channel_routes::SETUP_NOTICE).await;
+        }
+        return;
+    };
+    if !admission.current(&state.ctx).await { return; }
     let _turn = match conversation.turn_lease(&state.ctx.home_dir, state.agent.is_some()).await {
         Ok(lease) => lease,
         Err(_) => { warn!("Google Chat thread lock unavailable; turn refused"); return; }
@@ -1142,43 +1175,8 @@ async fn handle_message(
         .to_string();
 
     let session_id = conversation.session_key().to_owned();
-    let route = crate::googlechat_shared::route(
-        &state.ctx, state.agent.is_some(), conversation, &sender_id, &text,
-    ).await;
-    let member_turn = matches!(&route, crate::googlechat_shared::Route::Avatar(_));
-    let (routed_agent, own_turn, called_turn) = match route {
-        crate::googlechat_shared::Route::Legacy => (state.agent.clone(), state.agent.is_some(), false),
-        crate::googlechat_shared::Route::Avatar(agent) => (Some(agent), true, false),
-        crate::googlechat_shared::Route::Called { agent, via_trigger } => (Some(agent), false, via_trigger),
-        crate::googlechat_shared::Route::Direct(reply) => {
-            if !reply.trim().is_empty() {
-                let reply = crate::markdown_render::to_googlechat_text(&reply);
-                if post_message(&state.creds, &space, thread.as_deref(), &reply).await.is_err() {
-                    warn!(failed = 1, "Google Chat direct reply delivery failed");
-                }
-            }
-            return;
-        }
-        crate::googlechat_shared::Route::Unbound(reply) => {
-            // Keep blocked/taken-over conversations silent. Never forward an
-            // access-gate diagnostic or command response to an unbound sender.
-            if crate::channel_reply::check_user_access_gate(
-                &state.ctx, conversation.gate_session(),
-                crate::ccr_runtime::reply_principal_for_sender(&sender_id), &text,
-            ).await.is_none()
-                && !crate::takeover::is_target_paused(&state.ctx.home_dir, "googlechat", &space)
-                && !reply.trim().is_empty()
-                && crate::googlechat_shared::allow_unbound_reply(&state.ctx.home_dir, &sender_id)
-            {
-                if post_message(&state.creds, &space, thread.as_deref(), &reply).await.is_err() {
-                    warn!(failed = 1, "Google Chat unbound reply delivery failed");
-                }
-            }
-            return;
-        }
-    };
-
-    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, message.pointer("/space/type").or_else(|| event.pointer("/space/type")).and_then(|v| v.as_str()).is_some_and(|kind| matches!(kind, "ROOM" | "SPACE" | "GROUP_CHAT")), "googlechat", "global", &space, thread.as_deref(), message.get("name").and_then(|v| v.as_str()).unwrap_or(""), &sender_id, &sender, if text.is_empty() { "[附件]" } else { &text }).await;
+    let (routed_agent, own_turn, called_turn) =
+        (Some(admission.agent().to_owned()), state.agent.is_some(), false);
 
     let raw_text = message.get("argumentText").or_else(|| message.get("text"))
         .and_then(serde_json::Value::as_str).unwrap_or("").trim();
@@ -1190,12 +1188,14 @@ async fn handle_message(
             Some(agent) if own_turn || called_turn => conversation.session_for(Some(agent)),
             _ => session_id.clone(),
         };
-        match crate::channel_reply::attachment_gate::check(
+        match crate::channel_reply::attachment_gate::check_with_route(
             &state.ctx, conversation.gate_session(), &reply_session,
             crate::ccr_runtime::reply_principal_for_sender(&sender_id),
-            &text, routed_agent.as_deref(), None,
+            &text, routed_agent.as_deref(), None, Some(&admission),
         ).await {
-            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {}
+            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {
+                if !admission.prepare_session(&state.ctx, &reply_session).await { return; }
+            }
             crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles
             | crate::channel_reply::attachment_gate::AttachmentEntry::DropFilesAndContinue(_) => {
                 attachments.clear();
@@ -1210,6 +1210,7 @@ async fn handle_message(
         }
     }
 
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, crate::channel_routes::allows_adapter_effect(&state.ctx, Some(&admission), &session_id, &sender_id, None).await && message.pointer("/space/type").or_else(|| event.pointer("/space/type")).and_then(|v| v.as_str()).is_some_and(|kind| matches!(kind, "ROOM" | "SPACE" | "GROUP_CHAT")), "googlechat", "global", &space, thread.as_deref(), message.get("name").and_then(|v| v.as_str()).unwrap_or(""), &sender_id, &sender, if text.is_empty() { "[附件]" } else { &text }).await;
     // ── Inbound attachments (WP1.3 parity with the other 8 channels) ──
     // Uploaded-to-Chat files are fetched through the media API with the
     // service-account token and saved under the agent's `attachments/`.
@@ -1222,19 +1223,16 @@ async fn handle_message(
         } else { None };
         let mut drive_index = 0;
         let mut prepared_drive = Vec::new();
-        let attach_base =
-            crate::channel_reply::resolve_attachment_base(state.ctx.as_ref(), routed_agent.as_deref())
-                .await;
         for att in &attachments {
+            if !admission.current(&state.ctx).await { return; }
             let filename = att.effective_filename();
             match &att.reference {
                 GchatAttachmentRef::Uploaded { resource_name } => {
                     match download_media(&state.creds, resource_name).await {
                         Ok(bytes) => {
                             let mt = crate::media::media_type_from_mime(&att.content_type);
-                            match crate::media::save_attachment_in_base(
-                                &attach_base,
-                                &bytes,
+
+                            match crate::media::save_routed_attachment(&state.ctx, Some(&admission), &bytes,
                                 &filename,
                             )
                             .await
@@ -1313,15 +1311,8 @@ async fn handle_message(
         None => state.ctx.registry.read().await.main_agent()
             .map(|a| a.config.agent.name.clone()).unwrap_or_default(),
     };
-    let (recovery_employee, recovery_session) = if routed_agent.is_none()
-        && !crate::chat_commands::is_command(&text)
-    {
-        crate::googlechat_shared::recovery_identity(
-            &state.ctx, conversation, &sender_id, &input_text,
-        ).await
-    } else {
-        (employee_id.clone(), reply_session.clone())
-    };
+    if !admission.current(&state.ctx).await { return; }
+    let (recovery_employee, recovery_session) = (employee_id.clone(), reply_session.clone());
     // Session tool references and durable recovery have a 512-byte key budget.
     if recovery_session.len() > 512 || reply_session.len() > 512 {
         warn!("Google Chat: conversation bucket exceeds storage limit");
@@ -1348,6 +1339,8 @@ async fn handle_message(
             .checked_sub(std::time::Duration::from_secs(120))
             .unwrap_or_else(std::time::Instant::now),
     ));
+    let progress_route = admission.clone();
+    let progress_context = state.ctx.clone();
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
         // Allowlist: dashboard-only events (Step / ModelInfo / Thinking) never
         // reach the channel — and never consume the progress throttle.
@@ -1370,10 +1363,13 @@ async fn handle_message(
         let st = progress_state.clone();
         let msg_text = event.to_display();
         let slot = progress_name.clone();
+        let route = progress_route.clone();
+        let context = progress_context.clone();
         tokio::spawn(async move {
             // Hold the lock until PATCH completes. Final delivery waits, then
             // takes the name; queued callbacks observe None and cannot overwrite it.
             let name = slot.lock().await;
+            if !route.current(&context).await { return; }
             if let Some(name) = name.as_deref() {
                 if let Err(error) = update_message(&st.creds, name, &msg_text).await {
                     warn!(status = ?error.status, "Google Chat progress update failed");
@@ -1485,7 +1481,7 @@ async fn handle_message(
         ("googlechat".to_owned(), message.get("name").and_then(|v| v.as_str()).filter(|name| quote::same_space(name, &space)).map(|name| quote::receipt_id(&state.creds, name)).unwrap_or_default()),
         Box::pin(quote::CURRENT.scope((state.creds.clone(), message.clone(), conversation.clone()), crate::googlechat_inbox::REPLY_BINDING.scope(
         recovery_binding, crate::approval::scope_trusted_reply(trusted_target,
-        crate::channel_reply::track_silence(group_turn.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(one_to_one, Box::pin(async { match &routed_agent {
+        crate::channel_routes::scope(Some(admission.clone()), crate::channel_reply::track_silence(group_turn.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(one_to_one, Box::pin(async { match &routed_agent {
         // Avatars use the same own-bot bucket as employee apps; explicit @
         // calls retain their existing label and called-session semantics.
         Some(agent) => {
@@ -1493,11 +1489,7 @@ async fn handle_message(
                 &input_text, &state.ctx, agent, &session_id,
                 crate::ccr_runtime::reply_principal_for_sender(&sender_id), Some(on_progress),
             );
-            if member_turn {
-                thinking.scope(crate::shared_app_route::member_turn(
-                    crate::trigger_route::as_own_bot_turn(reply),
-                )).await
-            } else if own_turn {
+            if own_turn {
                 thinking.scope(crate::trigger_route::as_own_bot_turn(reply)).await
             } else {
                 thinking.scope(crate::trigger_route::as_called_turn(called_turn, reply)).await
@@ -1514,7 +1506,12 @@ async fn handle_message(
                 ))
                 .await
         }
-    } }))))))))).await;
+    } })))))))))).await;
+    if !admission.current(&state.ctx).await {
+        guarded.refuse_delivery();
+        thinking.abandon().await;
+        return;
+    }
     let thinking_footer = thinking.finish().await;
     if !guarded.still_valid().await {
         report_delivery(delivery_target, deliver_reply(
@@ -1684,16 +1681,16 @@ async fn deliver_reply(
                     if crate::channel_reply::guard_lost(guarded).await {
                         return Err(PatchFailure { status: None, retry_after: std::time::Duration::ZERO });
                     }
-                    update_message(creds, name, chunk).await
+                    crate::channel_routes::transport(guarded, update_message(creds, name, chunk)).await
                 },
                 || async {
                     if crate::channel_reply::guard_lost(guarded).await { return Err(None); }
-                    post_message(creds, space, thread, chunk).await
+                    crate::channel_routes::transport(guarded, post_message(creds, space, thread, chunk)).await
                 },
                 || cleanup_placeholder(creds, name, cleanup_text),
             ).await
         } else {
-            post_message(creds, space, thread, chunk).await
+            crate::channel_routes::transport(guarded, post_message(creds, space, thread, chunk)).await
         };
         match result {
             Ok(id) => {
@@ -2331,7 +2328,9 @@ async fn post_message_json(
     let mut url = format!("{}/{space}/messages", creds.api_base());
     if let Some(th) = thread {
         body["thread"] = serde_json::json!({ "name": th });
-        url.push_str("?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD");
+        url.push_str(if crate::channel_routes::transport_fence().is_some() {
+            "?messageReplyOption=REPLY_MESSAGE_OR_FAIL"
+        } else { "?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD" });
     }
     if let Some(id) = message_id {
         url.push_str(if thread.is_some() { "&messageId=" } else { "?messageId=" });
@@ -2941,7 +2940,7 @@ mod access_notice_tests {
         let origin = src.find("shared: !one_to_one,").unwrap();
         assert!(resolve < origin);
         let pubsub = include_str!("googlechat_pubsub.rs");
-        assert!(pubsub.contains("crate::googlechat::process_pubsub_conversation(&st, &event, &queued_conversation)"));
+        assert!(pubsub.contains("crate::googlechat::process_pubsub_conversation(&st, &event, &queued_conversation, admission)"));
     }
 
     fn conversation(space: &str, thread: &str) -> crate::googlechat_conversation::GoogleChatConversation {

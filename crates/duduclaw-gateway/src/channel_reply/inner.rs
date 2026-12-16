@@ -294,6 +294,22 @@ async fn build_reply_with_session_inner_impl(
         return crate::chat_commands::handle_takeover(ctx, gate_session, user_id, &tk).await;
     }
 
+    let explicit_route = if super::is_messaging_session(ingress_session) && owner_answer.is_none() {
+        let Some(route) = crate::channel_routes::scoped_route().flatten() else {
+            return live_only_notice(crate::channel_routes::SETUP_NOTICE.into());
+        };
+        if !route.matches_turn(ingress_session, user_id)
+            || agent_override.is_some_and(|provided| provided != route.agent())
+            || !route.current(ctx).await
+        {
+            return live_only_notice(crate::channel_routes::SETUP_NOTICE.into());
+        }
+        Some(route)
+    } else {
+        None
+    };
+    let agent_override = explicit_route.as_ref().map(|route| route.agent()).or(agent_override);
+
     // ── W3-1 human takeover (D1/D2/D5) ──
     // Placed immediately after the access gate and before any agent
     // resolution / LLM work: a manager typing into this conversation IS the
@@ -515,7 +531,44 @@ async fn build_reply_with_session_inner_impl(
         }
         _ => session_id,
     };
+    let require_session_owner = public_visitor || super::is_messaging_session(source_conversation);
+    let owner_refusal = if public_visitor {
+        crate::odoo_livechat::VISITOR_FALLBACK_MESSAGE
+    } else {
+        SELECTED_AGENT_UNAVAILABLE
+    };
+    let prepared_route_session = if let Some(route) = &explicit_route {
+        if !agent.is_some_and(|selected| selected.config.agent.name == route.agent()
+            && selected.config.agent.status.is_operational())
+        {
+            return live_only_notice(owner_refusal.into());
+        }
+        if let Err(refusal) = crate::entry_gate::resolve_and_check(&ctx.home_dir, &reg, route.agent()) {
+            let text = super::failure_notice::entry_refusal_text(ctx, session_id, route.agent(), &turn_id, &refusal).await;
+            return live_only_notice(format!("⚠️ {text}"));
+        }
+        if !route.matches_reply_session(session_id, user_id) {
+            return live_only_notice(owner_refusal.into());
+        }
+        // The registry already guards the exact selected employee here.
+        // The writer fences the route and identity again inside its transaction.
+        let Ok(session) = ctx.session_manager.prepare_inbound_session(&ctx.home_dir, session_id, route).await else {
+            return live_only_notice(owner_refusal.into());
+        };
+        Some(session)
+    } else {
+        None
+    };
     if let Some(a) = agent {
+        if require_session_owner && explicit_route.is_none()
+            && !ctx
+                .session_manager
+                .session_matches_agent(session_id, &a.config.agent.name)
+                .await
+                .unwrap_or(false)
+        {
+            return live_only_notice(owner_refusal.into());
+        }
         crate::computer_use_sessions::attended::bind_final_route(
             source_conversation, session_id, &a.config.agent.name, &turn_id,
         );
@@ -1138,9 +1191,23 @@ async fn build_reply_with_session_inner_impl(
     // turn runs moves that row away; the reply must then be dropped, not
     // written into (or recreate) the fresh conversation.
     let mut redaction_incarnation_verified = true;
+    let session = if let (Some(route), Some(session)) = (&explicit_route, prepared_route_session) {
+        if !route
+            .session_current(ctx, session_id, &session.created_at)
+            .await
+        {
+            return live_only_notice(owner_refusal.into());
+        }
+        Ok(session)
+    } else {
+        crate::session_origin::ensure_turn_session(session_mgr, session_id, &agent_id).await
+    };
     let turn_generation: Option<String> =
-        match crate::session_origin::ensure_turn_session(session_mgr, session_id, &agent_id).await {
+        match session {
             Ok(session) => Some(session.created_at),
+            Err(_) if require_session_owner => {
+                return live_only_notice(owner_refusal.into());
+            }
             Err(e) => {
                 redaction_incarnation_verified = false;
                 warn!(session_id, error = %e, "turn session not ensured");
@@ -1156,6 +1223,13 @@ async fn build_reply_with_session_inner_impl(
                 }
             }
         };
+    if let (Some(route), Some(generation)) = (&explicit_route, &turn_generation)
+        && !crate::ccr_runtime::capture_delivery_guards(crate::channel_routes::session_delivery_lease(
+            &ctx.home_dir, route.clone(), session_id, generation,
+        )).await
+    {
+        return live_only_notice(owner_refusal.into());
+    }
     // The WebChat staged-reply fallback (`GuardedReply::persist_webchat`)
     // binds its write to the same generation.
     super::record_turn_generation(turn_generation.as_deref());
@@ -4993,7 +5067,13 @@ pub(crate) async fn resolve_fallback_agent_in<'r>(
         timestamp: chrono::Utc::now(),
         agent_id: None,
     };
-    if let Some(resolved) = AgentResolver::new(reg).resolve(&msg) {
+    let resolver = AgentResolver::new(reg);
+    let resolved = if crate::channel_settings::VALID_CHANNEL_TYPES.contains(&msg.channel.as_str()) {
+        resolver.resolve_messaging_default(&msg).ok()?
+    } else {
+        resolver.resolve(&msg)
+    };
+    if let Some(resolved) = resolved {
         return Some(resolved);
     }
     // Fallback: config.toml default_agent → main_agent()

@@ -818,7 +818,7 @@ impl SessionManager {
     /// user clear (`archived_at` = `cleared_at`; `user_cleared_at` =
     /// `cleared_at` unless already set). Must run inside a transaction (or savepoint) — the
     /// foreign keys are deferred to its commit. Returns the new id.
-    fn move_to_cleared(
+    pub(crate) fn move_to_cleared(
         tx: &Connection,
         session_id: &str,
         mut stamp: i64,
@@ -901,6 +901,7 @@ impl SessionManager {
             agent_id,
             &crate::session_origin::SessionOrigin::unknown(),
             false,
+            None,
         )
         .await
     }

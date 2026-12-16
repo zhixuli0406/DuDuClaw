@@ -208,6 +208,10 @@ async fn drain_verified(state: &Arc<GoogleChatState>, config: &Subscription, inb
     for row in inbox.pending(&stream)? {
         if !still_current(&state.ctx, state.agent.as_deref(), config).await { break; }
         let reference: Value = serde_json::from_str(&row.payload).map_err(|_| "Google Chat 收件匣事件格式錯誤")?;
+        let Some(route_revision) = reference.get("route_revision").and_then(Value::as_str) else {
+            inbox.discard_pending(&stream, &row.id)?;
+            continue;
+        };
         let fetched = match verified {
             Some((id, event)) if id == row.id => Ok(event.clone()),
             _ => authoritative_event(&state.creds, &reference).await,
@@ -235,6 +239,11 @@ async fn drain_verified(state: &Arc<GoogleChatState>, config: &Subscription, inb
                 continue;
             }
         };
+        let Some(admission) = crate::googlechat::admit_message(state, &event, &verified_conversation)
+            .await.filter(|route| route.stamp() == route_revision) else {
+                inbox.discard_pending(&stream, &row.id)?;
+                continue;
+            };
         let (group, conversation) = verified_conversation.queue_keys(state.agent.as_deref());
         let queued_conversation = verified_conversation.clone();
         let notice_space = space.to_string();
@@ -250,7 +259,7 @@ async fn drain_verified(state: &Arc<GoogleChatState>, config: &Subscription, inb
             }
             if !db.transition(&key, &id, "queued", "running").unwrap_or(false) { return; }
             drop(bind);
-            crate::googlechat::process_pubsub_conversation(&st, &event, &queued_conversation).await;
+            crate::googlechat::process_pubsub_conversation(&st, &event, &queued_conversation, admission).await;
             if let Err(e) = db.transition(&key, &id, "running", "done") {
                 tracing::error!(error = e, "Google Chat inbox completion failed");
             }
@@ -302,11 +311,21 @@ async fn pull_once_at(state: &Arc<GoogleChatState>, config: &Subscription, base:
                 // Pub/Sub payloads are unverified: they cannot diagnose or
                 // change channel state. Do not log any payload content.
                 tracing::warn!(agent = ?state.agent, "Google Chat Pub/Sub unverified add-on notification: ACK and drop; no turn");
-            } else if let Some(reference) = notification_reference(&event) {
+            } else if let Some(mut reference) = notification_reference(&event) {
                 let key = event_key(&reference);
                 if !inbox.contains(&stream, &key)? {
                     match authoritative_event(&state.creds, &reference).await {
                         Ok(verified) => {
+                            let route = match crate::googlechat::resolve_conversation(state, &verified).await {
+                                Ok(conversation) if !crate::googlechat::pubsub_control_message(&verified) =>
+                                    crate::googlechat::admit_message(state, &verified, &conversation).await,
+                                _ => None,
+                            };
+                            let Some(route) = route else {
+                                acknowledgements.push(ack_id.to_string());
+                                continue;
+                            };
+                            reference["route_revision"] = serde_json::json!(route.stamp());
                             let bind = crate::agent_channels::binding_lock().await;
                             if !still_current(&state.ctx, state.agent.as_deref(), config).await { return Ok(()); }
                             let admission = inbox.persist(&stream, &key, &reference.to_string())?;

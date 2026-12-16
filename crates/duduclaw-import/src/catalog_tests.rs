@@ -701,3 +701,17 @@ fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
     assert!(extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).is_err());
     }
 }
+
+#[test]
+fn rm246_route_witness_accepts_only_the_pinned_schema_extension() {
+    for catalog in catalogs(Store::Sessions).iter().filter(|catalog| matches!(catalog.label, "v1.88" | "v1.89")) {
+        for extension in [None, Some(CHANNEL_SETTINGS_SCHEMA)] {
+            let source = catalog_connection(catalog.sql, extension).unwrap();
+            assert!(detect(&source, Store::Sessions, extension).is_ok());
+            source.execute_batch("ALTER TABLE sessions ADD COLUMN inbound_route_owner TEXT").unwrap();
+            assert_eq!(detect(&source, Store::Sessions, extension).unwrap().version, catalog.version);
+            source.execute_batch("ALTER TABLE sessions ADD COLUMN unrelated TEXT").unwrap();
+            assert!(detect(&source, Store::Sessions, extension).is_err());
+        }
+    }
+}

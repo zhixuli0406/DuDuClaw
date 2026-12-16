@@ -605,7 +605,11 @@ pub async fn build_guarded_reply_for_agent(
     agent_name: &str,
     session_id: &str, user_id: &str, on_progress: Option<ProgressCallback>,
 ) -> GuardedReply {
-    super::observe_turn(ctx, Box::pin(build_guarded_reply_for_agent_inner(text, ctx, agent_name, session_id, user_id, on_progress))).await
+    let mut reply = super::observe_turn(ctx, Box::pin(build_guarded_reply_for_agent_inner(text, ctx, agent_name, session_id, user_id, on_progress))).await;
+    if is_messaging_session(session_id) {
+        reply.guards.push(crate::channel_routes::delivery_lease(&ctx.home_dir));
+    }
+    reply
 }
 
 /// Observe the complete adapter, including contract enforcement, on every channel.
@@ -613,7 +617,11 @@ pub async fn build_guarded_reply_with_session(
     text: &str, ctx: &ReplyContext,
     session_id: &str, user_id: &str, on_progress: Option<ProgressCallback>,
 ) -> GuardedReply {
-    super::observe_turn(ctx, Box::pin(build_guarded_reply_with_session_inner(text, ctx, session_id, user_id, on_progress))).await
+    let mut reply = super::observe_turn(ctx, Box::pin(build_guarded_reply_with_session_inner(text, ctx, session_id, user_id, on_progress))).await;
+    if is_messaging_session(session_id) {
+        reply.guards.push(crate::channel_routes::delivery_lease(&ctx.home_dir));
+    }
+    reply
 }
 
 /// DELIVER lines are internal transport instructions, consumed by the document

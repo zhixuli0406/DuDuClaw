@@ -319,24 +319,24 @@ struct WeComState {
     /// TTL-with-invalidation allowance (design §2.4) covers; the raw
     /// `corp_id`/`corp_secret` used to obtain it are re-read fresh on every
     /// refresh via [`resolve_wecom_creds`], never cached here.
-    token: RwLock<(String, std::time::Instant)>,
+    token: RwLock<(String, std::time::Instant, String)>,
     http: reqwest::Client,
 }
 
 impl WeComState {
     async fn get_token(&self, force_refresh: bool) -> Result<String, String> {
-        if !force_refresh {
-            let cached = self.token.read().await;
-            if !cached.0.is_empty() && cached.1.elapsed().as_secs() < 6900 {
-                return Ok(cached.0.clone());
-            }
-        }
         let creds = resolve_wecom_creds(&self.ctx.home_dir)
             .await
             .ok_or_else(|| "WeCom credentials not configured".to_string())?;
+        if !force_refresh {
+            let cached = self.token.read().await;
+            if !cached.0.is_empty() && cached.1.elapsed().as_secs() < 6900 && cached.2 == creds.corp_id {
+                return Ok(cached.0.clone());
+            }
+        }
         let (token, _expires) =
             fetch_access_token(&self.http, &creds.corp_id, &creds.corp_secret).await?;
-        *self.token.write().await = (token.clone(), std::time::Instant::now());
+        *self.token.write().await = (token.clone(), std::time::Instant::now(), creds.corp_id);
         info!("WeCom access_token refreshed");
         Ok(token)
     }
@@ -438,7 +438,7 @@ pub async fn start_wecom_webhook(home_dir: &Path, ctx: Arc<ReplyContext>) -> Opt
 
     let state = Arc::new(WeComState {
         ctx,
-        token: RwLock::new((String::new(), std::time::Instant::now())),
+        token: RwLock::new((String::new(), std::time::Instant::now(), String::new())),
         http: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
@@ -550,6 +550,19 @@ struct CallbackParams {
 /// Message receive: verify signature over the XML `<Encrypt>` payload,
 /// decrypt, then ACK immediately (5 s sync window) and reply async.
 async fn handle_webhook(
+    state: State<Arc<WeComState>>,
+    params: Query<CallbackParams>,
+    body: Bytes,
+) -> (StatusCode, String) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        handle_webhook_inner(state, params, body),
+    )
+    .await
+    .unwrap_or_else(|_| (StatusCode::SERVICE_UNAVAILABLE, String::new()))
+}
+
+async fn handle_webhook_inner(
     State(state): State<Arc<WeComState>>,
     Query(params): Query<CallbackParams>,
     body: Bytes,
@@ -599,15 +612,91 @@ async fn handle_webhook(
         }
     };
 
-    // ACK now (empty body = no passive reply); answer asynchronously.
-    let st = state.clone();
-    tokio::spawn(async move {
-        handle_message(&msg_xml, &st).await;
-    });
+    let control = xml_field(&msg_xml, "Content").filter(|text| crate::channel_routes::control(text));
+    if let Some(text) = control {
+        if let Some((context, event)) = wecom_control(&state.ctx, &msg_xml, &creds.corp_id).await {
+            let st = state.clone();
+            let reply = context.clone();
+        let preflight_home = state.ctx.home_dir.clone();
+        let preflight_account = context.account_id.clone();
+            if crate::channel_routes::run_verified_callback(&state.ctx.home_dir, "wecom", &context.account_id,
+                &context.conversation_id, &context.principal_id, &event, crate::channel_routes::callback_control_kind(&text), async move {
+                    crate::channel_routes::CallbackAuthority::compare(wecom_account(&preflight_home).await, &preflight_account)
+                }, async move {
+                    use crate::channel_routes::ControlOutcome;
+                if crate::product_policy::require_channel(&st.ctx.home_dir, "wecom").is_err() {
+                    return ControlOutcome::NotApplied;
+                }
+                if wecom_account(&st.ctx.home_dir).await.as_deref() != Some(reply.account_id.as_str()) { return ControlOutcome::NotApplied; }
+
+                    let session = format!("wecom:{}", reply.conversation_id);
+                    let scope = crate::decision_notify::DecisionAccessScope { channel_id: None, guild_id: None, session_id: Some(&session) };
+                    if let Some(answer) = crate::channel_routes::run_verified_text_control(&st.ctx, &reply, &session, scope, &text).await
+                        && !answer.is_empty()
+                        && !send_text_for_account(
+                            &st,
+                            &reply.principal_id,
+                            &answer,
+                            None,
+                            Some(&reply.account_id),
+                        )
+                        .await
+                    {
+                        return ControlOutcome::NotificationUnconfirmed;
+                    }
+                    ControlOutcome::Finished
+                }).await.is_err()
+            { return (StatusCode::SERVICE_UNAVAILABLE, String::new()); }
+        }
+    } else {
+        let route = wecom_admission(&state.ctx, &msg_xml, &creds.corp_id).await;
+        if let Some(route) = route {
+            let (Some(event), Some(sender)) = (xml_field(&msg_xml, "MsgId"), xml_field(&msg_xml, "FromUserName"))
+                else { return (StatusCode::BAD_REQUEST, String::new()); };
+            let account = route.account().to_owned();
+            let st = state.clone();
+            if crate::channel_routes::run_verified_callback(
+                &state.ctx.home_dir, "wecom", &account, &sender, &sender, &event, "message",
+                async { crate::channel_routes::CallbackAuthority::Current },
+                async move {
+                    handle_message(&msg_xml, &st, &creds.corp_id, Some(route)).await;
+                    crate::channel_routes::ControlOutcome::Finished
+                },
+            ).await.is_err() { return (StatusCode::SERVICE_UNAVAILABLE, String::new()); }
+        } else {
+            handle_message(&msg_xml, &state, &creds.corp_id, None).await;
+        }
+    }
     (StatusCode::OK, String::new())
 }
 
-async fn handle_message(msg_xml: &str, state: &Arc<WeComState>) {
+async fn wecom_account(home: &Path) -> Option<String> {
+    let corp = read_wecom_config(home, "wecom_corp_id").await?;
+    let agent = read_wecom_config(home, "wecom_agent_id").await?;
+    (!corp.is_empty() && !agent.is_empty()).then(|| format!("{corp}:{agent}"))
+}
+
+async fn wecom_control(ctx: &ReplyContext, xml: &str, corp: &str) -> Option<(crate::approval::DecisionContext, String)> {
+    if xml_field(xml, "MsgType").as_deref() != Some("text") { return None; }
+    let agent = xml_field(xml, "AgentID")?;
+    let account = format!("{corp}:{agent}");
+    if wecom_account(&ctx.home_dir).await.as_deref() != Some(account.as_str()) { return None; }
+    let sender = xml_field(xml, "FromUserName")?;
+    let context = crate::approval::DecisionContext { channel: "wecom".into(), account_id: account,
+        conversation_id: sender.clone(), principal_id: sender };
+    context.validate().ok()?;
+    Some((context, xml_field(xml, "MsgId")?))
+}
+
+async fn wecom_admission(ctx: &ReplyContext, xml: &str, corp_id: &str) -> Option<crate::channel_routes::InboundRoute> {
+    let sender = xml_field(xml, "FromUserName")?;
+    let agent_id = read_wecom_config(&ctx.home_dir, "wecom_agent_id").await?;
+    if xml_field(xml, "AgentID")? != agent_id { return None; }
+    let account = format!("{corp_id}:{agent_id}");
+    crate::channel_routes::admit(ctx, "wecom", &account, &format!("wecom:{sender}"), &sender).await
+}
+
+async fn handle_message(msg_xml: &str, state: &Arc<WeComState>, corp_id: &str, admission: Option<crate::channel_routes::InboundRoute>) {
     if crate::product_policy::require_channel(&state.ctx.home_dir, "wecom").is_err() { return; }
     let msg_type = xml_field(msg_xml, "MsgType").unwrap_or_default();
     if msg_type != "text" {
@@ -619,19 +708,30 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>) {
         return;
     }
 
-    info!("📩 WeCom [{from_user}]: {}", truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 80));
-
     let session_id = format!("wecom:{from_user}");
+    let Some(agent_id) = read_wecom_config(&state.ctx.home_dir, "wecom_agent_id").await else { return; };
+    if xml_field(msg_xml, "AgentID").as_deref() != Some(agent_id.as_str()) { return; }
+    let account = format!("{corp_id}:{agent_id}");
+    if wecom_account(&state.ctx.home_dir).await.as_deref() != Some(account.as_str()) { return; }
+    let admission = admission.filter(|route| route.matches("wecom", &account, &session_id, &from_user));
+    let admission = if crate::channel_routes::current(&state.ctx, admission.as_ref()).await { admission } else { None };
+    if admission.is_none() && !crate::channel_routes::control(&text) {
+        if crate::channel_routes::setup_notice(&state.ctx, &session_id, &from_user).await {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2),
+                send_text(state, &from_user, crate::channel_routes::SETUP_NOTICE, None)).await;
+        }
+        return;
+    }
+
+    info!("📩 WeCom [{from_user}]: {}", truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 80));
 
     // Chat commands
     if crate::chat_commands::is_command(&text) {
         if let Some(cmd) = crate::chat_commands::parse_command(&text, None) {
-            let agent_id = {
-                let reg = state.ctx.registry.read().await;
-                reg.main_agent()
-                    .map(|a| a.config.agent.name.clone())
-                    .unwrap_or_default()
-            };
+            let agent_id = admission.as_ref().map(|route| route.agent()).unwrap_or_default();
+            if let Some(route) = admission.as_ref() {
+                if !route.current(&state.ctx).await || !route.allows_session(&state.ctx, &session_id).await { return; }
+            }
             // Same access gate as the reply path; a WeCom app conversation
             // here is one person's (`wecom:<user>`).
             let origin = crate::chat_commands::CommandOrigin {
@@ -643,7 +743,7 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>) {
                 shared: false,
             };
             let reply =
-                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, &agent_id)
+                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, agent_id)
                     .await;
             if !reply.trim().is_empty() {
                 send_text(state, &from_user, &reply, None).await;
@@ -662,6 +762,8 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>) {
             .checked_sub(std::time::Duration::from_secs(120))
             .unwrap_or_else(std::time::Instant::now),
     ));
+    let progress_route = admission.clone();
+    let progress_context = state.ctx.clone();
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
         // Allowlist: dashboard-only events (Step / ModelInfo / Thinking) never
         // reach the channel — and never consume the progress throttle.
@@ -684,7 +786,10 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>) {
         let msg_text = event.to_display();
         let st = progress_state.clone();
         let user = progress_user.clone();
+        let route = progress_route.clone();
+        let context = progress_context.clone();
         tokio::spawn(async move {
+            if !crate::channel_routes::current(&context, route.as_ref()).await { return; }
             send_text(&st, &user, &msg_text, None).await;
         });
     });
@@ -701,13 +806,13 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>) {
     );
     let on_progress = thinking.wrap(on_progress);
     let guarded = thinking
-        .scope(build_guarded_reply_with_session(
+        .scope(crate::channel_routes::guarded(&state.ctx, admission.as_ref(), &account, build_guarded_reply_with_session(
             &text,
             &state.ctx,
             &session_id,
             &from_user,
             Some(on_progress),
-        ))
+        )))
         .await;
     let thinking_footer = thinking.finish().await;
     if guarded.text.trim().is_empty() {
@@ -732,7 +837,7 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>) {
             .await;
             return;
         }
-        let sent_md = send_wecom_msg(state, &from_user, "markdown", &chunk, Some(&guarded)).await;
+        let sent_md = send_wecom_msg(state, &from_user, "markdown", &chunk, Some(&guarded), admission.as_ref().map(|route| route.account())).await;
         if !sent_md {
             if !guarded.still_valid().await {
                 send_text(
@@ -744,7 +849,7 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>) {
                 .await;
                 return;
             }
-            send_text(state, &from_user, &chunk, Some(&guarded)).await;
+            send_text_for_account(state, &from_user, &chunk, Some(&guarded), admission.as_ref().map(|route| route.account())).await;
             if !guarded.still_valid().await {
                 send_text(
                     state,
@@ -766,15 +871,23 @@ async fn send_text(
     text: &str,
     guarded: Option<&crate::channel_reply::GuardedReply>,
 ) {
+    send_text_for_account(state, touser, text, guarded, None).await;
+}
+
+async fn send_text_for_account(
+    state: &Arc<WeComState>, touser: &str, text: &str,
+    guarded: Option<&crate::channel_reply::GuardedReply>, account: Option<&str>,
+) -> bool {
     for chunk in crate::channel_format::split_text(text, WECOM_TEXT_CHUNK) {
         if crate::channel_reply::guard_lost(guarded).await {
-            return;
+            return false;
         }
-        if !send_wecom_msg(state, touser, "text", &chunk, guarded).await {
+        if !send_wecom_msg(state, touser, "text", &chunk, guarded, account).await {
             error!("WeCom send failed (touser: {touser})");
-            return;
+            return false;
         }
     }
+    true
 }
 
 /// `POST /cgi-bin/message/send`. Returns `true` on errcode 0. Retries once
@@ -785,6 +898,7 @@ async fn send_wecom_msg(
     msgtype: &str,
     content: &str,
     guarded: Option<&crate::channel_reply::GuardedReply>,
+    account: Option<&str>,
 ) -> bool {
     // WP-8A: re-read fresh rather than a value captured at task-spawn time.
     let agent_id = read_wecom_config(&state.ctx.home_dir, "wecom_agent_id")
@@ -798,6 +912,7 @@ async fn send_wecom_msg(
                 return false;
             }
         };
+        if let Some(account) = account && wecom_account(&state.ctx.home_dir).await.as_deref() != Some(account) { return false; }
         if crate::channel_reply::guard_lost(guarded).await {
             return false;
         }
@@ -993,6 +1108,16 @@ async fn read_wecom_config(home_dir: &Path, field: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rm246_wecom_control_requires_both_configured_corp_and_application() {
+        let (home, ctx, _runtime, _calls) = crate::channel_reply::entry_gate_test_helpers::owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+        std::fs::write(home.path().join("config.toml"), "[channels]\nwecom_corp_id='corp'\nwecom_agent_id='12'\n").unwrap();
+        let control = "<xml><MsgType>text</MsgType><FromUserName>human</FromUserName><MsgId>event</MsgId><AgentID>12</AgentID></xml>";
+        assert!(wecom_control(&ctx, control, "corp").await.is_some());
+        assert!(wecom_control(&ctx, control, "other").await.is_none());
+        assert!(wecom_control(&ctx, &control.replace(">12<", ">13<"), "corp").await.is_none());
+    }
 
     /// A structurally valid EncodingAESKey (43 chars, [a-zA-Z0-9]).
     const TEST_AES_KEY: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP0";

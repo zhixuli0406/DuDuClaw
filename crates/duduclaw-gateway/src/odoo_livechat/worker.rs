@@ -75,13 +75,23 @@ async fn run(home: PathBuf, ctx: Arc<ReplyContext>) {
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS));
 
     loop {
-        let (odoo_cfg, lc, table) = load_config(&home);
+        let (_, lc, table) = load_config(&home);
+        let (odoo_cfg, company_legacy) = match legacy_connection(&table) {
+            Ok(config) => config,
+            Err(reason) => {
+                conns = None;
+                super::set_presence_handle(None);
+                update_status(|s| { s.state = "off".into(); s.message = if lc.enabled { reason.into() } else { String::new() }; });
+                tokio::time::sleep(IDLE_TICK).await;
+                continue;
+            }
+        };
         let active = lc.enabled
             && odoo_cfg.is_configured()
             && duduclaw_core::gateway_instance::held(&home);
         if !active {
             if let Some(c) = conns.take() {
-                go_offline(&c).await;
+                if c.fingerprint == fingerprint(&table) { go_offline(&c).await; }
                 info!("odoo livechat: bridge switched off — bot marked offline");
             }
             update_status(|s| {
@@ -101,7 +111,7 @@ async fn run(home: PathBuf, ctx: Arc<ReplyContext>) {
         let fingerprint = fingerprint(&table);
         if conns.as_ref().is_some_and(|c| c.fingerprint != fingerprint) {
             if let Some(old) = conns.take() {
-                go_offline(&old).await;
+                if company_legacy { go_offline(&old).await; } else { super::set_presence_handle(None); }
             }
             partner_cache.clear();
         }
@@ -110,7 +120,7 @@ async fn run(home: PathBuf, ctx: Arc<ReplyContext>) {
                 s.state = "connecting".into();
                 s.message.clear();
             });
-            match connect(&home, &odoo_cfg, &lc, &table, fingerprint).await {
+            match connect(&home, &odoo_cfg, &lc, &table, fingerprint, company_legacy).await {
                 Ok(c) => {
                     update_status(|s| {
                         s.bot_name = c.bot_name.clone();
@@ -127,7 +137,7 @@ async fn run(home: PathBuf, ctx: Arc<ReplyContext>) {
         }
         let Some(c) = conns.as_mut() else { continue };
 
-        if let Err(e) = heartbeat(c).await {
+        if let Err(e) = heartbeat(&home, c).await {
             fail(&e);
             conns = None;
             tokio::time::sleep(ERROR_BACKOFF).await;
@@ -174,7 +184,7 @@ fn fail(e: &str) {
     });
 }
 
-fn load_config(home: &Path) -> (OdooConfig, LivechatConfig, toml::Table) {
+pub(super) fn load_config(home: &Path) -> (OdooConfig, LivechatConfig, toml::Table) {
     let table: toml::Table = std::fs::read_to_string(home.join("config.toml"))
         .ok()
         .and_then(|raw| raw.parse().ok())
@@ -186,9 +196,51 @@ fn load_config(home: &Path) -> (OdooConfig, LivechatConfig, toml::Table) {
     )
 }
 
+/// Live Chat uses legacy RPC. A dedicated, saved bot key can supply its own
+/// legacy authorization when the company connection is JSON-2 read-only.
+pub(crate) fn legacy_connection(table: &toml::Table) -> Result<(OdooConfig, bool), &'static str> {
+    let company = table.get("odoo").and_then(toml::Value::as_table);
+    match company.and_then(|company| company.get("protocol")) {
+        None => return Ok((OdooConfig::from_toml(table), true)),
+        Some(value) if value.as_str() == Some("jsonrpc") => return Ok((OdooConfig::from_toml(table), true)),
+        Some(value) if value.as_str() == Some("json2") => {}
+        _ => return Err("無法辨識 Odoo 連線協定，線上客服已停止。"),
+    }
+    let dedicated = table.get(duduclaw_odoo::livechat::SECTION).and_then(toml::Value::as_table);
+    let field = |name| dedicated.and_then(|section| section.get(name)).and_then(toml::Value::as_str)
+        .map(str::trim).filter(|value| !value.is_empty());
+    let username = field("bot_username").filter(|_| field("bot_api_key_enc").or_else(|| field("bot_api_key")).is_some())
+        .ok_or("公司 Odoo 使用 JSON-2 唯讀連線。線上客服需另設已有授權的舊版機器人帳號和金鑰。")?;
+    let mut legacy = company.cloned().unwrap_or_default();
+    for field in ["api_key", "api_key_enc", "password", "password_enc"] { legacy.remove(field); }
+    legacy.insert("protocol".into(), "jsonrpc".into());
+    legacy.insert("auth_method".into(), "api_key".into());
+    legacy.insert("username".into(), username.into());
+    Ok((OdooConfig::from_toml(&toml::Table::from_iter([("odoo".into(), toml::Value::Table(legacy))])), false))
+}
+
+#[cfg(test)]
+#[test]
+fn rm246_odoo_livechat_refuses_json2_without_an_independent_legacy_key() {
+    let legacy: toml::Table = "[odoo]\nurl='https://example.invalid'\ndb='fixture'\nusername='company'\n".parse().unwrap();
+    assert!(legacy_connection(&legacy).unwrap().1);
+    let mut json2 = legacy.clone();
+    let company = json2.get_mut("odoo").unwrap().as_table_mut().unwrap();
+    company.insert("protocol".into(), "json2".into());
+    company.insert("api_key_enc".into(), "synthetic-company".into());
+    assert!(legacy_connection(&json2).is_err());
+    json2.insert("odoo_livechat".into(), toml::Value::Table(toml::Table::from_iter([("bot_username".into(), "legacy-bot".into())])));
+    assert!(legacy_connection(&json2).is_err());
+    json2.get_mut("odoo_livechat").unwrap().as_table_mut().unwrap()
+        .insert("bot_api_key_enc".into(), "synthetic-bot".into());
+    let (config, company) = legacy_connection(&json2).unwrap();
+    assert!(!company);
+    assert_eq!(config.username, "legacy-bot");
+}
+
 /// Changes to anything that affects the connection force a reconnect.
 /// Ciphertexts are compared as-is; nothing is decrypted here.
-fn fingerprint(table: &toml::Table) -> String {
+pub(super) fn fingerprint(table: &toml::Table) -> String {
     let get = |section: &str, key: &str| {
         table
             .get(section)
@@ -196,17 +248,26 @@ fn fingerprint(table: &toml::Table) -> String {
             .map(|v| v.to_string())
             .unwrap_or_default()
     };
-    [
+    let fields = [
         get("odoo", "url"),
         get("odoo", "db"),
         get("odoo", "username"),
         get("odoo", "auth_method"),
+        get("odoo", "protocol"),
         get("odoo", "api_key_enc"),
+        get("odoo", "api_key"),
         get("odoo", "password_enc"),
+        get("odoo", "password"),
         get(duduclaw_odoo::livechat::SECTION, "bot_username"),
         get(duduclaw_odoo::livechat::SECTION, "bot_api_key_enc"),
-    ]
-    .join("\u{1f}")
+        get(duduclaw_odoo::livechat::SECTION, "bot_api_key"),
+    ];
+    crate::channel_ingress::digest(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+pub(super) fn transport_current(home: &Path, revision: &str) -> bool {
+    let (_, _, table) = load_config(home);
+    legacy_connection(&table).is_ok() && fingerprint(&table) == revision
 }
 
 struct Connected {
@@ -220,8 +281,9 @@ async fn connect(
     lc: &LivechatConfig,
     table: &toml::Table,
     fingerprint: String,
+    company_legacy: bool,
 ) -> Result<Connected, String> {
-    let main_credential = crate::odoo_events::resolve_credential(home).await;
+    let main_credential = if company_legacy { crate::odoo_events::resolve_credential(home).await } else { None };
     let dedicated = !lc.bot_username.trim().is_empty();
     let bot = if dedicated {
         let credential = crate::config_crypto::decrypt_config_field_async(
@@ -255,6 +317,7 @@ async fn connect(
     let admin = if dedicated {
         match main_credential {
             Some(cred) => OdooConnector::connect(odoo_cfg, &cred).await.ok().map(Arc::new),
+            None if !company_legacy => Some(bot.clone()),
             None => None,
         }
     } else {
@@ -277,10 +340,11 @@ async fn connect(
     })
 }
 
-async fn heartbeat(c: &mut Conns) -> Result<(), String> {
+async fn heartbeat(home: &Path, c: &mut Conns) -> Result<(), String> {
     if c.last_heartbeat.is_some_and(|t| t.elapsed() < HEARTBEAT_EVERY) {
         return Ok(());
     }
+    if !transport_current(home, &c.fingerprint) { return Err("Odoo 線上客服連線授權已變更。".into()); }
     let api = match c.presence {
         Some(api) => api,
         None => match rpc::heartbeat_bus(&c.bot).await {
@@ -307,6 +371,8 @@ async fn heartbeat(c: &mut Conns) -> Result<(), String> {
             PresenceApi::Mail => c.admin.clone().unwrap_or_else(|| c.bot.clone()),
         };
         super::set_presence_handle(Some(Arc::new(PresenceHandle {
+            home: home.to_path_buf(),
+            revision: c.fingerprint.clone(),
             conn,
             api,
             bot_uid: c.bot_uid,
@@ -455,8 +521,9 @@ async fn poll_once(
         if human {
             continue;
         }
-        let greet = first_seen && !lc.greeting.trim().is_empty() && !plan.bot_spoke;
-        if plan.visitor.is_empty() && !greet {
+        let greeted = super::read_state(home, |st| st.sessions.get(&session.id).is_some_and(|s| s.greeted || s.replies != 0));
+        let greet = !greeted && !lc.greeting.trim().is_empty() && !plan.bot_spoke;
+        if plan.visitor.is_empty() {
             continue;
         }
 
@@ -470,6 +537,9 @@ async fn poll_once(
             earlier: plan.earlier,
             greet,
             bot_partner_id: c.bot_partner_id,
+            dialect: c.dialect,
+            transport_revision: c.fingerprint.clone(),
+            chatbot_partners: chatbot_partners.clone(),
         };
         let (home, ctx, conn, lc, inflight, permits) = (
             home.to_path_buf(),

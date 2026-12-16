@@ -257,10 +257,16 @@ async fn rm172_mention_and_one_shot_beat_the_primary() {
 }
 
 #[tokio::test]
-async fn rm172_groups_keep_the_channel_default() {
+async fn rm246_telegram_room_cannot_use_a_private_bind_link() {
     let f = fixture(true).await;
-    assert_eq!(route(&f, false).await, None, "group: default employee");
-    // A bind link still routes per sender in groups, exactly as before.
+    f.db.bind_agent(&f.user_id, "sales-rep", AccessLevel::Operator).unwrap();
+    let conversation = "telegram:-100123:7";
+    let (plan, digest) = crate::channel_routes::fixture_plan(&f.ctx.home_dir, "group-route",
+        &[("telegram", "test-bot", conversation, TG_USER, &f.user_id, "finance")]);
+    crate::channel_routes::apply(&f.ctx.home_dir, &plan, &digest).unwrap();
+    let group = crate::channel_routes::admit(&f.ctx, "telegram", "test-bot", conversation, TG_USER).await.unwrap();
+    let before = telegram_trigger_decision(&f.ctx, conversation, TG_USER, "@財務小幫手 請處理", Some(group.agent()), "fixture-before", true).await;
+    let legacy_group = route(&f, false).await;
     let token = f
         .ctx
         .agent_binding
@@ -271,7 +277,147 @@ async fn rm172_groups_keep_the_channel_default() {
         .redeem_bind_token("telegram", &token, TG_USER)
         .await
         .unwrap();
-    assert_eq!(route(&f, false).await.as_deref(), Some("sales-rep"));
+    assert_eq!(route(&f, true).await.as_deref(), Some("sales-rep"));
+    assert_eq!(route(&f, false).await, legacy_group);
+    let group = crate::channel_routes::admit(&f.ctx, "telegram", "test-bot", conversation, TG_USER).await.unwrap();
+    let after = telegram_trigger_decision(&f.ctx, conversation, TG_USER, "@財務小幫手 請處理", Some(group.agent()), "fixture-after", true).await;
+    assert!(matches!(&before, TurnDecision::Agent { id, .. } if id == "finance"));
+    assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn rm246_telegram_revoked_or_reassigned_media_never_reaches_download_or_disk() {
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+    let f = fixture(true).await;
+    f.db.bind_agent(&f.user_id, "sales-rep", AccessLevel::Operator).unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(&f.ctx.home_dir, "old-media-route",
+        &[("telegram", "test-bot", "telegram:42", TG_USER, &f.user_id, "finance")]);
+    crate::channel_routes::apply(&f.ctx.home_dir, &plan, &digest).unwrap();
+    let held = crate::channel_routes::admit(&f.ctx, "telegram", "test-bot", "telegram:42", TG_USER).await.unwrap();
+    let requested = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let capture = requested.clone();
+    let release = resume.clone();
+    let counted = downloads.clone();
+    let server = Router::new().route("/bot-test/getFile", axum::routing::get(move || {
+        let capture = capture.clone();
+        let release = release.clone();
+        async move {
+            capture.notify_one();
+            release.notified().await;
+            Json(serde_json::json!({"ok":true,"result":{"file_id":"synthetic", "file_path":"fixtures/attachment.txt"}}))
+        }
+    })).route("/file/bot-test/fixtures/attachment.txt", axum::routing::get(move || {
+        let counted = counted.clone();
+        async move { counted.fetch_add(1, Ordering::SeqCst); "synthetic" }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/bot-test", listener.local_addr().unwrap());
+    let serving = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let client = reqwest::Client::new();
+    let (attempt, ()) = tokio::join!(
+        download_telegram_file(&client, &base, "synthetic", &f.ctx, &held),
+        async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), requested.notified()).await.unwrap();
+            let (plan, digest) = crate::channel_routes::fixture_plan(&f.ctx.home_dir, "new-media-route",
+                &[("telegram", "test-bot", "telegram:42", TG_USER, &f.user_id, "sales-rep")]);
+            crate::channel_routes::apply(&f.ctx.home_dir, &plan, &digest).unwrap();
+            resume.notify_one();
+        },
+    );
+    assert!(attempt.is_err());
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+    assert!(crate::channel_routes::media_base(&f.ctx, Some(&held)).await.is_none());
+    let new = crate::channel_routes::admit(&f.ctx, "telegram", "test-bot", "telegram:42", TG_USER).await.unwrap();
+    f.db.unbind_channel_identity("telegram", TG_USER).unwrap();
+    assert!(download_telegram_file(&client, &base, "synthetic", &f.ctx, &new).await.is_err());
+    assert!(crate::channel_routes::media_base(&f.ctx, Some(&new)).await.is_none());
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+    for id in ["finance", "sales-rep"] { assert!(!f.ctx.home_dir.join("agents").join(id).join("attachments").exists()); }
+    serving.abort();
+}
+
+#[tokio::test]
+async fn rm246_telegram_stale_bind_link_refuses_despite_an_active_member_primary() {
+    let f = fixture(true).await;
+    assert_eq!(route(&f, true).await.as_deref(), Some("finance"));
+    let token = f
+        .ctx
+        .agent_binding
+        .generate_bind_token("telegram", "retired", 10, 1)
+        .await;
+    f.ctx
+        .agent_binding
+        .redeem_bind_token("telegram", &token, TG_USER)
+        .await
+        .unwrap();
+    assert!(
+        matches!(resolve_shared_route(&f.ctx, TG_USER, true).await, SharedRoute::Guide(text)
+        if text == crate::channel_reply::SELECTED_AGENT_UNAVAILABLE)
+    );
+    assert!(f.ctx.agent_binding.unbind("telegram", TG_USER).await);
+    assert_eq!(route(&f, true).await.as_deref(), Some("finance"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rm246_telegram_unbound_media_stops_at_the_adapter() {
+    let f = fixture(false).await;
+    let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+    f.ctx
+        .channel_settings
+        .set("telegram", "global", keys::SHARED_BOT_BINDING, "true")
+        .await
+        .unwrap();
+    let msg = serde_json::from_value(serde_json::json!({
+        "message_id": 1,
+        "chat": { "id": TG_DM, "type": "private" },
+        "from": { "id": TG_DM, "is_bot": false },
+        "caption": "synthetic payload",
+        "document": { "file_id": "synthetic-document", "file_name": "private.txt" }
+    }))
+    .unwrap();
+    let model_calls = crate::model_call_probe::calls();
+    process_telegram_message(
+        msg,
+        reqwest::Client::new(),
+        telegram_poll_api_base(&provider.token),
+        provider.token.clone(),
+        f.ctx.clone(),
+        "fixture".into(),
+        None,
+        "fixture".into(),
+        "fixture".into(),
+    )
+    .await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].path.ends_with("/sendMessage"));
+    assert!(requests[0].body["text"].as_str().unwrap().contains("綁定"));
+    assert!(
+        !requests[0].body["text"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic payload")
+    );
+    assert_eq!(crate::model_call_probe::calls(), model_calls);
+    assert!(
+        f.ctx
+            .session_manager
+            .turn_generation("telegram:42")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for dir in [
+        "attachments",
+        "agents/dudu/attachments",
+        "agents/finance/attachments",
+    ] {
+        assert!(!f._dir.path().join(dir).exists());
+    }
 }
 
 #[tokio::test]

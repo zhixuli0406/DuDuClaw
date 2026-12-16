@@ -24,6 +24,8 @@ pub struct SessionState {
     /// AI employee answering this session (empty until the first visitor
     /// message routes it).
     pub agent: String,
+    /// Digest of the visitor principal and the audience policy authorizing this session.
+    pub route_revision: String,
     /// Audience rule that picked `agent`; `None` ⇒ the default applied.
     pub rule: Option<String>,
     /// A human operator spoke or was invited: the AI stays silent until an
@@ -31,7 +33,8 @@ pub struct SessionState {
     pub human: bool,
     /// Why `human` is set (`operator_spoke` / `visitor_requested` /
     /// `operator_member`: an operator was already in the session on first
-    /// sight, e.g. invited before a restart).
+    /// sight, e.g. invited before a restart; `invite_pending`: reconcile an
+    /// interrupted provider invite before manually resuming this session).
     pub human_reason: Option<String>,
     pub greeted: bool,
     /// The first turn carries a context line; later turns do not.

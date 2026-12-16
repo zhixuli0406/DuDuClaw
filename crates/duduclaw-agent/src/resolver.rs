@@ -14,6 +14,12 @@ pub struct AgentResolver<'a> {
     registry: &'a AgentRegistry,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DiscordBindingError {
+    ConflictingTargets,
+    InactiveTarget,
+}
+
 impl<'a> AgentResolver<'a> {
     /// Create a new resolver backed by the given registry.
     pub fn new(registry: &'a AgentRegistry) -> Self {
@@ -53,6 +59,75 @@ impl<'a> AgentResolver<'a> {
         let selected = resolve_explicit_config(&configs, message)?;
         agents.into_iter().find(|agent| agent.config.agent.name == selected.agent.name)
     }
+
+    /// Resolve an exact, transport-verified Discord conversation. A conflicting
+    /// or inactive binding is a refusal; an absent binding is a separate case.
+    /// The adapter must authorize the sender independently of this selection.
+    pub fn resolve_discord_binding(
+        &self,
+        session: &str,
+    ) -> Result<Option<&'a LoadedAgent>, DiscordBindingError> {
+        let Some((kind, id)) = discord_conversation(session) else {
+            return Ok(None);
+        };
+        let mut matches = self.registry.list().into_iter().filter(|agent| {
+            agent
+                .config
+                .channels
+                .as_ref()
+                .and_then(|channels| channels.discord.as_ref())
+                .is_some_and(|discord| {
+                    discord
+                        .bindings
+                        .iter()
+                        .any(|binding| binding_matches(&binding.kind, &binding.id, kind, id))
+                })
+        });
+        let Some(agent) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err(DiscordBindingError::ConflictingTargets);
+        }
+        if !agent.config.agent.status.is_operational() {
+            return Err(DiscordBindingError::InactiveTarget);
+        }
+        Ok(Some(agent))
+    }
+
+    /// Transitional default for authenticated messaging adapters. A scoped
+    /// binding is checked before legacy channel permissions and Main. These
+    /// fallbacks still need the operator's upgrade decision before removal.
+    pub fn resolve_messaging_default(
+        &self,
+        message: &Message,
+    ) -> Result<Option<&'a LoadedAgent>, DiscordBindingError> {
+        if message.channel == "discord" {
+            if let Some(agent) = self.resolve_discord_binding(&message.chat_id)? {
+                return Ok(Some(agent));
+            }
+        }
+        Ok(self
+            .registry
+            .list()
+            .into_iter()
+            .find(|agent| {
+                agent
+                    .config
+                    .permissions
+                    .allowed_channels
+                    .contains(&message.channel)
+            })
+            .or_else(|| self.registry.main_agent()))
+    }
+}
+
+fn discord_conversation(session: &str) -> Option<(&str, &str)> {
+    let scope = session.strip_prefix("discord:")?;
+    let (kind, id) = scope
+        .strip_prefix("thread:")
+        .map_or(("channel", scope), |id| ("thread", id));
+    (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some((kind, id))
 }
 
 /// The same explicit route over a read-only configuration snapshot. MCP reads
@@ -116,6 +191,25 @@ fn binding_matches(cfg_kind: &str, cfg_id: &str, msg_kind: &str, msg_id: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rm246_discord_binding_accepts_only_exact_transport_conversations() {
+        assert_eq!(discord_conversation("discord:42"), Some(("channel", "42")));
+        assert_eq!(
+            discord_conversation("discord:thread:42"),
+            Some(("thread", "42"))
+        );
+        for session in [
+            "telegram:42",
+            "webchat:thread:42",
+            "discord:",
+            "discord:42:8",
+            "discord:thread:",
+            "discord:thread:42#agent:other",
+        ] {
+            assert_eq!(discord_conversation(session), None, "{session}");
+        }
+    }
 
     #[test]
     fn parse_thread_session() {
@@ -260,6 +354,65 @@ max_active_skills = 2
             timestamp: Utc::now(),
             agent_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn rm246_discord_binding_distinguishes_conflicting_inactive_and_absent_routes() {
+        let home = TempDir::new().unwrap();
+        write_agent(home.path(), "one");
+        write_agent(home.path(), "two");
+        let add_binding = |agent: &str, kind: &str, id: &str, status: &str| {
+            let path = home.path().join(agent).join("agent.toml");
+            let raw = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("status = \"active\"", &format!("status = {status:?}"));
+            std::fs::write(
+                path,
+                format!("{raw}\n[[channels.discord.bindings]]\nkind={kind:?}\nid={id:?}\n"),
+            )
+            .unwrap();
+        };
+        add_binding("one", "channel", "42", "active");
+        add_binding("two", "thread", "42", "archived");
+        let mut registry = AgentRegistry::new(home.path().to_path_buf());
+        registry.scan().await.unwrap();
+        let resolver = AgentResolver::new(&registry);
+        assert_eq!(
+            resolver
+                .resolve_discord_binding("discord:42")
+                .unwrap()
+                .unwrap()
+                .config
+                .agent
+                .name,
+            "one"
+        );
+        assert!(matches!(
+            resolver.resolve_discord_binding("discord:thread:42"),
+            Err(DiscordBindingError::InactiveTarget)
+        ));
+        assert!(
+            resolver
+                .resolve_discord_binding("discord:43")
+                .unwrap()
+                .is_none()
+        );
+        let mut telegram = discord_message();
+        telegram.channel = "telegram".into();
+        telegram.chat_id = "telegram:42".into();
+        assert!(
+            resolver
+                .resolve_messaging_default(&telegram)
+                .unwrap()
+                .is_none()
+        );
+
+        add_binding("two", "channel", "42", "archived");
+        registry.scan().await.unwrap();
+        assert!(matches!(
+            AgentResolver::new(&registry).resolve_discord_binding("discord:42"),
+            Err(DiscordBindingError::ConflictingTargets)
+        ));
     }
 
     #[test]

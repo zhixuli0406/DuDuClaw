@@ -124,6 +124,7 @@ mod channel_ingress_cmd; // F2: `duduclaw channel-ingress` (operator-only, dashb
 mod memory_forget_cmd; // P2-B: `duduclaw memory forget-source` (operator-only)
 mod ai_session_guard; // P2-B: shared "inside an AI employee turn?" check
 mod googlechat_cmd;
+mod route_upgrade_cmd;
 mod agent_export_cmd;
 mod agent_control_cmd; // Operator-only pause/resume/freeze/unfreeze
 mod mcp_init_cmd; // standalone MCP profile: `duduclaw mcp init`
@@ -458,6 +459,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Preview and prepare explicit inbound routes before starting v1.89.
+    RouteUpgrade {
+        #[command(subcommand)]
+        command: route_upgrade_cmd::RouteUpgradeCommands,
+    },
     /// Verify the gateway-issued identity of the current run.
     Identity {
         #[command(subcommand)]
@@ -4321,11 +4327,11 @@ pub async fn entry_point() {
         }
         return;
     }
-    if is_read_only_survival_command(&cli.command) {
+    if is_read_only_survival_command(&cli.command) || matches!(&cli.command, Commands::RouteUpgrade { .. }) {
         // Analysis must reach neither persistent logging/OTLP initialization
         // nor the persistent redaction override path before dispatch.
         if cli.force_disable_redaction {
-            eprintln!("Error: --force-disable-redaction cannot be used with read-only knobs survival");
+            eprintln!("Error: --force-disable-redaction cannot be used with offline maintenance commands");
             std::process::exit(2);
         }
         if let Err(error) = run(cli).await {
@@ -4524,6 +4530,7 @@ fn is_read_only_survival_command(command: &Commands) -> bool {
 
 async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
     match cli.command {
+        Commands::RouteUpgrade { command } => route_upgrade_cmd::run(command),
         Commands::Identity { command } => identity_cmd::run(&duduclaw_home(), command).await,
         Commands::Channels { command } => googlechat_cmd::run(&duduclaw_home(), command).await,
         Commands::Meeting { command } => meeting_cmd::run(&duduclaw_home(), command).await,

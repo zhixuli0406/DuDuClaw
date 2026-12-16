@@ -155,6 +155,9 @@ pub(crate) async fn binding_validity(binding: &Binding) -> Validity {
     }
     let mut waits = REVALIDATION_BACKOFF_MS.iter();
     loop {
+        let Ok(admission) = super::stamped_route(state, &event, &binding.payload).await else {
+            return Validity::Changed;
+        };
         let lease = store
             .lease_active(&binding.row, chrono::Utc::now().timestamp())
             .await;
@@ -164,7 +167,7 @@ pub(crate) async fn binding_validity(binding: &Binding) -> Validity {
                 Ok(stored) => {
                     let stored = stored.map(|(agent, one_shot)| super::super::trigger::StoredRoute { agent, one_shot });
                     let mode = super::super::trigger::RouteMode::Replay(stored.as_ref());
-                    line_revision_with(state, &event, None, mode).await
+                    crate::channel_routes::scope(admission, line_revision_with(state, &event, None, mode)).await
                 }
                 Err(_) => Err(RevisionError::Unavailable("route_unreadable")),
             },
@@ -318,6 +321,10 @@ async fn send_reply(
     messages: Vec<serde_json::Value>,
 ) -> ReplyResult {
     let body = serde_json::json!({"replyToken": reply_token, "messages": messages});
+    if !crate::channel_routes::before_transport().await {
+        record_reply_failure("channel_route_changed");
+        return ReplyResult::Failed;
+    }
     match http
         .post(line_provider_url(token, "/message/reply"))
         .header("Authorization", format!("Bearer {token}"))
@@ -387,6 +394,10 @@ async fn push_to_conversation(
         })
         .unwrap_or(1);
     let key = retry_key(&binding.row.run_id, n);
+    if !crate::channel_routes::before_transport().await {
+        record_reply_failure("channel_route_changed");
+        return false;
+    }
     match http
         .post(line_provider_url(token, "/message/push"))
         .bearer_auth(token)

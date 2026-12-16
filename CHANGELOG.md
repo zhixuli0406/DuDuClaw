@@ -2,8 +2,14 @@
 
 ## [Unreleased]
 
+### Security
+
+- 通訊軟體的一般來訊須有已驗證真人與明確的 bot／對話路由。[主機管理員可用候選版 CLI 在升級前預覽、套用並保留回執](docs/guides/zh-TW/channel-route-upgrade.md)。封存仍被路由、共用 bot 連結、主機預設、Discord 或 Odoo 設定引用的 AI 員工時，系統提示先解除設定。
+- Telegram 共用 bot 拒絕失效的綁定，群組不再沿用個人綁定連結。Discord 拒絕衝突或失效的目標設定。通道只寄送實際回覆的 AI 員工明確宣告的檔案。附件預檢找不到目標，或對話歸屬不符時，系統停止下載檔案。
+
 ### Fixed
 
+- 組織管理員可以新增沒有 primary 的成員，也可清除未綁定 AI avatar 的成員的 primary。網頁對話繼續驗證登入者的 AI 選擇。
 - v1.88.0 的伺服器 Docker 映像（GHCR）建不起來：網頁測試引用了 `crates/duduclaw-core/tests/fixtures/` 的資料，但 `container/Dockerfile.server` 的前端建置階段只複製 `web/`，`tsc -b` 找不到檔案。現在前端階段會複製這個目錄；CI 的內嵌路徑檢查也會核對前端階段，引用 `web/` 以外檔案卻沒複製進去時直接失敗。
 - CI 會確認網頁從 `web/` 以外匯入的 JSON 檔案確實存在，即使 Dockerfile 已經複製該目錄，缺檔仍會在建置前被抓到。
 - 發版腳本在企業版預檢就會檢查映像建置內容是否包含程式編譯時內嵌的檔案。v1.88.0 的企業版映像因缺少內嵌檔案在 Cloud Build 失敗，當時版本清單已經更新；現在缺檔會在建置、上傳、更新版本清單和打 tag 之前就停止。

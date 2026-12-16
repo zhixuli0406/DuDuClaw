@@ -423,6 +423,16 @@ pub(crate) fn detect(conn: &Connection, store: Store, extension: Option<&str>) -
             let expected_conn = catalog_connection(catalog.sql, ext)?;
             let expected = schema(&expected_conn)?;
             if actual == expected { return Ok(Detected { version: catalog.version, extension: with_extension }); }
+            // This column is a gateway-local ownership witness. Recognize
+            // precisely the current migration of each pinned release shape,
+            // without projecting the witness into imported authority.
+            if store == Store::Sessions && matches!(catalog.label, "v1.88" | "v1.89") {
+                expected_conn.execute_batch("SAVEPOINT route_owner; ALTER TABLE sessions ADD COLUMN inbound_route_owner TEXT")?;
+                if actual == schema(&expected_conn)? {
+                    return Ok(Detected { version: catalog.version, extension: with_extension });
+                }
+                expected_conn.execute_batch("ROLLBACK TO route_owner; RELEASE route_owner")?;
+            }
             let found = differences(&actual, &expected, &expected_conn)?;
             // Fewest differences wins; ties keep the earlier (older) catalog.
             if closest.as_ref().is_none_or(|(_, _, best)| found.len() < best.len()) {

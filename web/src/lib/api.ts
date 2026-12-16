@@ -2974,7 +2974,7 @@ export interface NewMemberInput {
   email: string;
   role: 'employee' | 'manager' | 'admin';
   department?: string;
-  primary_agent_id: string;
+  primary_agent_id?: string | null;
   avatar_agent_id?: string | null;
   bindings: Array<{ agent_name: string; access_level: 'operator' | 'viewer' }>;
   invite: boolean;

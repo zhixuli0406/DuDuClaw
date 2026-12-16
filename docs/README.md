@@ -187,6 +187,8 @@ Open standards that define the DuDuClaw agent ecosystem.
 
 ## User & Developer Guides
 
+- [v1.89.0 通道路由升級](guides/zh-TW/channel-route-upgrade.md)
+
 New: [Add teammates and first login](guides/user-management-and-first-login.md) · [繁體中文](guides/zh-TW/user-management-and-first-login.md) · [日本語](guides/ja-JP/user-management-and-first-login.md).
 
 | Document | Description | Status |
