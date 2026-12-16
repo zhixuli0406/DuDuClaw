@@ -56,6 +56,13 @@ pub fn read_isolation_tenant(conn: &Connection) -> Result<String, String> {
     read_tenant(conn)
 }
 
+impl UserDb {
+    /// Installation scope for gateway-owned records that reference members.
+    pub fn isolation_tenant_id(&self) -> Result<String, String> {
+        read_tenant(&self.conn())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct IsolationAuthoritySnapshot {
     pub tenant_id: String,

@@ -880,7 +880,6 @@ duduclaw-gateway/server.rs::handle_socket#1|model-transport|Model/HTTP transport
 duduclaw-gateway/server.rs::start_gateway#1|process|Process launch/wait candidate; retained for sink review|79792dc00ec6cee2|publication:bind=1,publication:remove_file=2,publication:write=1,transport:post=113,transport:send=4,transport:spawn=56
 duduclaw-gateway/server/files_snapshot.rs::office_preview#1|process|Process launch/wait candidate; retained for sink review|e526e2b3d7bcd4f2|transport:status=1
 duduclaw-gateway/server_company.rs::upload_route#1|model-transport|Model/HTTP transport candidate; retained for sink review|9b41c39f52f4a2c3|transport:post=1
-duduclaw-gateway/session.rs::init_tables#1|model-transport|Model/HTTP transport candidate; retained for sink review|c288245ee3833939|transport:execute=24
 duduclaw-gateway/setup_token_wizard.rs::spawn_session#1|process|Process launch/wait candidate; retained for sink review|5c57d3253684b641|transport:spawn=2,transport:status=1
 duduclaw-gateway/setup_token_wizard.rs::submit_code#1|process|Process launch/wait candidate; retained for sink review|d462b5f40be881d0|transport:status=1
 duduclaw-gateway/setup_token_wizard.rs::validate_captured_token#1|process|Process launch/wait candidate; retained for sink review|e7840e3312626d72|transport:spawn=1

@@ -3040,6 +3040,22 @@ export interface UserInfo {
   last_login?: string;
 }
 
+export interface MemberNotification {
+  id: string;
+  kind: 'webchat_session';
+  written_at: string;
+  delivered_at: string;
+  read_at: string | null;
+}
+
+export interface MemberNotificationReceipt {
+  id: string;
+  written_at: string;
+  delivered_at: string | null;
+  canceled_at: string | null;
+  duplicate: boolean;
+}
+
 /** How the caller's own login email can be changed (`users.me`). */
 export interface EmailSetup {
   /** The bootstrap owner is still on the placeholder `admin@local`. */
@@ -7955,6 +7971,21 @@ export const api = {
     history: (threadId: string, before?: string) => client.call('chat.threads.history', {
       thread_id: threadId, limit: 50, ...(before ? { before } : {}),
     }) as Promise<ThreadHistory>,
+  },
+  memberNotifications: {
+    list: (includeId?: string, beforeId?: string) =>
+      client.call('member_notifications.list', {
+        ...(includeId ? { include_id: includeId } : {}),
+        ...(beforeId ? { before_id: beforeId } : {}),
+      }) as Promise<{ items: MemberNotification[]; next_before: string | null }>,
+    send: (recipientId: string, sourceAgent: string, eventKey: string) =>
+      client.call('member_notifications.send', { recipient_id: recipientId, source_agent: sourceAgent, event_key: eventKey }) as Promise<MemberNotificationReceipt>,
+    setRead: (id: string, read: boolean) =>
+      client.call('member_notifications.set_read', { id, read }) as Promise<MemberNotification>,
+    open: (id: string) =>
+      client.call('member_notifications.open', { id }) as Promise<{ source: { kind: 'webchat_session'; session_id: string; agent_id: string } }>,
+    cancel: (id: string) =>
+      client.call('member_notifications.cancel', { id }) as Promise<{ canceled_at: string }>,
   },
   chatSessions: {
     continue: (sessionId: string, carry: ConversationCarry = 'transcript') =>

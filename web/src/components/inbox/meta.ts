@@ -1,5 +1,5 @@
 import type { ComponentType } from 'react';
-import { ClipboardCheck, Package, Lightbulb, Ban, Wallet, AlertTriangle } from 'lucide-react';
+import { ClipboardCheck, Package, Lightbulb, Ban, Wallet, AlertTriangle, Bell } from 'lucide-react';
 import type { InboxItemType } from '@/lib/inbox-model';
 
 export type BadgeTone = 'neutral' | 'info' | 'warning' | 'accent' | 'danger' | 'success';
@@ -19,4 +19,5 @@ export const TYPE_META: Record<InboxItemType, InboxTypeMeta> = {
   blocked: { icon: Ban, tone: 'danger', labelKey: 'inbox.type.blocked' },
   budget: { icon: Wallet, tone: 'warning', labelKey: 'inbox.type.budget' },
   failed_run: { icon: AlertTriangle, tone: 'danger', labelKey: 'inbox.type.failed_run' },
+  notification: { icon: Bell, tone: 'info', labelKey: 'inbox.type.notification' },
 };

@@ -10,6 +10,7 @@ import { useSystemStore } from '@/stores/system-store';
 import { ErrorState } from '@/components/mds/error-state';
 import { hasMinRole } from '@/lib/roles';
 import { browserWatchReturn } from '@/lib/browser-watch-return';
+import { memberNotificationReturn } from '@/lib/member-notification-link';
 
 /** The account-settings tab that owns self-service password change (the only
  *  RPC a `must_change_password` account may call besides `users.me`). Kept as
@@ -117,7 +118,7 @@ export function AuthGuard() {
   }
 
   if (!isAuthenticated) {
-    const from = googleAuthorizationReturn(`${location.pathname}${location.hash}`) ?? approvalConfirmReturn(`${location.pathname}${location.hash}`) ?? browserWatchReturn(`${location.pathname}${location.search}`);
+    const from = googleAuthorizationReturn(`${location.pathname}${location.hash}`) ?? approvalConfirmReturn(`${location.pathname}${location.hash}`) ?? browserWatchReturn(`${location.pathname}${location.search}`) ?? memberNotificationReturn(`${location.pathname}${location.search}`);
     return <Navigate to="/login" replace state={from ? { from } : undefined} />;
   }
 

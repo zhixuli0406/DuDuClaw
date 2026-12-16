@@ -384,6 +384,7 @@ pub mod document_limits;
 pub mod email;
 pub mod ephemeral;
 pub mod events_store;
+mod member_notifications;
 pub mod expert_admin;
 pub mod expert_generate;
 pub mod expert_generate_staged;

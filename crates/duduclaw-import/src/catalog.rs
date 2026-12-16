@@ -171,31 +171,27 @@ pub(crate) const SESSION_V187_W6_FROM_V181_UPGRADED: &str = concat!(include_str!
     include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
     include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"),
     include_str!("session-goal-receipts-v187.sql"));
-// v1.88 adds member thread metadata without expanding imported authority.
-pub(crate) const SESSION_V188: &str = concat!(include_str!("session-v187.sql"),
-    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
-    include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"),
-    include_str!("session-goal-receipts-v187.sql"), include_str!("session-member-threads-v188.sql"));
-pub(crate) const SESSION_V188_UPGRADED: &str = concat!(include_str!("session-v185-upgraded.sql"),
-    "ALTER TABLE sessions ADD COLUMN continued_from TEXT;\n",
-    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
-    include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"),
-    include_str!("session-goal-receipts-v187.sql"), include_str!("session-member-threads-v188.sql"));
-pub(crate) const SESSION_V188_FROM_V185: &str = concat!(include_str!("session-v185.sql"),
-    "ALTER TABLE sessions ADD COLUMN continued_from TEXT;\n",
-    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
-    include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"),
-    include_str!("session-goal-receipts-v187.sql"), include_str!("session-member-threads-v188.sql"));
-pub(crate) const SESSION_V188_FROM_V181: &str = concat!(include_str!("session-v181.sql"),
-    "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;\nALTER TABLE sessions ADD COLUMN continued_from TEXT;\n",
-    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
-    include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"),
-    include_str!("session-goal-receipts-v187.sql"), include_str!("session-member-threads-v188.sql"));
-pub(crate) const SESSION_V188_FROM_V181_UPGRADED: &str = concat!(include_str!("session-v181-upgraded.sql"),
-    "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;\nALTER TABLE sessions ADD COLUMN continued_from TEXT;\n",
-    include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
-    include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"),
-    include_str!("session-goal-receipts-v187.sql"), include_str!("session-member-threads-v188.sql"));
+// v1.88 adds member thread metadata. v1.89 adds installation-local
+// notification receipts. Neither extends the approved session reader.
+macro_rules! member_session_catalog {
+    ($base:literal, $columns:literal $(, $extension:literal)?) => {
+        concat!(include_str!($base), $columns,
+            include_str!("session-origin-proofs-v182.sql"), include_str!("session-tool-refs-v185.sql"),
+            include_str!("session-receipts-v187.sql"), include_str!("session-live-state-v187.sql"),
+            include_str!("session-goal-receipts-v187.sql"), include_str!("session-member-threads-v188.sql"),
+            $(include_str!($extension))?)
+    };
+}
+pub(crate) const SESSION_V188: &str = member_session_catalog!("session-v187.sql", "");
+pub(crate) const SESSION_V188_UPGRADED: &str = member_session_catalog!("session-v185-upgraded.sql", "ALTER TABLE sessions ADD COLUMN continued_from TEXT;\n");
+pub(crate) const SESSION_V188_FROM_V185: &str = member_session_catalog!("session-v185.sql", "ALTER TABLE sessions ADD COLUMN continued_from TEXT;\n");
+pub(crate) const SESSION_V188_FROM_V181: &str = member_session_catalog!("session-v181.sql", "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;\nALTER TABLE sessions ADD COLUMN continued_from TEXT;\n");
+pub(crate) const SESSION_V188_FROM_V181_UPGRADED: &str = member_session_catalog!("session-v181-upgraded.sql", "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;\nALTER TABLE sessions ADD COLUMN continued_from TEXT;\n");
+pub(crate) const SESSION_V189: &str = member_session_catalog!("session-v187.sql", "", "session-member-notifications-v189.sql");
+pub(crate) const SESSION_V189_UPGRADED: &str = member_session_catalog!("session-v185-upgraded.sql", "ALTER TABLE sessions ADD COLUMN continued_from TEXT;\n", "session-member-notifications-v189.sql");
+pub(crate) const SESSION_V189_FROM_V185: &str = member_session_catalog!("session-v185.sql", "ALTER TABLE sessions ADD COLUMN continued_from TEXT;\n", "session-member-notifications-v189.sql");
+pub(crate) const SESSION_V189_FROM_V181: &str = member_session_catalog!("session-v181.sql", "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;\nALTER TABLE sessions ADD COLUMN continued_from TEXT;\n", "session-member-notifications-v189.sql");
+pub(crate) const SESSION_V189_FROM_V181_UPGRADED: &str = member_session_catalog!("session-v181-upgraded.sql", "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;\nALTER TABLE sessions ADD COLUMN continued_from TEXT;\n", "session-member-notifications-v189.sql");
 pub(crate) const USERS_V188: &str = concat!(include_str!("users-v187.sql"),
     include_str!("users-incarnation-v187.sql"),
     "ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;\n",
@@ -248,7 +244,7 @@ impl Catalog {
 // Sessions v1.82 = either v1.81 shape plus the gateway-owned
 // `schedule_origin_proofs` table, which the reader never reads (its
 // authorizer denies it), so both map as V181.
-static SESSIONS: [Catalog; 29] = [Catalog::new(SchemaVersion::V1793, SESSION_V1793), Catalog::new(SchemaVersion::V180, SESSION_V180),
+static SESSIONS: [Catalog; 34] = [Catalog::new(SchemaVersion::V1793, SESSION_V1793), Catalog::new(SchemaVersion::V180, SESSION_V180),
     Catalog::new(SchemaVersion::V181, SESSION_V181), Catalog::new(SchemaVersion::V181, SESSION_V181_UPGRADED),
     Catalog { version: SchemaVersion::V181, sql: SESSION_V182, label: "v1.82" },
     Catalog { version: SchemaVersion::V181, sql: SESSION_V182_UPGRADED, label: "v1.82" },
@@ -275,6 +271,11 @@ static SESSIONS: [Catalog; 29] = [Catalog::new(SchemaVersion::V1793, SESSION_V17
     Catalog { version: SchemaVersion::V181, sql: SESSION_V188_FROM_V185, label: "v1.88" },
     Catalog { version: SchemaVersion::V181, sql: SESSION_V188_FROM_V181, label: "v1.88" },
     Catalog { version: SchemaVersion::V181, sql: SESSION_V188_FROM_V181_UPGRADED, label: "v1.88" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V189, label: "v1.89" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V189_UPGRADED, label: "v1.89" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V189_FROM_V185, label: "v1.89" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V189_FROM_V181, label: "v1.89" },
+    Catalog { version: SchemaVersion::V181, sql: SESSION_V189_FROM_V181_UPGRADED, label: "v1.89" },
 ];
 // Tasks: the v1.81 catalog is the v1.80.x one plus the `task_store_markers`
 // table of the goal-creator backfill. It has no readable content for the

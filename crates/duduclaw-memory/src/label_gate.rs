@@ -141,21 +141,32 @@ pub const MEMORY_NARROWING_TABLES: [&str; 15] = ["forgotten_sources", "forgotten
     "disconnect_forget_batch_plans", "forget_receipts", "disconnected_connectors", "causal_ccr_revocation_outbox",
     "causal_ccr_revoking", "causal_ccr_delivery_leases", "causal_ccr_outbox_meta"];
 
-/// Per-store exceptions of [`install_write_triggers`]. A table or column not
-/// listed is gated (a writer or column added later is covered by default).
+/// Per-store label columns and exceptions of [`install_write_triggers`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GateRules<'a> {
+    /// Additional labels, each scoped to one exact (table, column) pair.
+    pub table_labels: &'a [(&'a str, &'a str)],
     /// Tables never gated (narrowing records only).
     pub exempt_tables: &'a [&'a str],
     /// Columns an UPDATE may change freely.
     pub closing: &'a [&'a str],
     /// Columns an UPDATE may lower (or clear), never raise.
     pub lowering: &'a [&'a str],
+    /// Exact (table, column) pairs an UPDATE may set once to close a row.
+    /// Overwriting or clearing an existing value still requires a live label.
+    pub close_once: &'a [(&'a str, &'a str)],
+}
+
+impl GateRules<'_> {
+    pub fn is_label_column(&self, columns: &[&str], table: &str, column: &str) -> bool {
+        columns.contains(&column) || self.table_labels.contains(&(table, column))
+    }
 }
 
 /// The memory engine's rules.
 pub const MEMORY_RULES: GateRules<'static> =
-    GateRules { exempt_tables: &MEMORY_NARROWING_TABLES, closing: &MEMORY_CLOSING_COLUMNS, lowering: &MEMORY_LOWERING_COLUMNS };
+    GateRules { table_labels: &[], exempt_tables: &MEMORY_NARROWING_TABLES, closing: &MEMORY_CLOSING_COLUMNS,
+        lowering: &MEMORY_LOWERING_COLUMNS, close_once: &[] };
 
 /// The memory engine's connection: [`install_write_triggers`] with the
 /// process-wide gate over [`LABEL_COLUMNS`].
@@ -243,8 +254,8 @@ fn narrowing_admits(label: &str) -> bool {
 
 /// Register [`GATE_FUNCTION`] on `conn` (calling `gate` with the
 /// connection's database file) and create the TEMP gate triggers on every
-/// table of the main schema that has one of `columns` (and, with `parent`,
-/// on every other table that has the parent's child column), except
+/// table of the main schema that has one of `columns` or a registered exact
+/// table label (and, with `parent`, every table with its child column), except
 /// `rules.exempt_tables`. Virtual tables and their shadow tables are skipped.
 /// Idempotent; returns the number of triggers for the gated tables. Call
 /// after the schema exists, and again after a table is created lazily
@@ -311,7 +322,7 @@ fn create_triggers(conn: &Connection, columns: &[&str], parent: Option<ParentKey
             rows
         };
         let mut exprs: Vec<(String, String, String)> = Vec::new();
-        for column in table_columns.iter().filter(|column| columns.contains(&column.as_str())) {
+        for column in table_columns.iter().filter(|column| rules.is_label_column(columns, table, column)) {
             let c = quoted(column);
             exprs.push((format!("c_{column}"), format!("NEW.{c}"), format!("OLD.{c}")));
         }
@@ -323,11 +334,13 @@ fn create_triggers(conn: &Connection, columns: &[&str], parent: Option<ParentKey
             }
         }
         // A widening change: a non-closing column set to a new non-NULL value,
-        // a lowering-only column raised (a column added later is gated).
+        // a lowering-only column raised, or a terminal value changed once set.
         let changed: Vec<String> = table_columns.iter().filter(|column| !rules.closing.contains(&column.as_str()))
             .map(|column| {
                 let c = quoted(column);
-                if rules.lowering.contains(&column.as_str()) {
+                if rules.close_once.contains(&(table.as_str(), column.as_str())) {
+                    format!("(NEW.{c} IS NOT OLD.{c} AND OLD.{c} IS NOT NULL)")
+                } else if rules.lowering.contains(&column.as_str()) {
                     format!("(NEW.{c} IS NOT OLD.{c} AND NEW.{c} IS NOT NULL AND (OLD.{c} IS NULL OR NEW.{c} > OLD.{c}))")
                 } else {
                     format!("(NEW.{c} IS NOT OLD.{c} AND NEW.{c} IS NOT NULL)")

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import { IntlProvider } from 'react-intl';
 import { MemoryRouter, Routes, Route, useLocation } from 'react-router';
@@ -7,6 +7,9 @@ import { mockWsClient } from '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
 import { InboxPage } from './InboxPage';
 import { useConnectionStore } from '@/stores/connection-store';
+import { useSystemStore } from '@/stores/system-store';
+import { memberNotificationReturn } from '@/lib/member-notification-link';
+import type { SystemStatus } from '@/lib/api';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -42,6 +45,7 @@ function renderAt(path: string) {
         <Routes>
           <Route path="/inbox" element={<InboxPage />} />
           <Route path="/runs" element={<RunDestination />} />
+          <Route path="/chat" element={<RunDestination />} />
         </Routes>
       </MemoryRouter>
     </IntlProvider>,
@@ -427,4 +431,119 @@ it('sends org reach digests and retries with the replacement review', async () =
   fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
   await waitFor(() => expect(attempts).toBe(2));
   expect(mockWsClient.call.mock.calls.filter(([m]) => m === 'approvals.decide')[1][1]).toMatchObject({ reach_digest: 'review-2' });
+});
+
+describe('InboxPage member notifications', () => {
+  const id = '7c2ef2b7-2c02-4a48-90f9-56a2cd3c7409';
+  const row = {
+    id,
+    kind: 'webchat_session',
+    written_at: '2026-12-15T00:00:00Z',
+    delivered_at: '2026-12-15T00:01:00Z',
+    read_at: null as string | null,
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    useConnectionStore.setState({ state: 'authenticated' as never, error: null });
+    useSystemStore.setState({ status: { edition_profile: 'enterprise' } as SystemStatus });
+    signIn('employee');
+  });
+
+  afterEach(() => {
+    useSystemStore.setState({ status: null });
+    useAuthStore.setState({ user: null });
+  });
+
+  it('loads the addressed item through the shared Inbox and persists read through the gateway', async () => {
+    let current = { ...row };
+    mockWsClient.call.mockImplementation(gatewayFor('employee', {
+      'member_notifications.list': () => Promise.resolve({ items: [current] }),
+      'member_notifications.set_read': () => {
+        current = { ...current, read_at: '2026-12-15T00:02:00Z' };
+        return Promise.resolve(current);
+      },
+    }));
+    const view = renderAt(`/inbox?item=notification:${id}`);
+    await screen.findByRole('button', { name: 'Open conversation' });
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith('member_notifications.set_read', { id, read: true }));
+    expect(mockWsClient.call).toHaveBeenCalledWith('member_notifications.list', { include_id: id });
+    expect(localStorage.getItem('duduclaw:inbox:read') ?? '').not.toContain(id);
+
+    view.unmount();
+    mockWsClient.call.mockClear();
+    renderAt(`/inbox?item=notification:${id}`);
+    await screen.findByRole('button', { name: 'Open conversation' });
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('member_notifications.set_read', expect.anything());
+  });
+
+  it('rechecks the source on click and stops showing an unavailable item after refresh', async () => {
+    let available = true;
+    mockWsClient.call.mockImplementation(gatewayFor('employee', {
+      'member_notifications.list': () => Promise.resolve({ items: available ? [{ ...row, read_at: row.delivered_at }] : [] }),
+      'member_notifications.open': () => {
+        available = false;
+        return Promise.reject(new Error('member notification unavailable'));
+      },
+    }));
+    renderAt(`/inbox?item=notification:${id}`);
+    fireEvent.click(await screen.findByRole('button', { name: 'Open conversation' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Open conversation' })).toBeNull());
+    expect(mockWsClient.call).toHaveBeenCalledWith('member_notifications.open', { id });
+    expect(mockWsClient.call.mock.calls.some(([method]) => method === 'chat.sessions.history')).toBe(false);
+  });
+
+  it('opens the source through the existing web conversation history RPC', async () => {
+    const session = 'webchat:webchat:synthetic:tab#agent:sales';
+    mockWsClient.call.mockImplementation(gatewayFor('employee', {
+      'member_notifications.list': () => Promise.resolve({ items: [{ ...row, read_at: row.delivered_at }] }),
+      'member_notifications.open': () => Promise.resolve({
+        source: { kind: 'webchat_session', session_id: session, agent_id: 'sales' },
+      }),
+      'chat.sessions.history': () => Promise.resolve({
+        session_id: session, agent_id: 'sales', messages: [], channel: 'webchat', privacy_mode: 'own',
+      }),
+    }));
+    renderAt(`/inbox?item=notification:${id}`);
+    fireEvent.click(await screen.findByRole('button', { name: 'Open conversation' }));
+    expect(await screen.findByText('/chat')).toBeInTheDocument();
+    expect(mockWsClient.call).toHaveBeenCalledWith('chat.sessions.history', { session_id: session });
+  });
+
+  it('lets an admin send to the selected account ID and withdraw the receipt', async () => {
+    signIn('admin');
+    const recipient = '91b6d343-d117-4797-8acf-3eaa463d1a9c';
+    mockWsClient.call.mockImplementation(gatewayFor('admin', {
+      'users.list': () => Promise.resolve({ users: [
+        { id: recipient, display_name: 'Synthetic member', email: 'member@test.invalid', status: 'active' },
+        { id: 'inactive', display_name: 'Inactive member', email: 'inactive@test.invalid', status: 'suspended' },
+      ] }),
+      'agents.list': () => Promise.resolve({ agents: [{ name: 'sales', display_name: 'Sales' }] }),
+      'member_notifications.list': () => Promise.resolve({ items: [] }),
+      'member_notifications.send': () => Promise.resolve({ id, written_at: row.written_at, delivered_at: null, canceled_at: null }),
+      'member_notifications.cancel': () => Promise.resolve({ canceled_at: row.delivered_at }),
+    }));
+    renderAt('/inbox');
+    fireEvent.click(screen.getByRole('button', { name: 'Notify a member' }));
+    const dialog = await screen.findByRole('dialog');
+    const controls = within(dialog);
+    await controls.findByRole('option', { name: /Synthetic member/ });
+    expect(controls.queryByRole('option', { name: /Inactive member/ })).toBeNull();
+    fireEvent.change(controls.getByLabelText('Member'), { target: { value: recipient } });
+    fireEvent.change(controls.getByLabelText('AI employee'), { target: { value: 'sales' } });
+    fireEvent.click(controls.getByRole('button', { name: 'Notify a member' }));
+    await controls.findByText('Reminder saved to the member’s Inbox.');
+    expect(mockWsClient.call).toHaveBeenCalledWith('member_notifications.send', {
+      recipient_id: recipient, source_agent: 'sales', event_key: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
+    fireEvent.click(controls.getByRole('button', { name: 'Withdraw reminder' }));
+    await controls.findByText('Reminder withdrawn.');
+    expect(mockWsClient.call).toHaveBeenCalledWith('member_notifications.cancel', { id });
+  });
+
+  it('preserves only the exact login return path for a valid notification', () => {
+    expect(memberNotificationReturn(`/inbox?item=notification%3A${id}`)).toBe(`/inbox?item=notification%3A${id}`);
+    expect(memberNotificationReturn(`//example.invalid/inbox?item=notification:${id}`)).toBeUndefined();
+    expect(memberNotificationReturn(`/inbox?item=notification:${id}&next=/chat`)).toBeUndefined();
+  });
 });

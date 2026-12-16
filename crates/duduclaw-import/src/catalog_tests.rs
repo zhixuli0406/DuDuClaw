@@ -302,7 +302,7 @@ fn rm173_import_refuses_v181_sessions_with_planted_objects() {
         assert_eq!((refusal.store, refusal.closest, refusal.closest_extension), (Store::Sessions, SchemaVersion::V181, false), "{sql}");
         assert_eq!(refusal.differences.len(), 1, "{sql}: {:?}", refusal.differences);
         let message = refusal.to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.85, v1.87, v1.87 wave-5, v1.87 wave-6, v1.88)") && message.contains("closest (v1.81)"), "{message}");
+        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.85, v1.87, v1.87 wave-5, v1.87 wave-6, v1.88, v1.89)") && message.contains("closest (v1.81)"), "{message}");
     }
     let file = store(SESSION_V181, "CREATE INDEX planted_idx ON sessions(user_cleared_at);");
     assert_eq!(import(&request(SourceKind::SessionsSqlite, "sessions.db"), source(&file), None, Vec::new()), Err(Error::Schema));
@@ -578,7 +578,9 @@ fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
         SESSION_V187_W6, SESSION_V187_W6_UPGRADED, SESSION_V187_W6_FROM_V185,
         SESSION_V187_W6_FROM_V181, SESSION_V187_W6_FROM_V181_UPGRADED,
         SESSION_V188, SESSION_V188_UPGRADED, SESSION_V188_FROM_V185,
-        SESSION_V188_FROM_V181, SESSION_V188_FROM_V181_UPGRADED] {
+        SESSION_V188_FROM_V181, SESSION_V188_FROM_V181_UPGRADED,
+        SESSION_V189, SESSION_V189_UPGRADED, SESSION_V189_FROM_V185,
+        SESSION_V189_FROM_V181, SESSION_V189_FROM_V181_UPGRADED] {
         assert_eq!(detected(schema, Store::Sessions, None).version, SchemaVersion::V181);
         let file=store(schema, "INSERT INTO sessions(id,agent_id,last_active,created_at)
             VALUES('s','sales','now','now');
@@ -602,6 +604,17 @@ fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
                  INSERT INTO member_presence VALUES('OWNER-CANARY','sales','s','PRESENCE-CANARY','now');
                  PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         }
+        if schema.contains("CREATE TABLE IF NOT EXISTS member_notifications") {
+            Connection::open(file.path()).unwrap().execute_batch(
+                "INSERT INTO member_notifications(id,tenant_id,producer_kind,producer_id,event_key,
+                    recipient_id,department,source_kind,source_agent,source_id,source_generation,
+                    written_at,delivered_at,read_at,first_read_at,canceled_at)
+                 VALUES('NOTIFICATION-ID-CANARY','NOTIFICATION-TENANT-CANARY','dashboard_admin',
+                    'NOTIFICATION-PRODUCER-CANARY','NOTIFICATION-EVENT-CANARY',
+                    'NOTIFICATION-RECIPIENT-CANARY','NOTIFICATION-DEPARTMENT-CANARY','webchat_session',
+                    'sales','s','now','now','now','now','now','now');
+                 PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
         let mut out=Vec::new();
         assert_eq!(import(&request(SourceKind::SessionsSqlite,"sessions.db"),source(&file),None,&mut out),Ok(1));
         let record: serde_json::Value=serde_json::from_slice(&out).unwrap();
@@ -619,6 +632,7 @@ fn migration_v187_sessions_keep_notice_data_without_receipt_authority() {
         assert!(!encoded.contains("OWNER-CANARY"));
         assert!(!encoded.contains("CHANNEL-CANARY"));
         assert!(!encoded.contains("PRESENCE-CANARY"));
+        assert!(!encoded.contains("NOTIFICATION-"));
         let conn=Connection::open(file.path()).unwrap();
         conn.execute_batch("CREATE TRIGGER unexpected AFTER INSERT ON session_messages BEGIN SELECT 1; END;").unwrap();
         // This import supplies only the main file, so include the planted

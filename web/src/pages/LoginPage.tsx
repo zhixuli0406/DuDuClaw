@@ -5,6 +5,7 @@ import { googleAuthorizationReturn } from '@/lib/google-authorization';
 import { useState, useEffect, useRef, type FormEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { browserWatchReturn } from '@/lib/browser-watch-return';
+import { memberNotificationReturn } from '@/lib/member-notification-link';
 import { useIntl } from 'react-intl';
 import { LoginMfa } from '@/components/mfa/LoginMfa';
 import { apiPost, useAuthStore, type LoginChallenge } from '@/stores/auth-store';
@@ -17,6 +18,21 @@ import { useEffectiveName } from '@/lib/product-identity';
 
 type Mode = 'password' | 'otp';
 type OtpStep = 'email' | 'code';
+const NOTIFICATION_RETURN = 'duduclaw:login:notification-return';
+
+function clearNotificationReturn() {
+  try { sessionStorage.removeItem(NOTIFICATION_RETURN); }
+  catch { /* Session storage may be unavailable. */ }
+}
+
+function takeNotificationReturn(): string | undefined {
+  try {
+    const destination = sessionStorage.getItem(NOTIFICATION_RETURN);
+    sessionStorage.removeItem(NOTIFICATION_RETURN);
+    return memberNotificationReturn(destination);
+  }
+  catch { return undefined; }
+}
 
 const googleResultKeys = new Map([
   ['domain_not_allowed', 'domainNotAllowed'], ['personal_account', 'personalAccount'],
@@ -32,7 +48,9 @@ export function LoginPage() {
   const from = (location.state as { from?: unknown } | null)?.from;
   const googleReturn = useRef(/^#gsi=[A-Za-z0-9_-]+$/.test(window.location.hash)
     || window.location.hash === '#gsi_error=expired');
-  const returnTo = googleReturn.current ? '/' : googleAuthorizationReturn(from) ?? approvalConfirmReturn(from) ?? browserWatchReturn(from) ?? '/';
+  const googleMfaReturn = useRef<string | undefined>(undefined);
+  const returnTo = googleReturn.current ? '/'
+    : googleAuthorizationReturn(from) ?? approvalConfirmReturn(from) ?? browserWatchReturn(from) ?? memberNotificationReturn(from) ?? '/';
   const brandName = useEffectiveName();
   const companyName = useCompanyName();
   const company = useCompanyStore((state) => state.company);
@@ -72,8 +90,13 @@ export function LoginPage() {
   }, []);
 
   useEffect(() => {
-    if (!googleReturn.current || googleHandled.current) return;
+    if (googleHandled.current) return;
     googleHandled.current = true;
+    if (!googleReturn.current) {
+      clearNotificationReturn();
+      return;
+    }
+    const destination = takeNotificationReturn();
     const fragment = window.location.hash;
     // Preserve React Router's history state; the ticket only enters the POST body.
     window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
@@ -83,23 +106,43 @@ export function LoginPage() {
     }
     void googleComplete(fragment.slice('#gsi='.length)).then((result) => {
       if (result && 'result' in result) setGoogleMessage(googleResultKeys.get(result.result) ?? 'incomplete');
-      else if (result) setMfa(result);
-      else navigate('/', { replace: true });
+      else if (result) {
+        googleMfaReturn.current = destination;
+        setMfa(result);
+      } else navigate(destination ?? '/', { replace: true });
     }).catch(() => setGoogleMessage('incomplete'))
       .finally(() => setGoogleCompleting(false));
   }, [googleComplete, navigate]);
+
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted || !googleStartPending.current) return;
+      // Back navigation can restore the page that started an abandoned attempt.
+      clearNotificationReturn();
+      googleStartPending.current = false;
+      setGoogleStarting(false);
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
 
   const handleGoogleStart = async () => {
     if (googleStartPending.current) return;
     googleStartPending.current = true;
     setGoogleStarting(true);
     setGoogleMessage('');
+    clearNotificationReturn();
     try {
       const data = await apiPost<{ authorization_url: string }>('/api/login/google/start', {});
       const url = new URL(data.authorization_url);
       if (url.origin !== 'https://accounts.google.com' || url.username || url.password) throw new Error('Invalid authorization origin');
+      try {
+        const destination = memberNotificationReturn(returnTo);
+        if (destination) sessionStorage.setItem(NOTIFICATION_RETURN, destination);
+      } catch { /* session storage may be unavailable */ }
       window.location.assign(url.href);
     } catch {
+      clearNotificationReturn();
       setGoogleMessage('incomplete');
       googleStartPending.current = false;
       setGoogleStarting(false);
@@ -278,8 +321,8 @@ export function LoginPage() {
               <p className="text-sm text-muted-foreground">{intl.formatMessage({ id: 'login.google.wait' })}</p>
             </div>
           ) : mfa ? (
-            <LoginMfa challenge={mfa} onComplete={() => navigate(returnTo, { replace: true })}
-              onCancel={() => { setMfa(null); setFirstRun(false); setOtpStep('email'); setError(''); }} />
+            <LoginMfa challenge={mfa} onComplete={() => navigate(googleMfaReturn.current ?? returnTo, { replace: true })}
+              onCancel={() => { googleMfaReturn.current = undefined; setMfa(null); setFirstRun(false); setOtpStep('email'); setError(''); }} />
           ) : firstRun ? (
             <form onSubmit={handleClaim} className="space-y-4">
               <p className="text-sm text-muted-foreground">
