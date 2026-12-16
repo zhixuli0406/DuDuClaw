@@ -203,7 +203,8 @@ async fn concurrent_tool_is_refused_before_ask_claim_across_clients() {
     let _turn = register_turn("dudu", &turn, true).await;
     let entered = tokio::sync::Notify::new();
     let proceed = tokio::sync::Notify::new();
-    let ask = in_turn(home.path(), "dudu", &turn, None, async {
+    // Box the request futures so joining them does not combine their stack footprints.
+    let ask = Box::pin(in_turn(home.path(), "dudu", &turn, None, async {
         // Stop before the gateway claim, precisely in the original race window.
         with_dispatch_barrier(home.path(), "dudu", "ask_owner", async {
             entered.notify_one();
@@ -211,8 +212,8 @@ async fn concurrent_tool_is_refused_before_ask_claim_across_clients() {
             asker.dispatch_tool_call(&principal(), &make_ns_ctx(false), &make_params("ask_owner",
                 json!({"question":"格式？","options":["文字","表格"],"default_option":0})), &json!(1)).await
         }).await.unwrap()
-    });
-    let tool = async {
+    }));
+    let tool = Box::pin(async {
         entered.notified().await;
         let call = in_turn(home.path(), "dudu", &turn, None, async {
             reader.dispatch_tool_call(&principal(), &make_ns_ctx(false),
@@ -223,7 +224,7 @@ async fn concurrent_tool_is_refused_before_ask_claim_across_clients() {
         assert!(out["error"]["message"].as_str().unwrap().contains("請結束本輪"));
         assert!(server.backend.asks.lock().unwrap().is_empty());
         proceed.notify_one();
-    };
+    });
     let (out, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::join!(ask, tool)
     }).await.unwrap();
