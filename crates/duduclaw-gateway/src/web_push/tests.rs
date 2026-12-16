@@ -77,7 +77,17 @@ fn web_push_requires_opt_in_and_keeps_member_tenant_and_device_separate() {
     let another_login = identity("local", "member", "replacement-login");
     for bad in [&wrong, &foreign, &another_login] {
         assert!(!activate(&db, &members, bad, &config, &phone, now));
-        assert!(store::reserve(&mut db, bad, &config, &phone.attempt).unwrap().is_none());
+        // An independently authorized identity can use its own namespace,
+        // but neither the original device nor its cleanup capability is shared.
+        let (other_id, other_proof) =
+            store::reserve(&mut db, bad, &config, &phone.attempt).unwrap().unwrap();
+        assert_ne!(other_id, phone.id);
+        assert_ne!(other_proof.encode(), phone.proof.encode());
+        let (retry_id, retry_proof) =
+            store::reserve(&mut db, bad, &config, &phone.attempt).unwrap().unwrap();
+        assert_eq!(retry_id, other_id);
+        assert_eq!(retry_proof.encode(), other_proof.encode());
+        assert!(!store::active(&db, bad, &config, &phone.id).unwrap());
     }
     store::scan(&mut db, &members, "local", &config, now).unwrap();
     assert!(store::next_batch(&db, "local", now).unwrap().is_empty());
