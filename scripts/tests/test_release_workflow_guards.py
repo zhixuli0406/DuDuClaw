@@ -220,7 +220,9 @@ class ReleaseWorkflowGuardsTests(unittest.TestCase):
         self.assertIn("files: release-assets/*", release)
         self.assertIn("tag_name: ${{ needs.delivery-gate.outputs.asset_guard_tag }}", release)
         self.assertNotIn("v1.88.0", workflow)
-        for job in (build, sign, release, npm):
+        self.assertEqual(build.count("if: needs.delivery-gate.outputs.asset_guard_tag != ''"), 2)
+        self.assertEqual(build.count("if: needs.delivery-gate.outputs.asset_guard_tag == ''"), 1)
+        for job in (sign, release, npm):
             self.assertIn("DUDUCLAW_RELEASE_ASSET_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}", job)
         self.assertLess(npm.index('gh release download "$DUDUCLAW_RELEASE_ASSET_TAG"'), npm.index("./npm/scripts/publish.sh"))
         script = (ROOT / "npm/scripts/publish.sh").read_text()
