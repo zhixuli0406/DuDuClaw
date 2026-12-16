@@ -44,6 +44,52 @@ async fn deliver(data: &Value, provider: &TestChannelProvider, fixture: &NativeC
     .await;
 }
 
+const ORDINARY_AUTHOR: &str = "2001";
+const ORDINARY_DM: &str = "3001";
+const ORDINARY_SESSION: &str = "discord:3001";
+
+#[cfg(test)]
+async fn bind_ordinary_discord_dm(fixture: &NativeCuFixture) {
+    use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+
+    let home = fixture.home.path();
+    let agent_dir = home.join("agents/alice");
+    let existing = std::fs::read_to_string(agent_dir.join("agent.toml")).unwrap();
+    let capabilities = existing.split_once("[capabilities]").unwrap().1;
+    crate::trigger_route::tests::write_agent(
+        &home.join("agents"),
+        "alice",
+        "Alice",
+        "@Alice",
+        "specialist",
+        &format!("[runtime]\nprovider='claude'\n[capabilities]{capabilities}"),
+    );
+    let path = agent_dir.join("agent.toml");
+    let mut config: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    config["permissions"]["allowed_channels"] = toml::Value::Array(vec!["discord".into()]);
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    fixture.ctx.registry.write().await.scan().await.unwrap();
+
+    let users = UserDb::new(&home.join("users.db")).unwrap();
+    let member = users.create_user(
+        "discord-route@example.test",
+        "Discord fixture",
+        "Synthetic-Route-12345",
+        UserRole::Employee,
+    ).unwrap();
+    users.bind_agent(&member.id, "alice", AccessLevel::Operator).unwrap();
+    users.bind_channel_identity(&member.id, "discord", ORDINARY_AUTHOR, true).unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(
+        home,
+        "ordinary-discord-dm",
+        &[("discord", "A1", ORDINARY_SESSION, ORDINARY_AUTHOR, &member.id, "alice")],
+    );
+    crate::channel_routes::apply(home, &plan, &digest).unwrap();
+    assert!(crate::channel_routes::admit(
+        &fixture.ctx, "discord", "A1", ORDINARY_SESSION, ORDINARY_AUTHOR,
+    ).await.is_some());
+}
+
 /// Review M1: 「確認」 and "approve the Q3 budget" reach ordinary dispatch
 /// (the model), nothing is decided, and the bot posts no decision error.
 #[tokio::test]
@@ -51,12 +97,13 @@ async fn verb_only_messages_reach_ordinary_dispatch() {
     for text in ["確認", "approve the Q3 budget", "<@BOT> 確認"] {
         let provider = TestChannelProvider::start().await;
         let fixture = NativeCuFixture::new(&provider.token).await;
-        let pending = pending_native_request(&fixture, dm_context("H1", "C1")).await;
+        bind_ordinary_discord_dm(&fixture).await;
+        let pending = pending_native_request(&fixture, dm_context(ORDINARY_AUTHOR, ORDINARY_DM)).await;
         let records = super::ordinary_dispatch_probe::install(&provider.token);
-        deliver(&dm("H1", "C1", text), &provider, &fixture).await;
+        deliver(&dm(ORDINARY_AUTHOR, ORDINARY_DM, text), &provider, &fixture).await;
         assert_eq!(
             *records.lock().unwrap(),
-            vec!["discord:C1".to_owned()],
+            vec![ORDINARY_SESSION.to_owned()],
             "{text}"
         );
         assert!(!provider_sent_text(&provider, DECISION_REFUSED), "{text}");
@@ -212,8 +259,9 @@ async fn fake_decisions_with_attachments_cannot_hold_the_decision_lane() {
 async fn ordinary_messages_still_download_attachments() {
     let provider = TestChannelProvider::start().await;
     let fixture = NativeCuFixture::new(&provider.token).await;
+    bind_ordinary_discord_dm(&fixture).await;
     let records = super::ordinary_dispatch_probe::install(&provider.token);
-    let mut data = with_attachments(dm("H1", "C1", "請看附件"));
+    let mut data = with_attachments(dm(ORDINARY_AUTHOR, ORDINARY_DM, "請看附件"));
     data["attachments"] = json!([data["attachments"][0].clone()]);
     tokio::time::timeout(
         std::time::Duration::from_secs(40),
@@ -222,7 +270,7 @@ async fn ordinary_messages_still_download_attachments() {
     .await
     .expect("attachment download must be time-limited");
     assert_eq!(super::attachment_download_probe::count(&provider.token), 1);
-    assert_eq!(*records.lock().unwrap(), vec!["discord:C1".to_owned()]);
+    assert_eq!(*records.lock().unwrap(), vec![ORDINARY_SESSION.to_owned()]);
     super::ordinary_dispatch_probe::remove(&provider.token);
 }
 

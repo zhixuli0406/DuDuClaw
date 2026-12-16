@@ -8343,6 +8343,19 @@
       "identity": "employee",
       "migration": "backend",
       "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. Streams via output_for_model_bound_lines (RM-234 P8)."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/googlechat_inbox/thread_history.rs::tests::thread_turn_lease_fences_a_second_process_until_drop",
+      "apis": {
+        "command_constructor": 1,
+        "terminal_output": 1
+      },
+      "effects": [
+        "process_spawn"
+      ],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "The regression test re-executes its own test binary with an exact test selector and synthetic thread parameters to verify cross-process lease contention and release."
     }
   ]
 }

@@ -141,6 +141,13 @@ struct WhatsAppState {
     http: reqwest::Client,
 }
 
+fn whatsapp_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 // ── Public API ──────────────────────────────────────────────────
 
 /// Create the WhatsApp webhook router.
@@ -175,6 +182,9 @@ pub async fn start_whatsapp_webhook(home_dir: &Path, ctx: Arc<ReplyContext>) -> 
         );
     }
 
+    let http = whatsapp_http_client().map_err(|error| {
+        error!("Failed to initialise the WhatsApp HTTP client: {}", error.without_url());
+    }).ok()?;
     info!("📱 WhatsApp webhook starting (phone: {phone_number_id})");
     set_channel_connected(
         &ctx.channel_status,
@@ -191,13 +201,7 @@ pub async fn start_whatsapp_webhook(home_dir: &Path, ctx: Arc<ReplyContext>) -> 
     // without an unused-binding warning now that nothing captures them.
     let _ = (access_token, verify_token, app_secret, phone_number_id);
 
-    let state = Arc::new(WhatsAppState {
-        ctx,
-        http: reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_default(),
-    });
+    let state = Arc::new(WhatsAppState { ctx, http });
 
     Some(
         Router::new()
@@ -304,12 +308,8 @@ async fn receive_webhook(
 
     for entry in &webhook.entry {
         for change in &entry.changes {
-            let phone_id = change
-                .value
-                .metadata
-                .as_ref()
-                .map(|m| m.phone_number_id.clone())
-                .unwrap_or_else(|| phone_number_id.clone());
+            let Some(phone_id) = change.value.metadata.as_ref().map(|metadata| metadata.phone_number_id.clone()) else { continue; };
+            if phone_id.is_empty() || phone_id != phone_number_id { continue; }
 
             if let Some(messages) = &change.value.messages {
                 for msg in messages {
@@ -319,19 +319,51 @@ async fn receive_webhook(
                     }
 
                     let sender = &msg.from;
+                    if sender.is_empty() {
+                        continue;
+                    }
                     let mut base_text = msg
                         .text
                         .as_ref()
                         .map(|t| t.body.clone())
                         .unwrap_or_default();
-                    let mut drop_files = false;
+                    let route_session = format!("whatsapp:{sender}");
+                    let admission = crate::channel_routes::admit(&state.ctx, "whatsapp", &phone_id, &route_session, sender).await;
+                    if admission.is_none() && !crate::channel_routes::control(&base_text) {
+                        if crate::channel_routes::setup_notice(&state.ctx, &route_session, sender).await {
+                            send_text(&state.http, &access_token, &phone_id, sender, crate::channel_routes::SETUP_NOTICE).await;
+                        }
+                        continue;
+                    }
+                    if let Some(route) = &admission
+                        && !crate::channel_routes::control(&base_text)
+                    {
+                        if !route.matches("whatsapp", &phone_id, &route_session, sender) {
+                            continue;
+                        }
+                        if let Some(refusal) = crate::channel_reply::check_user_access_gate(
+                            &state.ctx,
+                            &route_session,
+                            sender,
+                            &base_text,
+                        )
+                        .await
+                        {
+                            if !refusal.is_empty() {
+                                send_text(&state.http, &access_token, &phone_id, sender, &refusal)
+                                    .await;
+                            }
+                            continue;
+                        }
+                    }
+                    let mut drop_files = admission.is_none();
                     if msg.image.is_some() || msg.audio.is_some() || msg.video.is_some() || msg.document.is_some() {
                         let session = format!("whatsapp:{sender}");
-                        match crate::channel_reply::attachment_gate::check(
-                            &state.ctx, &session, &session, sender, &base_text, None, None,
+                        match crate::channel_reply::attachment_gate::check_with_route(
+                            &state.ctx, &session, &session, sender, &base_text, admission.as_ref().map(|route| route.agent()), None, admission.as_ref(),
                         ).await {
                             crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {}
-                            crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles => drop_files = true,
+                            crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles => continue,
                             crate::channel_reply::attachment_gate::AttachmentEntry::DropFilesAndContinue(text) => {
                                 drop_files = true;
                                 base_text = text;
@@ -342,12 +374,24 @@ async fn receive_webhook(
                             }
                         }
                     }
+                    let generation = if let Some(route) = &admission
+                        && !drop_files
+                        && !crate::chat_commands::is_command(&base_text)
+                        && !crate::channel_routes::control(&base_text)
+                        && (msg.msg_type != "text" || !base_text.trim().is_empty())
+                    {
+                        if msg.msg_type == "text" {
+                            let registry = state.ctx.registry.read().await;
+                            if crate::entry_gate::resolve_and_check(&state.ctx.home_dir, &registry, route.agent()).is_err() {
+                                continue;
+                            }
+                        }
+                        let Some(session) = route.open_turn_session(&state.ctx, &route_session).await
+                        else { continue; };
+                        Some(session.created_at)
+                    } else { None };
+                    let media_turn = admission.as_ref().zip(generation.as_deref());
                     let mut attachment_lines: Vec<String> = Vec::new();
-                    // WP1.3: land inbound files under the resolved agent's dir.
-                    let attach_base =
-                        crate::channel_reply::resolve_attachment_base(state.ctx.as_ref(), None)
-                            .await;
-
                     // ── Download and save media attachments ──
                     let media_info: Option<(&str, &str, &str)> = match msg.msg_type.as_str() {
                         "image" => msg.image.as_ref().map(|m| {
@@ -376,15 +420,23 @@ async fn receive_webhook(
 
                     if !drop_files && let Some((media_id, mime, type_label)) = media_info {
                         info!("📩 WhatsApp [{sender}]: {type_label} message");
-                        match download_media(&state.http, &access_token, media_id).await {
+                        let Some((route, generation)) = media_turn else {
+                            continue;
+                        };
+                        let valid =
+                            || route.session_current(&state.ctx, &route_session, generation);
+                        match download_media(&state.http, &access_token, media_id, valid).await {
                             Ok(data) => {
                                 let mt = crate::media::media_type_from_mime(mime);
                                 let ext = crate::media::extension_from_mime(mime);
                                 let fname = format!("{type_label}.{ext}");
-                                match crate::media::save_attachment_in_base(
-                                    &attach_base,
+
+                                match crate::media::save_routed_attachment_for_turn(
+                                    &state.ctx,
+                                    Some(route),
                                     &data,
                                     &fname,
+                                    Some((&route_session, generation)),
                                 )
                                 .await
                                 {
@@ -408,13 +460,21 @@ async fn receive_webhook(
                             .unwrap_or("application/octet-stream");
                         let fname = doc.filename.as_deref().unwrap_or("document");
                         info!("📩 WhatsApp [{sender}]: document ({fname})");
-                        match download_media(&state.http, &access_token, &doc.id).await {
+                        let Some((route, generation)) = media_turn else {
+                            continue;
+                        };
+                        let valid =
+                            || route.session_current(&state.ctx, &route_session, generation);
+                        match download_media(&state.http, &access_token, &doc.id, valid).await {
                             Ok(data) => {
                                 let mt = crate::media::media_type_from_mime(mime);
-                                match crate::media::save_attachment_in_base(
-                                    &attach_base,
+
+                                match crate::media::save_routed_attachment_for_turn(
+                                    &state.ctx,
+                                    Some(route),
                                     &data,
                                     fname,
+                                    Some((&route_session, generation)),
                                 )
                                 .await
                                 {
@@ -470,12 +530,10 @@ async fn receive_webhook(
                     if crate::chat_commands::is_command(&input_text) {
                         if let Some(cmd) = crate::chat_commands::parse_command(&input_text, None) {
                             let session_id = format!("whatsapp:{sender}");
-                            let agent_id = {
-                                let reg = state.ctx.registry.read().await;
-                                reg.main_agent()
-                                    .map(|a| a.config.agent.name.clone())
-                                    .unwrap_or_default()
-                            };
+                            let agent_id = admission.as_ref().map(|route| route.agent()).unwrap_or_default();
+                            if let Some(route) = admission.as_ref() {
+                                if !route.current(&state.ctx).await || !route.allows_session(&state.ctx, &session_id).await { continue; }
+                            }
                             // Behind the same access gate as the reply path; a
                             // WhatsApp conversation is always one person's.
                             let origin = crate::chat_commands::CommandOrigin {
@@ -487,7 +545,7 @@ async fn receive_webhook(
                                 shared: false,
                             };
                             let reply = crate::chat_commands::handle_gated_command(
-                                &cmd, &state.ctx, &origin, &agent_id,
+                                &cmd, &state.ctx, &origin, agent_id,
                             )
                             .await;
                             if !reply.trim().is_empty() {
@@ -499,7 +557,12 @@ async fn receive_webhook(
 
                     // Typing indicator + read receipt (shows ≤25s or until
                     // the reply arrives; one-shot — tied to the inbound wamid).
-                    if !msg.id.is_empty() {
+                    if !msg.id.is_empty()
+                        && let Some((route, generation)) = media_turn
+                        && route
+                            .session_current(&state.ctx, &route_session, generation)
+                            .await
+                    {
                         crate::channel_typing::whatsapp_typing_once(
                             &state.http,
                             &access_token,
@@ -521,6 +584,10 @@ async fn receive_webhook(
                             .checked_sub(std::time::Duration::from_secs(120))
                             .unwrap_or_else(std::time::Instant::now),
                     ));
+                    let progress_route = admission.clone();
+                    let progress_context = state.ctx.clone();
+                    let progress_generation = generation.clone();
+                    let progress_session = route_session.clone();
                     let on_progress: crate::channel_reply::ProgressCallback =
                         Box::new(move |event| {
                             if !forwards_progress(&event) {
@@ -542,12 +609,29 @@ async fn receive_webhook(
                             let t = progress_token.clone();
                             let p = progress_phone.clone();
                             let to = progress_to.clone();
+                            let route = progress_route.clone();
+                            let context = progress_context.clone();
+                            let generation = progress_generation.clone();
+                            let session = progress_session.clone();
                             tokio::spawn(async move {
+                                let (Some(route), Some(generation)) = (route, generation) else {
+                                    return;
+                                };
+                                if !route.session_current(&context, &session, &generation).await {
+                                    return;
+                                }
                                 send_text(&c, &t, &p, &to, &msg_text).await;
                             });
                         });
 
                     let session_id = format!("whatsapp:{sender}");
+                    if let Some((route, generation)) = media_turn
+                        && !route
+                            .session_current(&state.ctx, &session_id, generation)
+                            .await
+                    {
+                        continue;
+                    }
                     // Thinking display: WhatsApp cannot edit messages, so the
                     // answer ends with one "💭 思考了 N 秒" line.
                     let thinking = crate::thinking::channel_presenter::ChannelThinking::new(
@@ -564,25 +648,17 @@ async fn receive_webhook(
                         ("whatsapp".to_owned(), crate::conversation_ledger::quote::account_message_id("whatsapp", &phone_id, &msg.id)),
                         crate::conversation_ledger::quote::with_quoted_message(
                         "whatsapp", &session_id, quote_id.as_deref(), Box::pin(thinking
-                        .scope(build_guarded_reply_with_session(
+                        .scope(crate::channel_routes::guarded(&state.ctx, admission.as_ref(), &phone_id, build_guarded_reply_with_session(
                             &input_text,
                             &state.ctx,
                             &session_id,
                             sender,
                             Some(on_progress),
-                        )))))
+                        ))))))
                         .await;
                     let thinking_footer = thinking.finish().await;
 
                     if !guarded.still_valid().await {
-                        send_text(
-                            &state.http,
-                            &access_token,
-                            &phone_id,
-                            sender,
-                            crate::channel_reply::CCR_DELIVERY_REFUSED_TEXT,
-                        )
-                        .await;
                         continue;
                     }
 
@@ -606,14 +682,6 @@ async fn receive_webhook(
                     };
 
                     if !guarded.still_valid().await {
-                        send_text(
-                            &state.http,
-                            &access_token,
-                            &phone_id,
-                            sender,
-                            crate::channel_reply::CCR_DELIVERY_REFUSED_TEXT,
-                        )
-                        .await;
                         continue;
                     }
 
@@ -632,17 +700,9 @@ async fn receive_webhook(
                     let formatted = crate::markdown_render::to_whatsapp_text(&reply);
                     for chunk in crate::channel_format::split_text(&formatted, 4000) {
                         if !guarded.still_valid().await {
-                            send_text(
-                                &state.http,
-                                &access_token,
-                                &phone_id,
-                                sender,
-                                crate::channel_reply::CCR_DELIVERY_REFUSED_TEXT,
-                            )
-                            .await;
                             break;
                         }
-                        for id in send_text_receipt(&state.http, &access_token, &phone_id, sender, &chunk).await {
+                        for id in crate::channel_routes::transport(Some(&guarded), send_text_receipt(&state.http, &access_token, &phone_id, sender, &chunk)).await {
                             if let Some(row) = guarded.stored_message_id {
                                 crate::conversation_ledger::quote::record_reply(&state.ctx.home_dir, "whatsapp", &session_id, &id, row).await;
                             }
@@ -679,6 +739,7 @@ async fn send_text_receipt(
         },
     };
 
+    if !crate::channel_routes::before_transport().await { return Vec::new(); }
     match http
         .post(format!("{GRAPH_API}/{phone_number_id}/messages"))
         .header("Authorization", format!("Bearer {token}"))
@@ -707,35 +768,157 @@ fn reply_quote_id<'a>(context: Option<&'a WaContext>, drop_files: bool, text: &s
         && !ctx.forwarded && !ctx.frequently_forwarded)?.id.as_deref()
 }
 
+/// Scope the bearer to Meta's WhatsApp attachment CDN. The query is signed
+/// by Meta and must remain intact.
+fn whatsapp_media_destination(raw: &str) -> Result<reqwest::Url, &'static str> {
+    const INVALID: &str = "Invalid WhatsApp media destination";
+    let url = reqwest::Url::parse(raw).map_err(|_| INVALID)?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("lookaside.fbsbx.com")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/whatsapp_business/attachments/"
+        || url.query().is_none_or(str::is_empty)
+    {
+        return Err(INVALID);
+    }
+    Ok(url)
+}
+
 /// Download a media file from the WhatsApp Cloud API.
-async fn download_media(
+async fn download_media<F: std::future::Future<Output = bool>>(
     http: &reqwest::Client,
     token: &str,
     media_id: &str,
+    valid: impl Fn() -> F,
 ) -> Result<Vec<u8>, String> {
-    let url_resp: serde_json::Value = http
-        .get(format!("{GRAPH_API}/{media_id}"))
-        .header("Authorization", format!("Bearer {token}"))
+    if !valid().await {
+        return Err("WhatsApp media route changed".into());
+    }
+    let url = format!("{GRAPH_API}/{media_id}");
+    #[cfg(test)]
+    let url = crate::test_channel_provider::url(token, &url);
+    let response = http
+        .get(url)
+        .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|error| error.without_url().to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("WhatsApp media metadata request failed ({})", response.status()));
+    }
+    let url_resp: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| error.without_url().to_string())?;
     let download_url = url_resp
         .get("url")
         .and_then(|v| v.as_str())
         .ok_or("No URL in media response")?;
-    let bytes = http
+    if !valid().await {
+        return Err("WhatsApp media route changed".into());
+    }
+    let download_url = whatsapp_media_destination(download_url)?;
+    #[cfg(test)]
+    let download_url = crate::test_channel_provider::url(token, download_url.as_str());
+    let response = http
         .get(download_url)
-        .header("Authorization", format!("Bearer {token}"))
+        .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|error| error.without_url().to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("WhatsApp media download failed ({})", response.status()));
+    }
+    let bytes = response
         .bytes()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| error.without_url().to_string())?;
     Ok(bytes.to_vec())
+}
+
+#[cfg(test)]
+const SYNTHETIC_MEDIA_DESTINATION: &str =
+    "https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=123&source=getMedia&ext=1234567890&hash=synthetic%2Bsignature";
+
+#[cfg(test)]
+#[test]
+fn rm246_whatsapp_media_accepts_only_the_meta_attachment_endpoint() {
+    let url = whatsapp_media_destination(SYNTHETIC_MEDIA_DESTINATION).unwrap();
+    assert_eq!(url.as_str(), SYNTHETIC_MEDIA_DESTINATION);
+    for (from, to) in [
+        ("https://", "http://"),
+        ("lookaside.fbsbx.com", "media.example.invalid"),
+        ("lookaside.fbsbx.com", "lookaside.fbsbx.com.example.invalid"),
+        ("lookaside.fbsbx.com", "user:pass@lookaside.fbsbx.com"),
+        ("lookaside.fbsbx.com", "lookaside.fbsbx.com:8443"),
+        ("/whatsapp_business/attachments/", "/unsupported/"),
+        ("synthetic%2Bsignature", "synthetic%2Bsignature#fragment"),
+    ] {
+        assert!(whatsapp_media_destination(&SYNTHETIC_MEDIA_DESTINATION.replace(from, to)).is_err());
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rm246_whatsapp_media_rechecks_after_provider_metadata() {
+    let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+    let http = whatsapp_http_client().unwrap();
+    assert!(
+        download_media(&http, &provider.token, "synthetic-media", || async {
+            false
+        })
+        .await
+        .is_err()
+    );
+    assert!(provider.requests().is_empty());
+    provider.enqueue_response("/synthetic-media", serde_json::json!({"url":SYNTHETIC_MEDIA_DESTINATION}));
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let valid =
+        || std::future::ready(checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0);
+    assert!(
+        download_media(&http, &provider.token, "synthetic-media", valid)
+            .await
+            .is_err()
+    );
+    assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rm246_whatsapp_media_downloads_from_the_validated_destination() {
+    let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+    let http = whatsapp_http_client().unwrap();
+    provider.enqueue_response("/synthetic-media", serde_json::json!({"url":SYNTHETIC_MEDIA_DESTINATION}));
+    provider.enqueue_response("/whatsapp_business/attachments/", serde_json::json!("synthetic bytes"));
+    let result = download_media(&http, &provider.token, "synthetic-media", || async { true }).await.unwrap();
+    assert_eq!(result, b"\"synthetic bytes\"");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].path, "/whatsapp_business/attachments/");
+    let authorization = format!("Bearer {}", provider.token);
+    assert_eq!(requests[1].authorization.as_deref(), Some(authorization.as_str()));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rm246_whatsapp_http_client_does_not_follow_redirects() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/redirect",
+        get(|| async { axum::response::Redirect::temporary("/target") }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let response = whatsapp_http_client().unwrap()
+        .get(format!("http://{addr}/redirect"))
+        .send()
+        .await;
+    server.abort();
+    assert_eq!(response.unwrap().status(), StatusCode::TEMPORARY_REDIRECT);
 }
 
 /// Constant-time byte comparison to prevent timing attacks.

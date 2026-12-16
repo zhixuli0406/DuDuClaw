@@ -420,6 +420,7 @@ pub fn create_sender_for_home(home_dir: &Path, target: &ChannelTarget, http: req
             home_dir: home_dir.to_path_buf(),
             bot_token: target.token.clone(),
             chat_id: target.chat_id.clone(),
+            thread: None,
             http,
         }),
         "line" => Box::new(LineSender {
@@ -437,6 +438,7 @@ pub fn create_sender_for_home(home_dir: &Path, target: &ChannelTarget, http: req
             bot_token: target.token.clone(),
             channel_id: target.chat_id.clone(),
             user_id: target.extra_id.clone().unwrap_or_default(),
+            thread: None,
             http,
         }),
         "whatsapp" => Box::new(WhatsAppSender {
@@ -1001,6 +1003,7 @@ pub struct TelegramSender {
     pub(crate) home_dir: std::path::PathBuf,
     pub(crate) bot_token: String,
     pub(crate) chat_id: String,
+    pub(crate) thread: Option<i64>,
     pub(crate) http: reqwest::Client,
 }
 
@@ -1011,10 +1014,12 @@ impl ChannelSender for TelegramSender {
     }
 
     async fn send_text_context(&self, text: &str, kind: &str, ref_id: &str) -> Result<(), ChannelSendError> {
+        let mut options = crate::telegram_send::Options::new(&self.home_dir, kind, ref_id);
+        options.thread = self.thread;
         crate::telegram_send::send(&self.http, &crate::telegram::telegram_poll_api_base(&self.bot_token),
             &self.chat_id, text, if kind == "otp" { crate::telegram_send::Format::Plain }
                 else { crate::telegram_send::Format::MarkdownHtml },
-            crate::telegram_send::Options::new(&self.home_dir, kind, ref_id))
+            options)
             .await.map_err(|e| ChannelSendError(e.to_string()))
     }
 
@@ -1028,6 +1033,7 @@ impl ChannelSender for TelegramSender {
             .text("chat_id", self.chat_id.clone())
             .text("caption", caption.to_string())
             .part("photo", part);
+        let form = match self.thread { Some(thread) => form.text("message_thread_id", thread.to_string()), None => form };
         self.http
             .post(&url)
             .multipart(form)
@@ -1059,6 +1065,7 @@ impl ChannelSender for TelegramSender {
         let form = reqwest::multipart::Form::new()
             .text("chat_id", self.chat_id.clone())
             .part("document", part);
+        let form = match self.thread { Some(thread) => form.text("message_thread_id", thread.to_string()), None => form };
         self.http
             .post(&url)
             .multipart(form)
@@ -1357,7 +1364,13 @@ pub struct SlackSender {
     pub(crate) channel_id: String,
     /// The requesting user's Slack ID (for confirmation scoping).
     pub(crate) user_id: String,
+    pub(crate) thread: Option<String>,
     pub(crate) http: reqwest::Client,
+}
+
+fn slack_thread_payload(mut payload: serde_json::Value, thread: Option<&str>) -> serde_json::Value {
+    if let Some(thread) = thread { payload["thread_ts"] = thread.into(); }
+    payload
 }
 
 #[async_trait]
@@ -1367,10 +1380,10 @@ impl ChannelSender for SlackSender {
             .http
             .post("https://slack.com/api/chat.postMessage")
             .header("Authorization", format!("Bearer {}", self.bot_token))
-            .json(&serde_json::json!({
+            .json(&slack_thread_payload(serde_json::json!({
                 "channel": self.channel_id,
                 "text": text
-            }))
+            }), self.thread.as_deref()))
             .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack postMessage: {e}")))?;
@@ -1426,11 +1439,11 @@ impl ChannelSender for SlackSender {
         self.http
             .post("https://slack.com/api/files.completeUploadExternal")
             .header("Authorization", format!("Bearer {}", self.bot_token))
-            .json(&serde_json::json!({
+            .json(&slack_thread_payload(serde_json::json!({
                 "files": [{"id": file_id, "title": caption}],
                 "channel_id": self.channel_id,
                 "initial_comment": caption,
-            }))
+            }), self.thread.as_deref()))
             .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack completeUpload: {e}")))?;
@@ -1478,10 +1491,10 @@ impl ChannelSender for SlackSender {
         self.http
             .post("https://slack.com/api/files.completeUploadExternal")
             .header("Authorization", format!("Bearer {}", self.bot_token))
-            .json(&serde_json::json!({
+            .json(&slack_thread_payload(serde_json::json!({
                 "files": [{"id": file_id, "title": filename}],
                 "channel_id": self.channel_id,
-            }))
+            }), self.thread.as_deref()))
             .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack completeUpload: {e}")))?;

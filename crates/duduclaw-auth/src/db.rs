@@ -1167,6 +1167,11 @@ impl UserDb {
         Ok(bindings)
     }
 
+    /// Read the database's Personal employee mirror without changing ownership.
+    pub fn recorded_personal_agent_owner(&self, agent: &str) -> Result<Option<String>, String> {
+        personal_agent_owner(&self.conn(), agent).map_err(|error| error.to_string())
+    }
+
     /// Check a user's access level to an agent.
     pub fn check_agent_access(
         &self,

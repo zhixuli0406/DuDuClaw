@@ -33,11 +33,10 @@ pub(super) async fn notify_agent(state: &LineState) -> Option<String> {
     })
 }
 
-fn pending_event(row: &IngressRow) -> Option<LineEvent> {
-    row.payload
-        .as_deref()
-        .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
-        .and_then(|p| serde_json::from_value::<LineEvent>(p["event"].clone()).ok())
+fn pending_event(row: &IngressRow) -> Option<(LineEvent, serde_json::Value)> {
+    let payload: serde_json::Value = serde_json::from_str(row.payload.as_deref()?).ok()?;
+    let event = serde_json::from_value(payload["event"].clone()).ok()?;
+    Some((event, payload))
 }
 
 /// One snapshot attempt for every pending event that is due.
@@ -66,8 +65,12 @@ async fn snapshot_one(state: &LineState, store: &IngressStore, row: &IngressRow,
         quarantine_pending(store, row, SNAPSHOT_UNAVAILABLE, "snapshot_too_old").await;
         return;
     }
-    let Some(event) = pending_event(row) else {
+    let Some((event, payload)) = pending_event(row) else {
         quarantine_pending(store, row, "payload_unavailable", "payload_unavailable").await;
+        return;
+    };
+    let Ok(admission) = super::stamped_route(state, &event, &payload).await else {
+        quarantine_pending(store, row, "channel_route_changed", "channel_route_changed").await;
         return;
     };
     let expected = if operator_retry {
@@ -91,7 +94,7 @@ async fn snapshot_one(state: &LineState, store: &IngressStore, row: &IngressRow,
         Some(s) => super::super::trigger::RouteMode::Replay(Some(s)),
         None => super::super::trigger::RouteMode::Admission,
     };
-    match line_revision_with(state, &event, expected, mode).await {
+    match crate::channel_routes::scope(admission, line_revision_with(state, &event, expected, mode)).await {
         Ok(rev) => {
             if stored_route.is_none()
                 && store

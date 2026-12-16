@@ -24,6 +24,7 @@ pub(crate) fn migrate(conn: &Connection) {
         "ALTER TABLE sessions ADD COLUMN owner_user_id TEXT",
         // when the origin was stamped (RFC 3339)
         "ALTER TABLE sessions ADD COLUMN origin_at TEXT",
+        "ALTER TABLE sessions ADD COLUMN inbound_route_owner TEXT",
     ] {
         let _ = conn.execute(sql, []);
     }
@@ -121,6 +122,92 @@ pub(crate) fn read_origin(conn: &Connection, session_id: &str) -> Result<Option<
 }
 
 impl SessionManager {
+    /// An absent session can be started by the selected agent. An existing
+    /// session can only be reused by its recorded agent. Read no transcript.
+    pub(crate) async fn session_matches_agent(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<bool> {
+        Ok(self.existing_session_agent(session_id).await?.is_none_or(|owner| owner == agent_id))
+    }
+
+    pub(crate) async fn existing_session_agent(&self, session_id: &str) -> Result<Option<String>> {
+        let conn = self.acquire().await;
+        conn.query_row(
+                "SELECT agent_id FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| DuDuClawError::Gateway(error.to_string()))
+    }
+
+    pub(crate) async fn session_matches_inbound_route(&self, session_id: &str, agent: &str, owner: &str) -> Result<bool> {
+        let conn = self.acquire().await;
+        Ok(inbound_identity(&conn, session_id).map_err(|error| DuDuClawError::Gateway(error.to_string()))?
+            .is_none_or(|(id, _, stamp)| id == agent && stamp.as_deref() == Some(owner)))
+    }
+
+    /// Preserve a witnessed owner, or move an unproven/previous owner's row
+    /// away before creating a fresh generation at the provider's live id.
+    pub(crate) async fn prepare_inbound_session(
+        &self,
+        home: &std::path::Path,
+        session: &str,
+        route: &crate::channel_routes::InboundRoute,
+    ) -> Result<Session> {
+        let mut guard = self.acquire().await;
+        crate::channel_routes::commit_local(home, route, || {
+            let tx = guard
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let agent = route.agent();
+            crate::isolation_label_stores::check_label_writable_at(&tx, agent)?;
+            let now = chrono::Utc::now();
+            let owner = route.owner_digest();
+            let identity = inbound_identity(&tx, session).map_err(|error| error.to_string())?;
+            let is_witnessed = identity.as_ref().is_some_and(|(id, _, stamp)| {
+                id == agent && stamp.as_deref() == Some(owner.as_str())
+            });
+            if identity.is_some() && !is_witnessed {
+                // The transport name and the old employee alone cannot prove
+                // the provider account or the internal person who owned it.
+                SessionManager::move_to_cleared(
+                    &tx,
+                    session,
+                    now.timestamp_millis(),
+                    &now.to_rfc3339(),
+                )
+                .map_err(|error| error.to_string())?;
+            } else {
+                SessionManager::repair_stuck_clear(&tx, session)
+                    .map_err(|error| error.to_string())?;
+            }
+            let origin = SessionOrigin::of_kind(OriginKind::Channel);
+            insert_or_stamp(&tx, session, agent, &origin, false, &now.to_rfc3339())
+                .map_err(|error| error.to_string())?;
+            tx.execute(
+                "UPDATE sessions SET inbound_route_owner=?2 WHERE id=?1 AND agent_id=?3",
+                params![session, owner, agent],
+            )
+            .map_err(|error| error.to_string())?;
+            let row = select_session(&tx, session).map_err(|error| error.to_string())?;
+            if row.agent_id != agent {
+                return Err("channel conversation authority does not match".into());
+            }
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(row)
+        })
+        .map_err(DuDuClawError::Gateway)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn get_or_create_routed_session(&self, session_id: &str, agent_id: &str, owner: &str) -> Result<Session> {
+        let origin = SessionOrigin::of_kind(OriginKind::Channel);
+        self.create_inner(session_id, agent_id, &origin, true, Some(owner)).await
+    }
+
     /// Get an existing session or create a new one, recording where it comes
     /// from. The first recorded origin wins: a row that already has one keeps
     /// it; a legacy row (NULL origin) of the same agent takes `origin`.
@@ -133,7 +220,7 @@ impl SessionManager {
         agent_id: &str,
         origin: &SessionOrigin,
     ) -> Result<Session> {
-        self.create_inner(session_id, agent_id, origin, true).await
+        self.create_inner(session_id, agent_id, origin, true, None).await
     }
 
     /// Shared body of `get_or_create` (origin `unknown` on insert only, never
@@ -151,6 +238,7 @@ impl SessionManager {
         agent_id: &str,
         origin: &SessionOrigin,
         stamp_existing: bool,
+        inbound_owner: Option<&str>,
     ) -> Result<Session> {
         let mut guard = self.acquire().await;
         // F6h writer gate (protected mode only): no session for a tombstoned
@@ -166,8 +254,22 @@ impl SessionManager {
                 "user clear left at its original id moved before a new turn"
             );
         }
+        let stamp = match inbound_owner {
+            Some(owner) => match inbound_identity(&tx, session_id).map_err(|e| DuDuClawError::Gateway(e.to_string()))? {
+                Some((id, _, recorded)) if id != agent_id || recorded.as_deref() != Some(owner) => {
+                    return Err(DuDuClawError::Gateway("channel conversation authority does not match".into()));
+                }
+                Some(_) => None,
+                None => Some(owner),
+            },
+            None => None,
+        };
         insert_or_stamp(&tx, session_id, agent_id, origin, stamp_existing, &now)
             .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
+        if let Some(owner) = stamp {
+            tx.execute("UPDATE sessions SET inbound_route_owner=?2 WHERE id=?1", params![session_id, owner])
+                .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
+        }
         let session = select_session(&tx, session_id)?;
         // Verify the session belongs to the expected agent to prevent session
         // hijacking across agents (e.g. two agents racing with the same session_id).
@@ -187,4 +289,57 @@ impl SessionManager {
         let conn = self.acquire().await;
         read_origin(&conn, session_id)
     }
+}
+
+pub(crate) fn inbound_identity(conn: &Connection, session: &str) -> rusqlite::Result<Option<(String, String, Option<String>)>> {
+    conn.query_row("SELECT agent_id, created_at, inbound_route_owner FROM sessions WHERE id=?1", [session],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()
+}
+
+pub(crate) fn open_existing_sessions(
+    home: &std::path::Path,
+    mode: rusqlite::OpenFlags,
+) -> std::result::Result<Connection, String> {
+    let path = home.join("sessions.db");
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| "session database unavailable")?;
+    if !meta.file_type().is_file() {
+        return Err("session database unavailable".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 || meta.mode() & 0o022 != 0 {
+            return Err("session database unavailable".into());
+        }
+    }
+    Connection::open_with_flags(path, mode | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)
+        .map_err(|_| "session database unavailable".into())
+}
+
+pub(crate) fn inbound_generation_matches(home: &std::path::Path, session: &str, agent: &str, owner: &str, generation: &str) -> bool {
+    open_existing_sessions(home, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+        .and_then(|conn| inbound_identity(&conn, session).ok().flatten())
+        .is_some_and(|(id, epoch, stamp)| id == agent && epoch == generation && stamp.as_deref() == Some(owner))
+}
+
+/// Pin the stored row while local media becomes visible to the employee.
+pub(crate) fn commit_inbound_generation<T>(
+    home: &std::path::Path,
+    session: &str,
+    agent: &str,
+    owner: &str,
+    generation: &str,
+    publish: impl FnOnce() -> std::result::Result<T, String>,
+) -> std::result::Result<T, String> {
+    let mut conn = open_existing_sessions(home, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| "attachment session unavailable")?;
+    let identity = inbound_identity(&tx, session).map_err(|_| "attachment session unavailable")?;
+    if !identity.is_some_and(|(id, epoch, stamp)| {
+        id == agent && epoch == generation && stamp.as_deref() == Some(owner)
+    }) {
+        return Err("attachment session changed".into());
+    }
+    publish()
 }

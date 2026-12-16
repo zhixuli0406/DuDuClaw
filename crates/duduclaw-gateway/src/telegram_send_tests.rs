@@ -235,7 +235,7 @@ async fn otp_brand_is_delivered_literally_without_parse_mode() {
     let provider = TestChannelProvider::start().await;
     let home = tempfile::tempdir().unwrap();
     let sender = crate::channel_sender::TelegramSender {
-        home_dir: home.path().into(), bot_token: provider.token.clone(), chat_id: "1".into(), http: reqwest::Client::new(),
+        home_dir: home.path().into(), bot_token: provider.token.clone(), chat_id: "1".into(), thread: None, http: reqwest::Client::new(),
     };
     let text = crate::otp_delivery::message("telegram", "A&B_* @brand", "123456");
     sender.send_text_context(&text, "otp", "1").await.unwrap();

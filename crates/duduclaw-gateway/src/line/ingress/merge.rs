@@ -17,7 +17,9 @@ pub(crate) fn mergeable(event: &LineEvent) -> bool {
     let one_to_one = event
         .source
         .as_ref()
-        .is_some_and(|s| s.source_type.as_deref() == Some("user") && s.user_id.is_some());
+        .is_some_and(|s| s.source_type.as_deref() == Some("user")
+            && s.user_id.as_deref().is_some_and(|id| !id.is_empty())
+            && s.group_id.is_none() && s.room_id.is_none());
     let Some(msg) = event.message.as_ref() else {
         return false;
     };
@@ -121,6 +123,8 @@ mod tests {
         assert!(mergeable_json(&ev("請問營業時間", user())));
         let group = serde_json::json!({"type": "group", "groupId": "G", "userId": "U1"});
         assert!(!mergeable_json(&ev("請問營業時間", group)));
+        let conflicting = serde_json::json!({"type": "user", "groupId": "G", "userId": "U1"});
+        assert!(!mergeable_json(&ev("請問營業時間", conflicting)));
         assert!(!mergeable_json(&ev("@業務 報價", user())));
         assert!(!mergeable_json(&ev("＠業務 報價", user())));
         assert!(!mergeable_json(&ev("/new", user())));

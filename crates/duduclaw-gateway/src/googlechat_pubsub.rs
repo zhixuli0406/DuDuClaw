@@ -208,6 +208,10 @@ async fn drain_verified(state: &Arc<GoogleChatState>, config: &Subscription, inb
     for row in inbox.pending(&stream)? {
         if !still_current(&state.ctx, state.agent.as_deref(), config).await { break; }
         let reference: Value = serde_json::from_str(&row.payload).map_err(|_| "Google Chat 收件匣事件格式錯誤")?;
+        let Some(route_revision) = reference.get("route_revision").and_then(Value::as_str) else {
+            inbox.discard_pending(&stream, &row.id)?;
+            continue;
+        };
         let fetched = match verified {
             Some((id, event)) if id == row.id => Ok(event.clone()),
             _ => authoritative_event(&state.creds, &reference).await,
@@ -235,6 +239,11 @@ async fn drain_verified(state: &Arc<GoogleChatState>, config: &Subscription, inb
                 continue;
             }
         };
+        let Some(admission) = crate::googlechat::admit_message(state, &event, &verified_conversation)
+            .await.filter(|route| route.stamp() == route_revision) else {
+                inbox.discard_pending(&stream, &row.id)?;
+                continue;
+            };
         let (group, conversation) = verified_conversation.queue_keys(state.agent.as_deref());
         let queued_conversation = verified_conversation.clone();
         let notice_space = space.to_string();
@@ -250,7 +259,7 @@ async fn drain_verified(state: &Arc<GoogleChatState>, config: &Subscription, inb
             }
             if !db.transition(&key, &id, "queued", "running").unwrap_or(false) { return; }
             drop(bind);
-            crate::googlechat::process_pubsub_conversation(&st, &event, &queued_conversation).await;
+            crate::googlechat::process_pubsub_conversation(&st, &event, &queued_conversation, admission).await;
             if let Err(e) = db.transition(&key, &id, "running", "done") {
                 tracing::error!(error = e, "Google Chat inbox completion failed");
             }
@@ -302,11 +311,21 @@ async fn pull_once_at(state: &Arc<GoogleChatState>, config: &Subscription, base:
                 // Pub/Sub payloads are unverified: they cannot diagnose or
                 // change channel state. Do not log any payload content.
                 tracing::warn!(agent = ?state.agent, "Google Chat Pub/Sub unverified add-on notification: ACK and drop; no turn");
-            } else if let Some(reference) = notification_reference(&event) {
+            } else if let Some(mut reference) = notification_reference(&event) {
                 let key = event_key(&reference);
                 if !inbox.contains(&stream, &key)? {
                     match authoritative_event(&state.creds, &reference).await {
                         Ok(verified) => {
+                            let route = match crate::googlechat::resolve_conversation(state, &verified).await {
+                                Ok(conversation) if !crate::googlechat::pubsub_control_message(&verified) =>
+                                    crate::googlechat::admit_message(state, &verified, &conversation).await,
+                                _ => None,
+                            };
+                            let Some(route) = route else {
+                                acknowledgements.push(ack_id.to_string());
+                                continue;
+                            };
+                            reference["route_revision"] = serde_json::json!(route.stamp());
                             let bind = crate::agent_channels::binding_lock().await;
                             if !still_current(&state.ctx, state.agent.as_deref(), config).await { return Ok(()); }
                             let admission = inbox.persist(&stream, &key, &reference.to_string())?;
@@ -521,6 +540,12 @@ mod googlechat_pubsub_tests {
         let inbox = Inbox::shared(home.path()).unwrap();
         Harness { home, state, config, inbox, fake, base: format!("{origin}/projects/test-project/subscriptions/chat-events"), server }
     }
+    fn bind_api_sender(h: &Harness) {
+        chat::install_googlechat_routes(h.home.path(), &[
+            (h.state.creds.client_email(), "googlechat:spaces/AAA:thread:spaces/AAA/threads/THREAD", "dudu"),
+        ]);
+    }
+
     async fn pull(h: &Harness, batch: &mut VecDeque<Value>) -> Result<(), String> {
         pull_once_at(&h.state, &h.config, &h.base, &h.inbox, batch).await
     }
@@ -543,6 +568,7 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn unverified_addon_payloads_ack_without_channel_state_or_events() {
         let h = harness().await;
+        bind_api_sender(&h);
         duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
         let mut waiting = e2e_seam::arm_waiting(h.home.path());
         crate::channel_reply::set_channel_connected(&h.state.ctx.channel_status, "googlechat", true,
@@ -610,6 +636,7 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn api_failure_cross_space_and_stale_messages_ack_without_turn() {
         let h = harness().await;
+        bind_api_sender(&h);
         duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
         let mut waiting = e2e_seam::arm_waiting(h.home.path());
         let mut batch = VecDeque::new();
@@ -664,6 +691,7 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn invalid_ack_drops_batch_and_repulls_new_id_without_repeating_turn() {
         let h = harness().await;
+        bind_api_sender(&h);
         duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
         let mut waiting = e2e_seam::arm_waiting(h.home.path());
         let mut batch = VecDeque::new();
@@ -686,6 +714,7 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn new_pubsub_id_and_ack_retry_do_not_repeat_running_or_done_resource() {
         let h = harness().await;
+        bind_api_sender(&h);
         let mut batch = VecDeque::new();
         pull(&h, &mut batch).await.unwrap();
         assert!(h.fake.calls.lock().unwrap().is_empty(), "non-holder cannot pull");
@@ -717,6 +746,7 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn rm182_cross_space_thread_readback_is_acked_and_dropped_before_turn() {
         let h = harness().await;
+        bind_api_sender(&h);
         duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
         let mut waiting = e2e_seam::arm_waiting(h.home.path());
         h.fake.message.lock().unwrap()["thread"] = json!({"name":"spaces/OTHER/threads/forged"});
@@ -731,6 +761,7 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn full_queue_acks_and_drops_without_later_turn() {
         let h = harness().await;
+        bind_api_sender(&h);
         duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
         let mut waiting = e2e_seam::arm_waiting(h.home.path());
         let group = json!([Value::Null,"spaces/AAA"]).to_string();
@@ -765,7 +796,12 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn queued_reference_after_restart_reaches_real_processing_once() {
         let mut h = harness().await;
-        let reference = notification_reference(&notification()).unwrap();
+        bind_api_sender(&h);
+        let mut reference = notification_reference(&notification()).unwrap();
+        let verified = authoritative_event(&h.state.creds, &reference).await.unwrap();
+        let conversation = crate::googlechat::resolve_conversation(&h.state, &verified).await.unwrap();
+        let route = crate::googlechat::admit_message(&h.state, &verified, &conversation).await.unwrap();
+        reference["route_revision"] = json!(route.stamp());
         let key = event_key(&reference);
         let stream = stream(&h.state, &h.config);
         h.inbox.persist(&stream, &key, &reference.to_string()).unwrap();
@@ -792,6 +828,7 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn committed_reference_recovers_but_uncertain_replay_with_new_id_is_dropped() {
         let mut h = harness().await;
+        bind_api_sender(&h);
         let key = event_key(&notification_reference(&notification()).unwrap());
         let stream = stream(&h.state, &h.config);
         h.inbox.persist(&stream, &key, &notification_reference(&notification()).unwrap().to_string()).unwrap();

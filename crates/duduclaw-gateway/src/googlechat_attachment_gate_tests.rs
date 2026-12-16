@@ -5,7 +5,7 @@ use crate::channel_reply::entry_gate_test_helpers::{
 use crate::agent_channels::e2e_gchat_tests as chat;
 
 #[tokio::test(flavor = "current_thread")]
-async fn own_app_refuses_media_before_download_or_placeholder() {
+async fn rm246_googlechat_own_app_refuses_media_before_download_or_placeholder() {
     let fake = chat::start_fake().await;
     let (home, ctx, _runtime, calls) = misaligned_worker("").await;
     let ctx = Arc::new(ctx);
@@ -22,7 +22,17 @@ async fn own_app_refuses_media_before_download_or_placeholder() {
         "attachmentDataRef":{"resourceName":"spaces/AAA/messages/BBB/attachments/CCC"}
     }]);
     let conversation = crate::googlechat_conversation::GoogleChatConversation::from_event(&event, false, true).unwrap();
-    handle_message(&state, &event, &conversation, true).await;
+    let sender = event["message"]["sender"]["name"].as_str().unwrap();
+    let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+    let user = db.create_user("googlechat@example.test", "Synthetic", "Synthetic-234567", duduclaw_auth::UserRole::Employee).unwrap();
+    db.bind_agent(&user.id, "worker", duduclaw_auth::AccessLevel::Operator).unwrap();
+    db.bind_channel_identity(&user.id, "googlechat", sender, true).unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "googlechat-media", &[
+        ("googlechat", state.creds.client_email(), conversation.session_key(), sender, &user.id, "worker"),
+    ]);
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+    let route = admit_message(&state, &event, &conversation).await.unwrap();
+    handle_message(&state, &event, &conversation, true, Some(route)).await;
     assert!(chat::chat_calls(&fake).iter().any(|(_, _, _, body)| body["text"].as_str()
         .is_some_and(|text| text.contains("model_provider_mismatch"))));
     assert!(!chat::chat_queries(&fake).iter().any(|(path, query)|

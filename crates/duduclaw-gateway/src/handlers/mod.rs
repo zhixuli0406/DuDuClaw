@@ -96,6 +96,7 @@ mod channels_add;
 mod channels_test;
 mod channels_bind;
 mod channels_config;
+pub(crate) mod channel_route_upgrade;
 mod channels_group_context;
 mod channels_discord_choices;
 mod channels_hot;

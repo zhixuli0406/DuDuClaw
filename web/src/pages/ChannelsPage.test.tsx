@@ -14,6 +14,35 @@ beforeEach(() => {
 });
 
 describe('ChannelsPage', () => {
+  it('shows a read-only route upgrade preview to an administrator', async () => {
+    const previous = useAuthStore.getState().user;
+    const user = userEvent.setup();
+    useAuthStore.setState({ user: {
+      id: 'admin-fixture', email: 'admin@test.invalid', display_name: 'Admin', role: 'admin', status: 'active',
+    } });
+    mockWsClient.call.mockImplementation((method: string) => {
+      if (method === 'channels.route_upgrade_preview') return Promise.resolve({
+        schema_version: 1,
+        rows: [{ source: 'discord_override_guild', channel: 'discord', agent_id: null,
+          state: 'dangling', count: 1, remedy: 'Choose an available employee in channel settings.' }],
+      });
+      return Promise.resolve({ channels: [] });
+    });
+    try {
+      renderWithProviders(<ChannelsPage />);
+      await user.click(screen.getByRole('button', { name: 'Routing upgrade preview' }));
+      const dialog = screen.getByRole('dialog');
+      expect(await within(dialog).findByText('Invalid reference')).toBeInTheDocument();
+      expect(within(dialog).getByText('Discord server override')).toBeInTheDocument();
+      expect(mockWsClient.call.mock.calls.map(([method]) => method)).toEqual(
+        expect.arrayContaining(['channels.status', 'channels.route_upgrade_preview']),
+      );
+      expect(mockWsClient.call.mock.calls.some(([method]) => method === 'channels.config_set')).toBe(false);
+    } finally {
+      useAuthStore.setState({ user: previous });
+    }
+  });
+
   it('renders channel list heading', () => {
     mockWsClient.call.mockResolvedValue({ channels: [] });
     renderWithProviders(<ChannelsPage />);

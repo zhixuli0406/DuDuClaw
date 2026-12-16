@@ -210,6 +210,9 @@ teams_tenant_id = "<tenant id>"          # empty = legacy multi-tenant bot
 
 ### 補足
 
+ボットの資格情報を含むリクエストは、検証済みのパブリッククラウドまたは GCC の
+Teams Connector HTTPS URL に限定されます。
+
 - 受信アクティビティは常にBot FrameworkのJWKS
   (`login.botframework.com`)に対してfail-closedで検証され、audienceは
   自分のApp IDと一致し、トークンの`serviceUrl`クレームはそのアクティビ

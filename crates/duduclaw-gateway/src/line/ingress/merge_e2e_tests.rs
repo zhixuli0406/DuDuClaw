@@ -57,7 +57,7 @@ fn status<'a>(rows: &'a [crate::channel_ingress::IngressRow], id: &str) -> &'a s
         .unwrap_or("")
 }
 
-async fn line_fixture(provider: &TestChannelProvider) -> (NativeCuFixture, LineState) {
+async fn line_fixture(provider: &TestChannelProvider, conversation: &str) -> (NativeCuFixture, LineState) {
     let fixture = NativeCuFixture::new(&provider.token).await;
     std::fs::write(
         fixture.home.path().join("config.toml"),
@@ -106,6 +106,7 @@ async fn line_fixture(provider: &TestChannelProvider) -> (NativeCuFixture, LineS
     agent.insert("capabilities".into(), existing["capabilities"].clone());
     std::fs::write(agent_path, toml::to_string(&agent).unwrap()).unwrap();
     fixture.ctx.registry.write().await.scan().await.unwrap();
+    super::f2_tests::bind_ingress_fixture(fixture.home.path(), "line-bot-A", "human-1", conversation, "alice");
     let state = LineState {
         home_dir: fixture.home.path().to_path_buf(),
         ctx: fixture.ctx.clone(),
@@ -122,7 +123,7 @@ async fn line_fixture(provider: &TestChannelProvider) -> (NativeCuFixture, LineS
 #[tokio::test]
 async fn messages_sent_during_a_turn_are_answered_together_with_the_newest_token() {
     let provider = TestChannelProvider::start().await;
-    let (_fixture, state) = line_fixture(&provider).await;
+    let (_fixture, state) = line_fixture(&provider, "human-1").await;
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let (e, r) = (entered.clone(), release.clone());
@@ -173,7 +174,7 @@ async fn messages_sent_during_a_turn_are_answered_together_with_the_newest_token
 #[tokio::test]
 async fn a_group_burst_is_still_answered_one_by_one() {
     let provider = TestChannelProvider::start().await;
-    let (_fixture, state) = line_fixture(&provider).await;
+    let (_fixture, state) = line_fixture(&provider, "G1").await;
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let (e, r) = (entered.clone(), release.clone());

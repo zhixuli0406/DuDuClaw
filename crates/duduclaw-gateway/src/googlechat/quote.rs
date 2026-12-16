@@ -61,7 +61,7 @@ async fn remote_since(home: &Path, session: &str, key: &str, name: &str) -> Opti
     }).await.ok().flatten()
 }
 
-async fn fetch(creds: &GoogleChatCreds, name: &str) -> Option<Value> {
+pub(super) async fn fetch(creds: &GoogleChatCreds, name: &str) -> Option<Value> {
     // Bound token refresh, headers and the streamed body together.
     tokio::time::timeout(TIMEOUT, async {
         let configured = creds.current_service_account_json().await?;

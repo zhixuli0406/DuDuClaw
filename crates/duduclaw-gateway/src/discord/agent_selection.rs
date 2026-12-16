@@ -37,9 +37,11 @@ pub(super) async fn explicit_agent(
         if !allowed {
             static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::warn!("Ignoring a Discord agent override outside the administrator choices");
+                tracing::warn!(
+                    "Discord agent override is outside the active administrator choices"
+                );
             }
-            return Ok(None);
+            return Err(());
         }
     }
     // An explicit dangling per-bot selection is not equivalent to an unset one.
@@ -62,13 +64,29 @@ pub(super) async fn command_agent(
             .filter(|agent| agent.config.agent.status.is_operational())
             .map(|agent| agent.config.agent.name.clone())
             .ok_or(()),
-        None => Ok(crate::channel_reply::resolve_fallback_agent(
-            ctx, &registry, session_id, user_id,
-        )
-        .await
-        .map(|agent| agent.config.agent.name.clone())
-        .unwrap_or_default()),
+        None => {
+            duduclaw_agent::resolver::AgentResolver::new(&registry)
+                .resolve_discord_binding(session_id)
+                .map_err(|_| ())?;
+            Ok(
+                crate::channel_reply::resolve_fallback_agent(ctx, &registry, session_id, user_id)
+                    .await
+                    .map(|agent| agent.config.agent.name.clone())
+                    .unwrap_or_default(),
+            )
+        }
     }
+}
+
+pub(super) async fn conversation_binding(
+    ctx: &ReplyContext,
+    session_id: &str,
+) -> Result<Option<String>, ()> {
+    let registry = ctx.registry.read().await;
+    duduclaw_agent::resolver::AgentResolver::new(&registry)
+        .resolve_discord_binding(session_id)
+        .map(|binding| binding.map(|agent| agent.config.agent.name.clone()))
+        .map_err(|_| ())
 }
 
 
@@ -101,7 +119,7 @@ pub(super) async fn allowed_choices(ctx: &ReplyContext, guild: &str) -> Vec<Stri
 mod discord_choices_tests {
     use super::*;
     #[tokio::test]
-    async fn discord_live_status_revokes_choices_overrides_and_dedicated_bots() {
+    async fn rm246_discord_live_status_revokes_choices_overrides_and_dedicated_bots() {
         let home=tempfile::tempdir().unwrap();
         let handler=crate::handlers::MethodHandler::new(home.path().to_path_buf()).await;
         let created=handler.handle_agents_create(serde_json::json!({"name":"worker","display_name":"Worker","role":"specialist"})).await;
@@ -125,10 +143,17 @@ mod discord_choices_tests {
             table["agent"]["status"]=toml::Value::String(status.into());
             std::fs::write(&path,toml::to_string(&table).unwrap()).unwrap();
             registry.write().await.scan().await.unwrap();
-            assert!(allowed_choices(&ctx,"111").await.is_empty(),"{status}");
-            assert_eq!(explicit_agent(&ctx,None,"111").await,Ok(None),"{status}");
-            assert!(explicit_agent(&ctx,Some("worker"),"111").await.is_err(),"{status}");
-            assert!(command_agent(&ctx,Some("worker"),"discord:222","user").await.is_err());
+            assert!(allowed_choices(&ctx, "111").await.is_empty(), "{status}");
+            assert!(explicit_agent(&ctx, None, "111").await.is_err(), "{status}");
+            assert!(
+                explicit_agent(&ctx, Some("worker"), "111").await.is_err(),
+                "{status}"
+            );
+            assert!(
+                command_agent(&ctx, Some("worker"), "discord:222", "user")
+                    .await
+                    .is_err()
+            );
         }
     }
 

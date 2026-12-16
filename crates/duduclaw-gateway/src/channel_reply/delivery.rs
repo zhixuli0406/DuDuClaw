@@ -86,85 +86,279 @@ pub async fn deliver_documents_for_reply_guarded(
         return CCR_DELIVERY_REFUSED_TEXT.to_string();
     }
     let check = guarded.map(|_| &still_valid as &crate::office_docs::DeliveryCheck<'_>);
-    // Shared Chat app identity cannot establish which employee produced a file.
-    // Resolve once from the trusted answerer; never sweep default/main on an
-    // unknown or unloaded answerer, even if the artifact gate is disabled.
-    let has_documents = reply.contains(crate::office_docs::DELIVER_MARKER)
-        || crate::office_docs::reply_mentions_document(&reply);
-    if !has_documents {
+    // The adapter's default can differ from the employee that answered.
+    // A guarded turn with no answerer cannot authorize an employee directory.
+    // Mentioning a document supplies no evidence that a recent file in this
+    // employee's directory belongs to this conversation.
+    if !reply.contains(crate::office_docs::DELIVER_MARKER) {
         return if guard_lost(guarded).await { CCR_DELIVERY_REFUSED_TEXT.to_string() } else { reply };
     }
-    let agent_dir = if sender.channel_type() == "googlechat" {
-        let delivery_agent = guarded.and_then(|reply| reply.answered_by.as_ref())
-            .map(|who| who.id.as_str()).or(explicit_agent);
-        match delivery_agent.filter(|id| !id.is_empty()) {
-            Some(id) if ctx.registry.read().await.get(id).is_some()
-                && Path::new(id).components().count() == 1
-                && matches!(Path::new(id).components().next(), Some(std::path::Component::Normal(_))) =>
-                Some(ctx.home_dir.join("agents").join(id)),
-            _ => None,
-        }
-    } else {
-        resolve_agent_dir_for_delivery(ctx, explicit_agent).await
+    let delivery_agent = match guarded {
+        Some(turn) => turn.answered_by.as_ref().map(|who| who.id.as_str()),
+        None => explicit_agent,
     };
-    if sender.channel_type() == "googlechat" && agent_dir.is_none() {
-        if guard_lost(guarded).await { return CCR_DELIVERY_REFUSED_TEXT.to_string(); }
+    let agent_dir = match delivery_agent.filter(|id| duduclaw_core::is_valid_agent_id(id)) {
+        Some(id) => ctx
+            .registry
+            .read()
+            .await
+            .get(id)
+            .filter(|agent| agent.config.agent.status.is_operational())
+            .map(|agent| agent.dir.clone()),
+        None => None,
+    };
+    let Some(agent_dir) = agent_dir else {
+        if guard_lost(guarded).await {
+            return CCR_DELIVERY_REFUSED_TEXT.to_string();
+        }
         let (cleaned, _) = crate::office_docs::parse_deliverables(&reply);
         return format!("{cleaned}\n\n📎 無法確認產生檔案的 AI 員工，已停止送檔。請重新指定員工後再試一次。");
-    }
+    };
 
-    if !reply.contains(crate::office_docs::DELIVER_MARKER) {
-        // Marker-less reply that TALKS about a produced document (live
-        // 2026-07-28 incident: real .docx written, marker forgotten, user got
-        // prose only) — run the deterministic sweep so recently-produced
-        // office files in the agent workdir still reach the user + archive.
-        if crate::office_docs::reply_mentions_document(&reply) {
-            if let Some(agent_dir) = agent_dir {
-                if guard_lost(guarded).await {
-                    return CCR_DELIVERY_REFUSED_TEXT.to_string();
-                }
-                crate::office_docs::sweep_undeclared_deliverables_checked(
-                    &agent_dir,
-                    &ctx.home_dir,
-                    sender,
-                    check,
-                )
-                .await;
-            }
-        }
-        return if guard_lost(guarded).await {
-            CCR_DELIVERY_REFUSED_TEXT.to_string()
-        } else {
-            reply
-        };
+    if guard_lost(guarded).await {
+        return CCR_DELIVERY_REFUSED_TEXT.to_string();
     }
-    match agent_dir {
-        Some(agent_dir) => {
-            if guard_lost(guarded).await {
-                return CCR_DELIVERY_REFUSED_TEXT.to_string();
-            }
-            let delivered = crate::office_docs::process_deliverables_checked(
-                &reply,
-                &agent_dir,
-                &ctx.home_dir,
-                sender,
-                check,
-            )
+    let delivered = crate::channel_routes::transport(guarded, crate::office_docs::process_deliverables_checked(
+        &reply,
+        &agent_dir,
+        &ctx.home_dir,
+        sender,
+        check,
+    ))
+    .await;
+    if guard_lost(guarded).await {
+        CCR_DELIVERY_REFUSED_TEXT.to_string()
+    } else {
+        delivered
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rm246_held_provider_request_and_attachment_lose_authority_on_reassignment() {
+    use crate::isolation_http::LiveRequest;
+    let (home, ctx, _runtime, _calls) = super::entry_gate_test_helpers::owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+    let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+    let user = db.create_user("first@example.test", "Synthetic", "Synthetic-234567", duduclaw_auth::UserRole::Employee).unwrap();
+    let other = db.create_user("other@example.test", "Synthetic", "Synthetic-234567", duduclaw_auth::UserRole::Employee).unwrap();
+    for member in [&user, &other] { db.bind_agent(&member.id, "worker", duduclaw_auth::AccessLevel::Operator).unwrap(); }
+    db.bind_channel_identity(&user.id, "telegram", "42", true).unwrap();
+    let root = "telegram:42";
+    let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "first-delivery", &[("telegram", "app-a", root, "42", &user.id, "worker")]);
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+    let old = crate::channel_routes::admit(&ctx, "telegram", "app-a", root, "42").await.unwrap();
+    assert!(old.matches("telegram", "app-a", root, "42"));
+    assert!(!old.matches("telegram", "app-b", root, "42"));
+    let session = ctx.session_manager.get_or_create_routed_session(root, "worker", &old.owner_digest()).await.unwrap();
+    let reply = GuardedReply::new("synthetic".into(), None, vec![crate::channel_routes::session_delivery_lease(
+        home.path(), old.clone(), root, &session.created_at,
+    )], None).await;
+    let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+    let api = crate::telegram::telegram_poll_api_base(&provider.token);
+    let http = reqwest::Client::new();
+    // Construct each request inside the reply scope so it retains the lease
+    // even when the provider future is awaited outside that scope.
+    let make_request = || async { http.post(format!("{api}/sendDocument")).send_authorized() };
+    crate::channel_routes::transport(Some(&reply), make_request()).await.await.unwrap();
+    let held = crate::channel_routes::transport(Some(&reply), make_request()).await;
+    assert_eq!(provider.requests().len(), 1);
+    let file = crate::media::save_routed_attachment(&ctx, Some(&old), b"synthetic", "positive.txt").await.unwrap();
+    assert!(file.exists());
+    db.unbind_channel_identity("telegram", "42").unwrap();
+    db.bind_channel_identity(&other.id, "telegram", "42", true).unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "other-delivery", &[("telegram", "app-b", root, "42", &other.id, "worker")]);
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+    let replacement = crate::channel_routes::admit(&ctx, "telegram", "app-b", root, "42").await.unwrap();
+    assert!(!replacement.allows_session(&ctx, root).await);
+    assert!(held.await.is_err());
+    assert_eq!(provider.requests().len(), 1);
+    assert!(crate::media::save_routed_attachment(&ctx, Some(&old), b"synthetic", "denied.txt").await.is_err());
+    assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rm246_legacy_and_reassigned_channel_history_use_distinct_generations() {
+    let (home, ctx, _runtime, _calls) =
+        super::entry_gate_test_helpers::owned_channel(duduclaw_core::types::RuntimeType::Codex)
             .await;
-            if guard_lost(guarded).await {
-                CCR_DELIVERY_REFUSED_TEXT.to_string()
-            } else {
-                delivered
-            }
-        }
-        None => {
-            if guard_lost(guarded).await {
-                return CCR_DELIVERY_REFUSED_TEXT.to_string();
-            }
-            let (cleaned, _) = crate::office_docs::parse_deliverables(&reply);
-            cleaned
-        }
+    let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+    let first = db
+        .create_user(
+            "first@example.test",
+            "Synthetic",
+            "Synthetic-234567",
+            duduclaw_auth::UserRole::Employee,
+        )
+        .unwrap();
+    let second = db
+        .create_user(
+            "second@example.test",
+            "Synthetic",
+            "Synthetic-234567",
+            duduclaw_auth::UserRole::Employee,
+        )
+        .unwrap();
+    for user in [&first, &second] {
+        db.bind_agent(&user.id, "worker", duduclaw_auth::AccessLevel::Operator)
+            .unwrap();
     }
+    db.bind_channel_identity(&first.id, "whatsapp", "42", true)
+        .unwrap();
+    let sid = "whatsapp:42";
+    let raw = ctx
+        .session_manager
+        .get_or_create(sid, "worker")
+        .await
+        .unwrap();
+    ctx.session_manager
+        .append_message(sid, "user", "old synthetic history", 3)
+        .await
+        .unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(
+        home.path(),
+        "first-owner",
+        &[("whatsapp", "phone-a", sid, "42", &first.id, "worker")],
+    );
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+    let first_route = crate::channel_routes::admit(&ctx, "whatsapp", "phone-a", sid, "42")
+        .await
+        .unwrap();
+    assert!(!first_route.allows_session(&ctx, sid).await);
+    assert!(first_route.matches_turn(sid, "42"));
+    for account in ["", " invalid", "phone-b"] {
+        let refused = crate::channel_routes::guarded(&ctx, Some(&first_route), account, async {
+            panic!("account mismatch polled the reply");
+        }).await;
+        assert!(refused.text.is_empty());
+        assert!(!refused.still_valid().await);
+    }
+    let refused_attachment = crate::channel_reply::attachment_gate::check_with_route(
+        &ctx, sid, sid, "43", "synthetic attachment", Some("worker"), None, Some(&first_route),
+    ).await;
+    assert!(!matches!(refused_attachment, crate::channel_reply::attachment_gate::AttachmentEntry::Proceed));
+    assert_eq!(ctx.session_manager.turn_generation(sid).await.unwrap().as_deref(), Some(raw.created_at.as_str()));
+    assert_eq!(ctx.session_manager.get_messages(sid).await.unwrap().len(), 1);
+
+    assert!(!first_route.matches_turn(sid, "43"));
+    assert!(!first_route.matches_turn("whatsapp:43", "42"));
+    assert!(
+        crate::channel_routes::admit(&ctx, "whatsapp", "", sid, "42")
+            .await
+            .is_none()
+    );
+    let current = first_route.open_turn_session(&ctx, sid).await.unwrap();
+    assert_ne!(current.created_at, raw.created_at);
+    assert_eq!(
+        first_route
+            .open_turn_session(&ctx, sid)
+            .await
+            .unwrap()
+            .created_at,
+        current.created_at
+    );
+    assert!(
+        ctx.session_manager
+            .get_messages(sid)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    ctx.session_manager
+        .append_message(sid, "user", "owner A synthetic history", 3)
+        .await
+        .unwrap();
+
+    db.unbind_channel_identity("whatsapp", "42").unwrap();
+    db.bind_channel_identity(&second.id, "whatsapp", "42", true)
+        .unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(
+        home.path(),
+        "second-owner",
+        &[("whatsapp", "phone-b", sid, "42", &second.id, "worker")],
+    );
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+    let next = crate::channel_routes::admit(&ctx, "whatsapp", "phone-b", sid, "42")
+        .await
+        .unwrap();
+    assert!(
+        !first_route
+            .session_current(&ctx, sid, &current.created_at)
+            .await
+    );
+    assert!(first_route.open_turn_session(&ctx, sid).await.is_none());
+    let replacement = next.open_turn_session(&ctx, sid).await.unwrap();
+    assert_ne!(replacement.created_at, current.created_at);
+    assert!(
+        ctx.session_manager
+            .get_messages(sid)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let connection = rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+    let retained: u64 = connection
+        .query_row(
+            "SELECT count(*) FROM session_messages WHERE session_id LIKE 'whatsapp:42#cleared:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rm246_document_delivery_requires_an_answerer_and_an_explicit_declaration() {
+    use std::io::Write;
+
+    let (home, ctx, _runtime, _calls) =
+        super::entry_gate_test_helpers::owned_channel(duduclaw_core::types::RuntimeType::Codex)
+            .await;
+    let document = home.path().join("agents/main/synthetic-report.docx");
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("fixture.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"synthetic report").unwrap();
+    std::fs::write(&document, zip.finish().unwrap().into_inner()).unwrap();
+    let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+    let sender = crate::channel_sender::TelegramSender {
+        home_dir: home.path().into(),
+        bot_token: provider.token.clone(),
+        chat_id: "42".into(),
+        thread: None,
+        http: reqwest::Client::new(),
+    };
+
+    let text = "The report.docx is ready.".to_owned();
+    let turn = GuardedReply::new(text.clone(), None, Vec::new(), None)
+        .await
+        .with_answered_by(Some(crate::trigger_route::AnsweredBy {
+            id: "main".into(),
+            display_name: "Fixture".into(),
+            via_trigger: false,
+            session_id: "telegram:42".into(),
+        }));
+    assert_eq!(
+        deliver_documents_for_reply_guarded(&ctx, Some("main"), text.clone(), &sender, Some(&turn))
+            .await,
+        text
+    );
+    let declaration = format!("📎DELIVER:{}", document.display());
+    let unanswered = GuardedReply::new(declaration.clone(), None, Vec::new(), None).await;
+    let notice = deliver_documents_for_reply_guarded(
+        &ctx,
+        Some("main"),
+        declaration,
+        &sender,
+        Some(&unanswered),
+    )
+    .await;
+    assert!(notice.contains("已停止送檔"));
+    assert!(!notice.contains("synthetic-report"));
+    assert!(provider.requests().is_empty());
+    assert!(!home.path().join("agents/main/attachments").exists());
 }
 
 /// Return the name of the agent that binds `global_token`, if any.

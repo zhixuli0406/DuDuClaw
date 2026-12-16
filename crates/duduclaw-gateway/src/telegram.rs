@@ -697,6 +697,13 @@ async fn poll_loop(
                     info!(
                         "Telegram [{label}] credential rotated — switching to the newly configured token, no restart needed"
                     );
+                    // Telegram update offsets belong to a bot, not to the poller.
+                    // Preserve the offset only for a known bot with a renewed token.
+                    let bot_id = crate::agent_channels::conflicts::telegram_bot_id(&token);
+                    let fresh_bot_id = crate::agent_channels::conflicts::telegram_bot_id(&fresh);
+                    if bot_id.is_none() || bot_id != fresh_bot_id {
+                        offset = 0;
+                    }
                     token = fresh;
                     api_base = telegram_poll_api_base(&token);
                 }
@@ -864,7 +871,9 @@ async fn poll_loop(
                 let ack_chat = msg.chat.id;
                 let ack_thread = msg.message_thread_id;
                 let ack_id = msg.message_id;
-                let future = process_telegram_message(
+                let admission = telegram_admission(&ctx, &msg, &verified_account_id, agent_name.as_deref()).await;
+                let admitted = admission.is_some();
+                let future = crate::channel_routes::scope(admission, process_telegram_message(
                     msg,
                     client.clone(),
                     api_base.clone(),
@@ -874,7 +883,12 @@ async fn poll_loop(
                     agent_name.clone(),
                     verified_account_id.clone(),
                     bot_username.clone(),
-                );
+                ));
+                if !admitted {
+                    // Control replies and setup guidance stay off the model queue.
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), future).await;
+                    continue;
+                }
                 if executor.try_submit(key, future).is_err() {
                     warn!(
                         "Telegram normal work queue is full; receiver remains available for decisions"
@@ -906,6 +920,15 @@ async fn poll_loop(
             }
         }
     }
+}
+
+async fn telegram_admission(
+    ctx: &ReplyContext, message: &TgMessage, account: &str, agent_name: Option<&str>,
+) -> Option<crate::channel_routes::InboundRoute> {
+    let sender = telegram_message_principal(message);
+    let session = telegram_gate_session(message.chat.id, message.message_thread_id);
+    crate::channel_routes::admit(ctx, "telegram", account, &session, &sender).await
+        .filter(|route| agent_name.is_none_or(|name| name == route.agent()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -968,8 +991,6 @@ async fn process_telegram_message(
         .unwrap_or("someone");
     let scope_id = chat_id.to_string();
 
-    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&ctx, is_group, "telegram", "global", &scope_id, thread_id.map(|id| id.to_string()).as_deref(), &msg.message_id.map(|id| id.to_string()).unwrap_or_default(), &msg.from.as_ref().map(|u| u.id.to_string()).unwrap_or_default(), sender, msg.text.as_deref().or(msg.caption.as_deref()).unwrap_or("[附件]")).await;
-
     // ── Mention-only filter for groups ──
     // Per-agent bots default to mention-only to prevent all bots responding
     let default_mention_only = agent_name.is_some();
@@ -1001,44 +1022,7 @@ async fn process_telegram_message(
     let is_command =
         text_content.starts_with('/') || crate::chat_commands::is_assign_command(text_content);
 
-    // The shared bot also counts a message that calls an AI employee by `@`
-    // (or asks for the `@` list), or the one message a tapped employee is
-    // waiting for, as addressed. Per-agent bots keep their own @username rule.
-    let calls_employee = agent_name.is_none() && is_group && mention_only && {
-        let conversation = match thread_id {
-            Some(tid) => format!("telegram:{chat_id}:{tid}"),
-            None => format!("telegram:{chat_id}"),
-        };
-        let from = msg.from.as_ref().map(|u| u.id.to_string()).unwrap_or_default();
-        let reg = ctx.registry.read().await;
-        let routing = telegram_routing_text(&msg, &bot_username).unwrap_or_default();
-        let fallback = crate::channel_reply::resolve_fallback_agent(&ctx, &reg, &conversation, &from)
-            .await
-            .map(|a| a.config.agent.name.clone());
-        crate::trigger_route::turn::calls_anyone_as(
-            &ctx.home_dir,
-            &reg,
-            "telegram",
-            &from,
-            &routing,
-            fallback.as_deref(),
-        ) || crate::trigger_route::turn::has_pending(
-                "telegram",
-                &conversation,
-                &from,
-                crate::trigger_route::pending::next_seq(),
-            )
-    };
-
-    if is_group
-        && mention_only
-        && !bot_mentioned
-        && !is_command
-        && !replied_to_bot
-        && !calls_employee
-    {
-        return;
-    }
+    let unaddressed = is_group && mention_only && !bot_mentioned && !is_command && !replied_to_bot;
 
     // WP1.6 (ecosystem): replying to a decision card with a bare
     // verb (「同意」/「拒絕」…) counts as pressing its button —
@@ -1088,13 +1072,100 @@ async fn process_telegram_message(
         return;
     }
 
+    let ingress_user = crate::channel_decision_route::telegram_decision_principal(
+        msg.from.as_ref().map(|user| user.id),
+        msg.from
+            .as_ref()
+            .is_some_and(|user| user.is_bot.unwrap_or(false)),
+        msg.sender_chat.is_some(),
+        false,
+    );
+    let session = telegram_gate_session(chat_id, thread_id);
+    let admission = match crate::channel_routes::scoped_route() {
+        Some(Some(route)) if route.matches("telegram", &verified_account_id, &session, &ingress_user) && route.current(&ctx).await => Some(route),
+        Some(_) => None,
+        None => telegram_admission(&ctx, &msg, &verified_account_id, agent_name.as_deref()).await,
+    };
+    let Some(admission) = admission else {
+        if unaddressed {
+            return;
+        }
+        let raw = msg.text.as_deref().or(msg.caption.as_deref()).unwrap_or("");
+        let session = telegram_gate_session(chat_id, thread_id);
+        if crate::channel_decision_route::is_strict_decision(&strip_bot_mention(raw, &bot_username)) {
+            telegram_decision_fastlane(
+                &msg,
+                &client,
+                &api_base,
+                &ctx,
+                &verified_account_id,
+                &bot_username,
+            )
+            .await;
+            return;
+        }
+        if let Some(control) =
+            unbound_control_text(raw).filter(|_| !telegram_message_principal(&msg).is_empty())
+        {
+            handle_command(
+                control,
+                &client,
+                &api_base,
+                chat_id,
+                thread_id,
+                &ctx,
+                &scope_id,
+                agent_name.as_deref(),
+                msg.from.as_ref().map(|user| user.id),
+                msg_id,
+            )
+            .await;
+            return;
+        }
+        if crate::channel_reply::check_user_access_gate(&ctx, &session, &ingress_user, raw)
+            .await
+            .is_none()
+            && !crate::takeover::is_target_paused(&ctx.home_dir, "telegram", &scope_id)
+            && crate::trigger_route::allow_direct_reply(
+                "telegram",
+                &session,
+                &ingress_user,
+                crate::trigger_route::turn::ReplyKind::Refusal,
+            )
+        {
+            send_reply(
+                &ctx.home_dir,
+                &client,
+                &api_base,
+                chat_id,
+                crate::channel_routes::SETUP_NOTICE,
+                thread_id,
+                msg_id,
+                None,
+            )
+            .await;
+        }
+        return;
+    };
+    let calls_employee = if unaddressed && agent_name.is_none() {
+            let registry = ctx.registry.read().await;
+            let routing = telegram_routing_text(&msg, &bot_username).unwrap_or_default();
+            crate::trigger_route::turn::calls_anyone_as(
+                &ctx.home_dir, &registry, "telegram", &ingress_user, &routing,
+                Some(admission.agent()),
+            )
+    } else { false };
+    if unaddressed && !calls_employee { return; }
+    let reply_agent = bound_session_agent(Some(&admission), agent_name.as_deref(), chat_id, &ingress_user);
+    let shared_route = agent_name.is_none().then(|| SharedRoute::Bound(admission.agent().to_owned()));
+
     // Voice/audio also download bytes before transcription. Gate every media
     // kind here, before either transcription or attachment persistence.
     let has_files = msg.photo.as_ref().is_some_and(|p| !p.is_empty())
         || msg.document.is_some() || msg.video.is_some() || msg.sticker.is_some()
         || msg.voice.is_some() || msg.audio.is_some();
     let mut drop_files = false;
-    if has_files {
+    if has_files && !unaddressed {
         let session = telegram_gate_session(chat_id, thread_id);
         let user = msg.from.as_ref().map(|u| u.id.to_string()).unwrap_or_default();
         let raw = strip_bot_mention(msg.text.as_deref().or(msg.caption.as_deref()).unwrap_or(""), &bot_username);
@@ -1107,52 +1178,15 @@ async fn process_telegram_message(
             let args = words.next().unwrap_or("").trim();
             if args.is_empty() { command.to_string() } else { format!("{command} {args}") }
         } else { raw };
-        let mut selected = agent_name.clone();
-        let mut reply_session = own_bot_session(&session, agent_name.as_deref());
-        let mut check_employee = true;
-        if agent_name.is_none() {
-            let private_chat = msg.chat.chat_type.as_deref() == Some("private")
-                && is_private_chat_with(chat_id, &user);
-            let route = resolve_shared_route(&ctx, &user, private_chat).await;
-            reply_session = shared_route_session(&session, &route);
-            selected = match route {
-                SharedRoute::Bound(id) | SharedRoute::Primary(id) => Some(id),
-                SharedRoute::Unbound => None,
-                SharedRoute::Guide(_) => { check_employee = false; None }
-            };
-            if check_employee {
-                let routing = telegram_routing_text(&msg, &bot_username)
-                    .unwrap_or_else(|| format!("{text}\n\n[附件]"));
-                match telegram_trigger_decision(&ctx, &session, &user, &routing,
-                    selected.as_deref(), "attachment-preflight", false).await {
-                    crate::trigger_route::turn::TurnDecision::Agent { id, via_trigger } => {
-                        if via_trigger {
-                            reply_session = crate::trigger_route::called_session(&session, &id);
-                        }
-                        selected = Some(id);
-                    }
-                    crate::trigger_route::turn::TurnDecision::Assign { id } => selected = Some(id),
-                    crate::trigger_route::turn::TurnDecision::Reply { .. } => check_employee = false,
-                    crate::trigger_route::turn::TurnDecision::Default => {
-                        if selected.is_none() {
-                            let registry = ctx.registry.read().await;
-                            selected = crate::channel_reply::resolve_fallback_agent(
-                                &ctx, &*registry, &session, &user,
-                            ).await.map(|agent| agent.config.agent.name.clone());
-                            check_employee = selected.is_some();
-                        }
-                    }
-                }
-            }
-        }
-        // Denied senders must skip media even when routing selected no employee.
-        if check_employee || crate::channel_reply::check_command_access_gate(
-            &ctx, &session, &user, "",
-        ).await.is_some() {
-            match crate::channel_reply::attachment_gate::check(
-                &ctx, &session, &reply_session, &user, &text, selected.as_deref(), None,
+        if !admission.current(&ctx).await { return; }
+        let reply_session = own_bot_session(&session, reply_agent);
+        {
+            match crate::channel_reply::attachment_gate::check_with_route(
+                &ctx, &session, &reply_session, &user, &text, Some(admission.agent()), None, Some(&admission),
             ).await {
-                crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {}
+                crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {
+                    if !admission.prepare_session(&ctx, &reply_session).await { return; }
+                }
                 crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles => drop_files = true,
                 crate::channel_reply::attachment_gate::AttachmentEntry::DropFilesAndContinue(command) => {
                     if crate::channel_decision_route::is_strict_decision(&command) {
@@ -1174,6 +1208,24 @@ async fn process_telegram_message(
         }
     }
 
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(
+        &ctx,
+        is_group && crate::channel_routes::allows_adapter_effect(&ctx, Some(&admission), &session, &ingress_user, None).await,
+        "telegram",
+        "global",
+        &scope_id,
+        thread_id.map(|id| id.to_string()).as_deref(),
+        &msg.message_id.map(|id| id.to_string()).unwrap_or_default(),
+        &ingress_user,
+        sender,
+        msg.text
+            .as_deref()
+            .or(msg.caption.as_deref())
+            .unwrap_or("[附件]"),
+    )
+    .await;
+    if unaddressed { return; }
+
     // Extract text — from text field or transcribed from voice/audio
     // Also collect attachment references for photo/document/video/sticker
     let mut attachment_lines: Vec<String> = Vec::new();
@@ -1184,7 +1236,8 @@ async fn process_telegram_message(
         // assign command).
         if text.starts_with('/') || crate::chat_commands::is_assign_command(text) {
             let from_user_id = msg.from.as_ref().map(|u| u.id);
-            handle_command(
+            if !admission.current(&ctx).await { return; }
+            crate::channel_routes::scope(Some(admission.clone()), handle_command(
                 text,
                 &client,
                 &api_base,
@@ -1195,7 +1248,7 @@ async fn process_telegram_message(
                 agent_name.as_deref(),
                 from_user_id,
                 msg_id,
-            )
+            ))
             .await;
             return;
         }
@@ -1203,7 +1256,7 @@ async fn process_telegram_message(
         strip_bot_mention(text, &bot_username)
     } else if !drop_files && let Some(voice) = &msg.voice {
         info!("🎙 Telegram [{sender}]: voice message");
-        match transcribe_voice(&client, &api_base, &voice.file_id, &ctx.home_dir).await {
+        match transcribe_voice(&client, &api_base, &voice.file_id, &ctx, &admission).await {
             Ok(text) => {
                 info!(
                     "🎙 Telegram [{sender}] transcribed: {}",
@@ -1212,6 +1265,7 @@ async fn process_telegram_message(
                 text
             }
             Err(e) => {
+                if !admission.current(&ctx).await { return; }
                 warn!("Voice transcription failed: {e}");
                 send_reply(&ctx.home_dir,
                     &client,
@@ -1228,9 +1282,10 @@ async fn process_telegram_message(
         }
     } else if !drop_files && let Some(audio) = &msg.audio {
         info!("🎵 Telegram [{sender}]: audio message");
-        match transcribe_voice(&client, &api_base, &audio.file_id, &ctx.home_dir).await {
+        match transcribe_voice(&client, &api_base, &audio.file_id, &ctx, &admission).await {
             Ok(text) => text,
             Err(e) => {
+                if !admission.current(&ctx).await { return; }
                 warn!("Audio transcription failed: {e}");
                 send_reply(&ctx.home_dir,
                     &client,
@@ -1257,21 +1312,17 @@ async fn process_telegram_message(
     };
 
     // ── Attachment handling: photo/document/video/sticker ──
-    // WP1.3: land inbound files under the resolved agent's dir
-    // (`~/.duduclaw/agents/<id>/attachments/`); falls back to the
-    // shared home dir when no agent resolves.
-    let home_for_attach =
-        crate::channel_reply::resolve_attachment_base(ctx.as_ref(), agent_name.as_deref()).await;
     if !drop_files && let Some(photos) = &msg.photo {
         // Telegram sends multiple sizes; take the largest (last element)
         if let Some(largest) = photos.last() {
             info!("🖼️ Telegram [{sender}]: photo attachment");
-            match download_telegram_file(&client, &api_base, &largest.file_id).await {
+            match download_telegram_file(&client, &api_base, &largest.file_id, &ctx, &admission).await {
                 Ok(data) => {
                     let mime = crate::media::detect_mime(&data);
                     let ext = crate::media::extension_from_mime(&mime);
                     let fname = format!("photo.{ext}");
-                    match crate::media::save_attachment_to_disk(&home_for_attach, &data, &fname)
+
+                    match crate::media::save_routed_attachment(&ctx, Some(&admission), &data, &fname)
                         .await
                     {
                         Ok(path) => {
@@ -1292,14 +1343,15 @@ async fn process_telegram_message(
     if !drop_files && let Some(doc) = &msg.document {
         info!("📎 Telegram [{sender}]: document attachment");
         let fname = doc.file_name.as_deref().unwrap_or("document");
-        match download_telegram_file(&client, &api_base, &doc.file_id).await {
+        match download_telegram_file(&client, &api_base, &doc.file_id, &ctx, &admission).await {
             Ok(data) => {
                 let mime = doc
                     .mime_type
                     .as_deref()
                     .unwrap_or("application/octet-stream");
                 let mt = crate::media::media_type_from_mime(mime);
-                match crate::media::save_attachment_to_disk(&home_for_attach, &data, fname).await {
+
+                    match crate::media::save_routed_attachment(&ctx, Some(&admission), &data, fname).await {
                     Ok(path) => {
                         attachment_lines
                             .push(crate::media::format_attachment_ref(&mt, fname, &path));
@@ -1316,9 +1368,10 @@ async fn process_telegram_message(
         let mime = video.mime_type.as_deref().unwrap_or("video/mp4");
         let ext = crate::media::extension_from_mime(mime);
         let fname = format!("video.{ext}");
-        match download_telegram_file(&client, &api_base, &video.file_id).await {
+        match download_telegram_file(&client, &api_base, &video.file_id, &ctx, &admission).await {
             Ok(data) => {
-                match crate::media::save_attachment_to_disk(&home_for_attach, &data, &fname).await {
+
+                    match crate::media::save_routed_attachment(&ctx, Some(&admission), &data, &fname).await {
                     Ok(path) => {
                         attachment_lines.push(crate::media::format_attachment_ref(
                             &crate::media::MediaType::Video,
@@ -1336,12 +1389,13 @@ async fn process_telegram_message(
     if !drop_files && let Some(sticker) = &msg.sticker {
         let emoji_label = sticker.emoji.as_deref().unwrap_or("sticker");
         info!("🏷️ Telegram [{sender}]: sticker {emoji_label}");
-        match download_telegram_file(&client, &api_base, &sticker.file_id).await {
+        match download_telegram_file(&client, &api_base, &sticker.file_id, &ctx, &admission).await {
             Ok(data) => {
                 let mime = crate::media::detect_mime(&data);
                 let ext = crate::media::extension_from_mime(&mime);
                 let fname = format!("sticker.{ext}");
-                match crate::media::save_attachment_to_disk(&home_for_attach, &data, &fname).await {
+
+                    match crate::media::save_routed_attachment(&ctx, Some(&admission), &data, &fname).await {
                     Ok(path) => {
                         let label = format!("sticker {emoji_label}");
                         attachment_lines.push(crate::media::format_attachment_ref(
@@ -1381,6 +1435,7 @@ async fn process_telegram_message(
     } else {
         format!("telegram:{chat_id}")
     };
+    if !admission.current(&ctx).await { return; }
 
     // Progress callback — edit-in-place: the first event posts a
     // status message, later events edit it (no channel spam).
@@ -1398,6 +1453,8 @@ async fn process_telegram_message(
             .checked_sub(std::time::Duration::from_secs(60))
             .unwrap_or_else(std::time::Instant::now),
     ));
+    let progress_route = admission.clone();
+    let progress_context = ctx.clone();
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
         // Allowlist: dashboard-only events (Step / ModelInfo / Thinking) never
         // reach the channel — and never consume the progress throttle.
@@ -1423,8 +1480,11 @@ async fn process_telegram_message(
         let api = progress_api.clone();
         let msg_id = progress_msg_id.clone();
         // F6fb item 9: tracked in the bot's scope (stops with the bot).
+        let route = progress_route.clone();
+        let context = progress_context.clone();
         crate::isolation_label_bots::spawn_scoped(async move {
             let mut id_guard = msg_id.lock().await;
+            if !route.current(&context).await { return; }
             match *id_guard {
                 Some(mid) => {
                     edit_progress_message(&c, &api, progress_chat_id, mid, &msg_text).await
@@ -1477,10 +1537,9 @@ async fn process_telegram_message(
     // validation uses the right sandbox root (None → resolver falls
     // back to default/main agent).
     let mut effective_agent: Option<String> = agent_name.clone();
-    // The session this turn's reply is stored under (goal-intent buttons,
-    // voice-failure notice): the employee's own bucket for an own bot or a
-    // primary-routed shared-bot turn (RM-172), else the conversation.
-    let mut reply_session = own_bot_session(&session_id, agent_name.as_deref());
+    // Keep a bound DM in the selected employee's own history, including
+    // attachments, markup, and follow-up conversation controls.
+    let mut reply_session = own_bot_session(&session_id, reply_agent);
     // Anonymous admins / "send as channel" share one placeholder `from.id`;
     // their turns get no trusted reply target, so no confirmation can be
     // bound to them (F4, review L1).
@@ -1522,14 +1581,6 @@ async fn process_telegram_message(
     // ── `@` routing for the shared bot (D6) ──
     // Decided before the reply builder so the `@` list can carry an inline
     // keyboard; the binding guidance (`Guide`) keeps priority.
-    let shared_route = match agent_name {
-        Some(_) => None,
-        None => {
-            let private_chat = msg.chat.chat_type.as_deref() == Some("private")
-                && is_private_chat_with(chat_id, &user_id);
-            Some(resolve_shared_route(&ctx, &user_id, private_chat).await)
-        }
-    };
     let bound_for_route: Option<Option<String>> = match &shared_route {
         Some(SharedRoute::Bound(bound) | SharedRoute::Primary(bound)) => Some(Some(bound.clone())),
         Some(SharedRoute::Unbound) => Some(None),
@@ -1550,6 +1601,13 @@ async fn process_telegram_message(
         ),
         None => None,
     };
+    if matches!(&peek,
+        Some(crate::trigger_route::turn::TurnDecision::Agent { id, .. }
+            | crate::trigger_route::turn::TurnDecision::Assign { id }) if id != admission.agent())
+        || !admission.current(&ctx).await
+    {
+        return;
+    }
     let addressed = peek.as_ref().is_some_and(|d| d.addresses_bot());
     if addressed {
         if let Some(gate) =
@@ -1613,20 +1671,13 @@ async fn process_telegram_message(
         }
         _ => None,
     };
-    // RM-172: `@` naming the sender's primary itself (the conversation
-    // default, so not a call) still answers in the primary's own bucket.
-    let primary_default = match (&called, &shared_route) {
-        (Some((id, false)), Some(SharedRoute::Primary(primary))) => id == primary,
-        _ => false,
-    };
-
     // A bot sender keeps the reply breaker's strict frequency trip (B10).
     let sender_kind = if msg.from.as_ref().is_some_and(|u| u.is_bot.unwrap_or(false)) {
         duduclaw_security::circuit_breaker::SenderKind::Bot
     } else {
         duduclaw_security::circuit_breaker::SenderKind::Person
     };
-    let (reply, guarded) = group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, &user_id, sender_kind == duduclaw_security::circuit_breaker::SenderKind::Bot, thinking.scope(crate::channel_reply::as_sender(sender_kind, crate::approval::scope_trusted_reply(target, async {
+    let (reply, guarded) = crate::channel_routes::scope(Some(admission.clone()), group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, &user_id, sender_kind == duduclaw_security::circuit_breaker::SenderKind::Bot, thinking.scope(crate::channel_reply::as_sender(sender_kind, crate::approval::scope_trusted_reply(target, async {
         if let Some((ref called_agent, via_trigger)) = called {
             // Called by `@` (or the one message a tapped employee was
             // waiting for): this message only, in that employee's own
@@ -1639,18 +1690,16 @@ async fn process_telegram_message(
                 &user_id,
                 Some(on_progress),
             );
-            let guard = if primary_default {
-                reply_session = crate::trigger_route::called_session(&session_id, called_agent);
+            let guard = if reply_agent == Some(called_agent.as_str()) && !via_trigger {
                 crate::trigger_route::as_own_bot_turn(work).await
             } else {
                 crate::trigger_route::as_called_turn(via_trigger, work).await
             };
             effective_agent = Some(called_agent.clone());
             (guard.text.clone(), Some(guard))
-        } else if let Some(ref agent) = agent_name {
-            // Per-agent bot: deterministic routing to its owner, answered in
-            // the owner's own bucket of this chat (the access gate and
-            // takeover checks still run on the chat itself).
+        } else if let Some(agent) = reply_agent {
+            // The access and takeover gates still use the conversation. Only
+            // the history and answer are scoped to the bound employee.
             let guard = crate::trigger_route::as_own_bot_turn(build_guarded_reply_for_agent(
                 &input_text,
                 &ctx,
@@ -1660,10 +1709,10 @@ async fn process_telegram_message(
                 Some(on_progress),
             ))
             .await;
+            effective_agent = Some(agent.to_owned());
             (guard.text.clone(), Some(guard))
         } else {
-            // Global/shared bot: route by the user→agent binding (WP9), or
-            // (RM-172) to the sender's avatar or primary employee in its own bucket.
+            // Shared group conversations keep their existing binding and history scope.
             let route = shared_route.unwrap_or(SharedRoute::Unbound);
             reply_session = shared_route_session(&session_id, &route);
             let (text, guard, agent) = shared_route_reply(
@@ -1680,9 +1729,13 @@ async fn process_telegram_message(
             }
             (text, guard)
         }
-    })))))
+    }))))))
     .await;
     drop(typing_guard);
+    if !admission.current(&ctx).await {
+        if let Some(turn) = guarded.as_ref() { turn.refuse_delivery(); }
+        return;
+    }
 
     // A called (non-default) employee's reply starts with its name.
     let reply = match &called {
@@ -1704,6 +1757,7 @@ async fn process_telegram_message(
             home_dir: ctx.home_dir.clone(),
             bot_token: token.clone(),
             chat_id: chat_id.to_string(),
+            thread: thread_id,
             http: client.clone(),
         };
         if crate::channel_reply::guard_lost(guarded.as_ref()).await {
@@ -1777,7 +1831,7 @@ async fn process_telegram_message(
                 if crate::channel_reply::guard_lost(guarded.as_ref()).await {
                     return;
                 }
-                let voice_sent = send_voice(&client, &api_base, chat_id, audio_bytes, thread_id).await;
+                let voice_sent = crate::channel_routes::transport(guarded.as_ref(), send_voice(&client, &api_base, chat_id, audio_bytes, thread_id)).await;
                 if voice_sent {
                     if reply.len() > 200 {
                         if crate::channel_reply::guard_lost(guarded.as_ref()).await {
@@ -2229,26 +2283,26 @@ async fn handle_callback_query(
     let answer = match data {
         "duduclaw:new_session" => {
             let conversation = telegram_gate_session(chat_id, thread_id);
-            let presser = cb.from.as_ref().map(|u| u.id.to_string()).unwrap_or_default();
-            // Same gate as a typed `/new`: the access gate ran above (a
-            // blocked or unpaired presser got nothing), then the group rule.
-            if crate::chat_commands::shared_clear_refused(
-                &ctx.home_dir,
-                "telegram",
-                &presser,
-                !is_private_chat_with(chat_id, &presser),
-            ) {
-                crate::chat_commands::GROUP_RESET_REFUSED.to_string()
-            } else {
-                let session_id =
-                    reset_target_session(ctx, &conversation, agent_name, chat_id, &presser).await;
-                match ctx.session_manager.delete_session(&session_id).await {
-                    Ok(()) => {
-                        ctx.voice_failure_notices.lock().await.remove(&session_id);
-                        "✅ 已開啟新的對話".to_string()
+            // Capture the route generation before checking the role, so a
+            // concurrent demotion cannot obtain a newer admission stamp.
+            let route = crate::channel_routes::admit(ctx, "telegram", account_id, &conversation, &tg_uid)
+                .await.filter(|route| agent_name.is_none_or(|agent| agent == route.agent()));
+            match route {
+                Some(route) => {
+                    if crate::chat_commands::shared_clear_refused(
+                        &ctx.home_dir, "telegram", &tg_uid, !is_private_chat_with(chat_id, &tg_uid),
+                    ) {
+                        crate::chat_commands::GROUP_RESET_REFUSED.to_string()
+                    } else {
+                        let agent = bound_session_agent(Some(&route), agent_name, chat_id, &tg_uid);
+                        let session = own_bot_session(&conversation, agent);
+                        match clear_bound_session(ctx, &route, &session, false).await {
+                            Ok(_) => "✅ 已開啟新的對話".to_string(),
+                            Err(error) => format!("⚠️ 清除工作階段失敗：{error}"),
+                        }
                     }
-                    Err(e) => format!("⚠️ 清除工作階段失敗：{e}"),
                 }
+                None => crate::channel_routes::SETUP_NOTICE.into(),
             }
         }
         "duduclaw:voice_toggle" => {
@@ -2554,6 +2608,12 @@ async fn handle_command(
         .map(|(_, rest)| rest.trim())
         .unwrap_or("");
 
+    let route = crate::channel_routes::scoped_route().flatten();
+    if let Some(route) = &route {
+        if !route.current(ctx).await { return; }
+    } else if !crate::channel_routes::control(text) {
+        return;
+    }
     match cmd {
         "/ask" => {
             if args.is_empty() {
@@ -2574,45 +2634,25 @@ async fn handle_command(
             } else {
                 format!("telegram:{chat_id}")
             };
-            let typing_guard = crate::channel_typing::telegram_typing(
-                client.clone(),
-                api_base.to_string(),
-                chat_id,
-                thread_id,
-            );
-            // The reply `user_id` is the CCR principal (it becomes
-            // `CHANNEL_REPLY_USER_ID`, which `ccr_runtime::for_agent` hashes
-            // into `source_acl`). It must be the human sender, never
-            // `scope_id` — that is the chat id, which EVERY member of a group
-            // shares, so two members would derive the same `source_acl` and
-            // could retrieve each other's tool originals.
             let reply_user_id = reply_principal_for_sender(from_user_id);
-            let mut reply_session = own_bot_session(&session_id, agent_name);
-            let (reply, guarded) = if let Some(agent) = agent_name {
-                let guard = crate::trigger_route::as_own_bot_turn(build_guarded_reply_for_agent(
-                    args,
-                    ctx,
-                    agent,
-                    &session_id,
-                    &reply_user_id,
-                    None,
-                ))
-                .await;
-                (guard.text.clone(), Some(guard))
+            let Some(admission) = crate::channel_routes::scoped_route().flatten() else { return; };
+            if !admission.matches_turn(&session_id, &reply_user_id) || !admission.current(ctx).await {
+                return;
+            }
+            let typing_guard = crate::channel_typing::telegram_typing(
+                client.clone(), api_base.to_string(), chat_id, thread_id,
+            );
+            let reply_agent = bound_session_agent(Some(&admission), agent_name, chat_id, &reply_user_id);
+            let reply_session = own_bot_session(&session_id, reply_agent);
+            let work = build_guarded_reply_for_agent(
+                args, ctx, admission.agent(), &session_id, &reply_user_id, None,
+            );
+            let guarded = if reply_agent.is_some() {
+                crate::trigger_route::as_own_bot_turn(work).await
             } else {
-                // Global/shared bot: honor the user→agent binding (WP9). The
-                // per-user key is the sender's id when present, else the chat.
-                let bind_key = from_user_id
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|| scope_id.to_string());
-                // Primary routing needs the real sender, never the chat id.
-                let private_chat = from_user_id.is_some_and(|id| id == chat_id);
-                let route = resolve_shared_route(ctx, &bind_key, private_chat).await;
-                reply_session = shared_route_session(&session_id, &route);
-                let (text, guard, _) =
-                    shared_route_reply(ctx, route, args, &session_id, &reply_user_id, None).await;
-                (text, guard)
+                work.await
             };
+            let reply = guarded.text.clone();
             drop(typing_guard);
             send_reply_markdown(
                 client,
@@ -2628,14 +2668,14 @@ async fn handle_command(
                     crate::tts::TtsRouter::for_home(&ctx.home_dir).is_available(),
                 )),
                 &ctx.home_dir,
-                guarded.as_ref(),
+                Some(&guarded),
             )
             .await;
         }
         "/status" => {
             let agent_info = {
                 let reg = ctx.registry.read().await;
-                reg.main_agent()
+                route.as_ref().and_then(|route| reg.get(route.agent()))
                     .map(|a| {
                         format!(
                             "*代理*：{} ({})\n*模型*：{}",
@@ -2663,17 +2703,13 @@ async fn handle_command(
                 None => format!("telegram:{chat_id}"),
             };
             let sender = from_user_id.map(|id| id.to_string()).unwrap_or_default();
-            let agent = match agent_name {
-                Some(agent) => agent.to_string(),
-                None => ctx.registry.read().await.main_agent()
-                    .map(|a| a.config.agent.name.clone()).unwrap_or_default(),
-            };
+            let agent = route.as_ref().map(|route| route.agent()).unwrap_or_default();
             let origin = crate::chat_commands::CommandOrigin {
                 channel: "telegram", gate_session: &session, command_session: &session,
                 sender: &sender, text, shared: !is_private_chat_with(chat_id, &sender),
             };
             if let Some(refusal) = crate::chat_commands::command_entry_refusal(
-                &crate::chat_commands::ChatCommand::Voice, ctx, &origin, &agent,
+                &crate::chat_commands::ChatCommand::Voice, ctx, &origin, agent,
             ).await {
                 send_reply(&ctx.home_dir, client, api_base, chat_id, &refusal, thread_id, None, None).await;
                 return;
@@ -2700,13 +2736,11 @@ async fn handle_command(
                 send_reply(&ctx.home_dir, client, api_base, chat_id, refusal, thread_id, None, None).await;
                 return;
             }
-            let session_id =
-                reset_target_session(ctx, &conversation, agent_name, chat_id, &sender).await;
-            let msg = match ctx.session_manager.delete_session(&session_id).await {
-                Ok(()) => {
-                    ctx.voice_failure_notices.lock().await.remove(&session_id);
-                    format!("✅ 已清除工作階段 `{session_id}`。")
-                }
+            let Some(route) = route.as_ref() else { return; };
+            let agent = bound_session_agent(Some(route), agent_name, chat_id, &sender);
+            let session_id = own_bot_session(&conversation, agent);
+            let msg = match clear_bound_session(ctx, route, &session_id, false).await {
+                Ok(_) => format!("✅ 已清除工作階段 `{session_id}`。"),
                 Err(e) => format!("⚠️ 清除工作階段失敗：{e}"),
             };
             send_reply(&ctx.home_dir, client, api_base, chat_id, &msg, thread_id, None, None).await;
@@ -2770,15 +2804,7 @@ async fn handle_command(
                 } else {
                     format!("telegram:{chat_id}")
                 };
-                let agent_id = match agent_name {
-                    Some(a) => a.to_string(),
-                    None => {
-                        let reg = ctx.registry.read().await;
-                        reg.main_agent()
-                            .map(|a| a.config.agent.name.clone())
-                            .unwrap_or_default()
-                    }
-                };
+                let agent_id = route.as_ref().map(|route| route.agent()).unwrap_or_default();
                 // Real per-channel admin status (fail-closed) — never
                 // hardcoded. Matches the sender's personal user id, the chat
                 // id, or the full session id against `admin_users`.
@@ -2814,15 +2840,11 @@ async fn handle_command(
                     from_id_str.as_deref().unwrap_or(scope_id),
                 )
                 .with_event(event.as_deref());
-                // `/new` clears the session the sender's messages here are
-                // answered in (RM-172: their primary's bucket in a DM); every
-                // other command keys off the conversation as before.
-                let command_session = if matches!(parsed, crate::chat_commands::ChatCommand::New) {
-                    let sender = from_id_str.clone().unwrap_or_default();
-                    reset_target_session(ctx, &session_id, agent_name, chat_id, &sender).await
-                } else {
-                    own_bot_session(&session_id, agent_name)
-                };
+                let reply_agent = bound_session_agent(route.as_ref(), agent_name, chat_id, own_sender);
+                let command_session = own_bot_session(&session_id, reply_agent);
+                if let Some(route) = &route && !route.allows_session(ctx, &command_session).await {
+                    return;
+                }
                 let origin = crate::chat_commands::CommandOrigin {
                     channel: "telegram", gate_session: &session_id,
                     command_session: &command_session, sender: own_sender,
@@ -2836,15 +2858,18 @@ async fn handle_command(
                     }
                     return;
                 }
-                let reply = crate::chat_commands::handle_command_with_caller(
-                    &parsed,
-                    ctx,
-                    &command_session,
-                    &agent_id,
-                    is_admin,
-                    &caller,
-                )
-                .await;
+                let reply = if crate::chat_commands::clears_conversation(&parsed) {
+                    let Some(route) = route.as_ref() else { return; };
+                    let compact = matches!(parsed, crate::chat_commands::ChatCommand::Compact);
+                    match clear_bound_session(ctx, route, &command_session, compact).await {
+                        Ok(reply) => reply,
+                        Err(error) => format!("⚠️ 清除工作階段失敗：{error}"),
+                    }
+                } else {
+                    crate::chat_commands::handle_command_with_caller(
+                        &parsed, ctx, &command_session, &agent_id, is_admin, &caller,
+                    ).await
+                };
                 if !reply.trim().is_empty() {
                     send_reply(&ctx.home_dir, client, api_base, chat_id, &reply, thread_id, None, None).await;
                 }
@@ -2981,6 +3006,7 @@ async fn telegram_pick(
 }
 
 /// How the shared (global) Telegram bot should route one user's message.
+#[derive(Clone, PartialEq, Eq)]
 enum SharedRoute {
     /// Route to the employee the user's bind link names, in the
     /// conversation's own session; the conversation default for `@` routing.
@@ -3013,24 +3039,33 @@ fn is_private_chat_with(chat_id: i64, user_id: &str) -> bool {
 /// a message is only routed to a bound agent when a durable binding exists AND
 /// that agent is still present in the registry).
 ///
-/// Order: bind link → (1:1 chats only) the sender's dashboard primary
-/// employee → bind-first guidance when `shared_bot_binding` is on, else the
-/// channel default. An `@` call is decided by the caller before any of this
-/// takes effect (the result is only the conversation default it calls from).
+/// In a 1:1 chat the bind link takes precedence over the dashboard primary.
+/// A persisted but unusable target returns guidance directly. A shared room
+/// never inherits a participant's private link or primary.
 async fn resolve_shared_route(
     ctx: &Arc<ReplyContext>,
     user_id: &str,
     private_chat: bool,
 ) -> SharedRoute {
-    if let Some(agent) = ctx
-        .agent_binding
-        .resolve_bound_agent("telegram", user_id)
-        .await
-    {
+    let bound = if private_chat && !user_id.is_empty() {
+        match ctx
+            .agent_binding
+            .inspect_bound_agent("telegram", user_id)
+            .await
+        {
+            Ok(bound) => bound,
+            Err(_) => {
+                return SharedRoute::Guide(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE.into());
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(agent) = bound {
         // Honor the binding only if the target agent is still operational — a
         // soft-deleted/archived agent keeps its registry entry (that is what soft
         // delete means), so an existence check is not enough (F2): route only when
-        // is_operational(), otherwise fall through instead of misrouting.
+        // is_operational(), otherwise refuse the stale binding.
         let operational = ctx
             .registry
             .read()
@@ -3041,10 +3076,7 @@ async fn resolve_shared_route(
         if operational {
             return SharedRoute::Bound(agent);
         }
-        warn!(
-            agent,
-            user_id, "Telegram: bound agent no longer operational — falling back"
-        );
+        return SharedRoute::Guide(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE.into());
     }
     // RM-172: a staff member whose Telegram identity is verified-bound to their
     // dashboard account reaches their 主要 AI 員工 in a 1:1 chat. Groups keep
@@ -3060,18 +3092,35 @@ async fn resolve_shared_route(
     }
     // Unbound: guide the user only when the operator has enabled shared-bot
     // binding for telegram; otherwise keep the legacy default-agent behavior.
-    let shared_mode = ctx
+    let rows = match ctx
         .channel_settings
-        .get_bool("telegram", "global", keys::SHARED_BOT_BINDING, false)
-        .await;
-    if shared_mode {
-        SharedRoute::Guide(
+        .read_global_rows_raw("telegram", &[keys::SHARED_BOT_BINDING])
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => {
+            return SharedRoute::Guide(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE.into());
+        }
+    };
+    match rows.first().map(|(_, _, value)| value.as_str()) {
+        Some("true") if private_chat => SharedRoute::Guide(
             "👋 您好！請使用專屬的綁定連結或掃描 QR code 來連結您的 AI 助理，之後即可直接對話。\n若您沒有連結，請向管理員索取。"
                 .to_string(),
-        )
-    } else {
-        SharedRoute::Unbound
+        ),
+        Some("true") => SharedRoute::Guide("此對話尚未開通 AI 回覆，請聯絡管理員。".into()),
+        Some("false") | None => SharedRoute::Unbound,
+        Some(_) => SharedRoute::Guide(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE.into()),
     }
+}
+
+fn unbound_control_text(text: &str) -> Option<&str> {
+    let head = text.split_whitespace().next()?;
+    let command = head.split('@').next()?;
+    matches!(
+        command,
+        "/start" | "/pair" | "/takeover" | "!STOP" | "!STOP-ALL" | "!RESUME"
+    )
+    .then_some(text)
 }
 
 /// RM-172/RM-212: the dashboard avatar (or bound legacy primary) of the account
@@ -3096,23 +3145,45 @@ fn shared_route_session(conversation: &str, route: &SharedRoute) -> String {
     }
 }
 
-/// The session `/reset`, `/new` and the 新對話 button clear for `sender` in
-/// `conversation`: the employee's own bucket on its own bot; on the shared
-/// bot, the primary employee's bucket when this sender's messages in this
-/// 1:1 chat route to their primary (RM-172), else the conversation itself.
-/// The default employee's history in the chat is left alone in the first case.
-async fn reset_target_session(
-    ctx: &Arc<ReplyContext>,
-    conversation: &str,
-    agent_name: Option<&str>,
+/// Bind the history selection to the same admitted employee on every entry
+/// point. A shared group still uses the conversation's existing history.
+fn bound_session_agent<'a>(
+    route: Option<&'a crate::channel_routes::InboundRoute>,
+    own_bot: Option<&str>,
     chat_id: i64,
     sender: &str,
-) -> String {
-    if agent_name.is_some() || !is_private_chat_with(chat_id, sender) {
-        return own_bot_session(conversation, agent_name);
-    }
-    let route = resolve_shared_route(ctx, sender, true).await;
-    shared_route_session(conversation, &route)
+) -> Option<&'a str> {
+    route.filter(|_| own_bot.is_some() || is_private_chat_with(chat_id, sender))
+        .map(|route| route.agent())
+}
+
+async fn clear_bound_session(
+    ctx: &Arc<ReplyContext>,
+    route: &crate::channel_routes::InboundRoute,
+    session: &str,
+    compact: bool,
+) -> Result<String, String> {
+    let ctx = ctx.clone();
+    let route = route.clone();
+    let session = session.to_owned();
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(async {
+            match ctx.session_manager.clear_routed_history(
+                &ctx.home_dir, &route, &session, compact, false, || Ok(()),
+            ).await?? {
+                crate::session::RoutedHistoryChange::Compressed(saved) =>
+                    Ok(format!("🗜️ Session compressed. Saved ~{saved} tokens.")),
+                crate::session::RoutedHistoryChange::Cleared => {
+                    ctx.voice_failure_notices.lock().await.remove(&session);
+                    Ok("✅ Session cleared. Starting fresh!".into())
+                }
+                crate::session::RoutedHistoryChange::SharedOnly =>
+                    Err("工作階段的綁定已變更".into()),
+            }
+        })
+    })
+    .await.map_err(|_| "工作階段清除中斷".to_string())?
 }
 
 /// Build the shared (global) bot's reply for a message that no `@` call
@@ -3192,7 +3263,7 @@ async fn handle_start_binding(
                 user_id,
                 agent_id, "Telegram: user bound via /start deep-link"
             );
-            format!("✅ 綁定成功！您已連結到「{display}」，直接傳訊息就能開始對話。")
+            format!("✅ 已收到您與「{display}」的綁定。若尚未開通對話，請聯絡管理員確認此通道的路由。")
         }
         Err(e) => {
             warn!(user_id, ?e, "Telegram: /start bind token rejected");
@@ -3399,7 +3470,10 @@ async fn download_telegram_file(
     client: &reqwest::Client,
     api_base: &str,
     file_id: &str,
+    ctx: &ReplyContext,
+    admission: &crate::channel_routes::InboundRoute,
 ) -> Result<Vec<u8>, String> {
+    if !admission.current(ctx).await { return Err("Telegram media route changed".into()); }
     let resp = client
         .get(format!("{api_base}/getFile"))
         .query(&[("file_id", file_id)])
@@ -3427,6 +3501,7 @@ async fn download_telegram_file(
         return Err("Invalid file_path from Telegram".to_string());
     }
 
+    if !admission.current(ctx).await { return Err("Telegram media route changed".into()); }
     let file_url = api_base.replace("/bot", "/file/bot");
     let resp = client
         .get(format!("{file_url}/{file_path}"))
@@ -3457,65 +3532,14 @@ async fn transcribe_voice(
     client: &reqwest::Client,
     api_base: &str,
     file_id: &str,
-    home_dir: &std::path::Path,
+    ctx: &ReplyContext,
+    admission: &crate::channel_routes::InboundRoute,
 ) -> Result<String, String> {
-    let resp = client
-        .get(format!("{api_base}/getFile"))
-        .query(&[("file_id", file_id)])
-        .send()
-        .await
-        .map_err(|e| format!("getFile: {e}"))?;
-    let data: TgResponse<TgFile> = resp
-        .json()
-        .await
-        .map_err(|e| format!("getFile parse: {e}"))?;
-    let file_path = data
-        .result
-        .and_then(|f| f.file_path)
-        .ok_or_else(|| "getFile returned no file_path".to_string())?;
-
-    let is_safe = |p: &str| -> bool {
-        !p.contains("..")
-            && !p.starts_with('/')
-            && !p.contains('\0')
-            && p.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'))
-    };
-    let decoded = percent_decode(&file_path);
-    if !is_safe(&file_path) || !is_safe(&decoded) {
-        return Err("Invalid file_path from Telegram".to_string());
-    }
-
-    let file_url = api_base.replace("/bot", "/file/bot");
-    let resp = client
-        .get(format!("{file_url}/{file_path}"))
-        .send()
-        .await
-        .map_err(|e| format!("Download: {e}"))?;
-
-    if let Some(len) = resp.content_length() {
-        if len > MAX_TELEGRAM_AUDIO_BYTES as u64 {
-            return Err(format!(
-                "Audio too large: {len} bytes (max {MAX_TELEGRAM_AUDIO_BYTES})"
-            ));
-        }
-    }
-
-    let audio_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Download bytes: {e}"))?;
-    if audio_bytes.len() > MAX_TELEGRAM_AUDIO_BYTES {
-        return Err(format!("Audio too large: {} bytes", audio_bytes.len()));
-    }
-
-    info!(
-        bytes = audio_bytes.len(),
-        "Voice file downloaded from Telegram"
-    );
+    let audio_bytes = download_telegram_file(client, api_base, file_id, ctx, admission).await?;
+    if !admission.current(ctx).await { return Err("Telegram media route changed".into()); }
 
     // Dashboard STT settings first; env OPENAI_API_KEY only when unset.
-    let text = crate::stt::transcribe_channel_audio(home_dir, &audio_bytes, Some("zh"))
+    let text = crate::stt::transcribe_channel_audio(&ctx.home_dir, &audio_bytes, Some("zh"))
         .await
         .map_err(|e| {
             warn!("Telegram voice transcription failed: {e}");
@@ -3562,6 +3586,7 @@ async fn send_voice(
         form = form.text("message_thread_id", thread.to_string());
     }
 
+    if !crate::channel_routes::before_transport().await { return false; }
     match client
         .post(format!("{api_base}/sendAudio"))
         .multipart(form)
@@ -4480,6 +4505,8 @@ mod receiver_fastlane_tests {
             );
         }
         let fixture = NativeCuFixture::new(&provider.token).await;
+        fixture.bind_channel_routes("telegram", "telegram|7", "11",
+            &["telegram:42:17", "telegram:43:17", "telegram:44:17", "telegram:45:17"]).await;
         let _cu = install_named_job(
             &provider.token,
             "run cu",
@@ -4567,6 +4594,8 @@ mod receiver_fastlane_tests {
             );
         }
         let fixture = NativeCuFixture::new(&provider.token).await;
+        fixture.bind_channel_routes("telegram", "telegram|7", "11",
+            &["telegram:42:17", "telegram:43:17", "telegram:44:17"]).await;
         let _cu = install_named_job(&provider.token, "run cu", fixture.work("poll-cu-turn"));
         let later = Arc::new(AtomicUsize::new(0));
         let later_count = later.clone();
@@ -4823,6 +4852,7 @@ mod transformed_decision_acl_tests {
                 conversation_id: "-42".into(),
                 principal_id: "11".into(),
             };
+            fixture.bind_channel_routes("telegram", "A1", "11", &["telegram:-42"]).await;
             let id = pending_native_request(&fixture, context).await;
             fixture
                 .ctx
@@ -4863,7 +4893,7 @@ mod transformed_decision_acl_tests {
                 token,
                 ctx,
                 "fixture".into(),
-                Some("fixture".into()),
+                Some("alice".into()),
                 "A1".into(),
                 "fixture".into(),
             ));

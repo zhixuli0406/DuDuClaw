@@ -212,6 +212,8 @@ teams_tenant_id = "<tenant id>"          # empty = legacy multi-tenant bot
   JWKS (`login.botframework.com`), audience = your App ID, and the token's
   `serviceUrl` claim must match the activity — with an Entra tenant-scoped
   fallback for single-tenant registrations.
+  Replies use the verified Teams Connector HTTPS URL in the public or GCC
+  cloud. Requests carrying bot credentials are confined to that origin.
 - Every inbound message persists a **conversation reference**
   (`~/.duduclaw/teams_conversations.json`, capped at 500 entries) so
   proactive sends — delegation callback forwarding and Computer Use

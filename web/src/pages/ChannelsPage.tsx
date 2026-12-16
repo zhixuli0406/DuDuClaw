@@ -24,6 +24,7 @@ import { ConfirmDialog } from '@/components/settings/controls';
 import { RestartRequiredBanner } from '@/components/settings/RestartRequiredBanner';
 import { GoogleChatSharedSettings } from '@/components/channels/GoogleChatSharedSettings';
 import { GroupContextSettings } from '@/components/channels/GroupContextSettings';
+import { RouteUpgradePreview } from '@/components/channels/RouteUpgradePreview';
 import { WebChatWidgetCard } from '@/components/channels/WebChatWidgetCard';
 import { AddChannelDialog, CHANNEL_TYPES, DialogField } from '@/components/channels/AddChannelDialog';
 import {
@@ -164,6 +165,7 @@ function getChannelStyle(name: string) {
  */
 export function ChannelsPage() {
   const intl = useIntl();
+  const role = useAuthStore((state) => state.user?.role);
   const connState = useConnectionStore((s) => s.state);
   const [channels, setChannels] = useState<ReadonlyArray<ChannelStatus>>([]);
   const [loading, setLoading] = useState(false);
@@ -302,6 +304,7 @@ export function ChannelsPage() {
           </div>
         </div>
         <div className="flex gap-2">
+          {role === 'admin' && <RouteUpgradePreview />}
           <Button variant="outline" size="sm" aria-label={intl.formatMessage({ id: 'channels.lineQr.action' })} onClick={() => setShowLineQr(true)}>
             <QrCodeIcon />
             <span className="hidden sm:inline">{intl.formatMessage({ id: 'channels.lineQr.action' })}</span>

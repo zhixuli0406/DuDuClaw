@@ -49,6 +49,50 @@ pub(crate) enum SpaceKind {
     Unknown,
 }
 
+/// A conservative placement decision does not itself prove that a space
+/// may supply shared history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResolvedSpace {
+    kind: SpaceKind,
+    pub(crate) verified_group: bool,
+}
+
+impl ResolvedSpace {
+    pub(crate) fn is_one_to_one(self) -> bool {
+        self.kind == SpaceKind::OneToOneDm
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupProof {
+    Confirmed,
+    Unstated,
+    Refused,
+}
+
+fn group_proof(space: &str, object: &Value) -> GroupProof {
+    let modern = object.get("spaceType");
+    let legacy = object.get("type");
+    let single = object.get("singleUserBotDm");
+    if modern.is_some_and(|value| !matches!(value.as_str(), Some("SPACE" | "GROUP_CHAT")))
+        || legacy.is_some_and(|value| !matches!(value.as_str(), Some("ROOM" | "SPACE" | "GROUP_CHAT")))
+        || single.is_some_and(|value| value.as_bool() != Some(false))
+    {
+        return GroupProof::Refused;
+    }
+    let group = matches!(modern.and_then(Value::as_str), Some("SPACE" | "GROUP_CHAT"))
+        || (modern.is_none()
+            && matches!(legacy.and_then(Value::as_str), Some("ROOM" | "SPACE" | "GROUP_CHAT")));
+    if !group {
+        return GroupProof::Unstated;
+    }
+    if object.get("name").and_then(Value::as_str) == Some(space) {
+        GroupProof::Confirmed
+    } else {
+        GroupProof::Refused
+    }
+}
+
 /// Classify one Chat `Space` object (as returned by `spaces.get`, or the
 /// `space` of an event / message), using only that object's own fields.
 ///
@@ -88,7 +132,7 @@ pub(crate) fn classify_space(space: &Value) -> SpaceKind {
 /// skipped), or `None` when the objects cannot describe the turn's `space`:
 /// an object that is not a JSON object, a non-string name, or a name that
 /// is not exactly `space` (which also means two present names that differ).
-fn carried_kinds(space: &str, message: &Value, event: &Value) -> Option<Vec<SpaceKind>> {
+fn carried_spaces<'a>(space: &str, message: &'a Value, event: &'a Value) -> Option<Vec<&'a Value>> {
     let objects: Vec<&Value> = [message.get("space"), event.get("space")]
         .into_iter()
         .flatten()
@@ -108,7 +152,29 @@ fn carried_kinds(space: &str, message: &Value, event: &Value) -> Option<Vec<Spac
     {
         return None;
     }
-    Some(objects.into_iter().map(classify_space).collect())
+    Some(objects)
+}
+
+fn carried_kinds(space: &str, message: &Value, event: &Value) -> Option<Vec<SpaceKind>> {
+    Some(carried_spaces(space, message, event)?.into_iter().map(classify_space).collect())
+}
+
+fn carried_group_proof(space: &str, message: &Value, event: &Value) -> GroupProof {
+    if [message.get("space"), event.get("space")].into_iter().flatten().any(Value::is_null) {
+        return GroupProof::Refused;
+    }
+    let Some(objects) = carried_spaces(space, message, event) else {
+        return GroupProof::Refused;
+    };
+    let mut proof = GroupProof::Unstated;
+    for object in objects {
+        match group_proof(space, object) {
+            GroupProof::Refused => return GroupProof::Refused,
+            GroupProof::Confirmed => proof = GroupProof::Confirmed,
+            GroupProof::Unstated => (),
+        }
+    }
+    proof
 }
 
 /// What the trusted space objects a turn carries say about `space`. Each
@@ -150,11 +216,14 @@ pub(crate) fn carried_spaces_conflict(space: &str, message: &Value, event: &Valu
 
 /// The kind a successful `spaces.get` body states for `space`. A body that
 /// names another space is not evidence (`Unknown`).
-pub(crate) fn kind_from_lookup(space: &str, body: &Value) -> SpaceKind {
+fn from_lookup(space: &str, body: &Value) -> ResolvedSpace {
     if body.get("name").and_then(Value::as_str) != Some(space) {
-        return SpaceKind::Unknown;
+        return ResolvedSpace { kind: SpaceKind::Unknown, verified_group: false };
     }
-    classify_space(body)
+    ResolvedSpace {
+        kind: classify_space(body),
+        verified_group: group_proof(space, body) == GroupProof::Confirmed,
+    }
 }
 
 // ── Cache ───────────────────────────────────────────────────────
@@ -162,20 +231,20 @@ pub(crate) fn kind_from_lookup(space: &str, body: &Value) -> SpaceKind {
 const CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 const CACHE_CAP: usize = 4096;
 
-fn cache() -> &'static Mutex<HashMap<String, (SpaceKind, Instant)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (SpaceKind, Instant)>>> = OnceLock::new();
+fn cache() -> &'static Mutex<HashMap<String, (ResolvedSpace, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (ResolvedSpace, Instant)>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
-fn cache_get(key: &str) -> Option<SpaceKind> {
+fn cache_get(key: &str) -> Option<ResolvedSpace> {
     let map = cache().lock().unwrap_or_else(|e| e.into_inner());
     map.get(key).filter(|(_, at)| at.elapsed() < CACHE_TTL).map(|(kind, _)| *kind)
 }
 
 /// Only definite answers are cached; a failed or inconclusive lookup is
 /// retried next time (and refuses this time).
-fn cache_put(key: &str, kind: SpaceKind) {
-    if kind == SpaceKind::Unknown {
+fn cache_put(key: &str, kind: ResolvedSpace) {
+    if kind.kind == SpaceKind::Unknown {
         return;
     }
     let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -185,9 +254,9 @@ fn cache_put(key: &str, kind: SpaceKind) {
 /// Insert keeping at most `cap` entries: expired entries go first, then the
 /// oldest.
 fn bounded_insert(
-    map: &mut HashMap<String, (SpaceKind, Instant)>,
+    map: &mut HashMap<String, (ResolvedSpace, Instant)>,
     key: &str,
-    kind: SpaceKind,
+    kind: ResolvedSpace,
     cap: usize,
 ) {
     if map.len() >= cap && !map.contains_key(key) {
@@ -206,36 +275,43 @@ fn bounded_insert(
 /// Steps 1–3 with the `spaces.get` call injected. `carried` is
 /// [`carried_kind`] of the turn; `cache_key` must identify the app and the
 /// space.
-pub(crate) async fn resolve_one_to_one_with<F, Fut>(
+async fn resolve_with<F, Fut>(
     carried: SpaceKind,
+    proof: GroupProof,
     space: &str,
     cache_key: &str,
     fetch: F,
-) -> bool
+) -> ResolvedSpace
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<Value, String>>,
 {
-    match carried {
-        SpaceKind::OneToOneDm => return true,
-        SpaceKind::Shared => return false,
-        SpaceKind::Unknown => {}
-    }
     if !crate::google_workspace::chat_read::valid_space(space) {
-        return false;
+        return ResolvedSpace { kind: SpaceKind::Unknown, verified_group: false };
     }
-    if let Some(kind) = cache_get(cache_key) {
-        return kind == SpaceKind::OneToOneDm;
+    if carried != SpaceKind::Unknown {
+        return ResolvedSpace {
+            kind: carried,
+            verified_group: carried == SpaceKind::Shared && proof == GroupProof::Confirmed,
+        };
     }
-    let kind = match fetch().await {
-        Ok(body) => kind_from_lookup(space, &body),
-        Err(reason) => {
-            tracing::warn!(reason, "Google Chat spaces.get failed; treating the space as shared");
-            SpaceKind::Unknown
-        }
+    let mut resolved = match cache_get(cache_key) {
+        Some(cached) => cached,
+        None => {
+            let reply = match fetch().await {
+                Ok(body) => from_lookup(space, &body),
+                Err(reason) => {
+                    tracing::warn!(reason, "Google Chat spaces.get failed; treating the space as shared");
+                    ResolvedSpace { kind: SpaceKind::Unknown, verified_group: false }
+                }
+            };
+            cache_put(cache_key, reply);
+            reply
+        },
     };
-    cache_put(cache_key, kind);
-    kind == SpaceKind::OneToOneDm
+    // Contradictory metadata for this event cannot consume a cached proof.
+    resolved.verified_group &= proof != GroupProof::Refused;
+    resolved
 }
 
 /// `spaces.get` as the app. The caller validated `space`.
@@ -273,11 +349,20 @@ pub(crate) async fn is_one_to_one(
     message: &Value,
     event: &Value,
 ) -> bool {
+    resolve(creds, space, message, event).await.is_one_to_one()
+}
+
+pub(crate) async fn resolve(
+    creds: &GoogleChatCreds,
+    space: &str,
+    message: &Value,
+    event: &Value,
+) -> ResolvedSpace {
     let key = serde_json::json!([creds.client_email(), space]).to_string();
-    resolve_one_to_one_with(carried_kind(space, message, event), space, &key, || {
-        fetch_space(creds, space)
-    })
-    .await
+    resolve_with(
+        carried_kind(space, message, event), carried_group_proof(space, message, event),
+        space, &key, || fetch_space(creds, space),
+    ).await
 }
 
 #[cfg(test)]
@@ -285,6 +370,16 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn resolve_one_to_one_with<F, Fut>(
+        carried: SpaceKind, space: &str, key: &str, fetch: F,
+    ) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Value, String>>,
+    {
+        resolve_with(carried, GroupProof::Unstated, space, key, fetch).await.is_one_to_one()
+    }
 
     /// Interaction-event fixtures as Google Chat sends them.
     fn dm() -> Value {
@@ -515,13 +610,93 @@ mod tests {
         // other tests running in parallel rely on.
         let mut map = HashMap::new();
         for i in 0..20 {
-            bounded_insert(&mut map, &format!("k{i}"), SpaceKind::Shared, 8);
+            bounded_insert(&mut map, &format!("k{i}"), from_lookup("spaces/SP1", &named_space()), 8);
         }
         assert_eq!(map.len(), 8);
         assert!(map.contains_key("k19"));
         // Unknown is never cached.
         let k = key();
-        cache_put(&k, SpaceKind::Unknown);
+        cache_put(&k, from_lookup("spaces/X1", &missing_type()));
         assert_eq!(cache_get(&k), None);
+    }
+
+    #[test]
+    fn rm246_group_history_requires_positive_same_space_evidence() {
+        let expected = "spaces/SP1";
+        let group = with_space(named_space());
+        assert!(carried_group_proof(expected, &group, &with_space(json!({"name":expected}))) == GroupProof::Confirmed);
+        for conflicting in [
+            json!({"name":expected,"spaceType":"DIRECT_MESSAGE","singleUserBotDm":false}),
+            json!({"name":expected,"type":"DM"}),
+            json!({"name":expected,"singleUserBotDm":true}),
+            json!({"name":expected,"singleUserBotDm":"false"}),
+            json!({"name":"spaces/OTHER","type":"ROOM"}),
+        ] {
+            assert!(carried_group_proof(expected, &group, &with_space(conflicting)) == GroupProof::Refused);
+        }
+        for ambiguous in [
+            json!({"name":expected,"singleUserBotDm":false}),
+            json!({"name":expected,"type":"ROOM","spaceType":"UNKNOWN_FUTURE_TYPE"}),
+            json!({"name":expected,"type":"ROOM","spaceType":"DIRECT_MESSAGE"}),
+            json!({"spaceType":"GROUP_CHAT"}),
+        ] {
+            assert!(carried_group_proof(expected, &with_space(ambiguous), &json!({})) != GroupProof::Confirmed);
+        }
+        assert!(carried_group_proof(expected, &with_space(json!({"name":expected,"type":"ROOM"})), &json!({})) == GroupProof::Confirmed);
+    }
+
+    #[tokio::test]
+    async fn rm246_pubsub_group_proof_cache_does_not_override_current_event() {
+        let space = "spaces/SP1";
+        let app = key();
+        let fetched = resolve_with(SpaceKind::Unknown, GroupProof::Unstated, space, &app, || async {
+            Ok(named_space())
+        }).await;
+        assert!(fetched.verified_group);
+        let event = json!({"space":{"name":space},
+            "message":{"thread":{"name":"spaces/SP1/threads/topic"}}});
+        let conversation = crate::googlechat_conversation::GoogleChatConversation::from_resolved_event(
+            &event, space, fetched, false,
+        ).unwrap();
+        assert!(conversation.allows_public_history(&event["message"]));
+        for restricted in [
+            json!({"privateMessageViewer":{"name":"users/123"}}),
+            json!({"privateMessageViewer":"malformed"}),
+            json!({"deleteTime":"2026-01-01T00:00:00Z"}),
+            json!({"deletionMetadata":{}}),
+            Value::Null,
+        ] {
+            assert!(!conversation.allows_public_history(&restricted), "{restricted}");
+        }
+        assert!(crate::googlechat_conversation::GoogleChatConversation::from_resolved_event(
+            &event, "spaces/OTHER", fetched, false,
+        ).is_err());
+        let empty = json!({});
+        for value in [
+            json!({"name":space,"spaceType":"DIRECT_MESSAGE"}),
+            json!({"name":space,"spaceType":"SPACE_TYPE_UNSPECIFIED"}),
+            json!({"name":space,"type":"TYPE_UNSPECIFIED"}),
+            json!({"name":space,"spaceType":null}),
+            json!({"name":space,"type":null}),
+            json!({"name":space,"singleUserBotDm":null}),
+            Value::Null,
+        ] {
+            let event = with_space(value);
+            let conflicting = resolve_with(
+                carried_kind(space, &event, &empty), carried_group_proof(space, &event, &empty),
+                space, &app, || async { panic!("lookup should be cached") },
+            ).await;
+            assert!(!conflicting.verified_group, "{event}");
+        }
+        let name_only = with_space(json!({"name":space}));
+        let cached = resolve_with(
+            carried_kind(space, &name_only, &empty), carried_group_proof(space, &name_only, &empty),
+            space, &app, || async { panic!("lookup should be cached") },
+        ).await;
+        assert!(cached.verified_group, "an event with no type may use its app's cache");
+        let other_app = resolve_with(SpaceKind::Unknown, GroupProof::Unstated, space, &key(), || async {
+            Ok(json!({"name":"spaces/OTHER","spaceType":"SPACE"}))
+        }).await;
+        assert!(!other_app.verified_group);
     }
 }

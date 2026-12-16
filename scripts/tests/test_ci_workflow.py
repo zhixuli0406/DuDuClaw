@@ -592,11 +592,13 @@ class CiWorkflowTests(unittest.TestCase):
         active = "needs.settle.outputs.rust_mode != 'skip'"
         setup = {
             "Add swap (Linux)",
+            "Bound Cargo build concurrency (Linux)",
             "Install Linux system deps (xcap screen-capture → wayland/xcb/gbm)",
             "Stub dashboard assets for compile",
         }
         platform = {
             "Add swap (Linux)": "runner.os == 'Linux'",
+            "Bound Cargo build concurrency (Linux)": "runner.os == 'Linux'",
             "Install Linux system deps (xcap screen-capture → wayland/xcb/gbm)": "runner.os == 'Linux'",
             "Run every required Windows case on the native host": "runner.os == 'Windows'",
             "Test workflow stdio checkpoints (CLI, workflow-test-checkpoints)": "matrix.os == 'ubuntu-latest'",
@@ -656,11 +658,16 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("runner.os == 'Linux'", swap["if"])
         for needle in ("swapoff -a", "16G", "/mnt/duduclaw-swap", "mkswap", "swapon", "free -h"):
             self.assertIn(needle, swap["run"])
+        cap = steps[names.index("Bound Cargo build concurrency (Linux)")]
+        self.assertEqual(cap["if"], swap["if"])
+        self.assertEqual(cap["shell"], "bash")
+        self.assertEqual(cap["run"], """printf '%s\\n' 'CARGO_BUILD_JOBS=2' >> "$GITHUB_ENV" """.strip())
         index = steps.index(swap)
         self.assertTrue(steps[index - 1].get("uses", "").startswith("actions/checkout@"))
-        for later in ("Build core crates (no dashboard)", "Build gateway (no dashboard)",
-                      "Test gateway"):
-            self.assertLess(index, names.index(later))
+        self.assertGreater(steps.index(cap), index)
+        for later in ("Check release version bump", "Build core crates (no dashboard)",
+                      "Build gateway (no dashboard)", "Test (no dashboard)", "Test gateway"):
+            self.assertLess(steps.index(cap), names.index(later))
         for step in steps[:index]:
             self.assertNotIn("cargo ", step.get("run", ""))
         gateway = steps[names.index("Test gateway")]

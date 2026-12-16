@@ -89,6 +89,7 @@ async fn poll_loop_passes_verb_only_replies_to_the_model() {
         );
     }
     let fixture = NativeCuFixture::new(&provider.token).await;
+    fixture.bind_channel_routes("telegram", "telegram|7", "11", &["telegram:11"]).await;
     let pending = pending_native_request(&fixture, private_context("11")).await;
     let reached = Arc::new(AtomicUsize::new(0));
     let mut jobs = Vec::new();

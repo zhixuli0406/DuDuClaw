@@ -84,15 +84,25 @@ pub(crate) async fn route(
     // pick disappears in between, it must resolve to avatar/unbound instead
     // of silently reaching the company default.
     if !crate::chat_commands::is_command(text) {
-        let (peek, _) = decide_turn(ctx, conversation, sender, text, false, Some(&access)).await;
+        let bound = Some((&access, avatar.as_str()));
+        let (peek, _) = decide_turn(ctx, conversation, sender, text, false, bound).await;
         if !matches!(peek, crate::trigger_route::turn::TurnDecision::Default) {
             if let Some(reply) = crate::channel_reply::gate_direct_reply(ctx, conversation, sender, text).await {
                 return Route::Direct(reply);
             }
-            let (decision, fallback) = decide_turn(ctx, conversation, sender, text, true, Some(&access)).await;
+            let (decision, fallback) =
+                decide_turn(ctx, conversation, sender, text, true, bound).await;
             use crate::trigger_route::turn::{ReplyKind, TurnDecision};
             match decision {
-                TurnDecision::Agent { id, via_trigger } => return Route::Called { agent: id, via_trigger },
+                TurnDecision::Agent { id, via_trigger } => {
+                    if !via_trigger && id == avatar {
+                        return Route::Avatar(avatar);
+                    }
+                    return Route::Called {
+                        agent: id,
+                        via_trigger,
+                    };
+                }
                 TurnDecision::Reply { text, kind, .. } => {
                     return Route::Direct(if kind != ReplyKind::AskTask
                         && !crate::trigger_route::allow_direct_reply("googlechat", conversation, sender, kind)
@@ -124,11 +134,15 @@ async fn peek_turn(
 
 async fn decide_turn(
     ctx: &ReplyContext, conversation: &str, sender: &str, text: &str, live: bool,
-    access: Option<&crate::trigger_route::SenderAccess>,
+    bound: Option<(&crate::trigger_route::SenderAccess, &str)>,
 ) -> (crate::trigger_route::turn::TurnDecision, Option<String>) {
     let reg = ctx.registry.read().await;
-    let fallback = crate::channel_reply::resolve_fallback_agent(ctx, &reg, conversation, sender).await
-        .map(|agent| agent.config.agent.name.clone());
+    let fallback = match bound {
+        Some((_, avatar)) => Some(avatar.to_owned()),
+        None => crate::channel_reply::resolve_fallback_agent(ctx, &reg, conversation, sender)
+            .await
+            .map(|agent| agent.config.agent.name.clone()),
+    };
     let event = uuid::Uuid::new_v4().to_string();
     let turn = crate::trigger_route::turn::ChannelTurn {
         channel: "googlechat", conversation, sender, text, fallback: fallback.as_deref(),
@@ -136,8 +150,8 @@ async fn decide_turn(
         pending: if live { crate::trigger_route::turn::PendingPolicy::Live }
             else { crate::trigger_route::turn::PendingPolicy::Peek },
     };
-    let decision = match access {
-        Some(access) => crate::trigger_route::turn::decide_channel_turn_with_access(
+    let decision = match bound {
+        Some((access, _)) => crate::trigger_route::turn::decide_channel_turn_with_access(
             &ctx.home_dir, &reg, turn, access,
         ),
         None => crate::trigger_route::turn::decide_channel_turn(&ctx.home_dir, &reg, turn),

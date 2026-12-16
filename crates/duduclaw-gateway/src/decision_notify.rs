@@ -2086,7 +2086,7 @@ pub(crate) mod native_loop_fixture {
     }
     impl NativeCuFixture {
         pub(crate) async fn new(token: &str) -> Self {
-            let home = tempfile::tempdir().unwrap();
+            let home = crate::fs_safe::private_test_home().unwrap();
             std::fs::create_dir_all(home.path().join("agents/alice")).unwrap();
             std::fs::write(
                 home.path().join("agents/alice/agent.toml"),
@@ -2130,6 +2130,32 @@ pub(crate) mod native_loop_fixture {
                 executed,
             }
         }
+        /// Install a verified manager and the routes required by the live adapter
+        /// so the fixture can exercise both ordinary work and approval.
+        pub(crate) async fn bind_channel_routes(
+            &self, channel: &str, account: &str, sender: &str, conversations: &[&str],
+        ) {
+            use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+            let home = self.home.path();
+            crate::trigger_route::tests::write_agent(
+                &home.join("agents"), "alice", "Alice", "@alice", "main",
+                "[capabilities]\ncomputer_use=true\n[capabilities.computer_use_config]\nallowed_apps=['Trusted Window']\n",
+            );
+            self.ctx.registry.write().await.scan().await.unwrap();
+            let db = UserDb::new(&home.join("users.db")).unwrap();
+            let user = db.create_user(
+                "fixture-channel@example.test", "Fixture approver", "Synthetic-234567",
+                UserRole::Manager,
+            ).unwrap();
+            db.bind_channel_identity(&user.id, channel, sender, true).unwrap();
+            db.bind_agent(&user.id, "alice", AccessLevel::Operator).unwrap();
+            let bindings = conversations.iter().map(|&conversation|
+                (channel, account, conversation, sender, user.id.as_str(), "alice")
+            ).collect::<Vec<_>>();
+            let (plan, digest) = crate::channel_routes::fixture_plan(home, "native-adapter-fixture", &bindings);
+            crate::channel_routes::apply(home, &plan, &digest).unwrap();
+        }
+
         pub(crate) fn work(
             &self,
             turn: &str,

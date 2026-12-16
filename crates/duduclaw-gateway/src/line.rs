@@ -529,6 +529,43 @@ pub(crate) async fn handle_line_webhook(
             return StatusCode::BAD_REQUEST;
         };
         let conversation = line_conversation(event);
+        let sender = trigger::sender_of(event);
+        if sender != "unknown" && process_verified_line_control(&state, event, destination, &conversation, sender, &verified_token).await {
+            continue;
+        }
+        let control = line_decision_fastlane(event) || matches!(event.event_type.as_str(), "follow" | "unfollow");
+        let route_revision = if control {
+            None
+        } else {
+            let session = format!("line:{conversation}");
+            let route = crate::channel_routes::admit(&state.ctx, "line", destination, &session, sender).await;
+            let Some(route) = route else {
+                let mut pair = false;
+                if let Some(text) = event.message.as_ref().and_then(|message| message.text.as_deref()) {
+                    if matches!(crate::chat_commands::parse_command(text, None), Some(crate::chat_commands::ChatCommand::Pair(_))) {
+                        pair = true;
+                        if let (Some(reply_token), Some(reply)) = (event.reply_token.as_deref(),
+                            crate::channel_reply::check_user_access_gate(&state.ctx, &session, sender, text).await)
+                            && !reply.is_empty()
+                        {
+                            let _ = send_reply_rich(&state.http, &verified_token, reply_token,
+                                vec![serde_json::json!({"type":"text","text":reply})]).await;
+                        }
+                    }
+                }
+                if !pair && event.event_type == "message"
+                    && event.source.as_ref().is_some_and(|source| source.source_type.as_deref() == Some("user"))
+                    && !event.delivery_context.as_ref().is_some_and(|status| status.is_redelivery)
+                    && let Some(reply_token) = event.reply_token.as_deref()
+                    && crate::channel_routes::setup_notice(&state.ctx, &session, sender).await
+                {
+                    let _ = send_reply_rich(&state.http, &verified_token, reply_token,
+                        vec![serde_json::json!({"type":"text","text":crate::channel_routes::SETUP_NOTICE})]).await;
+                }
+                continue;
+            };
+            Some(route.stamp())
+        };
         // Register metadata before the durable sink discards the original.
         // No employee holder exists until the worker validates its route.
         if let Some(text) = event.message.as_ref().and_then(|message| message.text.as_deref()) {
@@ -553,8 +590,11 @@ pub(crate) async fn handle_line_webhook(
             revision: crate::channel_ingress::PENDING_REVISION.to_string(),
             authorization_revision: pending.clone(),
             conversation,
-            payload: serde_json::json!({"destination":destination,"event":raw_event}).to_string(),
+            payload: serde_json::json!({"destination":destination,"event":raw_event,"route_revision":route_revision}).to_string(),
         });
+    }
+    if accepted.is_empty() {
+        return StatusCode::OK;
     }
     if store
         .append(&accepted, chrono::Utc::now().timestamp())
@@ -570,6 +610,49 @@ pub(crate) async fn handle_line_webhook(
         .collect();
     ingress::spawn_snapshots(state.clone(), ids);
     StatusCode::OK
+}
+
+async fn process_verified_line_control(
+    state: &LineState, event: &LineEvent, destination: &str, conversation: &str,
+    sender: &str, token: &str,
+) -> bool {
+    let context = crate::approval::DecisionContext {
+        channel: "line".into(), account_id: destination.into(), conversation_id: conversation.into(), principal_id: sender.into(),
+    };
+    let source = event.source.as_ref();
+    let scope = crate::decision_notify::DecisionAccessScope {
+        channel_id: source.and_then(|source| source.group_id.as_deref().or(source.room_id.as_deref())),
+        guild_id: None, session_id: None,
+    };
+    if event.event_type == "postback" && !line_decision_fastlane(event)
+        && event.postback.as_ref().and_then(|postback| postback.data.as_deref())
+            .and_then(crate::decision_action::parse).is_some()
+    {
+        crate::approval::CURRENT_DECISION_CONTEXT.scope(Some(context), handle_postback(event, state, token)).await;
+        return true;
+    }
+    let Some(message) = event.message.as_ref().filter(|message| message.msg_type == "text") else { return false; };
+    if let (Some(action), Some(reply_token)) = (message.text.as_deref().and_then(crate::chat_commands::parse_takeover), event.reply_token.as_deref())
+        && crate::entry_gate::takeover_is_exempt(&action)
+    {
+        let session = format!("line:{conversation}");
+        let text = crate::chat_commands::handle_takeover(&state.ctx, &session, sender, &action).await;
+        if !text.is_empty() {
+            let _ = send_reply_rich(&state.http, token, reply_token, vec![serde_json::json!({"type":"text","text":text})]).await;
+        }
+        return true;
+    }
+    let (Some(quoted), Some(text), Some(reply_token)) = (message.quoted_message_id.as_deref(), message.text.as_deref(), event.reply_token.as_deref()) else { return false; };
+    if crate::decision_text::parse_decision_verb(text).is_none() { return false; }
+    let Some(outcome) = crate::decision_text::route_verified_text_reply(
+        &state.ctx, &context, &crate::approval::chat_admin::press::PressOrigin {
+            message_id: Some(quoted.into()), private: scope.channel_id.is_none(),
+            account: crate::chat_link_intercept::account_label("line", None), dm: conversation.into(),
+        }, scope, text,
+    ).await else { return false; };
+    let text = outcome.unwrap_or_else(|error| format!("⚠ {error}"));
+    let _ = send_reply_rich(&state.http, token, reply_token, vec![serde_json::json!({"type":"text","text":text})]).await;
+    true
 }
 
 fn line_decision_request_id(event: &LineEvent) -> Option<String> {
@@ -675,7 +758,7 @@ async fn process_line_events(
     state: &LineState,
     token: &str,
     agent_id: &str,
-    _account_id: &str,
+    account_id: &str,
     stored: Option<&trigger::StoredRoute>,
 ) {
     async {
@@ -703,6 +786,10 @@ async fn process_line_events(
 
             {
                 let source = &event.source;
+                let admission = crate::channel_routes::scoped_route().flatten();
+                if !crate::channel_routes::current(&state.ctx, admission.as_ref()).await {
+                    continue;
+                }
                 let source_type = source
                     .as_ref()
                     .and_then(|s| s.source_type.as_deref())
@@ -724,7 +811,9 @@ async fn process_line_events(
                     continue;
                 }
 
-                let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, is_group, "line", "global", scope_id, None, msg.id.as_deref().unwrap_or(""), source.as_ref().and_then(|s| s.user_id.as_deref()).unwrap_or("unknown"), source.as_ref().and_then(|s| s.user_id.as_deref()).unwrap_or("unknown"), msg.text.as_deref().unwrap_or("[附件]")).await;
+                let session = format!("line:{}", ingress::line_conversation(&event));
+                let sender = trigger::sender_of(&event);
+                if !admission.as_ref().is_some_and(|route| route.matches("line", account_id, &session, sender)) { continue; }
 
                 // WP1.6 (ecosystem): quoting a decision card with a bare verb
                 // (「同意」/「拒絕」…) counts as pressing its button — LINE watch
@@ -806,11 +895,6 @@ async fn process_line_events(
                     continue;
                 }
 
-                let sender = source
-                    .as_ref()
-                    .and_then(|s| s.user_id.as_deref())
-                    .unwrap_or("unknown");
-
                 // ── Build input text + attachment references ──
                 let mut attachment_lines: Vec<String> = Vec::new();
                 let mut base_text = msg.text.as_deref().unwrap_or("").to_string();
@@ -826,12 +910,15 @@ async fn process_line_events(
                     let reply_session = if route.as_ref().is_some_and(|r| r.labelled()) {
                         crate::trigger_route::called_session(&session, agent_id)
                     } else { session.clone() };
-                    match crate::channel_reply::attachment_gate::check(
+                    match crate::channel_reply::attachment_gate::check_with_route(
                         &state.ctx, &session, &reply_session,
                         crate::ccr_runtime::reply_principal_for_sender(sender),
-                        &base_text, Some(agent_id), None,
+                        &base_text, Some(agent_id), None, admission.as_ref(),
                     ).await {
-                        crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {}
+                        crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {
+                            let Some(binding) = &admission else { continue; };
+                            if !binding.prepare_session(&state.ctx, &reply_session).await { continue; }
+                        }
                         crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles => drop_files = true,
                         crate::channel_reply::attachment_gate::AttachmentEntry::DropFilesAndContinue(text) => {
                             drop_files = true;
@@ -845,9 +932,11 @@ async fn process_line_events(
                     }
                 }
 
+                let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, is_group && crate::channel_routes::allows_adapter_effect(&state.ctx, admission.as_ref(), &session, sender, None).await, "line", "global", scope_id, None, msg.id.as_deref().unwrap_or(""), source.as_ref().and_then(|s| s.user_id.as_deref()).unwrap_or("unknown"), source.as_ref().and_then(|s| s.user_id.as_deref()).unwrap_or("unknown"), msg.text.as_deref().unwrap_or("[附件]")).await;
                 // Handle non-text message types: download content and save to disk
                 if !drop_files && msg.msg_type != "text" {
                     if let Some(msg_id) = &msg.id {
+                        if !crate::channel_routes::current(&state.ctx, admission.as_ref()).await { continue; }
                         let type_label = &msg.msg_type;
                         info!("📩 LINE [{sender}]: {type_label} message");
 
@@ -870,6 +959,7 @@ async fn process_line_events(
                         };
 
                         if let Ok(data) = &content_data {
+                            if !crate::channel_routes::current(&state.ctx, admission.as_ref()).await { continue; }
                             // Transcribe voice/audio messages to text.
                             if msg.msg_type == "audio" {
                                 match crate::stt::transcribe_channel_audio(
@@ -899,12 +989,8 @@ async fn process_line_events(
                                 format!("{type_label}.{ext}")
                             };
                             // WP1.3: land under the resolved agent's dir.
-                            let attach_base = crate::channel_reply::resolve_attachment_base(
-                                state.ctx.as_ref(),
-                                Some(agent_id),
-                            )
-                            .await;
-                            match crate::media::save_attachment_in_base(&attach_base, &data, &fname)
+
+                            match crate::media::save_routed_attachment(&state.ctx, admission.as_ref(), &data, &fname)
                                 .await
                             {
                                 Ok(path) => {
@@ -1208,6 +1294,7 @@ async fn process_line_events(
                 } else {
                     session_id.clone()
                 };
+                if !crate::channel_routes::current(&state.ctx, admission.as_ref()).await { continue; }
                 let guarded = crate::conversation_ledger::quote::INBOUND_PLATFORM_MESSAGE.scope(
                     ("line".to_owned(), crate::conversation_ledger::quote::account_message_id("line", &token, msg.id.as_deref().unwrap_or(""))),
                     crate::conversation_ledger::quote::with_quoted_message(
@@ -1314,7 +1401,7 @@ async fn process_line_events(
                 let receipt_target = guarded.stored_message_id.map(|id|
                     (state.ctx.home_dir.clone(), session_id.clone(), id, messages.len()));
                 ingress::QUOTE_RECEIPT.scope(receipt_target,
-                    group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), None).scope(ingress::deliver_with_reply_extra(
+                    group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), None).scope(crate::channel_routes::transport(Some(&guarded), ingress::deliver_with_reply_extra(
                     &state.http,
                     &token,
                     reply_token,
@@ -1322,7 +1409,7 @@ async fn process_line_events(
                     thinking_footer
                         .as_ref()
                         .map(crate::thinking::channel_presenter::line_footer_message),
-                ))).await;
+                )))).await;
             }
         }
     }

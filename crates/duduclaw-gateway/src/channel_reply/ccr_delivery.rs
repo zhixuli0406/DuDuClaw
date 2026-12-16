@@ -552,6 +552,12 @@ impl ReplyDeliveryFence {
 }
 
 impl GuardedReply {
+    pub(crate) fn route_refused() -> Self {
+        let mut reply = Self::refused();
+        reply.text.clear();
+        reply
+    }
+
     pub(crate) fn delivery_fence(&self) -> ReplyDeliveryFence {
         ReplyDeliveryFence { cancel: None, guards: self.guards.clone(), revoked: self.revoked.clone(),
             contended: Arc::new(std::sync::atomic::AtomicBool::new(false)) }
