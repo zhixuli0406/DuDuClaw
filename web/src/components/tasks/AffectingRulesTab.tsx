@@ -82,6 +82,9 @@ export function AffectingRulesTab() {
       <tbody>{rules.map(rule => {
         const open = expanded.has(rule.id);
         const history = [...rule.history].sort((a, b) => Date.parse(b.triggered_at) - Date.parse(a.triggered_at)).slice(0, 20);
+        const templates = rule.actions?.filter(action => action.type === 'delegate'
+          && rule.target_agents.includes(action.target_agent)
+          && typeof action.prompt === 'string' && action.prompt.trim().length > 0) ?? [];
         return <Fragment key={rule.id}>
           <tr className="border-t border-surface-border [&>td]:px-4 [&>td]:py-3 [&>td]:align-top">
             <td><Button variant="ghost" size="sm" aria-expanded={open} onClick={() => setExpanded(previous => {
@@ -99,6 +102,15 @@ export function AffectingRulesTab() {
             <td className="min-w-48">{history[0] ? historyText(history[0]) : '—'}</td>
           </tr>
           {open && <tr className="border-t border-surface-border bg-surface"><td colSpan={9} className="space-y-2 px-6 py-4">
+            {templates.length > 0 && <div className="space-y-2 pb-2">
+              <h3 className="text-sm font-medium">{t('autopilot.field.promptTemplate')}</h3>
+              <ul className="space-y-2 text-sm">
+                {templates.map((action, index) => <li key={index}>
+                  <p className="font-medium">{agentName(action.target_agent)}</p>
+                  <p className="whitespace-pre-wrap [overflow-wrap:anywhere] text-muted-foreground">{action.prompt}</p>
+                </li>)}
+              </ul>
+            </div>}
             <h3 className="text-sm font-medium">{t('routines.rules.history')}</h3>
             {history.length ? <ul className="space-y-1 text-sm text-muted-foreground">{history.map((entry, i) => <li key={i}>{historyText(entry)}</li>)}</ul> : <p className="text-sm text-muted-foreground">{t('autopilot.history.empty')}</p>}
           </td></tr>}
