@@ -83,22 +83,36 @@ class ReleaseMarkerTests(unittest.TestCase):
             tools = work / "tools"
             tools.mkdir()
             calls = work / "calls"
+            stripper = tools / "llvm-strip"
+            stripper.write_text(
+                '#!/bin/sh\n'
+                '[ "$#" = 2 ] && [ "$1" = --strip-all ] && '
+                '[ "$2" = "$STAGED/linux-x64/duduclaw-pro" ] && [ -f "$2" ] || exit 23\n'
+                'echo llvm-strip >> "$CALLS"\n'
+            )
+            stripper.chmod(0o755)
             for tool in ["minisign", "gcloud"]:
                 executable = tools / tool
                 executable.write_text(f'#!/bin/sh\necho {tool} >> "$CALLS"\n')
                 executable.chmod(0o755)
             env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
-                       CALLS=str(calls), STAGED=str(staged))
+                       CALLS=str(calls), STAGED=str(staged),
+                       DUDUCLAW_LLVM_STRIP=str(stripper))
             command = ('set -euo pipefail\nPRO_BIN_BUCKET=test\nPRO_BIN_KEY=unused\n' + function
                        + '\npackage_and_upload_pro_bin linux-x64 "$STAGED" 1.80.0\n')
             for version, valid in [("1.79.3", False), ("1.80.0", True)]:
-                (binary_dir / "duduclaw-pro").write_bytes(record(version))
-                result = subprocess.run(["bash", "-c", command], cwd=root, env=env,
-                                        capture_output=True, text=True)
-                self.assertEqual(result.returncode == 0, valid, result.stdout + result.stderr)
-                if not valid:
-                    self.assertFalse(calls.exists(), "mismatched asset was signed/uploaded")
-            self.assertEqual(calls.read_text().splitlines(), ["minisign", "gcloud"])
+                with self.subTest(version=version):
+                    calls.unlink(missing_ok=True)
+                    (binary_dir / "duduclaw-pro").write_bytes(record(version))
+                    result = subprocess.run(
+                        ["bash", "-c", command, str(root / "scripts/release.sh")],
+                        cwd=root, env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode == 0, valid, result.stdout + result.stderr)
+                    if not valid:
+                        self.assertIn("release identity check failed", result.stdout)
+                    expected = ["llvm-strip", "minisign", "gcloud"] if valid else ["llvm-strip"]
+                    self.assertEqual(calls.read_text().splitlines(), expected)
 
     def test_read_errors_fail_closed(self):
         class Broken:
