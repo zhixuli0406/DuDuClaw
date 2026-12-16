@@ -6,6 +6,8 @@ mod migration_bootstrap;
 mod a2a_http;
 #[path = "server_invites.rs"]
 mod server_invites;
+#[path = "web_push/mod.rs"]
+mod web_push;
 #[cfg(test)]
 mod data_exports_http_tests;
 #[cfg(test)]
@@ -3012,6 +3014,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         let schema_state = state.clone();
         tokio::spawn(async move { schema_state.handler.run_odoo_schema_background().await; });
     }
+    let web_push_state = state.clone();
 
 
     // Google provisioning maintenance belongs exclusively to the lock holder.
@@ -3156,6 +3159,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         .route("/api/session/remember", post(remembered_sessions::remember))
         .route("/api/session/refresh", post(remembered_sessions::refresh))
         .route("/api/session/logout", post(remembered_sessions::logout))
+        .route("/api/web-push", post(web_push::device)
+            .layer::<_, std::convert::Infallible>(axum::Extension(reply_ctx.clone()))
+            .layer(DefaultBodyLimit::max(4096)))
         .route("/api/session/devices", get(remembered_sessions::devices))
         .route("/api/session/revoke", post(remembered_sessions::revoke))
         .route("/api/me", get(handle_me))
@@ -3903,6 +3909,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         }
     }
     let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let web_push_worker = duduclaw_core::gateway_instance::held(&home_dir)
+        .then(|| tokio::spawn(web_push::run(web_push_state, reply_ctx)));
+    let stop_web_push = web_push_worker.as_ref().map(tokio::task::JoinHandle::abort_handle);
     let serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -3915,6 +3924,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             } => {},
+        }
+        if let Some(worker) = stop_web_push {
+            worker.abort();
         }
         info!("Shutdown signal received, flushing state...");
         // sd_notify STOPPING=1 — best-effort, no-op off-systemd.
@@ -3980,6 +3992,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         }
     }
 
+    if let Some(worker) = web_push_worker {
+        worker.abort();
+    }
     // Recovery needs a fresh root launcher, never an unprivileged re-exec.
     // The monitor has already zeroized the key and durably charged the budget.
     if duduclaw_core::root_key::recovery::restart_requested()

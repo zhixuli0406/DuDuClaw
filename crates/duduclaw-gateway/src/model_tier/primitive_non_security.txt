@@ -400,7 +400,7 @@ duduclaw-cli/playbook_export.rs::cmd_playbook_export#1|non-security|State/file p
 duduclaw-cli/playbook_migrate.rs::cmd_migrate_soul#1|non-security|State/file publication; no model or process terminal|d339c7d923477506|publication:write=1
 duduclaw-cli/portability.rs::apply_import_snapshot_with_limits#1|non-security|State/file publication; no model or process terminal|9dea9b0349a6259d|publication:rename=1,publication:write_all=1
 duduclaw-cli/portability.rs::durable_publish#1|non-security|State/file publication; no model or process terminal|1f319e3aadc6fcf9|publication:persist=1
-duduclaw-cli/portability.rs::export_home#1|non-security|State/file publication; no model or process terminal|def7436e19a7524e|publication:create=1
+duduclaw-cli/portability.rs::export_home#1|non-security|State/file publication; no model or process terminal|eb1271189f23d5d1|publication:create=1
 duduclaw-cli/portability.rs::import_archive#1|non-security|State/file publication; no model or process terminal|639e9bbaa258695e|publication:write=1
 duduclaw-cli/portability.rs::publish_import_config#1|non-security|State/file publication; no model or process terminal|9669c3a0e5d6fff1|publication:write_all=1
 duduclaw-cli/portability.rs::refuse_archive_isolation_state#1|non-security|State/file publication; no model or process terminal|2f3dfa5ae2f80363|publication:create=1,publication:write=1
@@ -548,6 +548,7 @@ duduclaw-core/windows_private_state.rs::create_new#1|non-security|State/file pub
 duduclaw-core/windows_private_state.rs::write_atomic#1|non-security|State/file publication; no model or process terminal|5f8260c255c0ff98|publication:write_all=1
 duduclaw-dashboard/embed_build.rs::encode_asset#1|non-security|State/file publication; no model or process terminal|9146178bbc153112|publication:write=1,publication:write_all=1
 duduclaw-dashboard/embed_build.rs::generate#1|non-security|State/file publication; no model or process terminal|bfe928b720cd616c|publication:write=2
+duduclaw-dashboard/lib.rs::asset_response#1|non-security|HTTP status builder for the embedded, validated Dashboard asset response|c29edd7466fadb9c|transport:status=2
 duduclaw-db/source.rs::bind_mysql#1|non-security|State/file publication; no model or process terminal|7d3d3ed06ab23338|publication:bind=4
 duduclaw-db/source.rs::bind_pg#1|non-security|State/file publication; no model or process terminal|7d3d3ed06ab23338|publication:bind=4
 duduclaw-db/source.rs::list_tables_inner#1|non-security|State/file publication; no model or process terminal|e1871a6ebe63fe52|publication:bind=2
@@ -776,8 +777,8 @@ duduclaw-gateway/autopilot_store/runs.rs::resume_after_approval#1|non-security|S
 duduclaw-gateway/autopilot_store/runs.rs::settle_claimed_run#1|non-security|SQLite execute; database mutation only|ff01a603b747c432|transport:execute=1
 duduclaw-gateway/autopilot_store/runs.rs::settle_unclaimed_run#1|non-security|SQLite execute; database mutation only|97a43739ad81f8bc|transport:execute=2
 duduclaw-gateway/backup_restore.rs::clear_marker#1|non-security|State/file publication; no model or process terminal|e7b3842efe525f7d|publication:remove_file=1
-duduclaw-gateway/backup_restore.rs::extract_inner#1|non-security|State/file publication; no model or process terminal|bf174ab35250d2d1|publication:copy=1,publication:create=1
-duduclaw-gateway/backup_restore.rs::perform_pending_restore_swap_locked#1|non-security|State/file publication; no model or process terminal|6893d75ad627ddc8|publication:rename=2,publication:write=3
+duduclaw-gateway/backup_restore.rs::extract_inner#1|non-security|State/file publication; no model or process terminal|b7600941871b1019|publication:copy=1,publication:create=1
+duduclaw-gateway/backup_restore.rs::perform_pending_restore_swap_locked#1|non-security|State/file publication; no model or process terminal|caf7f470f1998490|publication:rename=2,publication:write=3
 duduclaw-gateway/backup_restore.rs::perform_pending_restore_swap_with_protection#1|non-security|State/file publication; no model or process terminal|935b3b4453018241|publication:write=1
 duduclaw-gateway/backup_restore.rs::publish_restore_with_sync#1|non-security|State/file publication; no model or process terminal|0dec7e95b35cfdb5|publication:rename=1
 duduclaw-gateway/backup_restore.rs::stage_restore_locked#1|non-security|State/file publication; no model or process terminal|f710922074e29af9|publication:write=1
@@ -2084,6 +2085,14 @@ duduclaw-gateway/updater/macos_bundle.rs::take_folder_access_notice#1|non-securi
 duduclaw-gateway/updater/macos_bundle.rs::write_swap_journal#1|non-security|State/file publication; no model or process terminal|e343d2dfc8934500|publication:create_new=1,publication:write=2,publication:write_all=2
 duduclaw-gateway/watchdog.rs::spawn_watchdog_pings#1|non-security|Rust task/thread scheduling; no model or OS process terminal|60eb7aed53148987|transport:spawn=1
 duduclaw-gateway/web_fetch.rs::save_cache#1|non-security|State/file publication; no model or process terminal|3a3164bb0c232263|publication:write=2
+duduclaw-gateway/web_push/mod.rs::lock_current#1|non-security|Owner-only local lock file for the current Web Push configuration generation|389dd403d4345139|publication:create=1,publication:truncate=1,publication:write=1
+duduclaw-gateway/web_push/store.rs::claim#1|non-security|SQLite claim of the exact durable delivery row for the final authorized device|84bfc6e397ad093a|transport:execute=1
+duduclaw-gateway/web_push/store.rs::complete#1|non-security|SQLite writes provider outcome and any associated subscription revocation|0a8866b26d9ebb26|transport:execute=2
+duduclaw-gateway/web_push/store.rs::recover#1|non-security|SQLite recovers in-flight local receipts using explicit unknown delivery state|decef962a3c1ca24|transport:execute=1
+duduclaw-gateway/web_push/store.rs::retire#1|non-security|SQLite preserves exact login retirement and clears matching device subscription material|cad695c2446068fd|transport:execute=2
+duduclaw-gateway/web_push/store.rs::revoke#1|non-security|SQLite clears private subscription material for the matching device|c69ef55b26e5cf09|transport:execute=1
+duduclaw-gateway/web_push/store.rs::scan#1|non-security|SQLite reads inbox sequence and records bounded jobs for eligible devices|2522809d565961e0|transport:execute=9
+duduclaw-gateway/web_push/store.rs::skip#1|non-security|SQLite cancels or expires a matching delivery before dispatch|859973966eaee91d|transport:execute=1
 duduclaw-gateway/webchat.rs::rollback_owned_webchat_archives#1|non-security|State/file publication; no model or process terminal|06d3f7ee51a63415|publication:remove_file=1
 duduclaw-gateway/webchat/access/delivery.rs::with_agent_current#1|non-security|State/file publication; no model or process terminal|5fb98b9d3020bd11|publication:create=1,publication:truncate=1,publication:write=5
 duduclaw-gateway/webchat/ag_ui/store.rs::admit_at#1|non-security|SQLite execute; database mutation only|f14741dc71de9a22|transport:execute=4

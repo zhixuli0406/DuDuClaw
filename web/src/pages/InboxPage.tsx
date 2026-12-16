@@ -50,6 +50,7 @@ import { NeedsHumanTaskPanel } from '@/components/inbox/NeedsHumanTaskPanel';
 import { DetailShell } from '@/components/inbox/DetailShell';
 import { OpenInChannelButton } from '@/components/inbox/OpenInChannelButton';
 import { SendMemberNotification } from '@/components/inbox/SendMemberNotification';
+import { BrowserPushSettings } from '@/components/inbox/BrowserPushSettings';
 import { TYPE_META } from '@/components/inbox/meta';
 import type { InboxRowLabels } from '@/components/inbox/InboxRow';
 import {
@@ -955,6 +956,7 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
         <h1 className="truncate text-sm font-medium">{t('inbox.title')}</h1>
         <span className="font-mono text-xs tabular-nums text-muted-foreground">{inboxCount}</span>
         <div className="ml-auto flex items-center gap-1">
+          {memberId && <BrowserPushSettings />}
           {memberId && isAdmin && connectionState === 'authenticated' && <SendMemberNotification agents={agentNames} onChange={() => void load()} />}
           {undoStack.length > 0 && (
             <Button variant="ghost" size="icon-sm" onClick={undo} title={t('inbox.undo')} aria-label={t('inbox.undo')}>

@@ -286,6 +286,8 @@ minisign -Vm duduclaw-darwin-arm64.tar.gz \
 
 ## 文件
 
+企業版收件匣可在每部裝置開啟推播。自架 HTTPS、iPhone 主畫面安裝及 Android 設定見 [裝置推播指南](docs/guides/zh-TW/inbox-web-push.md)。
+
 企業版個人 Google 連線（v1.76.0）：自行連結帳號，逐位允許或關閉 AI 員工使用，見[我的連線](docs/guides/zh-TW/google-personal-connections.md)。
 
 - [主管唯讀團隊對話](docs/features/zh-TW/68-manager-team-history.md)：企業版頁面與 API（v1.76.0）；部屬 WebChat 全文、外部對話遮蔽，含職員提示、生效時間與強制稽核。 直接 Viewer／Operator 的本人 WebChat 保留全文、外部遮蔽、他人隱藏；Owner／Admin 維持全文，行為變更附明確過渡設定。

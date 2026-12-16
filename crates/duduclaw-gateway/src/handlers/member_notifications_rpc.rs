@@ -223,6 +223,84 @@ fn transaction<T>(
     result.map_err(|_| UNAVAILABLE)?
 }
 
+pub(crate) struct PushScope<'a> {
+    pub tenant: &'a str,
+    pub member: &'a str,
+    pub session: &'a str,
+    pub epoch: u64,
+    pub department: Option<&'a str>,
+    pub id: &'a str,
+    pub expires: i64,
+}
+
+/// Admit a device attempt under the same account, source and policy fences as
+/// the Inbox projection. The callback performs only bounded local work.
+pub(crate) async fn admit_push<T>(
+    rc: &crate::channel_reply::ReplyContext,
+    users: &Arc<UserDb>,
+    scope: &PushScope<'_>,
+    claim: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<Option<T>, &'static str> {
+    let home = &rc.home_dir;
+    let reader = UserDb::open_read_only(&home.join("users.db")).map_err(|_| UNAVAILABLE)?;
+    let Some(mut ctx) = reader.live_user_context(scope.member).map_err(|_| UNAVAILABLE)? else {
+        return Ok(None);
+    };
+    ctx.origin = ContextOrigin::DashboardSession;
+    if ctx.must_change_password || ctx.credential_epoch != scope.epoch {
+        return Ok(None);
+    }
+    let user = active_account(&reader, scope.member)?;
+    if user.department.as_deref() != scope.department {
+        return Ok(None);
+    }
+    let target = scoped(scope.tenant, &user);
+    let row = {
+        let conn = rc.session_manager.acquire().await;
+        store::get(&conn, &target, scope.id).map_err(|_| UNAVAILABLE)?
+    };
+    let Some(row) = row.filter(store::Row::is_webchat_session) else { return Ok(None); };
+    let Some(policy) = target_policy(rc, users.clone(), scope.member, &row.source.agent).await else {
+        return Ok(None);
+    };
+    let mut conn = rc.session_manager.acquire().await;
+    transaction(users, &ctx, &mut conn, home, |tx| {
+        let now = chrono::Utc::now().timestamp();
+        if !crate::team_edition::team_grants_enabled(home)
+            || reader.isolation_tenant_id().map_err(|_| UNAVAILABLE)? != scope.tenant
+            // Direct department and some credential writes do not bump the
+            // ACL generation. Read them while their writer is excluded.
+            || !reader.get_user(scope.member).map_err(|_| UNAVAILABLE)?.is_some_and(|current|
+                current.status == UserStatus::Active && !current.must_change_password
+                && current.credential_epoch == scope.epoch && current.department.as_deref() == scope.department)
+            || !reader.remember_session_valid(Some(scope.session), scope.member, now)
+                .map_err(|_| UNAVAILABLE)?
+            || now >= scope.expires
+        {
+            return Ok(None);
+        }
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM member_notifications
+             WHERE id=?1 AND tenant_id=?2 AND recipient_id=?3 AND department IS ?4
+               AND canceled_at IS NULL AND first_read_at IS NULL)",
+            params![scope.id, scope.tenant, scope.member, target.department],
+            |row| row.get(0),
+        ).map_err(|_| UNAVAILABLE)?;
+        if !pending {
+            return Ok(None);
+        }
+        policy.with_current(|| {
+            if !source_allowed(home, scope.member, &row.source.agent)
+                || crate::history_privacy::mode(home, &ctx, &row.source.agent).is_err()
+                || web_source(tx, scope.member, &row.source.agent, Some(&row.source))?.is_none()
+            {
+                return Ok(None);
+            }
+            claim().map(Some)
+        }).map_err(|_| UNAVAILABLE)?
+    })
+}
+
 impl MethodHandler {
     pub(super) async fn handle_member_notifications(
         &self,

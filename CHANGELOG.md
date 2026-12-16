@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **收件匣裝置推播（企業版）**：成員可在支援 Web Push 的瀏覽器逐部裝置開啟推播。推播只顯示新通知提醒，點擊後回到收件匣，由網站依目前登入帳號查回該筆通知。iPhone 須先將網站加入主畫面。
+
 ### Fixed
 
 - v1.88.0 的伺服器 Docker 映像（GHCR）建不起來：網頁測試引用了 `crates/duduclaw-core/tests/fixtures/` 的資料，但 `container/Dockerfile.server` 的前端建置階段只複製 `web/`，`tsc -b` 找不到檔案。現在前端階段會複製這個目錄；CI 的內嵌路徑檢查也會核對前端階段，引用 `web/` 以外檔案卻沒複製進去時直接失敗。
