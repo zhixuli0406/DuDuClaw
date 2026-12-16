@@ -759,12 +759,23 @@ async fn handle_status(ctx: &ReplyContext, session_id: &str, agent_id: &str) -> 
     )
 }
 
+/// Google Chat runs the same session mutation with its public-history
+/// reset while holding the current route's local authorization fence.
+pub(crate) async fn clear_conversation(
+    ctx: &ReplyContext, session_id: &str, compact: bool,
+) -> duduclaw_core::Result<String> {
+    if compact {
+        let saved = ctx.session_manager.force_compress(session_id).await?;
+        return Ok(format!("🗜️ Session compressed. Saved ~{saved} tokens."));
+    }
+    ctx.session_manager.delete_session(session_id).await?;
+    ctx.voice_failure_notices.lock().await.remove(session_id);
+    Ok("✅ Session cleared. Starting fresh!".to_string())
+}
+
 async fn handle_new(ctx: &ReplyContext, session_id: &str) -> String {
-    match ctx.session_manager.delete_session(session_id).await {
-        Ok(()) => {
-            ctx.voice_failure_notices.lock().await.remove(session_id);
-            "✅ Session cleared. Starting fresh!".to_string()
-        }
+    match clear_conversation(ctx, session_id, false).await {
+        Ok(message) => message,
         Err(e) => {
             warn!(session_id, error = %e, "Failed to clear session");
             format!("⚠️ Failed to clear session: {e}")
@@ -804,8 +815,8 @@ fn handle_help() -> String {
 }
 
 async fn handle_compact(ctx: &ReplyContext, session_id: &str) -> String {
-    match ctx.session_manager.force_compress(session_id).await {
-        Ok(saved) => format!("🗜️ Session compressed. Saved ~{saved} tokens."),
+    match clear_conversation(ctx, session_id, true).await {
+        Ok(message) => message,
         Err(e) => {
             warn!("Failed to compress session: {e}");
             format!("⚠️ Compression failed: {e}")

@@ -1156,6 +1156,7 @@ async fn process_telegram_message(
             )
     } else { false };
     if unaddressed && !calls_employee { return; }
+    let reply_agent = bound_session_agent(Some(&admission), agent_name.as_deref(), chat_id, &ingress_user);
     let shared_route = agent_name.is_none().then(|| SharedRoute::Bound(admission.agent().to_owned()));
 
     // Voice/audio also download bytes before transcription. Gate every media
@@ -1178,7 +1179,7 @@ async fn process_telegram_message(
             if args.is_empty() { command.to_string() } else { format!("{command} {args}") }
         } else { raw };
         if !admission.current(&ctx).await { return; }
-        let reply_session = own_bot_session(&session, agent_name.as_deref());
+        let reply_session = own_bot_session(&session, reply_agent);
         {
             match crate::channel_reply::attachment_gate::check_with_route(
                 &ctx, &session, &reply_session, &user, &text, Some(admission.agent()), None, Some(&admission),
@@ -1536,10 +1537,9 @@ async fn process_telegram_message(
     // validation uses the right sandbox root (None → resolver falls
     // back to default/main agent).
     let mut effective_agent: Option<String> = agent_name.clone();
-    // The session this turn's reply is stored under (goal-intent buttons,
-    // voice-failure notice): the employee's own bucket for an own bot or a
-    // primary-routed shared-bot turn (RM-172), else the conversation.
-    let mut reply_session = own_bot_session(&session_id, agent_name.as_deref());
+    // Keep a bound DM in the selected employee's own history, including
+    // attachments, markup, and follow-up conversation controls.
+    let mut reply_session = own_bot_session(&session_id, reply_agent);
     // Anonymous admins / "send as channel" share one placeholder `from.id`;
     // their turns get no trusted reply target, so no confirmation can be
     // bound to them (F4, review L1).
@@ -1671,13 +1671,6 @@ async fn process_telegram_message(
         }
         _ => None,
     };
-    // RM-172: `@` naming the sender's primary itself (the conversation
-    // default, so not a call) still answers in the primary's own bucket.
-    let primary_default = match (&called, &shared_route) {
-        (Some((id, false)), Some(SharedRoute::Primary(primary))) => id == primary,
-        _ => false,
-    };
-
     // A bot sender keeps the reply breaker's strict frequency trip (B10).
     let sender_kind = if msg.from.as_ref().is_some_and(|u| u.is_bot.unwrap_or(false)) {
         duduclaw_security::circuit_breaker::SenderKind::Bot
@@ -1697,18 +1690,16 @@ async fn process_telegram_message(
                 &user_id,
                 Some(on_progress),
             );
-            let guard = if primary_default {
-                reply_session = crate::trigger_route::called_session(&session_id, called_agent);
+            let guard = if reply_agent == Some(called_agent.as_str()) && !via_trigger {
                 crate::trigger_route::as_own_bot_turn(work).await
             } else {
                 crate::trigger_route::as_called_turn(via_trigger, work).await
             };
             effective_agent = Some(called_agent.clone());
             (guard.text.clone(), Some(guard))
-        } else if let Some(ref agent) = agent_name {
-            // Per-agent bot: deterministic routing to its owner, answered in
-            // the owner's own bucket of this chat (the access gate and
-            // takeover checks still run on the chat itself).
+        } else if let Some(agent) = reply_agent {
+            // The access and takeover gates still use the conversation. Only
+            // the history and answer are scoped to the bound employee.
             let guard = crate::trigger_route::as_own_bot_turn(build_guarded_reply_for_agent(
                 &input_text,
                 &ctx,
@@ -1718,10 +1709,10 @@ async fn process_telegram_message(
                 Some(on_progress),
             ))
             .await;
+            effective_agent = Some(agent.to_owned());
             (guard.text.clone(), Some(guard))
         } else {
-            // Global/shared bot: route by the user→agent binding (WP9), or
-            // (RM-172) to the sender's avatar or primary employee in its own bucket.
+            // Shared group conversations keep their existing binding and history scope.
             let route = shared_route.unwrap_or(SharedRoute::Unbound);
             reply_session = shared_route_session(&session_id, &route);
             let (text, guard, agent) = shared_route_reply(
@@ -2292,26 +2283,26 @@ async fn handle_callback_query(
     let answer = match data {
         "duduclaw:new_session" => {
             let conversation = telegram_gate_session(chat_id, thread_id);
-            let presser = cb.from.as_ref().map(|u| u.id.to_string()).unwrap_or_default();
-            // Same gate as a typed `/new`: the access gate ran above (a
-            // blocked or unpaired presser got nothing), then the group rule.
-            if crate::chat_commands::shared_clear_refused(
-                &ctx.home_dir,
-                "telegram",
-                &presser,
-                !is_private_chat_with(chat_id, &presser),
-            ) {
-                crate::chat_commands::GROUP_RESET_REFUSED.to_string()
-            } else {
-                let session_id =
-                    reset_target_session(ctx, &conversation, agent_name, chat_id, &presser).await;
-                match ctx.session_manager.delete_session(&session_id).await {
-                    Ok(()) => {
-                        ctx.voice_failure_notices.lock().await.remove(&session_id);
-                        "✅ 已開啟新的對話".to_string()
+            // Capture the route generation before checking the role, so a
+            // concurrent demotion cannot obtain a newer admission stamp.
+            let route = crate::channel_routes::admit(ctx, "telegram", account_id, &conversation, &tg_uid)
+                .await.filter(|route| agent_name.is_none_or(|agent| agent == route.agent()));
+            match route {
+                Some(route) => {
+                    if crate::chat_commands::shared_clear_refused(
+                        &ctx.home_dir, "telegram", &tg_uid, !is_private_chat_with(chat_id, &tg_uid),
+                    ) {
+                        crate::chat_commands::GROUP_RESET_REFUSED.to_string()
+                    } else {
+                        let agent = bound_session_agent(Some(&route), agent_name, chat_id, &tg_uid);
+                        let session = own_bot_session(&conversation, agent);
+                        match clear_bound_session(ctx, &route, &session, false).await {
+                            Ok(_) => "✅ 已開啟新的對話".to_string(),
+                            Err(error) => format!("⚠️ 清除工作階段失敗：{error}"),
+                        }
                     }
-                    Err(e) => format!("⚠️ 清除工作階段失敗：{e}"),
                 }
+                None => crate::channel_routes::SETUP_NOTICE.into(),
             }
         }
         "duduclaw:voice_toggle" => {
@@ -2651,11 +2642,12 @@ async fn handle_command(
             let typing_guard = crate::channel_typing::telegram_typing(
                 client.clone(), api_base.to_string(), chat_id, thread_id,
             );
-            let reply_session = own_bot_session(&session_id, agent_name);
+            let reply_agent = bound_session_agent(Some(&admission), agent_name, chat_id, &reply_user_id);
+            let reply_session = own_bot_session(&session_id, reply_agent);
             let work = build_guarded_reply_for_agent(
                 args, ctx, admission.agent(), &session_id, &reply_user_id, None,
             );
-            let guarded = if agent_name.is_some() {
+            let guarded = if reply_agent.is_some() {
                 crate::trigger_route::as_own_bot_turn(work).await
             } else {
                 work.await
@@ -2744,14 +2736,11 @@ async fn handle_command(
                 send_reply(&ctx.home_dir, client, api_base, chat_id, refusal, thread_id, None, None).await;
                 return;
             }
-            let session_id = own_bot_session(&conversation, agent_name);
             let Some(route) = route.as_ref() else { return; };
-            if !route.allows_session(ctx, &session_id).await { return; }
-            let msg = match ctx.session_manager.delete_session(&session_id).await {
-                Ok(()) => {
-                    ctx.voice_failure_notices.lock().await.remove(&session_id);
-                    format!("✅ 已清除工作階段 `{session_id}`。")
-                }
+            let agent = bound_session_agent(Some(route), agent_name, chat_id, &sender);
+            let session_id = own_bot_session(&conversation, agent);
+            let msg = match clear_bound_session(ctx, route, &session_id, false).await {
+                Ok(_) => format!("✅ 已清除工作階段 `{session_id}`。"),
                 Err(e) => format!("⚠️ 清除工作階段失敗：{e}"),
             };
             send_reply(&ctx.home_dir, client, api_base, chat_id, &msg, thread_id, None, None).await;
@@ -2816,8 +2805,6 @@ async fn handle_command(
                     format!("telegram:{chat_id}")
                 };
                 let agent_id = route.as_ref().map(|route| route.agent()).unwrap_or_default();
-                let history = own_bot_session(&session_id, agent_name);
-                if let Some(route) = &route && !route.allows_session(ctx, &history).await { return; }
                 // Real per-channel admin status (fail-closed) — never
                 // hardcoded. Matches the sender's personal user id, the chat
                 // id, or the full session id against `admin_users`.
@@ -2853,15 +2840,11 @@ async fn handle_command(
                     from_id_str.as_deref().unwrap_or(scope_id),
                 )
                 .with_event(event.as_deref());
-                // `/new` clears the session the sender's messages here are
-                // answered in (RM-172: their primary's bucket in a DM); every
-                // other command keys off the conversation as before.
-                let command_session = if matches!(parsed, crate::chat_commands::ChatCommand::New) {
-                    let sender = from_id_str.clone().unwrap_or_default();
-                    reset_target_session(ctx, &session_id, agent_name, chat_id, &sender).await
-                } else {
-                    own_bot_session(&session_id, agent_name)
-                };
+                let reply_agent = bound_session_agent(route.as_ref(), agent_name, chat_id, own_sender);
+                let command_session = own_bot_session(&session_id, reply_agent);
+                if let Some(route) = &route && !route.allows_session(ctx, &command_session).await {
+                    return;
+                }
                 let origin = crate::chat_commands::CommandOrigin {
                     channel: "telegram", gate_session: &session_id,
                     command_session: &command_session, sender: own_sender,
@@ -2875,15 +2858,18 @@ async fn handle_command(
                     }
                     return;
                 }
-                let reply = crate::chat_commands::handle_command_with_caller(
-                    &parsed,
-                    ctx,
-                    &command_session,
-                    &agent_id,
-                    is_admin,
-                    &caller,
-                )
-                .await;
+                let reply = if crate::chat_commands::clears_conversation(&parsed) {
+                    let Some(route) = route.as_ref() else { return; };
+                    let compact = matches!(parsed, crate::chat_commands::ChatCommand::Compact);
+                    match clear_bound_session(ctx, route, &command_session, compact).await {
+                        Ok(reply) => reply,
+                        Err(error) => format!("⚠️ 清除工作階段失敗：{error}"),
+                    }
+                } else {
+                    crate::chat_commands::handle_command_with_caller(
+                        &parsed, ctx, &command_session, &agent_id, is_admin, &caller,
+                    ).await
+                };
                 if !reply.trim().is_empty() {
                     send_reply(&ctx.home_dir, client, api_base, chat_id, &reply, thread_id, None, None).await;
                 }
@@ -3159,23 +3145,45 @@ fn shared_route_session(conversation: &str, route: &SharedRoute) -> String {
     }
 }
 
-/// The session `/reset`, `/new` and the 新對話 button clear for `sender` in
-/// `conversation`: the employee's own bucket on its own bot; on the shared
-/// bot, the primary employee's bucket when this sender's messages in this
-/// 1:1 chat route to their primary (RM-172), else the conversation itself.
-/// The default employee's history in the chat is left alone in the first case.
-async fn reset_target_session(
-    ctx: &Arc<ReplyContext>,
-    conversation: &str,
-    agent_name: Option<&str>,
+/// Bind the history selection to the same admitted employee on every entry
+/// point. A shared group still uses the conversation's existing history.
+fn bound_session_agent<'a>(
+    route: Option<&'a crate::channel_routes::InboundRoute>,
+    own_bot: Option<&str>,
     chat_id: i64,
     sender: &str,
-) -> String {
-    if agent_name.is_some() || !is_private_chat_with(chat_id, sender) {
-        return own_bot_session(conversation, agent_name);
-    }
-    let route = resolve_shared_route(ctx, sender, true).await;
-    shared_route_session(conversation, &route)
+) -> Option<&'a str> {
+    route.filter(|_| own_bot.is_some() || is_private_chat_with(chat_id, sender))
+        .map(|route| route.agent())
+}
+
+async fn clear_bound_session(
+    ctx: &Arc<ReplyContext>,
+    route: &crate::channel_routes::InboundRoute,
+    session: &str,
+    compact: bool,
+) -> Result<String, String> {
+    let ctx = ctx.clone();
+    let route = route.clone();
+    let session = session.to_owned();
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(async {
+            match ctx.session_manager.clear_routed_history(
+                &ctx.home_dir, &route, &session, compact, false, || Ok(()),
+            ).await?? {
+                crate::session::RoutedHistoryChange::Compressed(saved) =>
+                    Ok(format!("🗜️ Session compressed. Saved ~{saved} tokens.")),
+                crate::session::RoutedHistoryChange::Cleared => {
+                    ctx.voice_failure_notices.lock().await.remove(&session);
+                    Ok("✅ Session cleared. Starting fresh!".into())
+                }
+                crate::session::RoutedHistoryChange::SharedOnly =>
+                    Err("工作階段的綁定已變更".into()),
+            }
+        })
+    })
+    .await.map_err(|_| "工作階段清除中斷".to_string())?
 }
 
 /// Build the shared (global) bot's reply for a message that no `@` call
@@ -4497,6 +4505,8 @@ mod receiver_fastlane_tests {
             );
         }
         let fixture = NativeCuFixture::new(&provider.token).await;
+        fixture.bind_channel_routes("telegram", "telegram|7", "11",
+            &["telegram:42:17", "telegram:43:17", "telegram:44:17", "telegram:45:17"]).await;
         let _cu = install_named_job(
             &provider.token,
             "run cu",
@@ -4584,6 +4594,8 @@ mod receiver_fastlane_tests {
             );
         }
         let fixture = NativeCuFixture::new(&provider.token).await;
+        fixture.bind_channel_routes("telegram", "telegram|7", "11",
+            &["telegram:42:17", "telegram:43:17", "telegram:44:17"]).await;
         let _cu = install_named_job(&provider.token, "run cu", fixture.work("poll-cu-turn"));
         let later = Arc::new(AtomicUsize::new(0));
         let later_count = later.clone();
@@ -4840,6 +4852,7 @@ mod transformed_decision_acl_tests {
                 conversation_id: "-42".into(),
                 principal_id: "11".into(),
             };
+            fixture.bind_channel_routes("telegram", "A1", "11", &["telegram:-42"]).await;
             let id = pending_native_request(&fixture, context).await;
             fixture
                 .ctx
@@ -4880,7 +4893,7 @@ mod transformed_decision_acl_tests {
                 token,
                 ctx,
                 "fixture".into(),
-                Some("fixture".into()),
+                Some("alice".into()),
                 "A1".into(),
                 "fixture".into(),
             ));

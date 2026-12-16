@@ -175,8 +175,13 @@ fn every_downloading_channel_reaches_attachment_gate_before_download() {
         ("googlechat", include_str!("../googlechat.rs"), "match download_media("),
         ("teams", include_str!("../msteams.rs"), "crate::media::download_url("),
     ] {
-        assert!(source.find("channel_reply::attachment_gate::check(").unwrap()
-            < source.find(download).unwrap(), "{name}");
+        let preflight = source
+            .find("channel_reply::attachment_gate::check_with_route(")
+            .unwrap_or_else(|| panic!("{name}: missing route-aware attachment preflight"));
+        let download = source
+            .find(download)
+            .unwrap_or_else(|| panic!("{name}: missing attachment download"));
+        assert!(preflight < download, "{name}: attachment download before preflight");
     }
     // Durable LINE downloads only in the shared adapter, after its stored route.
     assert!(include_str!("../line/ingress/worker.rs").contains("Box::pin(process_line_events("));
@@ -227,22 +232,24 @@ async fn rm246_rebinding_cannot_inherit_an_existing_conversation() {
         media,
         AttachmentEntry::Refuse(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE.into())
     );
-    let reply = crate::channel_routes::scope(Some(admission), crate::channel_reply::build_guarded_reply_for_agent(
-        "synthetic new turn",
-        &ctx,
-        "worker",
-        session,
-        "42",
-        None,
-    ))
-    .await;
-    assert!(
-        reply
-            .text
-            .contains(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE)
-    );
-    assert!(reply.answered_by.is_none());
-    let history = ctx.session_manager.get_messages(session).await.unwrap();
+    // A new explicit route can open an empty conversation. It must not be
+    // handed the old transcript or its generation while doing so.
+    assert!(!admission.allows_session(&ctx, session).await);
+    let old_generation = ctx.session_manager.turn_generation(session).await.unwrap().unwrap();
+    let fresh = admission.open_turn_session(&ctx, session).await.unwrap();
+    assert_eq!(fresh.agent_id, "worker");
+    assert!(admission.allows_session(&ctx, session).await);
+    let fresh_generation = ctx.session_manager.turn_generation(session).await.unwrap().unwrap();
+    assert_ne!(old_generation, fresh_generation);
+    assert!(ctx.session_manager.get_messages(session).await.unwrap().is_empty());
+
+    let archived: (String, String) = ctx.session_manager.acquire().await.query_row(
+        "SELECT id, agent_id FROM sessions WHERE id LIKE ?1 AND archived_at IS NOT NULL",
+        [format!("{session}#cleared:%")],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(archived.1, "main");
+    let history = ctx.session_manager.get_messages(&archived.0).await.unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].content, "synthetic original transcript");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);

@@ -118,6 +118,8 @@ impl IngressStore {
             return Ok(Vec::new());
         };
         let mut merged = merged_from_payload(&payload);
+        let destination = payload.get("destination");
+        let route_revision = payload.get("route_revision");
         let head_route = route_of(&tx, &head.id)?;
         let room = MAX_MERGED.saturating_sub(1 + merged.len());
         let one_shot = head_route.as_ref().is_some_and(|(_, one_shot)| *one_shot);
@@ -141,12 +143,19 @@ impl IngressStore {
         };
         let before = merged.len();
         for row in followers {
-            let event = row
-                .payload
-                .as_deref()
+            let Some(follower) = row.payload.as_deref()
                 .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
-                .map(|p| p["event"].clone());
-            let Some(event) = event.filter(|e| accept(e)) else {
+            else {
+                break;
+            };
+            // A matching worker snapshot alone is insufficient. The signed
+            // webhook must also have carried the same strict admission stamp.
+            if follower.get("destination") != destination
+                || follower.get("route_revision") != route_revision
+            {
+                break;
+            }
+            let Some(event) = follower.get("event").filter(|event| accept(event)) else {
                 break;
             };
             if !same_run_shape(head, &head_route, &row, &route_of(&tx, &row.id)?) {
@@ -167,7 +176,7 @@ impl IngressStore {
             merged.push(MergedEvent {
                 id: row.id,
                 received_at: row.received_at,
-                event,
+                event: event.clone(),
             });
         }
         if merged.len() == before {
@@ -222,7 +231,10 @@ impl IngressStore {
                 if n != 1 {
                     continue;
                 }
-                let own = serde_json::json!({"destination": destination, "event": m.event});
+                let mut own = serde_json::json!({"destination": destination, "event": m.event});
+                if let Some(revision) = payload.get("route_revision") {
+                    own["route_revision"] = revision.clone();
+                }
                 tx.execute(
                     "INSERT OR REPLACE INTO ingress_payload VALUES (?1,?2,?3)",
                     params![m.id, own.to_string(), m.received_at + PAYLOAD_SECONDS],

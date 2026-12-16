@@ -2589,7 +2589,7 @@ mod socket_fastlane_tests {
                                         "channel_type": "im",
                                         "user": user,
                                         "thread_ts": thread,
-                                        "ts": id,
+                                        "ts": format!("1700000001.{:06}", id.parse::<u32>().unwrap_or(999_999)),
                                         "text": text
                                     }
                        }
@@ -2618,6 +2618,8 @@ mod socket_fastlane_tests {
             serde_json::json!({"ok":true,"bot":{"app_id":"A1"}}),
         );
         let fixture = NativeCuFixture::new(&provider.token).await;
+        fixture.bind_channel_routes("slack", "slack|T1|UBOT|A1", "H1",
+            &["slack:thread:C1:1700000000.123456"]).await;
         let _cu = install_named_job(&provider.token, "run cu", fixture.work("socket-cu-turn"));
         let token = provider.token.clone();
         let ctx = fixture.ctx.clone();
@@ -2627,20 +2629,20 @@ mod socket_fastlane_tests {
         let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
         server
             .send(Message::Text(
-                envelope("1", "123.45", "H1", "run cu").into(),
+                envelope("1", "1700000000.123456", "H1", "run cu").into(),
             ))
             .await
             .unwrap();
         let id = fixture.pending_id().await;
         server
             .send(Message::Text(
-                envelope("2", "other-thread", "H1", &format!("確認 {id}")).into(),
+                envelope("2", "1700000000.654321", "H1", &format!("確認 {id}")).into(),
             ))
             .await
             .unwrap();
         server
             .send(Message::Text(
-                envelope("3", "123.45", "H2", &format!("確認 {id}")).into(),
+                envelope("3", "1700000000.123456", "H2", &format!("確認 {id}")).into(),
             ))
             .await
             .unwrap();
@@ -2662,7 +2664,7 @@ mod socket_fastlane_tests {
         assert_eq!(fixture.executed.load(Ordering::SeqCst), 0);
         let mut wrong_app: serde_json::Value = serde_json::from_str(&envelope(
             "wrong-app",
-            "123.45",
+            "1700000000.123456",
             "H1",
             &format!("確認 {id}"),
         ))
@@ -2688,7 +2690,7 @@ mod socket_fastlane_tests {
         assert_eq!(fixture.executed.load(Ordering::SeqCst), 0);
         server
             .send(Message::Text(
-                envelope("4", "123.45", "H1", &format!("確認 {id}")).into(),
+                envelope("4", "1700000000.123456", "H1", &format!("確認 {id}")).into(),
             ))
             .await
             .unwrap();
@@ -2696,7 +2698,7 @@ mod socket_fastlane_tests {
         assert_eq!(fixture.executed.load(Ordering::SeqCst), 1);
         assert!(provider.requests().iter().any(|r| {
             r.path.ends_with("chat.postMessage")
-                && r.body["thread_ts"] == "123.45"
+                && r.body["thread_ts"] == "1700000000.123456"
                 && r.body["text"]
                     .as_str()
                     .is_some_and(|text| text.contains(&id))

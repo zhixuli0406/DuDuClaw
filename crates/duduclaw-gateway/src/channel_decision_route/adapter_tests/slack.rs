@@ -84,8 +84,9 @@ async fn route(
 async fn verb_only_messages_reach_the_model() {
     let provider = TestChannelProvider::start().await;
     let fixture = NativeCuFixture::new(&provider.token).await;
-    let pending = pending_native_request(&fixture, dm_context("H1")).await;
     let acct = account();
+    fixture.bind_channel_routes("slack", &acct.account_id, "H1", &["slack:H1"]).await;
+    let pending = pending_native_request(&fixture, dm_context("H1")).await;
     for text in ["確認", "approve the Q3 budget"] {
         let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = reached.clone();

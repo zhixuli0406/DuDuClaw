@@ -202,3 +202,21 @@ pub(crate) fn assert_no_saved_attachments(home: &std::path::Path) {
         assert_eq!(count, 0, "no media provenance row");
     }
 }
+
+/// Give a test event the same explicit route as the authenticated adapter.
+pub(crate) fn bind_fixture_channel_route(
+    home: &std::path::Path, channel: &str, account: &str,
+    conversation: &str, sender: &str, agent: &str,
+) {
+    use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+    let users = UserDb::new(&home.join("users.db")).unwrap();
+    let user = users.create_user(
+        "channel-fixture@example.test", "Channel fixture", "Synthetic-234567", UserRole::Employee,
+    ).unwrap();
+    users.bind_channel_identity(&user.id, channel, sender, true).unwrap();
+    users.bind_agent(&user.id, agent, AccessLevel::Operator).unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(home, "entry-gate-fixture", &[
+        (channel, account, conversation, sender, &user.id, agent),
+    ]);
+    crate::channel_routes::apply(home, &plan, &digest).unwrap();
+}

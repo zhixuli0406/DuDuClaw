@@ -4551,17 +4551,48 @@ mod ordinary_dispatch_probe {
 mod ordinary_current_channel_acl_tests {
     use super::*;
     use crate::decision_notify::native_loop_fixture::NativeCuFixture;
-    async fn seed(fixture: &NativeCuFixture) {
+    async fn bind_routes(fixture: &NativeCuFixture, conversations: &[&str]) {
+        use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+
+        let home = fixture.home.path();
+        crate::trigger_route::tests::write_agent(
+            &home.join("agents"),
+            "alice",
+            "Alice",
+            "",
+            "specialist",
+            "\n[runtime]\nprovider='claude'\n",
+        );
+        fixture.ctx.registry.write().await.scan().await.unwrap();
+        let users = UserDb::new(&home.join("users.db")).unwrap();
+        let caller = users.create_user(
+            "discord-admin@example.test",
+            "Discord administrator",
+            "Synthetic-Route-23456",
+            UserRole::Admin,
+        ).unwrap();
+        users.bind_agent(&caller.id, "alice", AccessLevel::Operator).unwrap();
+        users.bind_channel_identity(&caller.id, "discord", "H1", true).unwrap();
+        let bindings: Vec<_> = conversations.iter().map(|&session| {
+            ("discord", "A1", session, "H1", caller.id.as_str(), "alice")
+        }).collect();
+        let (plan, digest) = crate::channel_routes::fixture_plan(home, "discord-current-fixture", &bindings);
+        crate::channel_routes::apply(home, &plan, &digest).unwrap();
+    }
+
+    async fn seed(fixture: &NativeCuFixture, conversations: &[&str]) {
+        bind_routes(fixture, conversations).await;
         for (session, text) in [
-            ("discord:C1", "base-history"),
-            ("discord:thread:C1", "thread-history"),
+            ("discord:9001", "base-history"),
+            ("discord:thread:9001", "thread-history"),
         ] {
-            fixture
-                .ctx
-                .session_manager
-                .get_or_create(session, "alice")
-                .await
-                .unwrap();
+            if conversations.contains(&session) {
+                let route = crate::channel_routes::admit(&fixture.ctx, "discord", "A1", session, "H1")
+                    .await.unwrap();
+                assert!(route.prepare_session(&fixture.ctx, session).await);
+            } else {
+                fixture.ctx.session_manager.get_or_create(session, "alice").await.unwrap();
+            }
             fixture
                 .ctx
                 .session_manager
@@ -4612,8 +4643,8 @@ mod ordinary_current_channel_acl_tests {
     }
     fn message(content: &str) -> Value {
         json!({
-            "id": "ordinary-current",
-            "channel_id": "C1",
+            "id": "7001",
+            "channel_id": "9001",
             "guild_id": "G1",
             "thread": {"id":"CHILD"},
             "position": 4,
@@ -4646,7 +4677,8 @@ mod ordinary_current_channel_acl_tests {
                         let provider =
                             crate::test_channel_provider::TestChannelProvider::start().await;
                         let fixture = NativeCuFixture::new(&provider.token).await;
-                        seed(&fixture).await;
+                        let bound_session = if mode == "base_only" { "discord:9001" } else { "discord:thread:9001" };
+                        seed(&fixture, &[bound_session]).await;
                         let records = ordinary_dispatch_probe::install(&provider.token);
                         fixture
                             .ctx
@@ -4668,9 +4700,9 @@ mod ordinary_current_channel_acl_tests {
                                 "allowed_users",
                                 // F4: both the person and the conversation are listed.
                                 match mode {
-                                    "thread_allow" => r#"["discord:thread:C1","H1"]"#,
+                                    "thread_allow" => r#"["discord:thread:9001","H1"]"#,
                                     "thread_blocked" => r#"["H1"]"#,
-                                    _ => r#"["discord:C1","H1"]"#,
+                                    _ => r#"["discord:9001","H1"]"#,
                                 },
                             )
                             .await
@@ -4683,7 +4715,7 @@ mod ordinary_current_channel_acl_tests {
                                 "global",
                                 "blocked_users",
                                 if mode == "thread_blocked" {
-                                    r#"["discord:thread:C1"]"#
+                                    r#"["discord:thread:9001"]"#
                                 } else {
                                     "[]"
                                 },
@@ -4691,15 +4723,15 @@ mod ordinary_current_channel_acl_tests {
                             .await
                             .unwrap();
                         provider.enqueue_response(
-                            "/channels/C1",
-                            json!({"id":"C1","guild_id":"G1","type":kind}),
+                            "/channels/9001",
+                            json!({"id":"9001","guild_id":"G1","type":kind}),
                         );
                         invoke(&fixture, &provider, content).await;
                         let allowed = mode == "thread_allow";
                         assert_eq!(
                             *records.lock().unwrap(),
                             if allowed && content != "/new" {
-                                vec!["discord:thread:C1".to_owned()]
+                                vec!["discord:thread:9001".to_owned()]
                             } else {
                                 vec![]
                             },
@@ -4708,13 +4740,13 @@ mod ordinary_current_channel_acl_tests {
                         let base = fixture
                             .ctx
                             .session_manager
-                            .get_messages("discord:C1")
+                            .get_messages("discord:9001")
                             .await
                             .unwrap();
                         // RM-173: a cleared thread's history moves with it
                         // (kept, restorable) and the thread id starts fresh.
-                        let thread_id = cleared_id(&fixture, "discord:thread:C1")
-                            .unwrap_or_else(|| "discord:thread:C1".to_owned());
+                        let thread_id = cleared_id(&fixture, "discord:thread:9001")
+                            .unwrap_or_else(|| "discord:thread:9001".to_owned());
                         let thread = fixture
                             .ctx
                             .session_manager
@@ -4729,21 +4761,21 @@ mod ordinary_current_channel_acl_tests {
                             assert!(fixture
                                 .ctx
                                 .session_manager
-                                .get_messages("discord:thread:C1")
+                                .get_messages("discord:thread:9001")
                                 .await
                                 .unwrap()
                                 .is_empty());
                         }
-                        assert!(!archived(&fixture, "discord:C1"));
+                        assert!(!archived(&fixture, "discord:9001"));
                         assert_eq!(
-                            archived(&fixture, "discord:thread:C1"),
+                            archived(&fixture, "discord:thread:9001"),
                             allowed && content == "/new"
                         );
                         let requests = provider.requests();
                         assert_eq!(
                             requests
                                 .iter()
-                                .filter(|r| r.path.ends_with("/channels/C1"))
+                                .filter(|r| r.path.ends_with("/channels/9001"))
                                 .count(),
                             1
                         );
@@ -4761,7 +4793,7 @@ mod ordinary_current_channel_acl_tests {
             for content in ["ordinary conversation", "/new"] {
                 let provider = crate::test_channel_provider::TestChannelProvider::start().await;
                 let fixture = NativeCuFixture::new(&provider.token).await;
-                seed(&fixture).await;
+                seed(&fixture, &["discord:9001", "discord:thread:9001"]).await;
                 let records = ordinary_dispatch_probe::install(&provider.token);
                 fixture
                     .ctx
@@ -4769,17 +4801,17 @@ mod ordinary_current_channel_acl_tests {
                     .set("discord", "G1", "auto_thread", "true")
                     .await
                     .unwrap();
-                let mut channel = json!({"id":"C1","guild_id":"G1","type":10});
+                let mut channel = json!({"id":"9001","guild_id":"G1","type":10});
                 match mode {
                     "error" => provider.refuse(),
                     "id" => channel["id"] = json!("OTHER"),
                     "guild" => channel["guild_id"] = json!("OTHER"),
                     _ => channel["type"] = json!(999),
                 }
-                provider.enqueue_response("/channels/C1", channel);
+                provider.enqueue_response("/channels/9001", channel);
                 invoke(&fixture, &provider, content).await;
                 assert!(records.lock().unwrap().is_empty());
-                for session in ["discord:C1", "discord:thread:C1"] {
+                for session in ["discord:9001", "discord:thread:9001"] {
                     assert_eq!(
                         fixture
                             .ctx
@@ -4791,8 +4823,8 @@ mod ordinary_current_channel_acl_tests {
                         1
                     );
                 }
-                assert!(!archived(&fixture, "discord:C1"));
-                assert!(!archived(&fixture, "discord:thread:C1"));
+                assert!(!archived(&fixture, "discord:9001"));
+                assert!(!archived(&fixture, "discord:thread:9001"));
                 assert_eq!(
                     provider.requests().len(),
                     1,
@@ -4807,7 +4839,7 @@ mod ordinary_current_channel_acl_tests {
     async fn authoritative_base_channel_can_create_thread_and_dispatch_new_identity() {
         let provider = crate::test_channel_provider::TestChannelProvider::start().await;
         let fixture = NativeCuFixture::new(&provider.token).await;
-        seed(&fixture).await;
+        seed(&fixture, &["discord:9001"]).await;
         let records = ordinary_dispatch_probe::install(&provider.token);
         fixture
             .ctx
@@ -4819,13 +4851,18 @@ mod ordinary_current_channel_acl_tests {
             .ctx
             .channel_settings
             // F4: both the person and the conversation are listed.
-            .set("discord", "global", "allowed_users", r#"["H1","discord:C1"]"#)
+            .set("discord", "global", "allowed_users", r#"["H1","discord:9001"]"#)
             .await
             .unwrap();
-        provider.enqueue_response("/channels/C1", json!({"id":"C1","guild_id":"G1","type":0}));
-        provider.enqueue_response("/threads", json!({"id":"NEW"}));
+        provider.enqueue_response("/channels/9001", json!({"id":"9001","guild_id":"G1","type":0}));
+        provider.enqueue_response("/channels/7001", json!({"__status":404}));
+        provider.enqueue_response("/threads", json!({"id":"7001"}));
+        provider.enqueue_response(
+            "/channels/7001",
+            json!({"id":"7001","guild_id":"G1","type":11,"parent_id":"9001"}),
+        );
         invoke(&fixture, &provider, "ordinary conversation").await;
-        assert_eq!(*records.lock().unwrap(), vec!["discord:thread:NEW"]);
+        assert_eq!(*records.lock().unwrap(), vec!["discord:thread:7001"]);
         assert_eq!(
             provider
                 .requests()
@@ -4838,7 +4875,7 @@ mod ordinary_current_channel_acl_tests {
             fixture
                 .ctx
                 .session_manager
-                .get_messages("discord:C1")
+                .get_messages("discord:9001")
                 .await
                 .unwrap()
                 .len(),
@@ -4851,7 +4888,8 @@ mod ordinary_current_channel_acl_tests {
             for content in ["ordinary conversation", "/new"] {
                 let provider = crate::test_channel_provider::TestChannelProvider::start().await;
                 let fixture = NativeCuFixture::new(&provider.token).await;
-                seed(&fixture).await;
+                let bound_session = if mode == "thread_only" { "discord:thread:9001" } else { "discord:9001" };
+                seed(&fixture, &[bound_session]).await;
                 let records = ordinary_dispatch_probe::install(&provider.token);
                 fixture
                     .ctx
@@ -4868,9 +4906,9 @@ mod ordinary_current_channel_acl_tests {
                         "allowed_users",
                         // F4: both the person and the conversation are listed.
                         match mode {
-                            "base_allow" => r#"["discord:C1","H1"]"#,
+                            "base_allow" => r#"["discord:9001","H1"]"#,
                             "base_blocked" => r#"["H1"]"#,
-                            _ => r#"["discord:thread:C1","H1"]"#,
+                            _ => r#"["discord:thread:9001","H1"]"#,
                         },
                     )
                     .await
@@ -4883,7 +4921,7 @@ mod ordinary_current_channel_acl_tests {
                         "global",
                         "blocked_users",
                         if mode == "base_blocked" {
-                            r#"["discord:C1"]"#
+                            r#"["discord:9001"]"#
                         } else {
                             "[]"
                         },
@@ -4891,26 +4929,26 @@ mod ordinary_current_channel_acl_tests {
                     .await
                     .unwrap();
                 provider
-                    .enqueue_response("/channels/C1", json!({"id":"C1","guild_id":"G1","type":0}));
+                    .enqueue_response("/channels/9001", json!({"id":"9001","guild_id":"G1","type":0}));
                 invoke(&fixture, &provider, content).await;
                 assert_eq!(
                     *records.lock().unwrap(),
                     if mode == "base_allow" && content != "/new" {
-                        vec!["discord:C1".to_owned()]
+                        vec!["discord:9001".to_owned()]
                     } else {
                         vec![]
                     }
                 );
                 assert_eq!(
-                    archived(&fixture, "discord:C1"),
+                    archived(&fixture, "discord:9001"),
                     mode == "base_allow" && content == "/new"
                 );
-                assert!(!archived(&fixture, "discord:thread:C1"));
+                assert!(!archived(&fixture, "discord:thread:9001"));
                 assert_eq!(
                     fixture
                         .ctx
                         .session_manager
-                        .get_messages("discord:thread:C1")
+                        .get_messages("discord:thread:9001")
                         .await
                         .unwrap()[0]
                         .content,
@@ -4931,6 +4969,7 @@ mod ordinary_current_channel_acl_tests {
     async fn trusted_dm_absence_uses_base_session_without_guild_lookup() {
         let provider = crate::test_channel_provider::TestChannelProvider::start().await;
         let fixture = NativeCuFixture::new(&provider.token).await;
+        bind_routes(&fixture, &["discord:9001"]).await;
         let records = ordinary_dispatch_probe::install(&provider.token);
         let mut data = message("ordinary conversation");
         data.as_object_mut().unwrap().remove("guild_id");
@@ -4944,7 +4983,7 @@ mod ordinary_current_channel_acl_tests {
             "A1",
         )
         .await;
-        assert_eq!(*records.lock().unwrap(), vec!["discord:C1"]);
+        assert_eq!(*records.lock().unwrap(), vec!["discord:9001"]);
         assert!(provider.requests().is_empty());
     }
 }

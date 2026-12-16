@@ -141,6 +141,13 @@ struct WhatsAppState {
     http: reqwest::Client,
 }
 
+fn whatsapp_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 // ── Public API ──────────────────────────────────────────────────
 
 /// Create the WhatsApp webhook router.
@@ -175,6 +182,9 @@ pub async fn start_whatsapp_webhook(home_dir: &Path, ctx: Arc<ReplyContext>) -> 
         );
     }
 
+    let http = whatsapp_http_client().map_err(|error| {
+        error!("Failed to initialise the WhatsApp HTTP client: {}", error.without_url());
+    }).ok()?;
     info!("📱 WhatsApp webhook starting (phone: {phone_number_id})");
     set_channel_connected(
         &ctx.channel_status,
@@ -191,13 +201,7 @@ pub async fn start_whatsapp_webhook(home_dir: &Path, ctx: Arc<ReplyContext>) -> 
     // without an unused-binding warning now that nothing captures them.
     let _ = (access_token, verify_token, app_secret, phone_number_id);
 
-    let state = Arc::new(WhatsAppState {
-        ctx,
-        http: reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_default(),
-    });
+    let state = Arc::new(WhatsAppState { ctx, http });
 
     Some(
         Router::new()
@@ -764,6 +768,25 @@ fn reply_quote_id<'a>(context: Option<&'a WaContext>, drop_files: bool, text: &s
         && !ctx.forwarded && !ctx.frequently_forwarded)?.id.as_deref()
 }
 
+/// Scope the bearer to Meta's WhatsApp attachment CDN. The query is signed
+/// by Meta and must remain intact.
+fn whatsapp_media_destination(raw: &str) -> Result<reqwest::Url, &'static str> {
+    const INVALID: &str = "Invalid WhatsApp media destination";
+    let url = reqwest::Url::parse(raw).map_err(|_| INVALID)?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("lookaside.fbsbx.com")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/whatsapp_business/attachments/"
+        || url.query().is_none_or(str::is_empty)
+    {
+        return Err(INVALID);
+    }
+    Ok(url)
+}
+
 /// Download a media file from the WhatsApp Cloud API.
 async fn download_media<F: std::future::Future<Output = bool>>(
     http: &reqwest::Client,
@@ -777,15 +800,19 @@ async fn download_media<F: std::future::Future<Output = bool>>(
     let url = format!("{GRAPH_API}/{media_id}");
     #[cfg(test)]
     let url = crate::test_channel_provider::url(token, &url);
-    let url_resp: serde_json::Value = http
+    let response = http
         .get(url)
-        .header("Authorization", format!("Bearer {token}"))
+        .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|error| error.without_url().to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("WhatsApp media metadata request failed ({})", response.status()));
+    }
+    let url_resp: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| error.without_url().to_string())?;
     let download_url = url_resp
         .get("url")
         .and_then(|v| v.as_str())
@@ -793,23 +820,52 @@ async fn download_media<F: std::future::Future<Output = bool>>(
     if !valid().await {
         return Err("WhatsApp media route changed".into());
     }
-    let bytes = http
+    let download_url = whatsapp_media_destination(download_url)?;
+    #[cfg(test)]
+    let download_url = crate::test_channel_provider::url(token, download_url.as_str());
+    let response = http
         .get(download_url)
-        .header("Authorization", format!("Bearer {token}"))
+        .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|error| error.without_url().to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("WhatsApp media download failed ({})", response.status()));
+    }
+    let bytes = response
         .bytes()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| error.without_url().to_string())?;
     Ok(bytes.to_vec())
+}
+
+#[cfg(test)]
+const SYNTHETIC_MEDIA_DESTINATION: &str =
+    "https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=123&source=getMedia&ext=1234567890&hash=synthetic%2Bsignature";
+
+#[cfg(test)]
+#[test]
+fn rm246_whatsapp_media_accepts_only_the_meta_attachment_endpoint() {
+    let url = whatsapp_media_destination(SYNTHETIC_MEDIA_DESTINATION).unwrap();
+    assert_eq!(url.as_str(), SYNTHETIC_MEDIA_DESTINATION);
+    for (from, to) in [
+        ("https://", "http://"),
+        ("lookaside.fbsbx.com", "media.example.invalid"),
+        ("lookaside.fbsbx.com", "lookaside.fbsbx.com.example.invalid"),
+        ("lookaside.fbsbx.com", "user:pass@lookaside.fbsbx.com"),
+        ("lookaside.fbsbx.com", "lookaside.fbsbx.com:8443"),
+        ("/whatsapp_business/attachments/", "/unsupported/"),
+        ("synthetic%2Bsignature", "synthetic%2Bsignature#fragment"),
+    ] {
+        assert!(whatsapp_media_destination(&SYNTHETIC_MEDIA_DESTINATION.replace(from, to)).is_err());
+    }
 }
 
 #[cfg(test)]
 #[tokio::test]
 async fn rm246_whatsapp_media_rechecks_after_provider_metadata() {
     let provider = crate::test_channel_provider::TestChannelProvider::start().await;
-    let http = reqwest::Client::new();
+    let http = whatsapp_http_client().unwrap();
     assert!(
         download_media(&http, &provider.token, "synthetic-media", || async {
             false
@@ -818,9 +874,7 @@ async fn rm246_whatsapp_media_rechecks_after_provider_metadata() {
         .is_err()
     );
     assert!(provider.requests().is_empty());
-    let download =
-        crate::test_channel_provider::url(&provider.token, &format!("{GRAPH_API}/synthetic-bytes"));
-    provider.enqueue_response("/synthetic-media", serde_json::json!({"url":download}));
+    provider.enqueue_response("/synthetic-media", serde_json::json!({"url":SYNTHETIC_MEDIA_DESTINATION}));
     let checks = std::sync::atomic::AtomicUsize::new(0);
     let valid =
         || std::future::ready(checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0);
@@ -831,6 +885,40 @@ async fn rm246_whatsapp_media_rechecks_after_provider_metadata() {
     );
     assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(provider.requests().len(), 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rm246_whatsapp_media_downloads_from_the_validated_destination() {
+    let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+    let http = whatsapp_http_client().unwrap();
+    provider.enqueue_response("/synthetic-media", serde_json::json!({"url":SYNTHETIC_MEDIA_DESTINATION}));
+    provider.enqueue_response("/whatsapp_business/attachments/", serde_json::json!("synthetic bytes"));
+    let result = download_media(&http, &provider.token, "synthetic-media", || async { true }).await.unwrap();
+    assert_eq!(result, b"\"synthetic bytes\"");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].path, "/whatsapp_business/attachments/");
+    let authorization = format!("Bearer {}", provider.token);
+    assert_eq!(requests[1].authorization.as_deref(), Some(authorization.as_str()));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rm246_whatsapp_http_client_does_not_follow_redirects() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/redirect",
+        get(|| async { axum::response::Redirect::temporary("/target") }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let response = whatsapp_http_client().unwrap()
+        .get(format!("http://{addr}/redirect"))
+        .send()
+        .await;
+    server.abort();
+    assert_eq!(response.unwrap().status(), StatusCode::TEMPORARY_REDIRECT);
 }
 
 /// Constant-time byte comparison to prevent timing attacks.

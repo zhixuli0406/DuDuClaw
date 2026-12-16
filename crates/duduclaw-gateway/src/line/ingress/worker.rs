@@ -371,10 +371,15 @@ async fn fold_waiting(
     payload: serde_json::Value,
     home: &std::path::Path,
 ) -> (LineEvent, serde_json::Value, i64, Vec<crate::channel_ingress::MergedEvent>) {
-    if payload["route_revision"].is_string() || row.decision_fastlane || !super::merge::mergeable(&event) {
+    if row.decision_fastlane || !super::merge::mergeable(&event) {
         return (event, payload, row.received_at, Vec::new());
     }
-    let merged = match store.absorb_followers(row, &super::merge::mergeable_json).await {
+    let sender = super::super::trigger::sender_of(&event);
+    let accept = |candidate: &serde_json::Value| {
+        candidate.pointer("/source/userId").and_then(serde_json::Value::as_str) == Some(sender)
+            && super::merge::mergeable_json(candidate)
+    };
+    let merged = match store.absorb_followers(row, &accept).await {
         Ok(m) => m,
         Err(_) => {
             warn!(ingress_id = %row.id, "LINE ingress: waiting messages could not be folded; answering one by one");

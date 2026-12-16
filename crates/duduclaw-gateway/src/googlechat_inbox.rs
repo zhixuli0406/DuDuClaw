@@ -3,6 +3,8 @@
 use std::{collections::HashSet, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, Weak}};
 use rusqlite::{Connection, OptionalExtension, params};
 
+pub(crate) mod thread_history;
+
 pub(crate) const MAX_MESSAGE_AGE_SECS: i64 = 7 * 24 * 60 * 60;
 pub(crate) const CLOCK_SKEW_SECS: i64 = 300;
 // A future-dated resource can remain admissible beyond its local received_at
@@ -190,6 +192,9 @@ impl Inbox {
         }
         // v1 databases already have the table. Never rebuild/drop recovery rows.
         migrate_placeholder_state(&mut conn)?;
+        if thread_history::initialize(&conn).is_err() {
+            tracing::warn!("Google Chat public thread receipts unavailable");
+        }
         let store = Self { conn: Mutex::new(conn), home: home.canonicalize().map_err(|_| "placeholder home unavailable")? };
         store.prune(chrono::Utc::now().timestamp())?;
         Ok(store)

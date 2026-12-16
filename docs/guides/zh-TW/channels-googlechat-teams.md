@@ -210,6 +210,8 @@ teams_tenant_id = "<tenant id>"          # empty = legacy multi-tenant bot
   （`login.botframework.com`）驗證，audience 要等於你的 App ID，且 token
   的 `serviceUrl` claim 必須與該活動相符，另外針對 single-tenant 註冊有
   Entra 租用戶範圍的備援驗證。
+  回覆使用已驗證的公開雲或 GCC Teams Connector HTTPS 網址。
+  附帶 bot 憑證的請求僅送往該來源。
 - 每次進站訊息都會保存一份**對話參照**（conversation reference，存於
   `~/.duduclaw/teams_conversations.json`，上限 500 筆），讓主動發送（如
   delegation callback 轉發、Computer Use 的截圖／確認訊息）之後也能找到

@@ -103,8 +103,9 @@ impl TeamsCreds {
             // (heartbeat/cron/tick never start) with zero diagnostics.
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .unwrap_or_default(),
+                .ok()?,
         })
     }
 
@@ -344,11 +345,13 @@ pub(crate) async fn send_text_to_conversation_with_id(
     let conv = lookup_conversation_ref(home_dir, conversation_id).ok_or_else(|| {
         format!("no stored conversation reference for {conversation_id} (bot must receive a message there first)")
     })?;
+    let service_url = TeamsConnectorUrl::parse(&conv.service_url)
+        .ok_or("Stored Teams Connector URL is invalid; receive a new activity")?;
     let creds = TeamsCreds::from_config(home_dir)
         .await
         .ok_or("Teams channel not configured")?;
     let target = TeamsTarget {
-        service_url: conv.service_url,
+        service_url,
         conversation_id: conversation_id.to_string(),
         reply_to_id: String::new(),
         bot_account: conv.bot_account,
@@ -489,26 +492,10 @@ async fn webhook_handler_inner(
         }
     };
 
-    // serviceUrl claim must match the activity's serviceUrl (fail closed).
-    let activity_service_url = activity
-        .get("serviceUrl")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if let Some(claim_url) = claims
-        .get("serviceurl")
-        .or_else(|| claims.get("serviceUrl"))
-        .and_then(|v| v.as_str())
-    {
-        // Compare ignoring a single trailing slash.
-        if claim_url.trim_end_matches('/') != activity_service_url.trim_end_matches('/') {
-            warn!("Teams webhook: serviceUrl claim mismatch");
-            return StatusCode::UNAUTHORIZED;
-        }
-    }
-    if !activity_service_url.starts_with("https://") {
-        warn!("Teams webhook: non-HTTPS serviceUrl rejected");
+    let Some(service_url) = TeamsConnectorUrl::from_verified_claims(&claims, &activity) else {
+        warn!("Teams webhook: Connector URL missing, invalid or not bound to the token");
         return StatusCode::UNAUTHORIZED;
-    }
+    };
 
     if activity.get("type").and_then(|v| v.as_str()) == Some("message") {
         let Some(context) = teams_source(&activity, &app, &tenant) else { return StatusCode::UNAUTHORIZED; };
@@ -530,7 +517,7 @@ async fn webhook_handler_inner(
         let preflight_home = state.ctx.home_dir.clone();
         let preflight_account = context.account_id.clone();
             let target = TeamsTarget {
-                service_url: activity_service_url.trim_end_matches('/').into(),
+                service_url,
                 conversation_id: reply.conversation_id.clone(), reply_to_id: event.into(),
                 bot_account: activity["recipient"].clone(), user_account: activity["from"].clone(),
             };
@@ -592,12 +579,12 @@ async fn webhook_handler_inner(
                     &event, "message", async { crate::channel_routes::CallbackAuthority::Current },
                     async move {
                         if !admission.current(&st.ctx).await { return crate::channel_routes::ControlOutcome::NotApplied; }
-                        handle_message(&st, &activity, &source, Some(admission)).await;
+                        handle_message(&st, &activity, &source, service_url, Some(admission)).await;
                         crate::channel_routes::ControlOutcome::Finished
                     },
                 ).await.is_err() { return StatusCode::SERVICE_UNAVAILABLE; }
             } else {
-                handle_message(&state, &activity, &context, None).await;
+                handle_message(&state, &activity, &context, service_url, None).await;
             }
         }
     }
@@ -846,6 +833,7 @@ async fn handle_message(
     state: &Arc<TeamsState>,
     activity: &serde_json::Value,
     verified: &crate::approval::DecisionContext,
+    service_url: TeamsConnectorUrl,
     admission: Option<crate::channel_routes::InboundRoute>,
 ) {
     let raw_text = activity.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -874,19 +862,13 @@ async fn handle_message(
         return;
     }
 
-    let service_url = activity
-        .get("serviceUrl")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim_end_matches('/')
-        .to_string();
     let conversation_id = activity
         .pointer("/conversation/id")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if service_url.is_empty() || conversation_id.is_empty() {
-        warn!("Teams: message activity missing serviceUrl/conversation.id");
+    if conversation_id.is_empty() {
+        warn!("Teams: message activity missing conversation.id");
         return;
     }
     let activity_id = activity
@@ -1009,7 +991,7 @@ async fn handle_message(
             &state.ctx.home_dir,
             &target.conversation_id,
             ConversationRef {
-                service_url: target.service_url.clone(),
+                service_url: target.service_url.0.to_string(),
                 bot_account: target.bot_account.clone(),
                 user_account: target.user_account.clone(),
                 updated_at: std::time::SystemTime::now()
@@ -1219,14 +1201,77 @@ async fn handle_message(
         .scope(deliver_reply(&state.creds, &target, &reply, Some(&guarded), admission.as_ref().map(|route| route.account()))).await;
 }
 
+/// A Connector endpoint on the public Bot Framework's supported Teams origins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TeamsConnectorUrl(reqwest::Url);
+
+impl TeamsConnectorUrl {
+    fn parse(value: &str) -> Option<Self> {
+        if value.trim() != value || value.contains('\\') || value.chars().any(char::is_control) {
+            return None;
+        }
+        let authority = value.split_once("://")?.1.split(['/', '?', '#']).next()?;
+        if authority.is_empty() || authority.starts_with('@') {
+            return None;
+        }
+        let mut url = reqwest::Url::parse(value).ok()?;
+        if url.scheme() != "https"
+            || !matches!(
+                url.host_str(),
+                Some("smba.trafficmanager.net" | "smba.infra.gcc.teams.microsoft.com")
+            )
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        url.path_segments_mut().ok()?.pop_if_empty();
+        Some(Self(url))
+    }
+
+    fn from_verified_claims(claims: &serde_json::Value, activity: &serde_json::Value) -> Option<Self> {
+        let destination = Self::parse(activity.get("serviceUrl")?.as_str()?)?;
+        let service_claims = [claims.get("serviceUrl"), claims.get("serviceurl")];
+        if service_claims.iter().all(|claim| claim.is_none())
+            || service_claims.into_iter().flatten()
+                .any(|claim| claim.as_str().and_then(Self::parse).as_ref() != Some(&destination))
+        {
+            return None;
+        }
+        Some(destination)
+    }
+}
+
 /// Outbound delivery coordinates for one conversation.
 #[derive(Clone)]
 struct TeamsTarget {
-    service_url: String,
+    service_url: TeamsConnectorUrl,
     conversation_id: String,
     reply_to_id: String,
     bot_account: serde_json::Value,
     user_account: serde_json::Value,
+}
+
+impl TeamsTarget {
+    fn activity_url(&self, activity_id: Option<&str>) -> Option<reqwest::Url> {
+        if matches!(self.conversation_id.as_str(), "" | "." | "..")
+            || activity_id.is_some_and(|id| matches!(id, "" | "." | ".."))
+        {
+            return None;
+        }
+        let mut url = self.service_url.0.clone();
+        {
+            let mut path = url.path_segments_mut().ok()?;
+            path.pop_if_empty().extend(["v3", "conversations", &self.conversation_id, "activities"]);
+            if let Some(id) = activity_id {
+                path.push(id);
+            }
+        }
+        Some(url)
+    }
 }
 
 /// Build a markdown message activity.
@@ -1326,13 +1371,10 @@ async fn post_activity(
     body: &serde_json::Value,
     token: &str,
 ) -> Option<String> {
-    let url = format!(
-        "{}/v3/conversations/{}/activities",
-        target.service_url, target.conversation_id
-    );
+    let url = target.activity_url(None)?;
     match creds
         .http
-        .post(&url)
+        .post(url)
         .bearer_auth(token)
         .json(body)
         .send_authorized()
@@ -1367,13 +1409,10 @@ async fn update_activity(
     body: &serde_json::Value,
     token: &str,
 ) {
-    let url = format!(
-        "{}/v3/conversations/{}/activities/{}",
-        target.service_url, target.conversation_id, activity_id
-    );
+    let Some(url) = target.activity_url(Some(activity_id)) else { return; };
     if let Err(e) = creds
         .http
-        .put(&url)
+        .put(url)
         .bearer_auth(token)
         .json(body)
         .send_authorized()
@@ -1385,13 +1424,10 @@ async fn update_activity(
 
 /// DELETE an activity (used to clean up the progress message).
 async fn delete_activity(creds: &TeamsCreds, target: &TeamsTarget, activity_id: &str, token: &str) {
-    let url = format!(
-        "{}/v3/conversations/{}/activities/{}",
-        target.service_url, target.conversation_id, activity_id
-    );
+    let Some(url) = target.activity_url(Some(activity_id)) else { return; };
     let _ = creds
         .http
-        .delete(&url)
+        .delete(url)
         .bearer_auth(token)
         .send_authorized()
         .await;
@@ -1629,6 +1665,68 @@ mod tests {
     }
 
     #[test]
+    fn connector_requires_a_signed_matching_activity_url() {
+        let activity = serde_json::json!({"serviceUrl": "https://smba.trafficmanager.net/amer/"});
+        let signed = serde_json::json!({"serviceurl": "https://smba.trafficmanager.net:443/amer"});
+        assert!(TeamsConnectorUrl::from_verified_claims(&signed, &activity).is_some());
+        let camel_case = serde_json::json!({"serviceUrl": "https://smba.trafficmanager.net/amer"});
+        assert!(TeamsConnectorUrl::from_verified_claims(&camel_case, &activity).is_some());
+        let conflict = serde_json::json!({
+            "serviceurl": "https://smba.trafficmanager.net/amer",
+            "serviceUrl": "https://smba.trafficmanager.net/emea",
+        });
+        for claims in [
+            serde_json::json!({}),
+            serde_json::json!({"serviceUrl": 42}),
+            serde_json::json!({"serviceUrl": "https://smba.trafficmanager.net/emea"}),
+            conflict,
+        ] {
+            assert!(TeamsConnectorUrl::from_verified_claims(&claims, &activity).is_none());
+        }
+        assert!(TeamsConnectorUrl::from_verified_claims(&signed, &serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn connector_requires_the_approved_https_authority() {
+        for value in [
+            "https://smba.trafficmanager.net/amer",
+            "https://smba.infra.gcc.teams.microsoft.com/teams",
+        ] {
+            assert!(TeamsConnectorUrl::parse(value).is_some());
+        }
+        for value in [
+            "http://smba.trafficmanager.net/amer",
+            "https://connector.example.invalid/amer",
+            "https://user@smba.trafficmanager.net/amer",
+            "https://@smba.trafficmanager.net/amer",
+            "https://smba.trafficmanager.net:8443/amer",
+            "https://smba.trafficmanager.net/amer?extra=1",
+            "https://smba.trafficmanager.net/amer#fragment",
+            " https://smba.trafficmanager.net/amer",
+        ] {
+            assert!(TeamsConnectorUrl::parse(value).is_none(), "{value}");
+        }
+    }
+
+    #[test]
+    fn connector_encodes_activity_identifiers_as_path_segments() {
+        let mut target = TeamsTarget {
+            service_url: TeamsConnectorUrl::parse("https://smba.trafficmanager.net/amer/").unwrap(),
+            conversation_id: "thread:1/2".into(),
+            reply_to_id: String::new(),
+            bot_account: serde_json::Value::Null,
+            user_account: serde_json::Value::Null,
+        };
+        let url = target.activity_url(None).unwrap();
+        assert_eq!(url.as_str(), "https://smba.trafficmanager.net/amer/v3/conversations/thread:1%2F2/activities");
+        assert_eq!(target.activity_url(Some("reply/1")).unwrap().path(),
+            "/amer/v3/conversations/thread:1%2F2/activities/reply%2F1");
+        assert!(target.activity_url(Some("..")).is_none());
+        target.conversation_id = ".".into();
+        assert!(target.activity_url(None).is_none());
+    }
+
+    #[test]
     fn mention_tags_stripped() {
         assert_eq!(strip_mention_tags("<at>DuDu</at> 你好"), "你好");
         assert_eq!(strip_mention_tags("hello"), "hello");
@@ -1638,7 +1736,7 @@ mod tests {
     #[test]
     fn thinking_status_is_plain_text_with_markup_neutralised() {
         let target = TeamsTarget {
-            service_url: "https://smba.example".into(),
+            service_url: TeamsConnectorUrl::parse("https://smba.trafficmanager.net/amer").unwrap(),
             conversation_id: "c1".into(),
             reply_to_id: "r1".into(),
             bot_account: serde_json::json!({"id": "bot"}),
@@ -1663,7 +1761,7 @@ mod tests {
     #[test]
     fn message_activity_shape() {
         let target = TeamsTarget {
-            service_url: "https://smba.trafficmanager.net/amer".into(),
+            service_url: TeamsConnectorUrl::parse("https://smba.trafficmanager.net/amer").unwrap(),
             conversation_id: "a:1".into(),
             reply_to_id: "42".into(),
             bot_account: serde_json::json!({"id": "28:bot"}),

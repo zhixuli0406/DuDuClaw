@@ -29,6 +29,7 @@
 //! - `googlechat_service_account_json` (`_enc`) — service-account JSON key
 
 use crate::isolation_http::LiveRequest;
+pub(crate) mod public_thread;
 pub(crate) mod quote;
 
 use std::path::Path;
@@ -45,7 +46,7 @@ use tracing::{error, info, warn};
 
 use duduclaw_core::truncate_bytes;
 
-use crate::channel_reply::{ReplyContext, build_guarded_reply_with_session, set_channel_connected};
+use crate::channel_reply::{ReplyContext, set_channel_connected};
 
 const CHAT_API: &str = "https://chat.googleapis.com/v1";
 const CHAT_ISSUER: &str = "chat@system.gserviceaccount.com";
@@ -1063,9 +1064,9 @@ pub(crate) async fn resolve_conversation(
     state: &GoogleChatState, event: &serde_json::Value,
 ) -> Result<crate::googlechat_conversation::GoogleChatConversation, &'static str> {
     let space = event_space(event);
-    let is_dm = crate::googlechat_space_kind::is_one_to_one(&state.creds, &space, &event["message"], event).await;
+    let placement = crate::googlechat_space_kind::resolve(&state.creds, &space, &event["message"], event).await;
     let always = state.ctx.channel_settings.get("googlechat", "global", "dm_reply_placement").await.as_deref() == Some("thread");
-    crate::googlechat_conversation::GoogleChatConversation::from_event(event, is_dm, always)
+    crate::googlechat_conversation::GoogleChatConversation::from_resolved_event(event, &space, placement, always)
 }
 
 /// Minted only from the trusted inbound attachment metadata, never tool args.
@@ -1175,8 +1176,9 @@ async fn handle_message(
         .to_string();
 
     let session_id = conversation.session_key().to_owned();
-    let (routed_agent, own_turn, called_turn) =
-        (Some(admission.agent().to_owned()), state.agent.is_some(), false);
+    let employee_id = admission.agent().to_owned();
+    let employee_history = conversation.uses_employee_history(state.agent.is_some());
+    let reply_session = conversation.session_for(employee_history.then_some(employee_id.as_str()));
 
     let raw_text = message.get("argumentText").or_else(|| message.get("text"))
         .and_then(serde_json::Value::as_str).unwrap_or("").trim();
@@ -1184,14 +1186,10 @@ async fn handle_message(
     info!(sender = %sender, message_length = text.len(), link_count, "Google Chat inbound message");
 
     if !attachments.is_empty() {
-        let reply_session = match &routed_agent {
-            Some(agent) if own_turn || called_turn => conversation.session_for(Some(agent)),
-            _ => session_id.clone(),
-        };
         match crate::channel_reply::attachment_gate::check_with_route(
             &state.ctx, conversation.gate_session(), &reply_session,
             crate::ccr_runtime::reply_principal_for_sender(&sender_id),
-            &text, routed_agent.as_deref(), None, Some(&admission),
+            &text, Some(&employee_id), None, Some(&admission),
         ).await {
             crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {
                 if !admission.prepare_session(&state.ctx, &reply_session).await { return; }
@@ -1210,7 +1208,11 @@ async fn handle_message(
         }
     }
 
-    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, crate::channel_routes::allows_adapter_effect(&state.ctx, Some(&admission), &session_id, &sender_id, None).await && message.pointer("/space/type").or_else(|| event.pointer("/space/type")).and_then(|v| v.as_str()).is_some_and(|kind| matches!(kind, "ROOM" | "SPACE" | "GROUP_CHAT")), "googlechat", "global", &space, thread.as_deref(), message.get("name").and_then(|v| v.as_str()).unwrap_or(""), &sender_id, &sender, if text.is_empty() { "[附件]" } else { &text }).await;
+    let public_group = conversation.allows_public_history(&message);
+    let buffer_group = public_group
+        && crate::channel_routes::allows_adapter_effect(
+            &state.ctx, Some(&admission), &session_id, &sender_id, None,
+        ).await;
     // ── Inbound attachments (WP1.3 parity with the other 8 channels) ──
     // Uploaded-to-Chat files are fetched through the media API with the
     // service-account token and saved under the agent's `attachments/`.
@@ -1256,7 +1258,7 @@ async fn handle_message(
                 }
                 GchatAttachmentRef::Drive { file_id } => {
                     let request = SenderAttachment {
-                        sender: &sender_id, agent: routed_agent.as_deref(), file_id,
+                        sender: &sender_id, agent: Some(&employee_id), file_id,
                         is_dm, verified_http, index: drive_index,
                     };
                     drive_index += 1;
@@ -1302,15 +1304,6 @@ async fn handle_message(
     }
 
     // Resolve the durable identity before creating any visible placeholder.
-    let reply_session = match &routed_agent {
-        Some(agent) if own_turn || called_turn => conversation.session_for(Some(agent)),
-        _ => session_id.clone(),
-    };
-    let employee_id = match &routed_agent {
-        Some(agent) => agent.clone(),
-        None => state.ctx.registry.read().await.main_agent()
-            .map(|a| a.config.agent.name.clone()).unwrap_or_default(),
-    };
     if !admission.current(&state.ctx).await { return; }
     let (recovery_employee, recovery_session) = (employee_id.clone(), reply_session.clone());
     // Session tool references and durable recovery have a 512-byte key budget.
@@ -1322,6 +1315,30 @@ async fn handle_message(
     let store = match crate::googlechat_inbox::Inbox::shared(&state.ctx.home_dir) {
         Ok(store) => store,
         Err(_) => { warn!(failed = 1, "Google Chat placeholder store unavailable"); return; }
+    };
+    let thread_receipts = if public_group {
+        public_thread::Receipts::new(
+            store.clone(), &state.ctx.home_dir, admission.clone(), &session_id,
+            public_thread::event_time(event),
+        )
+    } else {
+        None
+    };
+    // Both reset and reply hold this across the same local session. A
+    // process cannot acknowledge reset while another still dispatches old turns.
+    let mut history_lease = match &thread_receipts {
+        Some(receipts) => match receipts.turn_lease().await {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                warn!(%error, "Google Chat shared history is unavailable");
+                return;
+            }
+        },
+        None if public_group => {
+            warn!("Google Chat shared history has no verified scope");
+            return;
+        }
+        None => None,
     };
     let (name, registration) = match create_placeholder(
         &state.creds, store, &space, thread.as_deref(), state.agent.clone(), recovery_employee, recovery_session,
@@ -1405,6 +1422,12 @@ async fn handle_message(
                         &cmd, &state.ctx, &origin, &agent_id,
                     ).await {
                         refusal
+                    } else if crate::chat_commands::clears_conversation(&cmd)
+                        && let Some(receipts) = thread_receipts.as_ref()
+                        && let Some(lease) = history_lease.take()
+                    {
+                        let compact = matches!(cmd, crate::chat_commands::ChatCommand::Compact);
+                        receipts.reset(&state.ctx, &reply_session, compact, lease).await
                     } else {
                         crate::chat_commands::handle_command_for_sender(
                             &cmd,
@@ -1476,37 +1499,39 @@ async fn handle_message(
             Err(e) => Err(e),
         }
     } else { Err("Google Chat bound approvals require a verified HTTP DM".into()) };
+    let public_receipts = thread_receipts.filter(|_| buffer_group);
+    let public_history = match &public_receipts {
+        Some(receipts) => Some(receipts.history(
+            &state.ctx, &state.creds, &reply_session,
+            message.get("name").and_then(serde_json::Value::as_str).unwrap_or(""),
+        ).await),
+        None if public_group => Some(public_thread::TurnHistory::empty(&reply_session, &employee_id)),
+        None => None,
+    };
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture_googlechat(
+        &state.ctx, &space, thread.as_deref(),
+        message.get("name").and_then(serde_json::Value::as_str).unwrap_or(""), &sender_id, &sender,
+        if text.is_empty() { "[附件]" } else { &text },
+        public_history.as_ref().and_then(public_thread::TurnHistory::buffer_window),
+    ).await;
     let recovery_binding = registration.as_ref().map(|r| r.reply_binding());
     let (guarded, deliberate_silence) = crate::conversation_ledger::quote::INBOUND_PLATFORM_MESSAGE.scope(
         ("googlechat".to_owned(), message.get("name").and_then(|v| v.as_str()).filter(|name| quote::same_space(name, &space)).map(|name| quote::receipt_id(&state.creds, name)).unwrap_or_default()),
         Box::pin(quote::CURRENT.scope((state.creds.clone(), message.clone(), conversation.clone()), crate::googlechat_inbox::REPLY_BINDING.scope(
         recovery_binding, crate::approval::scope_trusted_reply(trusted_target,
-        crate::channel_routes::scope(Some(admission.clone()), crate::channel_reply::track_silence(group_turn.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(one_to_one, Box::pin(async { match &routed_agent {
-        // Avatars use the same own-bot bucket as employee apps; explicit @
-        // calls retain their existing label and called-session semantics.
-        Some(agent) => {
-            let reply = crate::channel_reply::build_guarded_reply_for_agent(
-                &input_text, &state.ctx, agent, &session_id,
-                crate::ccr_runtime::reply_principal_for_sender(&sender_id), Some(on_progress),
-            );
-            if own_turn {
-                thinking.scope(crate::trigger_route::as_own_bot_turn(reply)).await
-            } else {
-                thinking.scope(crate::trigger_route::as_called_turn(called_turn, reply)).await
-            }
+        crate::channel_routes::scope(Some(admission.clone()), crate::channel_reply::track_silence(group_turn.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(one_to_one, Box::pin(async {
+        let reply = crate::channel_reply::build_guarded_reply_for_agent(
+            &input_text, &state.ctx, &employee_id, &session_id,
+            crate::ccr_runtime::reply_principal_for_sender(&sender_id), Some(on_progress),
+        );
+        let reply = public_thread::INBOUND.scope(public_history, reply);
+        if employee_history {
+            // Use the same employee bucket for the model, commands and recovery.
+            thinking.scope(crate::trigger_route::as_own_bot_turn(reply)).await
+        } else {
+            thinking.scope(reply).await
         }
-        None => {
-            thinking
-                .scope(build_guarded_reply_with_session(
-                    &input_text,
-                    &state.ctx,
-                    &session_id,
-                    crate::ccr_runtime::reply_principal_for_sender(&sender_id),
-                    Some(on_progress),
-                ))
-                .await
-        }
-    } })))))))))).await;
+    })))))))))).await;
     if !admission.current(&state.ctx).await {
         guarded.refuse_delivery();
         thinking.abandon().await;
@@ -1530,7 +1555,7 @@ async fn handle_message(
     // preserving the authenticated conversation thread.
     let reply = {
         let delivery_agent = guarded.answered_by.as_ref().map(|who| who.id.as_str())
-            .or(routed_agent.as_deref());
+            .or(Some(employee_id.as_str()));
         let doc_sender = crate::channel_sender::GoogleChatSender {
             home_dir: state.ctx.home_dir.clone(), space: space.clone(),
             thread: thread.clone(), file_creds: Some(state.creds.clone()), user_id: sender_id.clone(), agent: state.agent.clone(),
@@ -1559,13 +1584,15 @@ async fn handle_message(
         }
         return;
     }
-    let reply = match guarded.answered_by.as_ref() {
-        Some(who) if called_turn && who.via_trigger => {
-            crate::trigger_route::with_reply_prefix(reply, &who.display_name)
-        }
-        _ => reply,
-    };
     let reply = crate::thinking::channel_presenter::with_footer(reply, thinking_footer.as_ref());
+
+    let public_receipts = public_receipts
+        .filter(|_| guarded.answered_by.as_ref().is_some_and(|who| who.id == employee_id));
+    if let (Some(receipts), Some(name)) = (
+        public_receipts.as_ref(), message.get("name").and_then(serde_json::Value::as_str),
+    ) {
+        receipts.record(crate::googlechat_inbox::thread_history::Author::Member, name).await;
+    }
 
     let answered = DeliveryTarget {
         agent: guarded.answered_by.as_ref().map(|who| who.id.as_str()).or(delivery_target.agent),
@@ -1574,7 +1601,8 @@ async fn handle_message(
     let receipt_target = guarded.stored_message_id.map(|row|
         (state.ctx.home_dir.clone(), "googlechat".to_owned(), session_id.clone(), row));
     report_delivery(answered, crate::conversation_ledger::quote::OUTBOUND_PLATFORM_MESSAGE.scope(receipt_target,
-        group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), thread.as_deref()).scope(deliver_reply(
+        group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), thread.as_deref()).scope(
+        public_thread::OUTBOUND.scope(public_receipts, deliver_reply(
         &state.creds,
         &space,
         thread.as_deref(),
@@ -1582,7 +1610,7 @@ async fn handle_message(
         registration.as_ref(),
         &reply,
         Some(&guarded),
-    ))).await);
+    )))).await);
 }
 
 /// Deliver the final reply: first chunk replaces the placeholder (PATCH),
@@ -1694,7 +1722,10 @@ async fn deliver_reply(
         };
         match result {
             Ok(id) => {
-                if let Some(id) = id.as_deref() { crate::conversation_ledger::quote::record_current_reply(&self::quote::receipt_id(creds, id)).await; }
+                if let Some(id) = id.as_deref() {
+                    crate::conversation_ledger::quote::record_current_reply(&self::quote::receipt_id(creds, id)).await;
+                    public_thread::record_delivery(id).await;
+                }
                 crate::channel_reply::group_buffer::delivered(chunk, id.as_deref()).await;
             }
             Err(status) => {
@@ -2328,7 +2359,9 @@ async fn post_message_json(
     let mut url = format!("{}/{space}/messages", creds.api_base());
     if let Some(th) = thread {
         body["thread"] = serde_json::json!({ "name": th });
-        url.push_str(if crate::channel_routes::transport_fence().is_some() {
+        // A placeholder may later be edited with a guarded answer. Never
+        // create it in a different thread when the requested one is gone.
+        url.push_str(if message_id.is_some() || crate::channel_routes::transport_fence().is_some() {
             "?messageReplyOption=REPLY_MESSAGE_OR_FAIL"
         } else { "?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD" });
     }
@@ -2842,13 +2875,18 @@ mod ccr_principal_tests {
     const AGENT: &str = "agent-a";
     const SESSION: &str = "googlechat:spaces/AAA";
 
-    /// Structural: every `build_guarded_reply_with_session` call in this file
-    /// must launder its principal. Checked over the real source because the
-    /// call site lives inside a long async webhook handler that cannot be
-    /// driven from a unit test.
+    /// Check all model entry points in the real inbound message handler.
     #[test]
     fn every_guarded_reply_call_launders_the_ccr_principal() {
-        let args = call_args_at(SRC, "build_guarded_reply_with_session(", 3);
+        let (_, handler_and_rest) = SRC.split_once("\nasync fn handle_message(")
+            .expect("Google Chat inbound handler");
+        let (handler, _) = handler_and_rest.split_once("\ntype Placeholder =")
+            .expect("end of Google Chat inbound handler");
+        let args = [
+            ("build_guarded_reply_for_agent(", 4),
+            ("build_guarded_reply_with_session(", 3),
+        ].into_iter().flat_map(|(callee, principal)| call_args_at(handler, callee, principal))
+            .collect::<Vec<_>>();
         assert!(
             !args.is_empty(),
             "no guarded-reply call found — did the call site move?"
@@ -3381,7 +3419,7 @@ mod placeholder_lifecycle_tests {
             let queries = chat::chat_queries(&fake);
             let query = &queries.iter().find(|(p, _)| p == "/spaces/CLIENT/messages").unwrap().1;
             assert!(query.split('&').any(|q| q == format!("messageId={id}")));
-            assert!(query.contains("messageReplyOption="));
+            assert!(query.split('&').any(|q| q == "messageReplyOption=REPLY_MESSAGE_OR_FAIL"));
             gate.add_permits(1);
             rows[0].message_name.clone()
         };

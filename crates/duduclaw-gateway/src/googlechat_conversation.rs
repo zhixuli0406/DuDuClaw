@@ -16,9 +16,24 @@ pub(crate) struct GoogleChatConversation {
     session_key: String,
     thread: Option<String>,
     is_dm: bool,
+    verified_group: bool,
 }
 
 impl GoogleChatConversation {
+    pub(crate) fn from_resolved_event(
+        event: &Value,
+        expected_space: &str,
+        placement: crate::googlechat_space_kind::ResolvedSpace,
+        always_thread: bool,
+    ) -> Result<Self, &'static str> {
+        let mut conversation = Self::from_event(event, placement.is_one_to_one(), always_thread)?;
+        if conversation.space != expected_space {
+            return Err("space proof does not match event");
+        }
+        conversation.verified_group = placement.verified_group && conversation.thread.is_some() && !conversation.is_dm;
+        Ok(conversation)
+    }
+
     pub(crate) fn from_event(event: &Value, is_dm: bool, always_thread: bool) -> Result<Self, &'static str> {
         let space = event.pointer("/message/space/name").or_else(|| event.pointer("/space/name"))
             .and_then(Value::as_str).ok_or("missing space")?;
@@ -48,7 +63,7 @@ impl GoogleChatConversation {
         };
         // No data migration: old group sessions remain untouched legacy history;
         // thread keys start empty, while unthreaded DMs keep their exact key.
-        Ok(Self { space: space.into(), gate_session, session_key, thread, is_dm })
+        Ok(Self { space: space.into(), gate_session, session_key, thread, is_dm, verified_group: false })
     }
 
     pub(crate) fn space(&self) -> &str { &self.space }
@@ -56,8 +71,17 @@ impl GoogleChatConversation {
     pub(crate) fn session_key(&self) -> &str { &self.session_key }
     pub(crate) fn delivery_thread(&self) -> Option<&str> { self.thread.as_deref() }
     pub(crate) fn is_dm(&self) -> bool { self.is_dm }
+    /// A verified group can still carry a message visible only to one user.
+    /// Do not read or record shared context for that turn or a deleted message.
+    pub(crate) fn allows_public_history(&self, message: &Value) -> bool {
+        self.verified_group && is_public_message(message)
+    }
     pub(crate) fn session_for(&self, agent: Option<&str>) -> String {
         agent.map_or_else(|| self.session_key.clone(), |id| crate::trigger_route::called_session(&self.session_key, id))
+    }
+
+    pub(crate) fn uses_employee_history(&self, own_app: bool) -> bool {
+        own_app || !self.is_dm
     }
 
     pub(crate) fn queue_keys(&self, app_agent: Option<&str>) -> (String, String) {
@@ -94,6 +118,11 @@ impl GoogleChatConversation {
         Ok(if own_app { TurnLease::Dedicated { _guard: lock.read_owned().await } }
             else { TurnLease::Shared { _guard: lock.write_owned().await } })
     }
+}
+
+pub(crate) fn is_public_message(message: &Value) -> bool {
+    message.is_object() && ["privateMessageViewer", "deleteTime", "deletionMetadata"]
+        .iter().all(|field| message.get(field).is_none_or(Value::is_null))
 }
 
 fn valid_thread(space: &str, thread: &str) -> bool {
@@ -169,6 +198,20 @@ mod tests {
         assert_ne!(main.session_key(), placed.session_key());
         assert_eq!(placed.gate_session(), main.gate_session());
         assert_eq!(GoogleChatConversation::from_event(&json!({"space":{"name":"spaces/DM"},"message":{}}), true, false).unwrap().session_key(), main.session_key());
+    }
+
+    #[test]
+    fn rm246_googlechat_shared_app_selects_employee_history_for_threads() {
+        let group = GoogleChatConversation::from_event(
+            &event("spaces/A", "spaces/A/threads/one", true), false, false,
+        ).unwrap();
+        let dm = GoogleChatConversation::from_event(
+            &event("spaces/A", "spaces/A/threads/one", true), true, false,
+        ).unwrap();
+        assert!(group.uses_employee_history(false));
+        assert_ne!(group.session_for(Some("sales")), group.session_for(Some("hr")));
+        assert!(!dm.uses_employee_history(false));
+        assert!(dm.uses_employee_history(true));
     }
 
     #[test]

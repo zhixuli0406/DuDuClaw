@@ -544,10 +544,12 @@ impl InboundRoute {
                 .unwrap_or(true)
     }
     pub(crate) fn matches_reply_session(&self, session: &str, sender: &str) -> bool {
-        sender == self.2.sender
-            && (session == self.2.conversation
-                || session
-                    == crate::trigger_route::called_session(&self.2.conversation, self.agent()))
+        sender == self.2.sender && self.covers_session(session)
+    }
+
+    pub(crate) fn covers_session(&self, session: &str) -> bool {
+        session == self.2.conversation
+            || session == crate::trigger_route::called_session(&self.2.conversation, self.agent())
     }
 
     pub(crate) fn owner_digest(&self) -> String {
@@ -565,10 +567,7 @@ impl InboundRoute {
         ctx: &ReplyContext,
         session: &str,
     ) -> Option<crate::session::Session> {
-        let conversation = &self.2.conversation;
-        if session != conversation
-            && session != crate::trigger_route::called_session(conversation, self.agent())
-        {
+        if !self.covers_session(session) {
             return None;
         }
         if !self.current(ctx).await {
@@ -1027,6 +1026,53 @@ pub(crate) fn fixture_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rm246_routed_history_reset_needs_current_authority_and_preserves_foreign_rows() {
+        use crate::channel_reply::entry_gate_test_helpers::{bind_fixture_channel_route, owned_channel};
+        use crate::session::RoutedHistoryChange;
+        use std::cell::Cell;
+
+        let (home, ctx, _runtime, _calls) =
+            owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+        let conversation = "googlechat:spaces/S:thread:spaces/S/threads/T";
+        bind_fixture_channel_route(home.path(), "googlechat", "bot-a", conversation, "users/42", "worker");
+        let route = admit(&ctx, "googlechat", "bot-a", conversation, "users/42").await.unwrap();
+        let bucket = crate::trigger_route::called_session(conversation, "worker");
+        ctx.session_manager.get_or_create(conversation, "main").await.unwrap();
+        let effects = Cell::new(0);
+        let increment = || { effects.set(effects.get() + 1); Ok(()) };
+
+        assert!(ctx.session_manager.clear_routed_history(
+            home.path(), &route, conversation, false, false, increment,
+        ).await.is_err());
+        assert_eq!(effects.get(), 0);
+        assert_eq!(
+            ctx.session_manager.clear_routed_history(
+                home.path(), &route, conversation, false, true, increment,
+            ).await.unwrap().unwrap(),
+            RoutedHistoryChange::SharedOnly,
+        );
+        assert_eq!(effects.get(), 1);
+        assert!(ctx.session_manager.get_or_create(conversation, "main").await.is_ok());
+
+        route.open_turn_session(&ctx, &bucket).await.unwrap();
+        assert_eq!(
+            ctx.session_manager.clear_routed_history(
+                home.path(), &route, &bucket, false, true, increment,
+            ).await.unwrap().unwrap(),
+            RoutedHistoryChange::Cleared,
+        );
+        assert!(ctx.session_manager.turn_generation(&bucket).await.unwrap().is_none());
+        assert_eq!(effects.get(), 2);
+
+        UserDb::new(&home.path().join("users.db")).unwrap()
+            .unbind_channel_identity("googlechat", "users/42").unwrap();
+        assert!(ctx.session_manager.clear_routed_history(
+            home.path(), &route, &bucket, false, true, increment,
+        ).await.is_err());
+        assert_eq!(effects.get(), 2);
+    }
 
     #[tokio::test]
     async fn rm246_offline_plan_retry_conflict_rollback_and_revocation() {

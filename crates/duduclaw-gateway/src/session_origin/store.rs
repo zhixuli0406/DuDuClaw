@@ -291,7 +291,7 @@ impl SessionManager {
     }
 }
 
-fn inbound_identity(conn: &Connection, session: &str) -> rusqlite::Result<Option<(String, String, Option<String>)>> {
+pub(crate) fn inbound_identity(conn: &Connection, session: &str) -> rusqlite::Result<Option<(String, String, Option<String>)>> {
     conn.query_row("SELECT agent_id, created_at, inbound_route_owner FROM sessions WHERE id=?1", [session],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()
 }

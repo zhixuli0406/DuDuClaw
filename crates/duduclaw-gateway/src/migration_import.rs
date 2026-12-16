@@ -707,6 +707,8 @@ mod tests {
         assert!(!target.path().join("protected/approval_step_up.db").exists());
     }
 
+    const SESSION_ROUTE_WITNESS: &str = "ALTER TABLE sessions ADD COLUMN inbound_route_owner TEXT;";
+
     #[test]
     fn migration_import_schema_catalog_matches_approval_channel_and_cron_stores() {
         fn schema(conn:&Connection)->Vec<(String,String,String,Option<String>)> {
@@ -744,6 +746,7 @@ mod tests {
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-goal-receipts-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-member-threads-v188.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-member-notifications-v189.sql")).unwrap();
+        expected.execute_batch(SESSION_ROUTE_WITNESS).unwrap();
         // The pinned text is the gateway's own schema.
         assert!(include_str!("../../duduclaw-import/src/session-origin-proofs-v182.sql")
             .replace("\r\n", "\n")
@@ -890,12 +893,12 @@ mod tests {
         let threads=include_str!("../../duduclaw-import/src/session-member-threads-v188.sql");
         let notifications=include_str!("../../duduclaw-import/src/session-member-notifications-v189.sql");
         let continued="ALTER TABLE sessions ADD COLUMN continued_from TEXT;";
-        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),continued,proofs,refs,channel,receipts,live,goals,threads,notifications]);
+        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),continued,proofs,refs,channel,receipts,live,goals,threads,notifications,SESSION_ROUTE_WITNESS]);
         let from_v181=catalog(&[include_str!("../../duduclaw-import/src/session-v181.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads,notifications]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads,notifications,SESSION_ROUTE_WITNESS]);
         let from_v181_upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v181-upgraded.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads,notifications]);
-        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v187.sql"),proofs,refs,channel,receipts,live,goals,threads,notifications]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads,notifications,SESSION_ROUTE_WITNESS]);
+        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v187.sql"),proofs,refs,channel,receipts,live,goals,threads,notifications,SESSION_ROUTE_WITNESS]);
         for (release,start,expected) in [("v1.80.x",include_str!("../../duduclaw-import/src/session-v180.sql"),&upgraded),
             ("v1.79.3",include_str!("../../duduclaw-import/src/session-v1793.sql"),&upgraded),
             ("v1.81 fresh",include_str!("../../duduclaw-import/src/session-v181.sql"),&from_v181),

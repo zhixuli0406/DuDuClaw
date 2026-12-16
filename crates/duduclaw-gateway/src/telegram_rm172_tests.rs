@@ -443,18 +443,41 @@ fn dm_conversation() -> String {
     format!("telegram:{TG_DM}")
 }
 
-/// Run one shared-bot turn for the staff member in their DM the way the
-/// message loop does (route → session → reply), with the model replaced by
-/// the e2e seam: it claims the session for the answering employee like the
-/// real turn and answers `OWN_BOT_REPLY agent=<id> session=<sid>`, or
-/// `SESSION_CLASH …` when the session belongs to another employee.
-async fn dm_turn(f: &Fixture, text: &str) -> (String, String) {
-    let conversation = dm_conversation();
-    let route = resolve_shared_route(&f.ctx, TG_USER, true).await;
-    let session = shared_route_session(&conversation, &route);
-    let (reply, _guard, _agent) =
-        shared_route_reply(&f.ctx, route, text, &conversation, TG_USER, None).await;
-    (session, reply)
+const DM_BOT: &str = "test-shared-dm";
+
+fn bind_dm_route(f: &Fixture, agent: &str) {
+    let (plan, digest) = crate::channel_routes::fixture_plan(
+        &f.ctx.home_dir, &format!("telegram-dm-{agent}"),
+        &[("telegram", DM_BOT, &dm_conversation(), TG_USER, &f.user_id, agent)],
+    );
+    crate::channel_routes::apply(&f.ctx.home_dir, &plan, &digest).unwrap();
+}
+
+/// Send a provider-shaped event through the adapter with the model stubbed.
+async fn dm_turn(f: &Fixture, text: &str) -> Vec<crate::test_channel_provider::CapturedRequest> {
+    let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+    let message = serde_json::from_value(serde_json::json!({
+        "message_id": chrono::Utc::now().timestamp_micros(),
+        "chat": {"id": TG_DM, "type": "private"},
+        "from": {"id": TG_DM, "is_bot": false, "first_name": "Fixture"},
+        "text": text,
+    })).unwrap();
+    process_telegram_message(
+        message, reqwest::Client::new(), telegram_poll_api_base(&provider.token),
+        provider.token.clone(), f.ctx.clone(), "telegram".into(), None,
+        DM_BOT.into(), "fixturebot".into(),
+    ).await;
+    provider.requests()
+}
+
+fn assert_dm_answer(f: &Fixture, agent: &str, session: &str, requests: &[crate::test_channel_provider::CapturedRequest]) {
+    let observations = crate::agent_channels::e2e_seam::take_attendance(f._dir.path());
+    assert_eq!(observations.len(), 1, "{observations:?}");
+    assert_eq!(observations[0].agent, agent);
+    assert_eq!(observations[0].session, session);
+    assert!(requests.iter().any(|request| request.path.ends_with("/sendMessage")
+        && request.body["text"].as_str().is_some_and(|text| text.contains("OWN")
+            && !text.contains("CLASH"))), "{requests:?}");
 }
 
 /// The employee that owns `session` must be `owner`: claiming it for
@@ -471,81 +494,78 @@ async fn assert_owned_by(f: &Fixture, session: &str, owner: &str, other: &str) {
 }
 
 #[tokio::test]
-async fn rm172_existing_default_session_does_not_block_primary() {
+async fn rm246_bound_dm_preserves_earlier_default_history_and_clears_only_its_own_history() {
     let f = fixture(true).await;
+    bind_dm_route(&f, "finance");
     crate::agent_channels::e2e_seam::arm(f._dir.path());
     let conversation = dm_conversation();
-    // The staff member chatted with the default employee in this DM before
-    // their identity was verified / their primary was set.
-    f.ctx
-        .session_manager
-        .get_or_create(&conversation, "dudu")
-        .await
-        .unwrap();
-    // Control: answering as the primary in the plain DM session is exactly
-    // the ownership clash this guards against.
-    let clash = build_guarded_reply_for_agent("幫我算帳", &f.ctx, "finance", &conversation, TG_USER, None)
-        .await;
-    assert!(clash.text.contains("SESSION_CLASH"), "{}", clash.text);
-
-    let (session, reply) = dm_turn(&f, "幫我算帳").await;
+    f.ctx.session_manager.get_or_create(&conversation, "dudu").await.unwrap();
     let bucket = crate::trigger_route::called_session(&conversation, "finance");
-    assert_eq!(session, bucket, "the primary answers in its own bucket");
-    assert!(!reply.contains("SESSION_CLASH"), "{reply}");
-    assert!(
-        reply.contains(&format!("agent=finance session={bucket}")),
-        "{reply}"
-    );
-    // The default employee's conversation is untouched and still its own.
+
+    for (text, clear) in [("幫我算帳", "/reset"), ("/ask 幫我算帳", "/new")] {
+        let requests = dm_turn(&f, text).await;
+        assert_dm_answer(&f, "finance", &bucket, &requests);
+        assert!(f.ctx.session_manager.turn_generation(&bucket).await.unwrap().is_some());
+        dm_turn(&f, clear).await;
+        assert!(f.ctx.session_manager.turn_generation(&bucket).await.unwrap().is_none(), "{clear}");
+        assert_owned_by(&f, &conversation, "dudu", "finance").await;
+    }
+
+    let requests = dm_turn(&f, "幫我算帳").await;
+    assert_dm_answer(&f, "finance", &bucket, &requests);
+    let callback = serde_json::from_value(serde_json::json!({
+        "id":"fixture-press", "data":"duduclaw:new_session",
+        "from":{"id":TG_DM,"is_bot":false},
+        "message":{"message_id":7,"chat":{"id":TG_DM,"type":"private"}}
+    })).unwrap();
+    let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+    handle_callback_query(
+        &callback, &reqwest::Client::new(), &telegram_poll_api_base(&provider.token),
+        &f.ctx, DM_BOT, None,
+    ).await;
+    assert!(f.ctx.session_manager.turn_generation(&bucket).await.unwrap().is_none());
     assert_owned_by(&f, &conversation, "dudu", "finance").await;
-    assert_owned_by(&f, &bucket, "finance", "dudu").await;
 }
 
 #[tokio::test]
-async fn rm172_primary_change_uses_new_bucket() {
+async fn rm246_explicit_dm_route_change_uses_the_new_employee_bucket() {
     let f = fixture(true).await;
+    bind_dm_route(&f, "finance");
     crate::agent_channels::e2e_seam::arm(f._dir.path());
     let conversation = dm_conversation();
     let finance = crate::trigger_route::called_session(&conversation, "finance");
     let sales = crate::trigger_route::called_session(&conversation, "sales-rep");
 
-    let (session, reply) = dm_turn(&f, "幫我算帳").await;
-    assert_eq!(session, finance);
-    assert!(reply.contains(&format!("agent=finance session={finance}")), "{reply}");
-
-    // The primary changes to another employee they own.
+    let requests = dm_turn(&f, "幫我算帳").await;
+    assert_dm_answer(&f, "finance", &finance, &requests);
     f.db.bind_agent(&f.user_id, "sales-rep", AccessLevel::Owner).unwrap();
     f.db.set_primary_agent(&f.user_id, Some("sales-rep")).unwrap();
-    let (session, reply) = dm_turn(&f, "這個月的報價").await;
-    assert_eq!(session, sales, "the new primary has its own bucket");
-    assert!(!reply.contains("SESSION_CLASH"), "{reply}");
-    assert!(reply.contains(&format!("agent=sales-rep session={sales}")), "{reply}");
-    // The earlier primary's history stays in its bucket.
+
+    // A dashboard primary does not change a channel's explicit route.
+    let requests = dm_turn(&f, "再一個問題").await;
+    assert_dm_answer(&f, "finance", &finance, &requests);
+    bind_dm_route(&f, "sales-rep");
+    let requests = dm_turn(&f, "這個月的報價").await;
+    assert_dm_answer(&f, "sales-rep", &sales, &requests);
     assert_owned_by(&f, &finance, "finance", "sales-rep").await;
 }
 
 #[tokio::test]
-async fn rm172_fallback_after_revocation_uses_plain_session() {
+async fn rm246_revoked_dm_route_never_falls_back_to_the_default_employee() {
     let f = fixture(true).await;
+    bind_dm_route(&f, "finance");
     crate::agent_channels::e2e_seam::arm(f._dir.path());
     let conversation = dm_conversation();
     let finance = crate::trigger_route::called_session(&conversation, "finance");
+    let requests = dm_turn(&f, "幫我算帳").await;
+    assert_dm_answer(&f, "finance", &finance, &requests);
 
-    let (session, reply) = dm_turn(&f, "幫我算帳").await;
-    assert_eq!(session, finance);
-    assert!(reply.contains(&format!("agent=finance session={finance}")), "{reply}");
-
-    // Access to the primary is revoked: the DM falls back to the default
-    // employee, in the plain conversation session as before RM-172.
     f.db.unbind_agent(&f.user_id, "finance").unwrap();
-    let (session, reply) = dm_turn(&f, "你好").await;
-    assert_eq!(session, conversation);
-    assert!(!reply.contains("SESSION_CLASH"), "{reply}");
-    assert!(
-        reply.contains(&format!("agent=dudu session={conversation}")),
-        "{reply}"
-    );
-    // The primary's bucket is left as it was.
+    let requests = dm_turn(&f, "你好").await;
+    assert!(crate::agent_channels::e2e_seam::take_attendance(f._dir.path()).is_empty());
+    assert!(!requests.iter().any(|request| request.body["text"].as_str()
+        .is_some_and(|text| text.contains("OWN") || text.contains("你好"))));
+    assert!(f.ctx.session_manager.turn_generation(&conversation).await.unwrap().is_none());
     assert_owned_by(&f, &finance, "finance", "dudu").await;
 }
 

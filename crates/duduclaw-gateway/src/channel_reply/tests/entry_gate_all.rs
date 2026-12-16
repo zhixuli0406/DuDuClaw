@@ -688,6 +688,30 @@ async fn a2a_send_preserves_its_protocol_refusal_and_creates_no_work() {
     }
 }
 
+async fn bind_inline_safety_route(
+    ctx: &crate::channel_reply::ReplyContext,
+    session: &str,
+) -> crate::channel_routes::InboundRoute {
+    use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+
+    let users = UserDb::new(&ctx.home_dir.join("users.db")).unwrap();
+    let user = users.create_user(
+        "safety-fixture@example.test",
+        "Safety fixture",
+        "Synthetic-234567",
+        UserRole::Employee,
+    ).unwrap();
+    users.bind_agent(&user.id, "worker", AccessLevel::Operator).unwrap();
+    users.bind_channel_identity(&user.id, "telegram", "42", true).unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(
+        &ctx.home_dir,
+        "inline-safety",
+        &[("telegram", "test-app", session, "42", &user.id, "worker")],
+    );
+    crate::channel_routes::apply(&ctx.home_dir, &plan, &digest).unwrap();
+    crate::channel_routes::admit(ctx, "telegram", "test-app", session, "42").await.unwrap()
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn inline_safety_commands_refuse_non_admins_and_public_visitors_without_mutation() {
     use crate::channel_reply::entry_gate_test_helpers::misaligned_worker;
@@ -701,6 +725,11 @@ async fn inline_safety_commands_refuse_non_admins_and_public_visitors_without_mu
         if crate::channel_reply::assembly::public_session(session) {
             ctx.channel_settings.set(channel, "global", crate::channel_settings::keys::ADMIN_USERS, r#"["42"]"#).await.unwrap();
         }
+        let route = if channel == "telegram" {
+            Some(bind_inline_safety_route(&ctx, session).await)
+        } else {
+            None
+        };
         let failsafe = ctx.failsafe.as_ref().unwrap();
         let before = crate::model_call_probe::calls();
         for text in ["!STOP", "!STOP ALL", "!RESUME"] {
@@ -709,7 +738,10 @@ async fn inline_safety_commands_refuse_non_admins_and_public_visitors_without_mu
             }
             let state_before = failsafe.get_state(session).await
                 .map(|s| (s.level, s.since, s.reason, s.auto_recover_at));
-            let reply = crate::channel_reply::inner::build_reply_with_session_inner(text, &ctx, Some("worker"), session, "42", None).await;
+            let reply = crate::channel_routes::scope(
+                route.clone(),
+                crate::channel_reply::inner::build_reply_with_session_inner(text, &ctx, Some("worker"), session, "42", None),
+            ).await;
             assert_eq!(reply, "只有管理員可以使用這個指令。", "{session}: {text}");
             let state_after = failsafe.get_state(session).await
                 .map(|s| (s.level, s.since, s.reason, s.auto_recover_at));
@@ -726,31 +758,51 @@ async fn inline_safety_commands_refuse_non_admins_and_public_visitors_without_mu
 async fn inline_safety_admins_can_control_broken_employees_but_stop_all_stays_scoped() {
     use crate::channel_reply::entry_gate_test_helpers::misaligned_worker;
     use duduclaw_security::failsafe::FailsafeLevel;
-    for malformed in [false, true] {
-        for admin in ["42", "telegram:42:7"] {
-            let (home, ctx, _runtime, calls) = misaligned_worker("").await;
-            if malformed {
-                std::fs::write(home.path().join("agents/worker/agent.toml"), "[model").unwrap();
-            }
-            let session = "telegram:42:7";
-            ctx.channel_settings.set("telegram", "global", crate::channel_settings::keys::ADMIN_USERS,
-                &serde_json::to_string(&[admin]).unwrap()).await.unwrap();
-            let failsafe = ctx.failsafe.as_ref().unwrap();
-            let before = crate::model_call_probe::calls();
-            for stop in ["!STOP", "!STOP ALL"] {
-                let reply = crate::channel_reply::inner::build_reply_with_session_inner(stop, &ctx, Some("worker"), session, "42", None).await;
-                assert!(reply.contains("stopped"), "{reply}");
-                assert_eq!(failsafe.get_level(session).await, FailsafeLevel::L4Halted);
-                let states = failsafe.active_states().await;
-                assert_eq!(states.len(), 1);
-                assert_eq!(states[0].0, session, "global halt must not be set");
-                let reply = crate::channel_reply::inner::build_reply_with_session_inner("!RESUME", &ctx, Some("worker"), session, "42", None).await;
-                assert!(reply.contains("resumed"), "{reply}");
-                assert!(failsafe.active_states().await.is_empty());
-            }
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
-            assert_eq!(crate::model_call_probe::calls(), before);
+    for admin in ["42", "telegram:42:7"] {
+        let (home, ctx, _runtime, calls) = misaligned_worker("").await;
+        let session = "telegram:42:7";
+        ctx.channel_settings.set("telegram", "global", crate::channel_settings::keys::ADMIN_USERS,
+            &serde_json::to_string(&[admin]).unwrap()).await.unwrap();
+        let failsafe = ctx.failsafe.as_ref().unwrap();
+        let before = crate::model_call_probe::calls();
+        let unbound = crate::channel_reply::inner::build_reply_with_session_inner(
+            "!STOP", &ctx, Some("worker"), session, "42", None,
+        ).await;
+        assert_eq!(unbound, crate::channel_routes::SETUP_NOTICE);
+        assert!(failsafe.active_states().await.is_empty());
+        let route = bind_inline_safety_route(&ctx, session).await;
+        for stop in ["!STOP", "!STOP ALL"] {
+            let reply = crate::channel_routes::scope(
+                Some(route.clone()),
+                crate::channel_reply::inner::build_reply_with_session_inner(stop, &ctx, Some("worker"), session, "42", None),
+            ).await;
+            assert!(reply.contains("stopped"), "{reply}");
+            assert_eq!(failsafe.get_level(session).await, FailsafeLevel::L4Halted);
+            let states = failsafe.active_states().await;
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0].0, session, "global halt must not be set");
+            let reply = crate::channel_routes::scope(
+                Some(route.clone()),
+                crate::channel_reply::inner::build_reply_with_session_inner("!RESUME", &ctx, Some("worker"), session, "42", None),
+            ).await;
+            assert!(reply.contains("resumed"), "{reply}");
+            assert!(failsafe.active_states().await.is_empty());
         }
+
+        // An unparseable profile cannot attest an active employee. Both
+        // the cached turn and new control messages must refuse the route.
+        std::fs::write(home.path().join("agents/worker/agent.toml"), "[model").unwrap();
+        assert!(!route.current(&ctx).await);
+        for text in ["!STOP", "!STOP ALL", "!RESUME"] {
+            let reply = crate::channel_routes::scope(
+                Some(route.clone()),
+                crate::channel_reply::inner::build_reply_with_session_inner(text, &ctx, Some("worker"), session, "42", None),
+            ).await;
+            assert_eq!(reply, crate::channel_routes::SETUP_NOTICE);
+            assert!(failsafe.active_states().await.is_empty());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(crate::model_call_probe::calls(), before);
     }
 }
 
@@ -759,7 +811,11 @@ async fn inline_safety_status_remains_available_without_admin_on_a_broken_employ
     let (_home, ctx, _runtime, calls) = crate::channel_reply::entry_gate_test_helpers::misaligned_worker("").await;
     let session = "telegram:42:7";
     let before = crate::model_call_probe::calls();
-    let reply = crate::channel_reply::inner::build_reply_with_session_inner("!STATUS", &ctx, Some("worker"), session, "42", None).await;
+    let route = bind_inline_safety_route(&ctx, session).await;
+    let reply = crate::channel_routes::scope(
+        Some(route),
+        crate::channel_reply::inner::build_reply_with_session_inner("!STATUS", &ctx, Some("worker"), session, "42", None),
+    ).await;
     assert_eq!(reply, duduclaw_security::failsafe::format_status(session, None));
     assert_refused_before_any_side_effect(&ctx, session, &calls, before).await;
 }
