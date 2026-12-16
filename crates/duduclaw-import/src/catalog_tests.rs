@@ -343,11 +343,22 @@ fn sr5r3_import_accepts_v181_approvals_and_never_reads_incarnation() {
 
 #[test]
 fn sr5r3_import_refuses_approvals_with_an_extra_column() {
-    for schema in [APPROVALS_V180, APPROVALS_V181, APPROVALS_V186] {
+    for schema in [
+        APPROVALS_V180,
+        APPROVALS_V181,
+        APPROVALS_V186,
+        APPROVALS_V189_LIFECYCLE,
+        APPROVALS_V189_STRICT_FROM_PREVIEW,
+    ] {
         let file = store(schema, "ALTER TABLE approvals ADD COLUMN planted_column TEXT;");
         assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
         let message = take_schema_refusal().expect("refusal report").to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.86, v1.87, v1.87 wave-6, v1.87 owner edit replies, v1.87 security fixes)"), "{message}");
+        assert!(message.contains(concat!(
+            "known catalogs (v1.79.3, v1.80.x, v1.81, v1.86, v1.87, v1.87 wave-6, ",
+            "v1.87 owner edit replies, v1.87 security fixes, v1.89 approval preview, ",
+            "v1.89 first lifecycle authority, v1.89 upgraded approval lifecycle, ",
+            "v1.89 approval lifecycle, v1.89 strict lifecycle from preview)"
+        )), "{message}");
         assert!(message.contains("changed table approvals"), "{message}");
     }
     // Half-upgraded: v1.80.x plus the incarnation column with a different type.
