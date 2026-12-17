@@ -10,6 +10,24 @@ const SESSIONS: &[&str] = &[
     "whatsapp:42", "feishu:42", "googlechat:spaces/A", "teams:42",
 ];
 
+#[tokio::test]
+async fn rm246_attachment_reply_requires_the_live_session_owner() {
+    use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+    let (home, ctx, _runtime, _calls) = owned_channel(RuntimeType::Codex).await;
+    let db = UserDb::new(&home.path().join("users.db")).unwrap();
+    let user = db.create_user("attachment@example.test", "Synthetic", "Synthetic-234567", UserRole::Employee).unwrap();
+    db.bind_agent(&user.id, "worker", AccessLevel::Operator).unwrap();
+    db.bind_channel_identity(&user.id, "telegram", "42", true).unwrap();
+    let session = "telegram:42";
+    let registry = ctx.registry.read().await;
+    assert_eq!(reply_attachment_owner(&ctx, &registry, session, session, "42", Some("worker")).await, None);
+    ctx.session_manager.get_or_create(session, "worker").await.unwrap();
+    assert_eq!(reply_attachment_owner(&ctx, &registry, session, session, "42", Some("worker")).await.as_deref(), Some("worker"));
+    assert_eq!(reply_attachment_owner(&ctx, &registry, session, session, "42", Some("main")).await, None);
+    db.unbind_channel_identity("telegram", "42").unwrap();
+    assert_eq!(reply_attachment_owner(&ctx, &registry, session, session, "42", Some("worker")).await, None);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn broken_attachments_refuse_with_code_before_any_side_effect() {
     for malformed in [false, true] {
@@ -157,8 +175,13 @@ fn every_downloading_channel_reaches_attachment_gate_before_download() {
         ("googlechat", include_str!("../googlechat.rs"), "match download_media("),
         ("teams", include_str!("../msteams.rs"), "crate::media::download_url("),
     ] {
-        assert!(source.find("channel_reply::attachment_gate::check(").unwrap()
-            < source.find(download).unwrap(), "{name}");
+        let preflight = source
+            .find("channel_reply::attachment_gate::check_with_route(")
+            .unwrap_or_else(|| panic!("{name}: missing route-aware attachment preflight"));
+        let download = source
+            .find(download)
+            .unwrap_or_else(|| panic!("{name}: missing attachment download"));
+        assert!(preflight < download, "{name}: attachment download before preflight");
     }
     // Durable LINE downloads only in the shared adapter, after its stored route.
     assert!(include_str!("../line/ingress/worker.rs").contains("Box::pin(process_line_events("));
@@ -168,11 +191,69 @@ fn every_downloading_channel_reaches_attachment_gate_before_download() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn no_responder_retains_the_existing_flow() {
+async fn rm246_missing_target_refuses_media_before_download_and_preserves_control() {
     let (home, ctx, _runtime, _calls) = owned_channel(RuntimeType::Codex).await;
     *ctx.registry.write().await = duduclaw_agent::AgentRegistry::new(home.path().join("empty-agents"));
-    assert_eq!(check(&ctx, "telegram:42", "telegram:42", "42", "附件", None, None).await,
-        AttachmentEntry::Proceed);
+    for session in SESSIONS {
+        assert!(
+            matches!(check(&ctx, session, session, "42", "附件", None, None).await,
+            AttachmentEntry::Refuse(text) if crate::channel_reply::is_no_responder_notice(&text))
+        );
+        assert_eq!(
+            check(&ctx, session, session, "42", "/help", None, None).await,
+            AttachmentEntry::DropFilesAndContinue("/help".into())
+        );
+    }
+    assert_no_saved_attachments(home.path());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rm246_rebinding_cannot_inherit_an_existing_conversation() {
+    let (home, ctx, _runtime, calls) = owned_channel(RuntimeType::Codex).await;
+    let session = "telegram:42";
+    let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+    let user = db.create_user("route@example.test", "Synthetic", "Synthetic-234567", duduclaw_auth::UserRole::Employee).unwrap();
+    db.bind_agent(&user.id, "worker", duduclaw_auth::AccessLevel::Operator).unwrap();
+    db.bind_channel_identity(&user.id, "telegram", "42", true).unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "new-route", &[("telegram", "test-app", session, "42", &user.id, "worker")]);
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+    let admission = crate::channel_routes::admit(&ctx, "telegram", "test-app", session, "42").await.unwrap();
+    ctx.session_manager
+        .get_or_create(session, "main")
+        .await
+        .unwrap();
+    ctx.session_manager
+        .append_message(session, "user", "synthetic original transcript", 4)
+        .await
+        .unwrap();
+    let baseline = crate::model_call_probe::calls();
+    let media = check(&ctx, session, session, "42", "附件", Some("worker"), None).await;
+    assert_eq!(
+        media,
+        AttachmentEntry::Refuse(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE.into())
+    );
+    // A new explicit route can open an empty conversation. It must not be
+    // handed the old transcript or its generation while doing so.
+    assert!(!admission.allows_session(&ctx, session).await);
+    let old_generation = ctx.session_manager.turn_generation(session).await.unwrap().unwrap();
+    let fresh = admission.open_turn_session(&ctx, session).await.unwrap();
+    assert_eq!(fresh.agent_id, "worker");
+    assert!(admission.allows_session(&ctx, session).await);
+    let fresh_generation = ctx.session_manager.turn_generation(session).await.unwrap().unwrap();
+    assert_ne!(old_generation, fresh_generation);
+    assert!(ctx.session_manager.get_messages(session).await.unwrap().is_empty());
+
+    let archived: (String, String) = ctx.session_manager.acquire().await.query_row(
+        "SELECT id, agent_id FROM sessions WHERE id LIKE ?1 AND archived_at IS NOT NULL",
+        [format!("{session}#cleared:%")],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(archived.1, "main");
+    let history = ctx.session_manager.get_messages(&archived.0).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, "synthetic original transcript");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(crate::model_call_probe::calls(), baseline);
     assert_no_saved_attachments(home.path());
 }
 

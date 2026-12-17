@@ -10,9 +10,10 @@ struct Call {
     model: String,
     dir: Option<std::path::PathBuf>,
 }
+// The route store checks the provider channel ID shape; mirror this ID in fake REST payloads.
 fn discord_binding(kind: &str) -> toml::Value {
     toml::Value::Table(
-        format!("[discord]\n[[discord.bindings]]\nkind='{kind}'\nid='C1'\n")
+        format!("[discord]\n[[discord.bindings]]\nkind='{kind}'\nid='7101001001'\n")
             .parse()
             .unwrap(),
     )
@@ -256,17 +257,94 @@ enabled=false
         self.ctx.registry.write().await.scan().await.unwrap();
         assert_eq!(self.ctx.registry.read().await.list().len(), 2);
     }
+    async fn grant(&self, agent: &str, thread: bool) {
+        let home = &self.ctx.home_dir;
+        let users = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+        let person = users
+            .find_verified_user_id_by_channel("discord", "H1")
+            .unwrap()
+            .unwrap();
+        users
+            .bind_agent(&person, agent, duduclaw_auth::AccessLevel::Operator)
+            .unwrap();
+        let session = if thread {
+            "discord:thread:7101001001"
+        } else {
+            "discord:7101001001"
+        };
+        let (plan, digest) = crate::channel_routes::fixture_plan(
+            home,
+            "discord-route-fixture",
+            &[("discord", "A1", session, "H1", &person, agent)],
+        );
+        crate::channel_routes::apply(home, &plan, &digest).unwrap();
+        self.assert_grant(session, agent).await;
+        let sibling = if thread {
+            "discord:7101001001"
+        } else {
+            "discord:thread:7101001001"
+        };
+        for (account, conversation, sender) in [
+            ("A2", session, "H1"),
+            ("A1", sibling, "H1"),
+            ("A1", session, "H2"),
+        ] {
+            assert!(
+                crate::channel_routes::admit(&self.ctx, "discord", account, conversation, sender)
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
+    async fn assert_grant(&self, session: &str, agent: &str) {
+        let route = crate::channel_routes::admit(&self.ctx, "discord", "A1", session, "H1")
+            .await
+            .expect("the actual adapter tuple must have a grant");
+        assert_eq!(route.agent(), agent);
+        assert!(route.matches("discord", "A1", session, "H1"));
+        assert!(route.current(&self.ctx).await);
+    }
+
+    async fn no_ordinary_effects(&self, session: &str) {
+        self.no_model_or_cloud();
+        assert!(self.ctx.session_manager.list_sessions(None, 1).await.unwrap().is_empty());
+        assert!(
+            self.ctx
+                .session_manager
+                .session_agent(session)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !self
+                .ctx
+                .home_dir
+                .join(crate::artifacts::ARTIFACTS_FILE)
+                .exists()
+        );
+        assert!(!self.provider.requests().iter().any(|request| {
+            request.path.ends_with("/typing")
+                || request.path.ends_with("/threads")
+                || request
+                    .content_type
+                    .as_deref()
+                    .is_some_and(|kind| kind.starts_with("multipart/"))
+        }));
+    }
+
     async fn message(&self, text: &str, bound: Option<&str>, guild: bool, thread: bool) {
         self.typing.store(true, Ordering::SeqCst);
         self.provider.enqueue_response(
-            "/channels/C1",
+            "/channels/7101001001",
             if guild {
-                json!({"id":"C1","type":if thread {11} else {0},"guild_id":"G1"})
+                json!({"id":"7101001001","type":if thread {11} else {0},"guild_id":"G1"})
             } else {
-                json!({"id":"C1","type":1})
+                json!({"id":"7101001001","type":1})
             },
         );
-        let mut data = json!({"id":"owned-message","channel_id":"C1","author":{"id":"H1","username":"Owned Human","bot":false},"content":text});
+        let mut data = json!({"id":uuid::Uuid::new_v4().to_string(),"channel_id":"7101001001","author":{"id":"H1","username":"Owned Human","bot":false},"content":text});
         if guild {
             data["guild_id"] = json!("G1");
         }
@@ -283,8 +361,11 @@ enabled=false
     }
     async fn ask(&self, text: &str, bound: Option<&str>, guild: bool) {
         self.typing.store(false, Ordering::SeqCst);
-        let mut data = json!({"type":2,"id":"owned-interaction","token":self.token,"channel_id":"C1","data":{"name":"ask","options":[{"name":"prompt","value":text}]}});
+        let mut data = json!({"type":2,"id":uuid::Uuid::new_v4().to_string(),"token":self.token,"channel_id":"7101001001","data":{"name":"ask","options":[{"name":"prompt","value":text}]}});
         if guild {
+            self.provider.enqueue_response(
+                "/channels/7101001001", json!({"id": "7101001001", "guild_id": "G1", "type": 0}),
+            );
             data["guild_id"] = json!("G1");
             data["member"] =
                 json!({"user":{"id":"H1","username":"Owned Human"},"permissions":"32"});
@@ -302,6 +383,44 @@ enabled=false
         ))
         .await;
     }
+    async fn agent_control(&self, control: &str, permissions: &str) -> Value {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (kind, payload) = match control {
+            "agent" => (
+                2,
+                json!({"name": "agent", "options": [{"name": "name", "value": "worker"}]}),
+            ),
+            "agent_menu" => (3, json!({"custom_id": "duduclaw:agent_menu"})),
+            "agent_select" => (
+                3,
+                json!({"custom_id": "duduclaw:agent_select", "values": ["worker"]}),
+            ),
+            _ => panic!("unknown fixture control"),
+        };
+        let data = json!({
+            "type": kind, "id": id, "token": self.token, "application_id": "A1",
+            "guild_id": "G1", "channel_id": "7101001001",
+            "member": {"user": {"id": "H1"}, "permissions": permissions}, "data": payload
+        });
+        Box::pin(handle_interaction(
+            &data,
+            "BOT",
+            "A1",
+            &reqwest::Client::new(),
+            &self.token,
+            &self.ctx,
+            None,
+        ))
+        .await;
+        let path = format!("/interactions/{id}/{}/callback", self.token);
+        self.provider
+            .requests()
+            .into_iter()
+            .find(|request| request.method == "POST" && request.path.ends_with(&path))
+            .expect("the provider must receive the interaction callback")
+            .body
+    }
+
     fn final_bodies(&self) -> String {
         self.provider
             .requests()
@@ -311,7 +430,7 @@ enabled=false
             .collect::<Vec<_>>()
             .join("\n")
     }
-    fn worker_called_once(&self, webhook: bool) {
+    fn worker_called_once(&self, webhook: bool, expected_reply: &str) {
         let calls = self.calls.lock().unwrap();
         // Pinning and other background jobs may arrive before or after this
         // snapshot. Exactly one reply is required; every observed call must
@@ -325,7 +444,7 @@ enabled=false
         }
         assert_eq!(self.cloud.counts(), [0, 0]);
         let body = self.final_bodies();
-        assert!(body.contains("Actual Worker"), "{body}");
+        assert!(body.contains(expected_reply), "{body}");
         assert!(
             !body.contains("Wrong Main") && !body.contains("/login"),
             "{body}"
@@ -352,7 +471,10 @@ async fn real_normal_handler_perbot_priority_keeps_worker_for_chat_and_developme
         f.select("G1", "main").await;
         f.select("global", "main").await;
         f.message(text, Some("worker"), true, false).await;
-        f.worker_called_once(false);
+        f.no_ordinary_effects("discord:7101001001").await;
+        f.grant("worker", false).await;
+        f.message(text, Some("worker"), true, false).await;
+        f.worker_called_once(false, "Actual Worker");
     }
 }
 #[tokio::test(flavor = "current_thread")]
@@ -374,8 +496,15 @@ async fn real_normal_handler_guild_and_global_override_require_guild_choices() {
             if mode == "dm_scope" {
                 f.select("dm", "worker").await;
             }
-            f.message(text, None, !mode.starts_with("dm"), false).await;
-            f.worker_called_once(false);
+            assert_eq!(
+                agent_selection::explicit_agent(&f.ctx, None, "G1").await,
+                Ok(Some("worker".into())),
+            );
+            f.message(text, None, true, false).await;
+            f.no_ordinary_effects("discord:7101001001").await;
+            f.grant("worker", false).await;
+            f.message(text, None, true, false).await;
+            f.worker_called_once(false, "Actual Worker");
         }
     }
 }
@@ -402,6 +531,12 @@ async fn real_text_model_command_uses_perbot_allowed_guild_global_and_original_b
         })
         .await;
         let before_main = f.bytes("main");
+        let before_worker = f.bytes("worker");
+        f.message("/model gpt-5.4", (mode == "bot").then_some("worker"), true, false).await;
+        f.no_ordinary_effects("discord:7101001001").await;
+        assert_eq!(f.bytes("main"), before_main);
+        assert_eq!(f.bytes("worker"), before_worker);
+        f.grant("worker", false).await;
         let _available = crate::runtime_config::testing::AvailabilityGuard::at("gpt-5.4", true);
         f.message(
             "/model gpt-5.4",
@@ -442,13 +577,25 @@ async fn real_interaction_ask_preserves_bot_binding_and_allowed_guild_override()
         if mode == "dm_scope" {
             f.select("dm", "worker").await;
         }
+        assert_eq!(
+            agent_selection::explicit_agent(&f.ctx, (mode == "bot").then_some("worker"), "G1").await,
+            Ok(Some("worker".into())),
+        );
+        f.ask("直接開始開發", (mode == "bot").then_some("worker"), true).await;
+        f.no_ordinary_effects("discord:7101001001").await;
+        assert!(f.provider.requests().iter().any(|request| {
+            request.body["data"]["content"].as_str()
+                .is_some_and(|body| body.starts_with(crate::channel_routes::SETUP_NOTICE))
+                && request.body["data"]["flags"] == 64
+        }));
+        f.grant("worker", false).await;
         f.ask(
             "直接開始開發",
             (mode == "bot").then_some("worker"),
             !mode.starts_with("dm"),
         )
         .await;
-        f.worker_called_once(true);
+        f.worker_called_once(true, "Actual Worker");
     }
 }
 #[tokio::test(flavor = "current_thread")]
@@ -468,9 +615,25 @@ async fn real_handlers_refuse_stale_perbot_targets_without_main_or_global_resele
             if source == "guild" {
                 f.select("G1", "missing").await;
             }
-            let bound = (source == "bot").then_some("missing");
+            let home = &f.ctx.home_dir;
+            let users = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+            let user = users.find_verified_user_id_by_channel("discord", "H1").unwrap().unwrap();
+            users.bind_agent(&user, "worker", duduclaw_auth::AccessLevel::Operator).unwrap();
+            let (plan, digest) = crate::channel_routes::fixture_plan(
+                home, "discord-before-revoke", &[("discord", "A1", "discord:7101001001", "H1", &user, "worker")],
+            );
+            crate::channel_routes::apply(home, &plan, &digest).unwrap();
+            let route = crate::channel_routes::admit(&f.ctx, "discord", "A1", "discord:7101001001", "H1").await.unwrap();
+            assert!(route.matches("discord", "A1", "discord:7101001001", "H1"));
+            assert!(route.current(&f.ctx).await);
+            assert_eq!(route.agent(), "worker");
+            let (plan, digest) = crate::channel_routes::fixture_plan(home, "discord-revoked", &[]);
+            crate::channel_routes::apply(home, &plan, &digest).unwrap();
+            assert!(!route.current(&f.ctx).await);
+            let bound = (source == "bot").then_some("worker");
             let before = [f.bytes("main"), f.bytes("worker")];
             if entry == "ask" {
+                f.provider.enqueue_response("/channels/7101001001", json!({"id":"7101001001","type":0,"guild_id":"G1"}));
                 f.ask("hello", bound, true).await;
             } else {
                 f.message(
@@ -489,31 +652,229 @@ async fn real_handlers_refuse_stale_perbot_targets_without_main_or_global_resele
             assert_eq!([f.bytes("main"), f.bytes("worker")], before);
             let reply = f.final_bodies();
             assert!(
-                reply.contains(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE),
-                "{reply}"
-            );
-            assert!(
                 !reply.contains("Wrong Main")
                     && !reply.contains("missing")
                     && !reply.contains("/login")
             );
+            assert!(!reply.contains(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE), "{reply}");
+            assert!(f.ctx.session_manager.session_agent("discord:7101001001").await.unwrap().is_none());
+            if entry == "ask" {
+                let calls = f.provider.requests();
+                let callbacks: Vec<_> = calls.iter().filter(|r| r.path.ends_with("/callback")).collect();
+                assert_eq!(callbacks.len(), 1);
+                assert_eq!(callbacks[0].body["type"], 4);
+                assert_eq!(callbacks[0].body["data"]["flags"], 64);
+                assert_eq!(callbacks[0].body["data"]["content"], crate::channel_routes::SETUP_NOTICE);
+            } else {
+                assert!(reply.is_empty(), "an unaddressed guild message has no reply after revocation");
+            }
         }
     }
 }
 #[tokio::test(flavor = "current_thread")]
+
 async fn shared_explicit_missing_name_refuses_even_with_main_and_masks_public_visitor() {
     let f = Fixture::new().await;
-    let reply =
-        build_guarded_reply_for_agent("hello", &f.ctx, "removed-worker", "discord:C1", "H1", None)
-            .await;
-    assert_eq!(reply.text, crate::channel_reply::SELECTED_AGENT_UNAVAILABLE);
     let visitor = crate::odoo_livechat::session_key("owned", 42);
     let reply =
         build_guarded_reply_for_agent("hello", &f.ctx, "removed-worker", &visitor, "visitor", None)
             .await;
     assert_eq!(reply.text, crate::odoo_livechat::VISITOR_FALLBACK_MESSAGE);
+    let home = &f.ctx.home_dir;
+    let users = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+    let user = users.find_verified_user_id_by_channel("discord", "H1").unwrap().unwrap();
+    users.bind_agent(&user, "worker", duduclaw_auth::AccessLevel::Operator).unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(
+        home, "discord-explicit-mismatch", &[("discord", "A1", "discord:7101001001", "H1", &user, "worker")],
+    );
+    crate::channel_routes::apply(home, &plan, &digest).unwrap();
+    let route = crate::channel_routes::admit(&f.ctx, "discord", "A1", "discord:7101001001", "H1").await.unwrap();
+    assert!(route.matches("discord", "A1", "discord:7101001001", "H1"));
+    assert!(route.current(&f.ctx).await);
+    assert_eq!(route.agent(), "worker");
+    crate::pending_agent_notice::mark_model_changed(home, "removed-worker");
+    let reply = crate::channel_routes::guarded(&f.ctx, Some(&route), "A1",
+        build_guarded_reply_for_agent("hello", &f.ctx, "removed-worker", "discord:7101001001", "H1", None),
+    ).await;
+    assert!(reply.still_valid().await);
     f.no_model_or_cloud();
+    assert!(f.ctx.session_manager.session_agent("discord:7101001001").await.unwrap().is_none());
+    assert_eq!(reply.text, crate::channel_reply::SELECTED_AGENT_UNAVAILABLE);
+    assert!(crate::pending_agent_notice::take_pending_notice_suffix(home, "removed-worker").is_some());
+    let wrong_app = crate::channel_routes::guarded(&f.ctx, Some(&route), "A2",
+        build_guarded_reply_for_agent("hello", &f.ctx, "removed-worker", "discord:7101001001", "H1", None),
+    ).await;
+    assert!(wrong_app.text.is_empty());
+    assert!(!wrong_app.still_valid().await);
+    let wrong_person = crate::channel_routes::guarded(&f.ctx, Some(&route), "A1",
+        build_guarded_reply_for_agent("hello", &f.ctx, "removed-worker", "discord:7101001001", "H2", None),
+    ).await;
+    assert!(!wrong_person.text.contains(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE));
+    f.no_model_or_cloud();
+    assert!(f.ctx.session_manager.session_agent("discord:7101001001").await.unwrap().is_none());
 }
+#[tokio::test(flavor = "current_thread")]
+async fn admitted_discord_call_checks_authored_text_before_thread_files_and_dispatch() {
+    let f = Fixture::new().await;
+    let users = duduclaw_auth::UserDb::new(&f.ctx.home_dir.join("users.db")).unwrap();
+    let user = users
+        .find_verified_user_id_by_channel("discord", "H1")
+        .unwrap()
+        .unwrap();
+    users
+        .bind_agent(&user, "worker", duduclaw_auth::AccessLevel::Operator)
+        .unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(
+        &f.ctx.home_dir,
+        "discord-call",
+        &[("discord", "A1", "discord:7101001001", "H1", &user, "worker")],
+    );
+    crate::channel_routes::apply(&f.ctx.home_dir, &plan, &digest).unwrap();
+    let route = crate::channel_routes::admit(&f.ctx, "discord", "A1", "discord:7101001001", "H1")
+        .await
+        .unwrap();
+    assert_eq!(route.agent(), "worker");
+    f.ctx
+        .channel_settings
+        .set("discord", "G1", keys::AUTO_THREAD, "true")
+        .await
+        .unwrap();
+    let records = ordinary_dispatch_probe::install(&f.token);
+    let data = json!({
+        "id":"1140000000000000042", "channel_id":"7101001001", "guild_id":"G1",
+        "author":{"id":"H1","bot":false},
+        "content":"<@BOT> @main 請直接執行",
+        "mentions":[{"id":"BOT"}],
+        "referenced_message":{"author":{"id":"external"},"content":"@worker 舊訊息"},
+        "attachments":[{"url":"https://example.invalid/report.pdf","filename":"report.pdf","content_type":"application/pdf"}]
+    });
+    for text in ["@main 請直接執行", "@unregistered-worker 請直接執行"] {
+        let mut data = data.clone();
+        data["content"] = json!(format!("<@BOT> {text}"));
+        f.provider
+            .enqueue_response("/channels/7101001001", json!({"id":"7101001001","type":0,"guild_id":"G1"}));
+        Box::pin(handle_message_create(
+            &data,
+            "BOT",
+            &reqwest::Client::new(),
+            &f.token,
+            &f.ctx,
+            None,
+            "A1",
+        ))
+        .await;
+    }
+    f.no_model_or_cloud();
+    assert!(records.lock().unwrap().is_empty());
+    assert_eq!(attachment_download_probe::count(&f.token), 0);
+    crate::channel_reply::entry_gate_test_helpers::assert_no_saved_attachments(&f.ctx.home_dir);
+    assert!(
+        f.ctx
+            .session_manager
+            .session_agent("discord:7101001001")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let requests = f.provider.requests();
+    let notices: Vec<_> = requests.iter().filter(|r| r.method == "POST").collect();
+    assert_eq!(
+        notices.len(),
+        1,
+        "repeat refusals use the existing throttle"
+    );
+    assert!(notices[0].path.ends_with("/channels/7101001001/messages"));
+    assert_eq!(
+        notices[0].body["content"],
+        crate::trigger_route::FORBIDDEN_TEXT
+    );
+    assert!(
+        notices[0].body["allowed_mentions"]["parse"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // A historical reference is data. This authored call addresses the exact
+    // granted employee, so it reaches the ordinary dispatch with no files.
+    f.ctx
+        .channel_settings
+        .set("discord", "G1", keys::AUTO_THREAD, "false")
+        .await
+        .unwrap();
+    let mut allowed = data;
+    allowed["content"] = json!("@worker 請整理上一則訊息");
+    allowed["referenced_message"]["content"] = json!("@main 這只是引用");
+    allowed["attachments"] = json!([]);
+    f.provider
+        .enqueue_response("/channels/7101001001", json!({"id":"7101001001","type":0,"guild_id":"G1"}));
+    Box::pin(handle_message_create(
+        &allowed,
+        "BOT",
+        &reqwest::Client::new(),
+        &f.token,
+        &f.ctx,
+        None,
+        "A1",
+    ))
+    .await;
+    assert_eq!(*records.lock().unwrap(), vec!["discord:7101001001".to_owned()]);
+    ordinary_dispatch_probe::remove(&f.token);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn admitted_discord_ask_refuses_a_mismatched_employee_without_deferring() {
+    let f = Fixture::new().await;
+    let users = duduclaw_auth::UserDb::new(&f.ctx.home_dir.join("users.db")).unwrap();
+    let user = users
+        .find_verified_user_id_by_channel("discord", "H1")
+        .unwrap()
+        .unwrap();
+    users
+        .bind_agent(&user, "worker", duduclaw_auth::AccessLevel::Operator)
+        .unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(
+        &f.ctx.home_dir,
+        "discord-ask-call",
+        &[("discord", "A1", "discord:7101001001", "H1", &user, "worker")],
+    );
+    crate::channel_routes::apply(&f.ctx.home_dir, &plan, &digest).unwrap();
+    assert!(
+        crate::channel_routes::admit(&f.ctx, "discord", "A1", "discord:7101001001", "H1")
+            .await
+            .is_some()
+    );
+    f.provider
+        .enqueue_response("/channels/7101001001", json!({"id":"7101001001","type":0,"guild_id":"G1"}));
+    f.ask("@main 請執行", None, true).await;
+    f.no_model_or_cloud();
+    assert!(
+        f.ctx
+            .session_manager
+            .session_agent("discord:7101001001")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let requests = f.provider.requests();
+    let callbacks: Vec<_> = requests
+        .iter()
+        .filter(|r| r.path.ends_with("/callback"))
+        .collect();
+    assert_eq!(callbacks.len(), 1);
+    assert_eq!(callbacks[0].body["type"], 4);
+    assert_eq!(callbacks[0].body["data"]["flags"], 64);
+    assert_eq!(
+        callbacks[0].body["data"]["content"],
+        crate::trigger_route::FORBIDDEN_TEXT
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.path.ends_with("/messages/@original"))
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn unconfigured_normal_handler_preserves_channel_thread_allowed_main_and_at_trigger_routes() {
     for mode in [
@@ -576,24 +937,20 @@ async fn unconfigured_normal_handler_preserves_channel_thread_allowed_main_and_a
             })
             .await;
         }
-        f.message(
-            if mode == "trigger" {
-                "@worker hello"
-            } else {
-                "hello"
-            },
-            None,
-            true,
-            mode == "thread",
-        )
-        .await;
+        let text = if mode == "trigger" { "@worker hello" } else { "hello" };
+        let thread = mode == "thread";
+        let session = if thread { "discord:thread:7101001001" } else { "discord:7101001001" };
+        f.message(text, None, true, thread).await;
+        f.no_ordinary_effects(session).await;
+        f.grant(if mode == "main" || mode == "allowed_order" { "main" } else { "worker" }, thread).await;
+        f.message(text, None, true, thread).await;
         if mode == "main" || mode == "allowed_order" {
             let calls = f.calls.lock().unwrap();
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].agent, "main");
             assert_eq!(f.cloud.counts(), [0, 0]);
         } else {
-            f.worker_called_once(false);
+            f.worker_called_once(false, "Actual Worker");
         }
     }
 }
@@ -603,17 +960,19 @@ async fn stale_binding_can_be_repaired_only_by_manage_guild_and_model_admin_is_p
         for allowed in [false, true] {
             let f = Fixture::new().await;
             f.select("G1", "missing").await;
-            let data = json!({"type":if control == "agent" {2} else {3},"id":"control","token":f.token,"guild_id":"G1","channel_id":"C1","member":{"user":{"id":"H1"},"permissions":if allowed {"32"} else {"0"}},"data":if control == "agent" {json!({"name":"agent","options":[{"name":"name","value":"worker"}]})} else {json!({"custom_id":"duduclaw:agent_select","values":["worker"]})}});
-            Box::pin(handle_interaction(
-                &data,
-                "BOT",
-                "A1",
-                &reqwest::Client::new(),
-                &f.token,
-                &f.ctx,
-                None,
-            ))
-            .await;
+            let reply = f.agent_control(control, if allowed { "32" } else { "0" }).await;
+            assert_eq!(reply["type"], 4);
+            assert_eq!(reply["data"]["flags"], 64);
+            let content = reply["data"]["content"].as_str().unwrap();
+            if allowed {
+                assert!(content.contains("已儲存此伺服器的 AI 員工偏好"));
+                assert!(content.contains("目前的對話路由未變更"));
+                assert!(content.contains("duduclaw route-upgrade"));
+            } else {
+                assert!(content.contains("需要「管理伺服器」權限"));
+                assert!(!content.contains("已儲存"));
+            }
+            assert!(!content.contains("已切換"));
             assert_eq!(
                 f.ctx
                     .channel_settings
@@ -633,6 +992,7 @@ async fn stale_binding_can_be_repaired_only_by_manage_guild_and_model_admin_is_p
         .await
         .unwrap();
     let before = [f.bytes("main"), f.bytes("worker")];
+    f.grant("worker", false).await;
     f.message("/model claude-sonnet-4-6", None, true, false)
         .await;
     assert_eq!([f.bytes("main"), f.bytes("worker")], before);
@@ -645,12 +1005,12 @@ async fn stale_binding_can_be_repaired_only_by_manage_guild_and_model_admin_is_p
         (
             another_home.path(),
             f.token.as_str(),
-            "https://discord.com/api/v10/channels/C1/typing",
+            "https://discord.com/api/v10/channels/7101001001/typing",
         ),
         (
             f.ctx.home_dir.as_path(),
             "p0-test-issue210-unregistered",
-            "https://discord.com/api/v10/channels/C1/typing",
+            "https://discord.com/api/v10/channels/7101001001/typing",
         ),
         (
             f.ctx.home_dir.as_path(),
@@ -670,8 +1030,9 @@ async fn stale_binding_can_be_repaired_only_by_manage_guild_and_model_admin_is_p
         .set("discord", "global", keys::BLOCKED_USERS, "[\"H1\"]")
         .await
         .unwrap();
+    blocked.grant("worker", false).await;
     blocked.ask("hello", None, true).await;
-    blocked.no_model_or_cloud();
+    blocked.no_ordinary_effects("discord:7101001001").await;
     assert!(
         blocked.final_bodies().is_empty(),
         "blocked sender must not receive a stale-target response"
@@ -679,14 +1040,14 @@ async fn stale_binding_can_be_repaired_only_by_manage_guild_and_model_admin_is_p
     assert!(
         std::panic::catch_unwind(|| super::test_sender_url(
             &f.token,
-            "https://discord.com/api/v10/channels/C1/messages"
+            "https://discord.com/api/v10/channels/7101001001/messages"
         ))
         .is_err()
     );
     let wrong_home_sender_refused =
         routing_test_transport::scope_sender(another_home.path(), async {
             std::panic::catch_unwind(|| {
-                super::test_sender_url(&f.token, "https://discord.com/api/v10/channels/C1/messages")
+                super::test_sender_url(&f.token, "https://discord.com/api/v10/channels/7101001001/messages")
             })
             .is_err()
         })
@@ -707,12 +1068,16 @@ async fn stale_binding_can_be_repaired_only_by_manage_guild_and_model_admin_is_p
         .unwrap();
     assert!(unconfigured.ctx.registry.read().await.list().is_empty());
     unconfigured.message("/help", None, true, false).await;
-    unconfigured.no_model_or_cloud();
-    assert!(unconfigured.final_bodies().contains("/model"));
+    unconfigured.no_ordinary_effects("discord:7101001001").await;
+    assert!(unconfigured.final_bodies().is_empty());
+
+    let configured = Fixture::new().await;
+    configured.grant("worker", false).await;
+    configured.message("/help", None, true, false).await;
+    configured.no_model_or_cloud();
+    assert!(configured.final_bodies().contains("/model"));
     assert!(
-        !unconfigured
-            .final_bodies()
-            .contains(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE)
+        !configured.final_bodies().contains(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE)
     );
 }
 
@@ -761,21 +1126,18 @@ async fn real_bound_worker_delivery_archives_and_sends_worker_multipart_never_ma
                 main_file.display()
             ),
         });
-        // No explicit Discord override: the real channel binding selects Worker.
         if mode == "unresolved_menu" {
             f.edit("worker", |t| {
                 t["agent"]["display_name"] = toml::Value::String("文件專員".into());
             })
             .await;
             f.message("@", None, true, false).await;
-            f.no_model_or_cloud();
-            assert!(
-                f.final_bodies().contains("文件專員"),
-                "real employee menu must have reached the reply path"
-            );
+            f.no_ordinary_effects("discord:7101001001").await;
+            assert!(!f.final_bodies().contains("文件專員"));
         } else {
+            f.grant("worker", false).await;
             f.message("產生一份報告", None, true, false).await;
-            f.worker_called_once(false);
+            f.worker_called_once(false, "Actual Worker");
         }
         let requests = f.provider.requests();
         let multipart: Vec<_> = requests
@@ -786,11 +1148,15 @@ async fn real_bound_worker_delivery_archives_and_sends_worker_multipart_never_ma
                     .is_some_and(|s| s.starts_with("multipart/form-data;"))
             })
             .collect();
-        if mode == "forbidden_main" || mode == "unresolved_menu" {
+        if mode != "declared" {
+            assert!(multipart.is_empty(), "no permitted document was declared");
             assert!(
-                multipart.is_empty(),
-                "another employee's path must be refused before send"
+                std::fs::read_dir(f.ctx.home_dir.join("agents/worker/attachments"))
+                    .map(|mut files| files.next().is_none())
+                    .unwrap_or(true)
             );
+            let ledger = f.ctx.home_dir.join(crate::artifacts::ARTIFACTS_FILE);
+            assert!(!ledger.exists() || std::fs::read_to_string(ledger).unwrap().trim().is_empty());
         } else {
             assert_eq!(
                 multipart.len(),
@@ -798,7 +1164,7 @@ async fn real_bound_worker_delivery_archives_and_sends_worker_multipart_never_ma
                 "a real document must be sent, not merely suppressed"
             );
             assert_eq!(multipart[0].method, "POST");
-            assert!(multipart[0].path.ends_with("/channels/C1/messages"));
+            assert!(multipart[0].path.ends_with("/channels/7101001001/messages"));
             let expected_authorization = format!("Bot {}", f.token);
             assert_eq!(
                 multipart[0].authorization.as_deref(),
@@ -859,17 +1225,19 @@ async fn discord_overrides_require_current_non_main_guild_choices() {
     // A dashboard revocation is observed despite an already populated cache.
     let settings = crate::channel_settings::ChannelSettingsManager::from_session_db(&f.ctx.home_dir.join("sessions.db")).unwrap();
     settings.set("discord", "G1", keys::DISCORD_AGENT_CHOICES, "[]").await.unwrap();
-    assert_eq!(agent_selection::explicit_agent(&f.ctx, None, "G1").await, Ok(None));
+    assert_eq!(agent_selection::explicit_agent(&f.ctx, None, "G1").await, Err(()));
     assert!(agent_selection::allowed_choices(&f.ctx, "G1").await.is_empty());
     settings.set("discord", "G1", keys::DISCORD_AGENT_CHOICES, r#"["main","worker"]"#).await.unwrap();
     f.select("G1", "main").await;
-    assert_eq!(agent_selection::explicit_agent(&f.ctx, None, "G1").await, Ok(None));
+    assert_eq!(agent_selection::explicit_agent(&f.ctx, None, "G1").await, Err(()));
     assert_eq!(agent_selection::allowed_choices(&f.ctx, "G1").await, vec!["worker"]);
     f.select("G1", "missing").await;
-    assert_eq!(agent_selection::explicit_agent(&f.ctx, None, "G1").await, Ok(None));
+    assert_eq!(agent_selection::explicit_agent(&f.ctx, None, "G1").await, Err(()));
     f.select("dm", "worker").await;
     f.select("global", "worker").await;
-    assert_eq!(agent_selection::explicit_agent(&f.ctx, None, "").await, Ok(None));
+    assert_eq!(agent_selection::explicit_agent(&f.ctx, None, "").await, Err(()));
+    assert!(crate::channel_routes::admit(&f.ctx, "discord", "A1", "discord:7101001001", "H1")
+        .await.is_none(), "a settings choice cannot create a grant");
     // Dedicated per-employee bot routing stays independent of /agent choices.
     assert_eq!(agent_selection::explicit_agent(&f.ctx, Some("worker"), "G1").await.unwrap().as_deref(), Some("worker"));
 }
@@ -879,10 +1247,150 @@ async fn discord_manage_guild_alone_cannot_select_any_employee() {
     for control in ["agent", "agent_select"] {
         let f = Fixture::new().await;
         f.ctx.channel_settings.set("discord", "G1", keys::DISCORD_AGENT_CHOICES, "[]").await.unwrap();
-        let data = json!({"type":if control == "agent" {2} else {3},"id":"control","token":f.token,"guild_id":"G1","channel_id":"C1","member":{"user":{"id":"H1"},"permissions":"32"},"data":if control == "agent" {json!({"name":"agent","options":[{"name":"name","value":"worker"}]})} else {json!({"custom_id":"duduclaw:agent_select","values":["worker"]})}});
-        Box::pin(handle_interaction(&data, "BOT", "A1", &reqwest::Client::new(), &f.token, &f.ctx, None)).await;
+        let reply = f.agent_control(control, "32").await;
+        assert_eq!(reply["type"], 4);
+        assert_eq!(reply["data"]["flags"], 64);
+        assert_eq!(reply["data"]["content"], agent_selection::CHOICES_UNAVAILABLE);
         assert_eq!(f.ctx.channel_settings.get("discord", "G1", keys::AGENT_OVERRIDE).await, None);
         f.no_model_or_cloud();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn discord_agent_preference_keeps_effective_routes_scoped() {
+    use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+
+    for control in ["agent", "agent_select"] {
+        let f = Fixture::new().await;
+        f.edit("main", |profile| {
+            profile["runtime"]["provider"] = toml::Value::String("codex".into());
+            profile["model"]["preferred"] = toml::Value::String("gpt-5.4".into());
+        })
+        .await;
+        *f.success_reply.lock().unwrap() = Some("有效路由由原員工回覆".into());
+
+        let home = &f.ctx.home_dir;
+        let users = UserDb::new(&home.join("users.db")).unwrap();
+        let manager = users
+            .find_verified_user_id_by_channel("discord", "H1")
+            .unwrap()
+            .unwrap();
+        let other = users
+            .create_user(
+                "other-discord@example.test",
+                "Other guild member",
+                "Synthetic-23456",
+                UserRole::Employee,
+            )
+            .unwrap();
+        users
+            .bind_channel_identity(&other.id, "discord", "H2", true)
+            .unwrap();
+        users
+            .bind_agent(&manager, "main", AccessLevel::Operator)
+            .unwrap();
+        users
+            .bind_agent(&manager, "worker", AccessLevel::Operator)
+            .unwrap();
+        users
+            .bind_agent(&other.id, "main", AccessLevel::Operator)
+            .unwrap();
+        let session = "discord:7101001001";
+        let (plan, digest) = crate::channel_routes::fixture_plan(
+            home,
+            "discord-preference-test",
+            &[
+                ("discord", "A1", session, "H1", &manager, "main"),
+                ("discord", "A1", session, "H2", &other.id, "main"),
+                ("discord", "A2", session, "H1", &manager, "worker"),
+            ],
+        );
+        let receipt = crate::channel_routes::apply(home, &plan, &digest).unwrap();
+        assert_eq!(receipt["state"], "current");
+        let store_before = std::fs::read(home.join("channel-routes-v1.json")).unwrap();
+        let current_routes = [
+            ("A1", "H1", "main"),
+            ("A1", "H2", "main"),
+            ("A2", "H1", "worker"),
+        ];
+        let mut leases = Vec::new();
+        for (app, sender, employee) in current_routes {
+            let route = crate::channel_routes::admit(&f.ctx, "discord", app, session, sender)
+                .await
+                .expect("existing exact route");
+            assert_eq!(route.agent(), employee);
+            leases.push(route);
+        }
+
+        if control == "agent_select" {
+            let menu = f.agent_control("agent_menu", "32").await;
+            assert_eq!(menu["type"], 4);
+            assert_eq!(menu["data"]["flags"], 64);
+            assert!(
+                menu["data"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("AI 員工偏好")
+            );
+            assert_eq!(
+                menu["data"]["components"][0]["components"][0]["options"][0]["value"],
+                "worker"
+            );
+            assert_eq!(
+                f.ctx
+                    .channel_settings
+                    .get("discord", "G1", keys::AGENT_OVERRIDE)
+                    .await,
+                None
+            );
+        }
+        let saved = f.agent_control(control, "32").await;
+        let content = saved["data"]["content"].as_str().unwrap();
+        assert!(content.contains("**worker**") && content.contains("目前的對話路由未變更"));
+        assert_eq!(
+            f.ctx
+                .channel_settings
+                .get("discord", "G1", keys::AGENT_OVERRIDE)
+                .await
+                .as_deref(),
+            Some("worker"),
+        );
+        assert_eq!(
+            std::fs::read(home.join("channel-routes-v1.json")).unwrap(),
+            store_before
+        );
+        assert_eq!(
+            crate::channel_routes::preview(home, None).unwrap()["revision"],
+            receipt["current_revision"]
+        );
+        for ((app, sender, employee), before) in current_routes.into_iter().zip(leases) {
+            let now = crate::channel_routes::admit(&f.ctx, "discord", app, session, sender)
+                .await
+                .unwrap();
+            assert_eq!(now.agent(), employee);
+            assert_eq!(now.stamp(), before.stamp());
+            assert!(before.current(&f.ctx).await);
+        }
+        for (app, conversation, sender) in [
+            ("A1", session, "H3"),
+            ("A2", session, "H2"),
+            ("A3", session, "H1"),
+            ("A1", "discord:thread:7101001001", "H1"),
+        ] {
+            assert!(
+                crate::channel_routes::admit(&f.ctx, "discord", app, conversation, sender)
+                    .await
+                    .is_none()
+            );
+        }
+        f.no_ordinary_effects(session).await;
+
+        f.message("一般訊息仍走原路由", None, true, false).await;
+        let calls = f.calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|call| !call.utility).count(), 1);
+        assert!(calls.iter().all(|call| call.agent == "main"));
+        assert!(f.final_bodies().contains("有效路由由原員工回覆"));
+        assert_eq!(f.cloud.counts(), [0, 0]);
     }
 }
 
@@ -890,24 +1398,275 @@ async fn discord_manage_guild_alone_cannot_select_any_employee() {
 async fn group_context_discord_keeps_accepted_chunk_on_later_failure() {
     let f = Fixture::new().await;
     crate::group_context::set(&f.ctx.home_dir, &crate::group_context::GroupConfig {
-        channel:"discord".into(), group_id:"C1".into(), scope_id:"G1".into(), max_messages:50, max_age_hours:24,
+        channel:"discord".into(), group_id:"7101001001".into(), scope_id:"G1".into(), max_messages:50, max_age_hours:24,
     }).unwrap();
     let turn = crate::channel_reply::group_buffer::GroupTurn::capture(
-        &f.ctx, true, "discord", "G1", "C1", None, "inbound", "H1", "Human", "question").await;
+        &f.ctx, true, "discord", "G1", "7101001001", None, "inbound", "H1", "Human", "question").await;
     let employee = crate::trigger_route::AnsweredBy {
-        id:"worker".into(), display_name:"Actual Worker".into(), via_trigger:false, session_id:"discord:C1".into(),
+        id:"worker".into(), display_name:"Actual Worker".into(), via_trigger:false, session_id:"discord:7101001001".into(),
     };
-    f.provider.enqueue_response("/channels/C1/messages", json!({"id":"accepted-chunk"}));
-    f.provider.enqueue_response("/channels/C1/messages", json!({"__status":503,"message":"retry later"}));
+    f.provider.enqueue_response("/channels/7101001001/messages", json!({"id":"accepted-chunk"}));
+    f.provider.enqueue_response("/channels/7101001001/messages", json!({"__status":503,"message":"retry later"}));
     let result = turn.delivery(&f.ctx, Some(&employee), None).scope(send_discord_message(
-        &reqwest::Client::new(), &f.token, "C1", json!({"content":"answer ".repeat(700)}),
+        &reqwest::Client::new(), &f.token, "7101001001", json!({"content":"answer ".repeat(700)}),
     )).await;
     assert!(result.is_err());
-    let rows = crate::group_context::read(&f.ctx.home_dir,"discord","C1",None,50,None).unwrap();
+    let rows = crate::group_context::read(&f.ctx.home_dir,"discord","7101001001",None,50,None).unwrap();
     let replies: Vec<_> = rows.iter().filter(|row| row.direction == "bot_reply").collect();
     assert_eq!(replies.len(),1);
     assert_eq!(replies[0].message_id,"accepted-chunk");
     assert_eq!(replies[0].sender_id,"worker");
     assert_eq!(replies[0].sender_name,"Actual Worker");
     assert!(replies[0].text.starts_with("answer "));
+}
+#[tokio::test(flavor = "current_thread")]
+async fn rm246_discord_ask_inherits_only_the_verified_parent_policy() {
+    const PARENT: &str = "100";
+    const CHILD: &str = "200";
+    const GUILD: &str = "500";
+    const ACTOR: &str = "H1";
+    const APP: &str = "A1";
+    const REPLY: &str = "父串授權測試回覆";
+
+    let f = Fixture::new().await;
+    let home = &f.ctx.home_dir;
+    let users = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+    let person = users
+        .find_verified_user_id_by_channel("discord", ACTOR)
+        .unwrap()
+        .unwrap();
+    users
+        .bind_agent(&person, "worker", duduclaw_auth::AccessLevel::Operator)
+        .unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(
+        home,
+        "discord-parent-ask",
+        &[("discord", APP, "discord:100", ACTOR, &person, "worker")],
+    );
+    crate::channel_routes::apply(home, &plan, &digest).unwrap();
+    f.ctx
+        .channel_settings
+        .set("discord", GUILD, keys::AUTO_THREAD, "true")
+        .await
+        .unwrap();
+    f.ctx
+        .channel_settings
+        .set("discord", GUILD, "allowed_channels", r#"["100"]"#)
+        .await
+        .unwrap();
+    let parent = crate::channel_routes::admit(&f.ctx, "discord", APP, "discord:100", ACTOR)
+        .await
+        .unwrap();
+    assert!(
+        crate::channel_routes::admit(&f.ctx, "discord", APP, "discord:thread:200", ACTOR)
+            .await
+            .is_none()
+    );
+    assert!(
+        discord_interaction_gate(&f.ctx, APP, GUILD, CHILD, ACTOR, "")
+            .await
+            .is_some()
+    );
+
+    let channel_metadata = |parent_id: &str| {
+        json!({
+            "id": CHILD, "guild_id": GUILD, "type": 11, "parent_id": parent_id,
+        })
+    };
+    f.provider
+        .enqueue_response("/channels/200", json!({"__status":404}));
+    f.provider
+        .enqueue_response("/channels/100/messages/200/threads", json!({"id":CHILD}));
+    f.provider
+        .enqueue_response("/channels/200", channel_metadata(PARENT));
+    let http = reqwest::Client::new();
+    let (_, _, child, _) = open_authorized_message_thread(
+        &f.ctx, &http, &f.token, APP, "BOT", GUILD, PARENT, CHILD, ACTOR, None, &parent,
+    )
+    .await
+    .unwrap();
+    assert!(crate::channel_routes::discord_threads::verified_source(
+        home, &child, PARENT, GUILD
+    ));
+    *f.success_reply.lock().unwrap() = Some(REPLY.into());
+
+    let run_ask = |id: &str| {
+        let event = json!({
+            "type": 2, "id": id, "token": f.token, "application_id": APP,
+            "channel_id": CHILD, "guild_id": GUILD,
+            "member": {"user":{"id": ACTOR}},
+            "data": {"name":"ask", "options":[{"name":"prompt","value":"回答測試問題"}]},
+        });
+        let f = &f;
+        let http = &http;
+        async move { handle_interaction(&event, "BOT", APP, http, &f.token, &f.ctx, None).await }
+    };
+
+    f.provider
+        .enqueue_response("/channels/200", channel_metadata(PARENT));
+    f.provider.enqueue_response(
+        &format!("/interactions/901/{}/callback", f.token),
+        json!({"__status":503}),
+    );
+    let before = f.provider.requests().len();
+    run_ask("901").await;
+    let after_failed_ack = f.provider.requests();
+    assert_eq!(
+        after_failed_ack[before..]
+            .iter()
+            .filter(|request| request.body["type"] == 5)
+            .count(),
+        1
+    );
+    assert!(
+        !after_failed_ack[before..]
+            .iter()
+            .any(|request| request.method == "PATCH")
+    );
+    f.no_model_or_cloud();
+
+    f.provider.enqueue_response("/channels/200", channel_metadata(PARENT));
+    let (observed, release) = f.provider.hold_response(
+        &format!("/api/v10/interactions/905/{}/callback", f.token),
+    );
+    let before = f.provider.requests().len();
+    let revoke_during_ack = async {
+        observed.await.unwrap();
+        f.ctx.channel_settings.set("discord", GUILD, "allowed_channels", r#"["999"]"#)
+            .await.unwrap();
+        release.send(()).unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(run_ask("905"), revoke_during_ack);
+    }).await.expect("fixture must observe and release the deferred ACK");
+    let during_ack = f.provider.requests();
+    assert_eq!(during_ack[before..].iter().filter(|request| request.body["type"] == 5).count(), 1);
+    assert!(!during_ack[before..].iter().any(|request| request.method == "PATCH"));
+    f.no_model_or_cloud();
+    f.ctx.channel_settings.set("discord", GUILD, "allowed_channels", r#"["100"]"#)
+        .await.unwrap();
+
+    f.provider
+        .enqueue_response("/channels/200", channel_metadata(PARENT));
+    let before = f.provider.requests().len();
+    run_ask("902").await;
+    let accepted = f.provider.requests();
+    let accepted = &accepted[before..];
+    let acks: Vec<_> = accepted
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.method == "POST" && request.body["type"] == 5)
+        .collect();
+    let edits: Vec<_> = accepted
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| {
+            request.method == "PATCH" && request.path.ends_with("/messages/@original")
+        })
+        .collect();
+    assert_eq!(acks.len(), 1);
+    assert_eq!(edits.len(), 1);
+    assert!(acks[0].0 < edits[0].0);
+    assert!(edits[0].1.body.to_string().contains(REPLY));
+    f.worker_called_once(true, REPLY);
+    let call_count = f
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| !call.utility)
+        .count();
+
+    for (request_id, reported_parent) in [("903", "999"), ("904", PARENT)] {
+        if request_id == "904" {
+            f.ctx
+                .channel_settings
+                .set("discord", GUILD, "allowed_channels", r#"["999"]"#)
+                .await
+                .unwrap();
+        }
+        f.provider
+            .enqueue_response("/channels/200", channel_metadata(reported_parent));
+        let before = f.provider.requests().len();
+        run_ask(request_id).await;
+        assert!(
+            f.provider.requests()[before..]
+                .iter()
+                .all(|request| request.method == "GET")
+        );
+        assert_eq!(
+            f.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| !call.utility)
+                .count(),
+            call_count
+        );
+        assert_eq!(f.cloud.counts(), [0, 0]);
+    }
+}
+
+
+#[tokio::test(flavor = "current_thread")]
+async fn rm246_discord_unbound_ask_setup_uses_exact_thread_and_live_policy() {
+    use crate::channel_routes::LiveTransportCheck;
+
+    const CHILD: &str = "200";
+    const GUILD: &str = "500";
+    const SESSION: &str = "discord:thread:200";
+    let f = Fixture::new().await;
+    let http = reqwest::Client::new();
+    let settings = &f.ctx.channel_settings;
+    settings.set("discord", GUILD, "allowed_channels", r#"["200"]"#).await.unwrap();
+    settings.set("discord", "global", keys::ALLOWED_USERS, r#"["H1","discord:thread:200"]"#)
+        .await.unwrap();
+    assert!(crate::channel_routes::admit(&f.ctx, "discord", "A1", SESSION, "H1")
+        .await.is_none());
+
+    for (request, blocked, expected_posts) in [
+        ("910", "[]", 1),
+        ("911", r#"["discord:thread:200"]"#, 0),
+    ] {
+        settings.set("discord", "global", keys::BLOCKED_USERS, blocked).await.unwrap();
+        f.provider.enqueue_response(
+            "/channels/200", json!({"id": CHILD, "type": 11, "guild_id": GUILD, "parent_id": "100"}),
+        );
+        let event = json!({
+            "type": 2, "id": request, "token": f.token, "application_id": "A1",
+            "channel_id": CHILD, "guild_id": GUILD, "member": {"user": {"id": "H1"}},
+            "data": {"name": "ask", "options": [{"name": "prompt", "value": "測試"}]},
+        });
+        let before = f.provider.requests().len();
+        handle_interaction(&event, "BOT", "A1", &http, &f.token, &f.ctx, None).await;
+        let calls = f.provider.requests();
+        let calls = &calls[before..];
+        assert_eq!(calls.iter().filter(|r| r.method == "GET").count(), 1);
+        let posts: Vec<_> = calls.iter().filter(|r| r.method == "POST").collect();
+        assert_eq!(posts.len(), expected_posts);
+        for post in posts {
+            assert!(post.path.ends_with("/callback"));
+            assert_eq!(post.body["type"], 4);
+            assert_eq!(post.body["data"]["flags"], 64);
+            assert_eq!(post.body["data"]["content"], crate::channel_routes::SETUP_NOTICE);
+        }
+        assert!(!calls.iter().any(|r| r.method == "PATCH"));
+    }
+
+    settings.set("discord", "global", keys::BLOCKED_USERS, "[]").await.unwrap();
+    let access = Arc::new(AskSetupNoticeAccess {
+        ctx: f.ctx.clone(),
+        access: StatusAccess::new("A1", CHILD, "H1", GUILD, None),
+        session: SESSION.into(),
+    });
+    assert!(access.valid().await);
+    let before = f.provider.requests().len();
+    settings.set("discord", GUILD, "allowed_channels", r#"["999"]"#).await.unwrap();
+    let sent = crate::channel_routes::check_transport(access, send_interaction_response(
+        &http, "912", &f.token, 4,
+        Some(json!({"content": crate::channel_routes::SETUP_NOTICE, "flags": 64})),
+    )).await;
+    assert!(!sent);
+    assert_eq!(f.provider.requests().len(), before);
+    f.no_model_or_cloud();
 }

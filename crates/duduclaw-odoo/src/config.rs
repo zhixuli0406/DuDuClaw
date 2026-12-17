@@ -107,6 +107,36 @@ pub fn feature_module_for_model(model: &str) -> Option<&'static str> {
 pub const FEATURE_MODULES: &[&str] = &["crm", "sale", "inventory", "accounting", "project", "hr"];
 
 impl OdooConfig {
+    pub fn transport(&self) -> Result<crate::rpc::Protocol, &'static str> {
+        self.protocol.parse()
+    }
+
+    pub fn uses_json2(&self) -> bool {
+        self.transport() == Ok(crate::rpc::Protocol::Json2)
+    }
+
+    pub fn credential_fields(&self) -> Result<(&'static str, &'static str), &'static str> {
+        match (self.transport()?, self.auth_method.as_str()) {
+            (_, "api_key") => Ok(("api_key", "api_key_enc")),
+            (crate::rpc::Protocol::JsonRpc, "password") => Ok(("password", "password_enc")),
+            _ => Err("Invalid Odoo authentication method for this protocol"),
+        }
+    }
+
+    pub fn encrypted_credential(&self) -> Result<&str, &'static str> {
+        match self.credential_fields()?.0 {
+            "api_key" => Ok(&self.api_key_enc),
+            _ => Ok(&self.password_enc),
+        }
+    }
+
+    pub fn same_credential_scope(&self, other: &Self) -> bool {
+        matches!((self.transport(), other.transport()), (Ok(a), Ok(b)) if a == b)
+            && self.url == other.url && self.db == other.db && self.username == other.username
+            && self.auth_method == other.auth_method
+            && self.allow_private_network == other.allow_private_network
+    }
+
     /// Whether the 功能模組 switch for `module` (one of [`FEATURE_MODULES`]) is on.
     pub fn feature_enabled(&self, module: &str) -> bool {
         match module {
@@ -235,4 +265,27 @@ api_key_enc = "encrypted_key_here"
         assert!(!config.features_project);
         assert!(!config.features_hr);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn credential_reuse_is_bound_to_the_complete_connection_scope() {
+    let base = OdooConfig {
+        url: "https://fixture.example/odoo".into(), db: "fixture_db".into(),
+        username: "odoo-fixture".into(), ..Default::default()
+    };
+    let legacy_alias = OdooConfig { protocol: "JSONRPC".into(), ..base.clone() };
+    assert!(base.same_credential_scope(&legacy_alias));
+    for changed in [
+        OdooConfig { protocol: "json2".into(), ..base.clone() },
+        OdooConfig { url: "https://other.example/odoo".into(), ..base.clone() },
+        OdooConfig { db: "other_db".into(), ..base.clone() },
+        OdooConfig { username: "other-user".into(), ..base.clone() },
+        OdooConfig { auth_method: "password".into(), ..base.clone() },
+        OdooConfig { allow_private_network: true, ..base.clone() },
+    ] {
+        assert!(!base.same_credential_scope(&changed));
+    }
+    let unknown = OdooConfig { protocol: "unknown".into(), ..base };
+    assert!(!unknown.same_credential_scope(&unknown));
 }

@@ -119,10 +119,16 @@ pub(super) async fn authorize_current(agent_dir: &Path, principal_context: Optio
                 (None, None)
             }
         };
-        super::boot::record_authorization_at_generation(human.home, agent, human.user, human.epoch, lane,
+        let attendance = proof.routed().then(|| super::runtime::HostAttendance::new(
+            proof.clone(), agent.clone(), turn.clone(),
+        ));
+        let mut authorization = super::boot::record_authorization_at_generation(
+            human.home, agent, human.user, human.epoch, lane,
             super::HostTurn { identity: crate::isolation_egress::RunTurnIdentity {
                 turn, approval_session: Some(session) }, metadata: Some(metadata), principal_context,
-                egress_turn, background: None }, expiry, None, generation)
+                egress_turn, background: None }, expiry, None, generation)?;
+        authorization.attendance = attendance;
+        Ok(authorization)
     }).await
 }
 

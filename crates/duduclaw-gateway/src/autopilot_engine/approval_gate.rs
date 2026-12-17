@@ -254,12 +254,14 @@ impl AutopilotEngine {
             crate::autopilot_scope::check(&self.home_dir, rule, Some(step), fields, run.event_origin())
         { return Err(DEPARTMENT_CONTAINMENT_SKIP.into()); }
         let broker = self.approval_broker.as_ref().ok_or("核准服務沒有接上")?;
+        let odoo=run.event_name==crate::odoo_events::assignee::TRIGGER;
+        let frozen=if odoo {crate::odoo_events::assignee::for_card(&frozen,fields)?}else{frozen};
         let dispatch = FrozenDispatch {
             dispatch_id: uuid::Uuid::new_v4().to_string(),
             rule_id: run.rule_id.clone(), rule_name: run.rule_name.clone(),
             rule_hash: run.rule_hash.clone(), event: run.event_name.clone(),
             event_ref: run.event_ref.clone(),
-            source_agent: fields.get("agent_id").and_then(Value::as_str).map(str::to_owned),
+            source_agent: if odoo && fields.contains_key("authorization"){None}else{fields.get("agent_id").and_then(Value::as_str).map(str::to_owned)},
             action: frozen,
         };
         let ttl = crate::approval::DEFAULT_TTL_SECONDS;
@@ -371,6 +373,22 @@ impl AutopilotEngine {
         };
         match rec.status {
             ApprovalStatus::Pending => {
+                if let Ok(card) = self.card_matches(&row, &rec)
+                    && matches!(card.action, gate::FrozenAction::CreateTask { .. } | gate::FrozenAction::DraftMail { .. })
+                {
+                    match self.store.get_rule(&row.rule_id).await {
+                        Err(_) => return false,
+                        Ok(Some(rule)) if rule.enabled && gate::rule_revision_hash(&rule) == row.rule_hash => {}
+                        _ => {
+                            // A concurrent approval still goes through the execution fence.
+                            if !matches!(broker.withdraw(&id, "system:autopilot_stale").await, Ok(true)) {
+                                return false;
+                            }
+                            return self.settle(&row, DISPATCH_AWAITING, RESULT_STALE,
+                                "規則或執行帳號已變更，已撤回核准單", true).await;
+                        }
+                    }
+                }
                 // Expiry = deny: let the broker flip a stale card; the next
                 // tick settles it as `expired`.
                 if rec.is_stale(chrono::Utc::now()) {
@@ -415,6 +433,78 @@ impl AutopilotEngine {
                 return self.settle(row, DISPATCH_AWAITING, RESULT_APPROVAL_ERROR, &why, true).await;
             }
         };
+        // Serialize this draft with recovery. No SQLite or authority lease
+        // is held across account discovery or the external draft operation.
+        let mut mail_provider: Option<Arc<dyn draft_mail::Provider>> = None;
+        let _draft_lock = if let gate::FrozenAction::DraftMail { draft } = &dispatch.action {
+            let Ok(lock) = draft_mail::claimed(&self.home_dir, &row.dispatch_id) else { return false; };
+            if row.detail.is_some() {
+                self.retire(broker, rec, row, "unexpected_receipt").await;
+                return self.settle(row, DISPATCH_AWAITING, RESULT_UNCERTAIN, "草稿已有結果紀錄，請核對信箱", true).await;
+            }
+            if !draft_mail::belongs(row, draft) || decision_window_check(rec, chrono::Utc::now()).is_err() {
+                self.retire(broker, rec, row, "invalid_draft").await;
+                return self.settle(row, DISPATCH_AWAITING, RESULT_STALE, "草稿核准已過期或不符", true).await;
+            }
+            Some(lock)
+        } else { None };
+        // Read without a writer transaction. The fence below must see this
+        // same revision before the single account snapshot can be used.
+        let authority = if let Some(index) = row.step_index.filter(|_| row.run_id.is_some()) {
+            let rule = match self.store.get_rule(&row.rule_id).await {
+                Ok(Some(rule)) if rule.enabled && gate::rule_revision_hash(&rule) == row.rule_hash => rule,
+                Err(_) => return false,
+                _ => {
+                    self.retire(broker, rec, row, "stale").await;
+                    return self.settle(row, DISPATCH_AWAITING, RESULT_STALE,
+                        "規則或執行帳號已變更，動作沒有執行", true).await;
+                }
+            };
+            let Ok(actions) = super::runs::steps_action(&rule) else {
+                self.retire(broker, rec, row, "invalid_action").await;
+                return self.settle(row, DISPATCH_AWAITING, RESULT_APPROVAL_ERROR,
+                    "無法確認規則步驟，動作沒有執行", true).await;
+            };
+            if let gate::FrozenAction::DraftMail { draft } = &dispatch.action {
+                let authorized = match self.task_authority(&rule, &actions, index, true).await {
+                    Ok(Some(proof)) => proof.dashboard_admin(rec.decided_by.as_deref())
+                        && usize::try_from(index).ok().and_then(|i| actions.get(i)).is_some_and(|step|
+                            step["provider"] == draft.provider && step["mailbox"] == draft.mailbox
+                            && step["target_agent"] == draft.target_agent && step["to"] == draft.to
+                            && draft_mail::identity(&self.home_dir, step).ok().as_ref() == Some(&draft.identity_digest))
+                        && gate::task_owner(&rule) == Some(draft.owner_user_id.as_str()),
+                    Err(task_action::AccessFailure::Retry(_)) => return false,
+                    _ => false,
+                };
+                if authorized {
+                    #[cfg(test)]
+                    { mail_provider = self.synthetic_drafts.clone(); }
+                    #[cfg(not(test))]
+                    { mail_provider = draft_mail::provider(&self.home_dir, draft).await.ok()
+                        .map(|api| Arc::new(api) as Arc<dyn draft_mail::Provider>); }
+                }
+                if mail_provider.is_none() {
+                    self.retire(broker, rec, row, "mail_denied").await;
+                    return self.settle(row, DISPATCH_AWAITING, RESULT_FAILURE, "無法核對草稿信箱或授權", true).await;
+                }
+            }
+            match self.task_authority(&rule, &actions, index, true).await {
+                Ok(proof) => proof,
+                Err(task_action::AccessFailure::Retry(error)) => {
+                    warn!(%error, "autopilot: task authority unavailable before approval claim");
+                    return false;
+                }
+                Err(task_action::AccessFailure::Denied(_)) => {
+                    self.retire(broker, rec, row, "scope_denied").await;
+                    if matches!(&dispatch.action, gate::FrozenAction::CreateTask { .. }) {
+                        return self.settle(row, DISPATCH_AWAITING, RESULT_FAILURE,
+                            "建立任務的交辦權限不足，動作沒有執行", false).await;
+                    }
+                    return self.settle(row, DISPATCH_AWAITING, RESULT_SKIPPED,
+                        DEPARTMENT_CONTAINMENT_SKIP, false).await;
+                }
+            }
+        } else { None };
         // 2. Single-use claim of the ledger row.
         match self.store.transition_dispatch(&row.dispatch_id, DISPATCH_AWAITING, DISPATCH_EXECUTING).await {
             Ok(true) => {}
@@ -438,6 +528,7 @@ impl AutopilotEngine {
         let (fence, rule) = match self.store.fence_rule(&row.rule_id).await {
             Ok(taken) => taken,
             Err(e) => {
+                drop(authority);
                 // Cannot tell: release the claim (nothing consumed, nothing
                 // ran) and retry on the next tick.
                 warn!(dispatch_id = %row.dispatch_id, error = %e, "autopilot: rule fence failed before execution");
@@ -457,6 +548,7 @@ impl AutopilotEngine {
         };
         if let Some(why) = stale {
             drop(fence);
+            drop(authority);
             self.retire(broker, rec, row, "stale").await;
             return self
                 .settle(row, DISPATCH_EXECUTING, RESULT_STALE, &format!("{why}，已核准的動作沒有執行"), true)
@@ -466,12 +558,14 @@ impl AutopilotEngine {
         //     the decision (and never with a decision time in the future).
         if let Err(why) = decision_window_check(rec, chrono::Utc::now()) {
             drop(fence);
+            drop(authority);
             self.retire(broker, rec, row, "too_old").await;
             return self.settle(row, DISPATCH_EXECUTING, RESULT_EXPIRED, why, true).await;
         }
         // 3c. The rule's circuit breaker, as it is now.
         if self.breaker_blocks_execution(&row.rule_id).await {
             drop(fence);
+            drop(authority);
             self.retire(broker, rec, row, "breaker_open").await;
             return self
                 .settle(
@@ -486,25 +580,29 @@ impl AutopilotEngine {
         // 3d. Autonomy pauses still narrow at execution time.
         if let Err(pause) = self.autonomy_check_frozen(&dispatch) {
             drop(fence);
+            drop(authority);
             self.retire(broker, rec, row, "autonomy_paused").await;
             return self.settle(row, DISPATCH_EXECUTING, RESULT_SKIPPED, &pause, false).await;
         }
         // 3e. Run cancellation and department scope narrow an approval too.
         // All run facts come from the fence connection, never the store mutex.
         let rule = rule.as_ref().expect("unchanged rule checked above");
+        let mut task_run = None;
         let scope = if let Some(run_id) = &row.run_id {
-            let run = row.step_index.and_then(|index| {
-                match fence.approval_run(run_id, index, &row.dispatch_id) {
-                    Ok(run) => run,
-                    Err(error) => {
-                        warn!(dispatch_id = %row.dispatch_id, %error, "autopilot: fenced run read failed closed");
-                        None
-                    }
+            let run = match row.step_index.map(|index| fence.approval_run(run_id, index, &row.dispatch_id)).transpose() {
+                Ok(run) => run.flatten(),
+                Err(error) => {
+                    drop(fence);
+                    drop(authority);
+                    warn!(dispatch_id = %row.dispatch_id, %error, "autopilot: fenced run read deferred");
+                    let _ = self.store.transition_dispatch(&row.dispatch_id, DISPATCH_EXECUTING, DISPATCH_AWAITING).await;
+                    return false;
                 }
-            });
+            };
             let Some(run) = run.filter(|run| run.rule_id == row.rule_id && run.rule_hash == row.rule_hash
                 && run.owner_department == rule.owner_department) else {
                 drop(fence);
+                drop(authority);
                 self.retire(broker, rec, row, "stale_run").await;
                 return self.settle(row, DISPATCH_EXECUTING, RESULT_STALE,
                     "流程已取消或已變更，已核准的步驟沒有執行", true).await;
@@ -514,6 +612,67 @@ impl AutopilotEngine {
             match (fields, actions) {
                 (Ok(fields), Ok(actions)) => {
                     let step = usize::try_from(run.step_index).ok().and_then(|index| actions.get(index));
+                    let needs_proof = actions.iter().take(usize::try_from(run.step_index).unwrap_or_default().saturating_add(1))
+                        .any(|action| matches!(action["type"].as_str(), Some("create_task" | "draft_mail")));
+                    if needs_proof != authority.is_some() {
+                        drop(fence);
+                        drop(authority);
+                        self.retire(broker, rec, row, "scope_denied").await;
+                        return self.settle(row, DISPATCH_EXECUTING, RESULT_SKIPPED,
+                            DEPARTMENT_CONTAINMENT_SKIP, false).await;
+                    }
+                    if step.is_some_and(|s| s["type"] == "draft_mail")
+                        || matches!(&dispatch.action, gate::FrozenAction::DraftMail { .. }) {
+                        let exact = if let (Some(step), gate::FrozenAction::DraftMail { draft }) = (step, &dispatch.action) {
+                            let perception = sanitize_perception_fields(&fields, &self.home_dir);
+                            let effective = perception.as_ref().map(|(f, _)| f).unwrap_or(&fields);
+                            let banner = perception.as_ref().and_then(|(_, b)| b.as_deref());
+                            let matches = match fence.matches_intent(&run, &draft_mail::binding(draft), "draft_mail") {
+                                Ok(value) => value,
+                                Err(_) => {
+                                    drop(fence);
+                                    drop(authority);
+                                    let _ = self.store.transition_dispatch(&row.dispatch_id, DISPATCH_EXECUTING, DISPATCH_AWAITING).await;
+                                    return false;
+                                }
+                            };
+                            matches && mail_provider.is_some()
+                                && authority.as_ref().is_some_and(|p| p.dashboard_admin(rec.decided_by.as_deref()))
+                                && draft_mail::prepare(&self.home_dir, rule, &run, step, effective, banner)
+                                    .as_ref().ok() == Some(&dispatch.action)
+                        } else { false };
+                        if !exact {
+                            drop(fence);
+                            drop(authority);
+                            self.retire(broker, rec, row, "draft_changed").await;
+                            return self.settle(row, DISPATCH_EXECUTING, RESULT_STALE, "郵件草稿或授權已變更", true).await;
+                        }
+                    }
+                    if let gate::FrozenAction::CreateTask { owner_user_id, .. } = &dispatch.action {
+                        let binding = task_action::intent(&dispatch.action, true).ok()
+                            .and_then(|value| serde_json::to_string(&value).ok());
+                        let matches = match binding.map(|value| fence.matches_task_intent(&run, &value)).transpose() {
+                            Ok(value) => value == Some(true),
+                            Err(error) => {
+                                drop(fence);
+                                drop(authority);
+                                warn!(dispatch_id = %row.dispatch_id, %error, "autopilot: task binding read deferred");
+                                let _ = self.store.transition_dispatch(&row.dispatch_id, DISPATCH_EXECUTING, DISPATCH_AWAITING).await;
+                                return false;
+                            }
+                        };
+                        if gate::task_owner(rule) != Some(owner_user_id.as_str())
+                            || !step.is_some_and(|s| s["type"] == "create_task" && crate::approval::rule_requires_approval(s))
+                            || !matches
+                        {
+                            drop(fence);
+                            drop(authority);
+                            self.retire(broker, rec, row, "stale").await;
+                            return self.settle(row, DISPATCH_EXECUTING, RESULT_STALE,
+                                "建立任務的執行帳號或內容已變更", true).await;
+                        }
+                        task_run = Some(run.clone());
+                    }
                     match step {
                         Some(step) => crate::autopilot_scope::check(&self.home_dir, rule, Some(step), &fields, run.event_origin()),
                         None => crate::autopilot_scope::ScopeDecision::Deny { reason: "step missing".into() },
@@ -526,37 +685,87 @@ impl AutopilotEngine {
         };
         if let crate::autopilot_scope::ScopeDecision::Deny { .. } = scope {
             drop(fence);
+            drop(authority);
             self.retire(broker, rec, row, "scope_denied").await;
             return self.settle(row, DISPATCH_EXECUTING, RESULT_SKIPPED, DEPARTMENT_CONTAINMENT_SKIP, false).await;
         }
         // 4. Consume the approval (approved → invalidated) — the point of no
         //    return — still under the fence.
         let reason = format!("{}{}", gate::CONSUMED_PREFIX, row.dispatch_id);
-        let consumed = broker.consume_autopilot_approval(rec, &reason).await;
+        let protected = authority.is_some();
+        let consumed = broker.consume_autopilot_approval_with(rec, &reason, |tx| {
+            match (&authority, &task_run, &dispatch.action) {
+                (Some(proof), Some(run), gate::FrozenAction::CreateTask { .. }) => {
+                    self.publish_approved_task(rule, run, &dispatch.action, proof, tx).map(Some)
+                }
+                (_, _, gate::FrozenAction::CreateTask { .. }) => Err("missing approved task binding".into()),
+                (Some(proof), _, _) => proof.publish(|| crate::approval::commit_live_write(tx)).map(|_| None),
+                (None, _, _) => crate::approval::commit_live_write(tx).map(|_| None),
+            }
+        }).await;
         if let Err(e) = fence.release() {
             // Nothing was written under the fence; the decision stands.
             warn!(dispatch_id = %row.dispatch_id, error = %e, "autopilot: rule fence release failed");
         }
-        match consumed {
-            Ok(true) => {}
-            Ok(false) => {
+        drop(authority);
+        let task_id = match consumed {
+            Ok(Some(task_id)) => task_id,
+            Ok(None) => {
                 return self
                     .settle(row, DISPATCH_EXECUTING, RESULT_APPROVAL_ERROR, "核准單已被使用或已變更，動作沒有執行", true)
                     .await;
+            }
+            Err(e) if protected => {
+                // A pre-commit refusal leaves the card approved. Only that
+                // state can be reclaimed. A consumed card needs exact recovery.
+                warn!(error = %e, "autopilot: rechecking task-backed approval after publication error");
+                match broker.get(&rec.id).await {
+                    Ok(Some(current)) if current.status == ApprovalStatus::Approved => {
+                        let _ = self.store.transition_dispatch(&row.dispatch_id, DISPATCH_EXECUTING, DISPATCH_AWAITING).await;
+                    }
+                    Err(_) => {}
+                    _ => {
+                        drop(_draft_lock);
+                        self.recover_executing(broker, row).await;
+                    }
+                }
+                return false;
             }
             Err(e) => {
                 return self
                     .settle(row, DISPATCH_EXECUTING, RESULT_APPROVAL_ERROR, &format!("無法使用核准單：{e}"), true)
                     .await;
             }
+        };
+        if row.event_name==crate::odoo_events::assignee::TRIGGER {
+            // Only a permission receipt. The durable runner must still seal the
+            // exact message and the dispatcher must perform the live ACL read.
+            return self.settle(row,DISPATCH_EXECUTING,RESULT_SUCCESS,"已核准，待派發前複驗",false).await;
         }
-        // 5. Perform exactly the frozen action, once.
+        // 5. Task publication was staged before consumption. No authority
+        // lease spans an external notification or other unbounded delivery.
         let who = rec.decided_by.as_deref().unwrap_or("unknown");
         let queue_id = row.run_id.as_deref().zip(row.step_index)
             .map(|(run_id, index)| super::runs::queue_id(run_id, index));
-        let outcome = self.perform_action_with_queue_id(&dispatch.action, queue_id.as_deref(), chrono::Utc::now(), Some(rule)).await;
+        if let gate::FrozenAction::DraftMail { draft } = &dispatch.action {
+            let saved = match mail_provider {
+                Some(api) => draft_mail::save(&self.store, row, draft, api.as_ref()).await,
+                None => Err("missing draft provider".into()),
+            };
+            return match saved {
+                Ok(detail) => self.settle(row, DISPATCH_EXECUTING, RESULT_SUCCESS, &detail, false).await,
+                Err(_) => self.settle(row, DISPATCH_EXECUTING, RESULT_UNCERTAIN,
+                    "草稿結果未確認，請核對信箱。不會自動重建或寄送。", true).await,
+            };
+        }
+        let outcome = if task_id.is_some() {
+            Ok(task_id)
+        } else {
+            self.perform_action_with_queue_id(&dispatch.action, queue_id.as_deref(), chrono::Utc::now(), Some(rule)).await.map(|()| None)
+        };
         let (result, detail) = match &outcome {
-            Ok(()) => (RESULT_SUCCESS, format!("已由 {who} 核准並執行（{}）", row.event_name)),
+            Ok(Some(task_id)) => (RESULT_SUCCESS, format!("已由 {who} 核准，任務 {task_id}")),
+            Ok(None) => (RESULT_SUCCESS, format!("已由 {who} 核准並執行（{}）", row.event_name)),
             Err(e) => (RESULT_FAILURE, format!("已由 {who} 核准，但執行失敗：{e}")),
         };
         info!(
@@ -591,6 +800,9 @@ impl AutopilotEngine {
             .into_iter()
             .flatten()
         {
+            // A redacted card has no employee identity. The live owner's
+            // actual employee is checked by scope under the rule fence below.
+            if dispatch.event==crate::odoo_events::assignee::TRIGGER && agent=="$odoo_assignee"{continue;}
             autonomy_gate::check(&self.home_dir, agent, AutonomyPath::Autopilot)
                 .map_err(|pause| format!("autonomy paused: {pause}"))?;
         }
@@ -676,6 +888,19 @@ impl AutopilotEngine {
     }
 
     async fn recover_executing(&self, broker: &ApprovalBroker, row: &AutopilotDispatchRow) {
+        let mail = serde_json::from_str::<Value>(&row.frozen_json)
+            .is_ok_and(|v| v["action"]["type"] == "draft_mail");
+        let _draft_lock = if mail {
+            let Ok(lock) = draft_mail::claimed(&self.home_dir, &row.dispatch_id) else { return; };
+            Some(lock)
+        } else { None };
+        let fresh;
+        let row = if mail {
+            let Ok(Some(live)) = self.store.get_dispatch(&row.dispatch_id).await else { return; };
+            if live.state != DISPATCH_EXECUTING { return; }
+            fresh = live;
+            &fresh
+        } else { row };
         let rec = match row.approval_id.as_deref() {
             Some(id) => match broker.get(&ApprovalId::from(id.to_string())).await {
                 Ok(rec) => rec,
@@ -692,10 +917,19 @@ impl AutopilotEngine {
             // Back to awaiting; the resumer re-checks everything (including
             // the execution window).
             Some(rec) if rec.status == ApprovalStatus::Approved => {
+                if mail && row.detail.is_some() {
+                    self.retire(broker, &rec, row, "unexpected_receipt").await;
+                    self.settle(row, DISPATCH_EXECUTING, RESULT_UNCERTAIN, "核准和草稿紀錄不符，請核對信箱", true).await;
+                    return;
+                }
                 let restored = self
                     .store
                     .transition_dispatch(&row.dispatch_id, DISPATCH_EXECUTING, DISPATCH_AWAITING)
                     .await;
+                if let Err(error) = &restored {
+                    warn!(%error, "autopilot: unconsumed approval still needs recovery");
+                    return;
+                }
                 if !matches!(restored, Ok(true)) {
                     self.retire(broker, &rec, row, "recovery").await;
                     self.settle(row, DISPATCH_EXECUTING, RESULT_APPROVAL_ERROR,
@@ -709,6 +943,56 @@ impl AutopilotEngine {
                 if rec.status == ApprovalStatus::Invalidated
                     && rec.invalidated_reason.as_deref() == Some(consumed.as_str()) =>
             {
+                if row.event_name==crate::odoo_events::assignee::TRIGGER && self.card_matches(row,&rec).is_ok() {
+                    self.settle(row,DISPATCH_EXECUTING,RESULT_SUCCESS,"已核准，待派發前複驗",false).await;
+                    return;
+                }
+                if let Ok(card) = self.card_matches(row, &rec)
+                    && let gate::FrozenAction::DraftMail { draft } = &card.action
+                    && draft_mail::confirmed(row, draft)
+                {
+                    let steps = match self.store.list_run_steps(&draft.run_id).await {
+                        Ok(steps) => steps,
+                        Err(_) => return,
+                    };
+                    let bound = steps.iter().any(|s| s.step_index == draft.step_index && s.step_type == "draft_mail"
+                        && s.dispatch_id.as_deref() == Some(row.dispatch_id.as_str())
+                        && s.detail.as_deref() == Some(draft_mail::binding(draft).as_str()));
+                    if bound {
+                        self.settle(row, DISPATCH_EXECUTING, RESULT_SUCCESS, row.detail.as_deref().unwrap_or_default(), false).await;
+                        return;
+                    }
+                }
+                if let Ok(card) = self.card_matches(row, &rec)
+                    && let Ok(intent) = task_action::intent(&card.action, true)
+                    && let Some((run_id, index)) = row.run_id.as_deref().zip(row.step_index)
+                {
+                    let run = match self.store.get_run(run_id).await {
+                        Ok(run) => run,
+                        Err(error) => {
+                            warn!(%error, "cannot recover automation task run");
+                            return;
+                        }
+                    };
+                    match self.task_store.autopilot_task_receipt(run_id, index).await {
+                        Ok(Some(receipt)) if run.as_ref().is_some_and(|run|
+                            run.rule_id == row.rule_id && run.rule_hash == row.rule_hash
+                            && run.step_index == index && intent.digest(run) == receipt.intent_sha256) => {
+                            let detail = if receipt.task_exists {
+                                format!("已從回執確認任務 {}", receipt.task_id)
+                            } else {
+                                format!("已從回執確認原任務 {} 曾建立並已移除", receipt.task_id)
+                            };
+                            self.settle(row, DISPATCH_EXECUTING, RESULT_SUCCESS, &detail, false).await;
+                            return;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            warn!(%error, dispatch_id = %row.dispatch_id, "cannot recover an automation task receipt");
+                            return;
+                        }
+                    }
+                }
                 error!(dispatch_id = %row.dispatch_id, rule_id = %row.rule_id,
                     "autopilot: gateway stopped while an approved action was executing — outcome unknown, not re-run");
                 self.settle(

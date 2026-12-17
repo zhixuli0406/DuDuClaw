@@ -92,10 +92,9 @@ pub struct SequenceSpec {
 }
 
 /// Event names a `SequenceStep.event` may legally reference — mirrors every
-/// variant `AutopilotEngine::AutopilotEvent::event_name()` can produce,
-/// **except** `cep_trigger` itself (the synthetic trigger this module emits
-/// is deliberately excluded so a sequence rule can never match on its own
-/// output and form a feedback loop).
+/// event bus variant that can participate in a sequence. This excludes the
+/// synthetic `cep_trigger` and private approval lifecycle deliveries, which
+/// only enter the ordinary rules path with a durable receipt.
 pub const KNOWN_EVENT_NAMES: &[&str] = &[
     "task_created",
     "task_updated",

@@ -20,6 +20,9 @@ SCRIPT = ROOT / "scripts/package-linux-release.py"
 SPEC = importlib.util.spec_from_file_location("linux_release", SCRIPT)
 PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
+NOTICE_SPEC = importlib.util.spec_from_file_location("linux_vendor_notices", ROOT / "scripts/linux_vendor_notices.py")
+NOTICES = importlib.util.module_from_spec(NOTICE_SPEC)
+NOTICE_SPEC.loader.exec_module(NOTICES)
 DELIVERY_SPEC = importlib.util.spec_from_file_location("protected_linux_delivery", ROOT / "scripts/protected_linux_delivery.py")
 DELIVERY = importlib.util.module_from_spec(DELIVERY_SPEC)
 DELIVERY_SPEC.loader.exec_module(DELIVERY)
@@ -89,9 +92,33 @@ class LinuxReleaseTests(unittest.TestCase):
                     source = PACKAGE.ARCHIVE_ALIASES.get(name, name)
                     self.assertEqual(bundle.extractfile(entry).read(), (self.binaries / source).read_bytes())
                 self.assertIn("python/example.py", bundle.getnames())
+                prefix = str(NOTICES.DESTINATION) + "/"
+                self.assertEqual({name for name in bundle.getnames() if name.startswith(prefix)},
+                                 {prefix + name for name in NOTICES.FILES})
+                for name, data in NOTICES.source_notices().items():
+                    member = bundle.getmember(prefix + name)
+                    self.assertTrue(member.isfile())
+                    self.assertEqual(bundle.extractfile(member).read(), data)
                 self.assertFalse(any("fixture" in name for name in bundle.getnames()))
+            NOTICES.verify_archive(archive)
             self.assertEqual(Path(str(archive) + ".sha256").read_text(),
                              f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+
+    def test_vendor_notice_guard_refuses_missing_duplicate_and_changed_members(self):
+        notices = NOTICES.source_notices()
+        first = NOTICES.FILES[0]
+        for reason in ("missing", "duplicate", "changed"):
+            with self.subTest(reason=reason):
+                archive = self.root / f"{reason}.tar.gz"
+                with tarfile.open(archive, "w:gz") as bundle:
+                    NOTICES.add_to_archive(bundle, {
+                        name: data + b" " if name == first and reason == "changed" else data
+                        for name, data in notices.items() if name != first or reason != "missing"
+                    })
+                    if reason == "duplicate":
+                        NOTICES.add_to_archive(bundle, {first: notices[first]})
+                with self.assertRaises(ValueError):
+                    NOTICES.verify_archive(archive)
 
     def test_release_archive_refuses_external_prebuilt_test_gateway(self):
         gateway = self.binaries / "duduclaw"

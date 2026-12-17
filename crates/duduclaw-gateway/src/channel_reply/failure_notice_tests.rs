@@ -28,23 +28,51 @@ async fn assert_notice(ctx: &ReplyContext, sid: &str, reason: TurnFailureReason,
 }
 
 #[tokio::test]
+
 async fn removed_explicit_agent_never_creates_or_changes_a_conversation() {
-    let (_home, ctx) = fixture();
     for existing in [false, true] {
-        let sid = if existing { "telegram:existing" } else { "telegram:new" };
+        let (home, ctx) = fixture();
+        let sid = if existing { "telegram:7102001001" } else { "telegram:7102001002" };
+        let account = "notice-bot";
+        crate::trigger_route::tests::write_agent(
+            &home.path().join("agents"), "removed", "Removed fixture", "", "specialist", "",
+        );
+        ctx.registry.write().await.scan().await.unwrap();
+        crate::channel_reply::entry_gate_test_helpers::bind_fixture_channel_route(
+            home.path(), "telegram", account, sid, "sender", "removed",
+        );
+        let route = crate::channel_routes::admit(&ctx, "telegram", account, sid, "sender").await.unwrap();
+        assert!(route.matches("telegram", account, sid, "sender"));
+        assert!(route.current(&ctx).await);
+        assert_eq!(route.agent(), "removed");
+        let stored_session = route.session_id();
         if existing {
             ctx.session_manager.get_or_create(sid, "default").await.unwrap();
             ctx.session_manager.append_message(sid, "user", "old question", 1).await.unwrap();
             ctx.session_manager.append_message(sid, "assistant", "old answer", 1).await.unwrap();
         }
+        std::fs::remove_file(home.path().join("agents/removed/agent.toml")).unwrap();
+        assert!(!route.current(&ctx).await, "a removed profile must invalidate its route");
         let before = ctx.session_manager.webchat_history(sid).await.unwrap();
-        let (reply, failed) = track_failure(super::super::inner::build_reply_with_session_inner(
-            "question", &ctx, Some("removed"), sid, "sender", None,
+        let (reply, failed) = track_failure(crate::channel_routes::scope(Some(route.clone()),
+            super::super::inner::build_reply_with_session_inner(
+                "question", &ctx, Some("removed"), sid, "sender", None,
+            ),
         )).await;
         assert!(!failed, "a display notice must not change the transport failure signal");
-        assert_eq!(reply, SELECTED_AGENT_UNAVAILABLE);
         assert_eq!(ctx.session_manager.webchat_history(sid).await.unwrap().len(), before.len());
         assert_eq!(ctx.session_manager.session_agent(sid).await.unwrap().as_deref(), existing.then_some("default"));
+        assert!(ctx.session_manager.session_agent(&stored_session).await.unwrap().is_none());
+        // The removed profile has already invalidated the exact route. The
+        // inner setup text is not a transport authorization or a named reply.
+        assert_eq!(reply, crate::channel_routes::SETUP_NOTICE);
+        assert!(!reply.contains(SELECTED_AGENT_UNAVAILABLE));
+        let guarded = crate::channel_routes::guarded(
+            &ctx, Some(&route), account,
+            build_guarded_reply_for_agent("question", &ctx, "removed", sid, "sender", None),
+        ).await;
+        assert!(guarded.text.is_empty());
+        assert!(!guarded.still_valid().await);
     }
 }
 
@@ -173,31 +201,161 @@ async fn notice_language_follows_the_existing_global_fixed_message_setting() {
 }
 
 #[tokio::test]
+async fn ordinary_unbound_channels_refuse_before_the_failure_notice_seam() {
+    for channel in ["line", "telegram", "discord"] {
+        let (home, ctx) = fixture();
+        crate::trigger_route::tests::write_agent(
+            &home.path().join("agents"),
+            "worker",
+            "Worker",
+            "@worker",
+            "main",
+            "",
+        );
+        ctx.registry.write().await.scan().await.unwrap();
+        let users = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let user = users
+            .create_user(
+                "unbound-notice@example.test",
+                "Unbound member",
+                "Synthetic-234567",
+                duduclaw_auth::UserRole::Employee,
+            )
+            .unwrap();
+        users
+            .bind_channel_identity(&user.id, channel, "sender", true)
+            .unwrap();
+        users
+            .bind_agent(&user.id, "worker", duduclaw_auth::AccessLevel::Operator)
+            .unwrap();
+        let mut seam = crate::agent_channels::e2e_seam::arm_waiting(home.path());
+        let sid = format!("{channel}:unbound");
+        assert!(
+            crate::channel_routes::admit(&ctx, channel, "unbound-notice-app", &sid, "sender")
+                .await
+                .is_none()
+        );
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            build_guarded_reply_for_agent("question", &ctx, "worker", &sid, "sender", None),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{channel}: an unbound turn did not stop before the seam"));
+        assert!(
+            reply.text.starts_with(crate::channel_routes::SETUP_NOTICE),
+            "{channel}: {}",
+            reply.text
+        );
+        assert!(
+            matches!(
+                seam.entered.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "{channel}"
+        );
+        assert!(
+            ctx.session_manager
+                .session_agent(&sid)
+                .await
+                .unwrap()
+                .is_none(),
+            "{channel}"
+        );
+        assert!(
+            ctx.session_manager
+                .webchat_history(&sid)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{channel}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn all_channels_record_post_contract_empty_output_and_adapter_panic_once() {
     use futures_util::FutureExt;
     for channel in ["line", "telegram", "discord", "webchat"] {
         for panic in [false, true] {
             let (home, ctx) = fixture();
-            crate::trigger_route::tests::write_agent(&home.path().join("agents"), "worker", "Worker", "@worker", "main", "");
-            std::fs::write(home.path().join("config.toml"), "[general]\ndefault_agent='worker'\n").unwrap();
+            crate::trigger_route::tests::write_agent(
+                &home.path().join("agents"),
+                "worker",
+                "Worker",
+                "@worker",
+                "main",
+                "",
+            );
+            std::fs::write(
+                home.path().join("config.toml"),
+                "[general]\ndefault_agent='worker'\n",
+            )
+            .unwrap();
             ctx.registry.write().await.scan().await.unwrap();
             let mut seam = crate::agent_channels::e2e_seam::arm_waiting(home.path());
             crate::agent_channels::e2e_seam::empty_or_panicking_reply(home.path(), panic);
-            let sid = format!("{channel}:adapter");
+            let sid = match channel {
+                "telegram" | "discord" => format!("{channel}:7102001003"),
+                _ => format!("{channel}:adapter"),
+            };
+            let account = format!("{channel}-notice-app");
+            let route = if channel != "webchat" {
+                crate::channel_reply::entry_gate_test_helpers::bind_fixture_channel_route(
+                    home.path(),
+                    channel,
+                    &account,
+                    &sid,
+                    "sender",
+                    "worker",
+                );
+                let route = crate::channel_routes::admit(&ctx, channel, &account, &sid, "sender")
+                    .await
+                    .unwrap();
+                assert!(route.matches(channel, &account, &sid, "sender"));
+                assert!(route.current(&ctx).await);
+                assert_eq!(route.agent(), "worker");
+                Some(route)
+            } else {
+                None
+            };
+            let stored_session = route.as_ref().map_or_else(
+                || sid.clone(), crate::channel_routes::InboundRoute::session_id,
+            );
             // Both public guarded entry points cover the full adapter scope.
-            let work = async {
+            let work = crate::channel_routes::scope(route, async {
                 if channel == "line" {
                     build_guarded_reply_with_session("question", &ctx, &sid, "sender", None).await
                 } else {
-                    build_guarded_reply_for_agent("question", &ctx, "worker", &sid, "sender", None).await
+                    build_guarded_reply_for_agent("question", &ctx, "worker", &sid, "sender", None)
+                        .await
                 }
-            };
-            let (result, ()) = tokio::join!(std::panic::AssertUnwindSafe(work).catch_unwind(), async {
-                seam.entered.recv().await.unwrap().release.send(()).unwrap();
             });
+            let mut work = Box::pin(std::panic::AssertUnwindSafe(work).catch_unwind());
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let entered = tokio::select! {
+                    received = seam.entered.recv() => received.expect("model seam closed before entry"),
+                    _ = work.as_mut() => panic!("{channel}, panic={panic}: finished before entering the seam"),
+                };
+                assert_eq!(entered.session_id, stored_session);
+                entered.release.send(()).unwrap();
+                work.await
+            }).await.unwrap_or_else(|_| panic!("{channel}, panic={panic}: empty/panic seam did not settle"));
             assert_eq!(result.is_err(), panic);
-            if let Ok(reply) = result { assert!(reply.text.is_empty()); }
-            assert_notice(&ctx, &sid, TurnFailureReason::Internal, 1).await;
+            match result {
+                Ok(reply) => assert!(reply.text.is_empty()),
+                Err(payload) => assert_eq!(
+                    payload.downcast_ref::<&str>().copied(),
+                    Some("adapter panic after user persistence"),
+                ),
+            }
+            assert_notice(&ctx, &stored_session, TurnFailureReason::Internal, 1).await;
+            let model_history = ctx.session_manager.get_messages(&stored_session).await.unwrap();
+            if stored_session != sid {
+                assert!(ctx.session_manager.webchat_history(&sid).await.unwrap().is_empty());
+            }
+            assert_eq!(model_history.len(), 1, "{channel}, panic={panic}");
+            assert_eq!(model_history[0].role, "user");
+            assert_eq!(model_history[0].content, "Hello");
         }
     }
 }

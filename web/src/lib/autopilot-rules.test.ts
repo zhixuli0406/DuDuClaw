@@ -1,7 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import {
   CONDITION_OPS,
+  taskDescriptionBytes,
+  taskDescriptionLimit,
   FORM_ACTION_TYPES,
+  PROTECTED_TRIGGER_ACTION_TYPES,
   FORM_TRIGGER_EVENTS,
   LEGACY_TRIGGER_EVENTS,
   SERVER_TRIGGER_EVENTS,
@@ -28,7 +31,8 @@ import {
 const SERVER_CREATE_TRIGGERS = [
   'task_created', 'task_updated', 'task_status_changed', 'activity_new',
   'channel_message', 'agent_idle', 'run_at_risk', 'os_file',
-  'os_frontmost', 'tick', 'security_event', 'odoo_event', 'mcp_event', 'drive_file',
+  'os_frontmost', 'tick', 'security_event', 'odoo_event', 'odoo_assignee', 'mcp_event', 'drive_file',
+  'approval_created', 'approval_resolved', 'vendor_budget_reached', 'delivery_failed',
 ];
 const SERVER_LEGACY_TRIGGERS = ['cron_tick'];
 const SERVER_KNOWN_TRIGGERS = [...SERVER_CREATE_TRIGGERS, ...SERVER_LEGACY_TRIGGERS];
@@ -37,6 +41,8 @@ const SERVER_REQUIRED: Record<string, string[]> = {
   notify: ['channel', 'chat_id', 'text'],
   run_skill: ['target_agent', 'skill_name'],
   proactive_notify: ['channel', 'chat_id', 'text'],
+  create_task: ['target_agent', 'title'],
+  draft_mail: ['target_agent', 'provider', 'mailbox', 'to', 'subject', 'body'],
 };
 const ENGINE_OPS = ['eq', 'neq', 'in', 'not_in', 'gt', 'gte', 'lt', 'lte', 'contains', 'starts_with'];
 const DRIVE_WATCH_IDS = ['fixture-watch'];
@@ -74,11 +80,17 @@ function serverAccepts(payload: Record<string, unknown>): string | null {
   }
   const action = payload.action as Record<string, unknown>;
   if (!action || typeof action !== 'object') return 'action must be a JSON object';
-  const req = SERVER_REQUIRED[action.type as string];
-  if (!req) return `unknown action.type '${String(action.type)}'`;
-  for (const k of req) {
-    if (typeof action[k] !== 'string' || !(action[k] as string)) {
-      return `action.${k} is required for type '${String(action.type)}'`;
+  const steps = action.type === 'steps' ? action.steps : [action];
+  if (!Array.isArray(steps) || steps.length < 1 || steps.length > 5) return 'invalid steps';
+  for (const step of steps) {
+    if (step.type === 'draft_mail' && (action.type !== 'steps' || step.require_approval !== true)) return 'draft requires approval';
+    if (step.type === 'create_task' && action.type !== 'steps') return 'create_task must be a step';
+    const req = SERVER_REQUIRED[step.type as string];
+    if (!req) return `unknown action.type '${String(step.type)}'`;
+    for (const k of req) {
+      if (typeof step[k] !== 'string' || !step[k]) {
+        return `action.${k} is required for type '${String(step.type)}'`;
+      }
     }
   }
   return null;
@@ -104,6 +116,8 @@ function filledForm(trigger: string, actionType: FormActionType): RuleFormState 
       conditions: driveConditionRows(DRIVE_WATCH_IDS[0], ['created', 'modified'], 'application/'),
     } : {}),
     steps: [{ ...emptyStep(actionType, 'sales-lead'),
+      provider: 'codrive', mailbox: 'sales@example.test', to: 'customer@example.test', subject: 'Update', body: 'Review',
+      taskTitle: 'Follow up', taskDescription: 'Review the existing task',
       prompt: 'Handle {task.title}',
       skillName: 'weekly-report',
       channel: 'line',
@@ -128,11 +142,67 @@ describe('mirrored server constants', () => {
   });
 });
 
+describe('protected event actions', () => {
+  it.each(['delegate', 'run_skill'] as const)('binds %s only at runtime for Odoo', type => {
+    const form = filledForm('odoo_assignee', type);
+    form.steps[0].targetAgent = 'unrelated';
+    const result = buildCreatePayload(form);
+    expect(result.issues).toEqual([]);
+    expect(result.payload?.action).toMatchObject({ type: 'steps', steps: [{ type, target_agent: '$odoo_assignee' }] });
+    form.steps.unshift(emptyStep('wait', 'unrelated'));
+    form.steps[1].requireApproval = true;
+    form.screen = { mode: 'local' };
+    expect(buildCreatePayload(form).payload?.action).toMatchObject({
+      screen: { mode: 'local' }, steps: [{ type: 'wait' }, { type, target_agent: '$odoo_assignee', require_approval: true }],
+    });
+    form.steps.push(filledForm('odoo_assignee', 'delegate').steps[0]);
+    expect(buildCreatePayload(form).issues).toEqual([]);
+    form.steps.push(filledForm('odoo_assignee', 'notify').steps[0]);
+    expect(buildCreatePayload(form).payload).toBeNull();
+  });
+
+  it('never reuses the dynamic selector as a static employee', () => {
+    const form = filledForm('odoo_event', 'delegate');
+    form.steps[0].targetAgent = '$odoo_assignee';
+    expect(buildCreatePayload(form).payload).toBeNull();
+  });
+  it('limits the step picker to employee queues and waits', () => {
+    expect([...PROTECTED_TRIGGER_ACTION_TYPES]).toEqual(['delegate', 'run_skill', 'wait']);
+  });
+
+  it.each(['approval_created', 'approval_resolved', 'vendor_budget_reached', 'delivery_failed'])(
+    '%s allows a wait before delegation but refuses another approval or a task later in the workflow',
+    trigger => {
+      const form = filledForm(trigger, 'delegate');
+      form.steps.unshift(emptyStep('wait', 'sales-lead'));
+      expect(buildAction(form).issues).toEqual([]);
+      form.steps[1].requireApproval = true;
+      expect(buildAction(form).issues).toEqual([{ kind: 'approvalQueueStep', step: 1 }]);
+      form.steps[1] = filledForm(trigger, 'create_task').steps[0];
+      expect(buildAction(form).issues).toEqual([{ kind: 'approvalQueueStep', step: 1 }]);
+    },
+  );
+
+  it.each([
+    ['vendor_budget_reached', 'budgetScreen'], ['delivery_failed', 'deliveryScreen'],
+  ])('rejects a retained screen on a %s rule', (trigger, kind) => {
+    const form = filledForm(trigger, 'delegate');
+    form.screen = { mode: 'local' };
+    expect(buildAction(form).issues).toEqual([{ kind }]);
+  });
+});
+
 describe('buildCreatePayload — every offered trigger × action', () => {
   for (const trigger of FORM_TRIGGER_EVENTS) {
     for (const actionType of FORM_ACTION_TYPES) {
       it(`${trigger} → ${actionType} is accepted by the server`, () => {
         const { payload, issues } = buildCreatePayload(filledForm(trigger, actionType), { driveWatchIds: DRIVE_WATCH_IDS });
+        if (['odoo_assignee', 'approval_created', 'approval_resolved', 'vendor_budget_reached', 'delivery_failed'].includes(trigger)
+          && (actionType === 'notify' || actionType === 'create_task' || actionType === 'draft_mail')) {
+          expect(payload).toBeNull();
+          expect(issues).toEqual([{ kind: 'approvalQueueStep', step: 0 }]);
+          return;
+        }
         expect(issues).toEqual([]);
         expect(payload).not.toBeNull();
         expect(serverAccepts(payload as unknown as Record<string, unknown>)).toBeNull();
@@ -527,5 +597,87 @@ describe('execution windows and skill parameters', () => {
     expect(buildAction(form, context).issues).toContainEqual({ kind: 'paramSyntax', step: 0, row: 0 });
     form.steps[0].params[0].value = '{{task.title}}';
     expect(buildAction(form).issues).toContainEqual({ kind: 'paramFieldsUnavailable', step: 0, row: 0 });
+  });
+});
+
+describe('create_task content', () => {
+  it('round trips exact UTF-8 limits, optional description and approval', () => {
+    const limit = taskDescriptionBytes('task_created');
+    expect(limit).toBe(15832);
+    const state = filledForm('task_created', 'create_task');
+    const title = '任'.repeat(132) + '🐾';
+    const description = '文'.repeat(Math.floor(limit / 3)) + 'x'.repeat(limit % 3);
+    Object.assign(state.steps[0], { taskTitle: title, taskDescription: description, requireApproval: true });
+    const step = { type: 'create_task', target_agent: 'sales-lead', title, description, require_approval: true };
+    const action = { type: 'steps', steps: [step] };
+    expect(buildCreatePayload(state).payload?.action).toEqual(action);
+    const saved = { ...TEMPLATE_RULE, action };
+    const reopened = formStateFromRule(saved);
+    expect(buildUpdatePayload(reopened, saved).fields).toEqual({});
+    reopened.steps[0].taskDescription += 'x';
+    expect(buildUpdatePayload(reopened, saved).fields).toBeNull();
+    reopened.steps[0].taskDescription = '';
+    expect(buildUpdatePayload(reopened, saved).fields?.action).toEqual({
+      type: 'steps', steps: [{ ...step, description: '' }],
+    });
+    state.steps[0].taskDescription = '';
+    expect(buildCreatePayload(state).payload).not.toBeNull();
+  });
+
+  it.each([['mcp_event', 15827], ['drive_file', 15832], ['agent_idle', 16000]] as const)(
+    'reserves the fixed notice for %s', (event, bytes) => {
+      const state = filledForm(event, 'create_task');
+      state.steps[0].taskDescription = 'x'.repeat(bytes);
+      expect(buildAction(state).issues).toEqual([]);
+      state.steps[0].taskDescription += 'x';
+      expect(buildAction(state).issues).toContainEqual({ kind: 'taskContent', step: 0 });
+    },
+  );
+
+  it.each(['', '   ', 'a\nb', '\ttitle', 'a\u0085b', '任'.repeat(133) + 'xx'])('rejects invalid title %s', title => {
+    const state = filledForm('task_created', 'create_task');
+    state.steps[0].taskTitle = title;
+    expect(buildCreatePayload(state).payload).toBeNull();
+  });
+});
+
+describe('sequence task description budget', () => {
+  it.each([
+    ['agent_idle', 'task_created', false, 15832],
+    ['task_created', 'mcp_event', false, 15827],
+    ['mcp_event', 'agent_idle', true, 15827],
+    ['task_updated', 'mcp_event', true, 15832],
+    ['agent_idle', 'task_created', true, 16000],
+    ['mcp_event', 'agent_idle', false, 16000],
+  ] as const)('uses first=%s then=%s negate=%s', (first, then, negate, bytes) => {
+    const sequence = { first: { event: first }, then: { event: then }, within_secs: 60, negate };
+    const saved: AutopilotRule = { ...TEMPLATE_RULE, trigger_event: 'cron_tick', sequence,
+      action: buildAction(filledForm('task_created', 'create_task')).action };
+    const state = formStateFromRule(saved);
+    expect(taskDescriptionLimit(state)).toBe(bytes);
+    expect(state.triggerEvent).toBe('cron_tick');
+    state.steps[0].taskDescription = '文'.repeat(Math.floor(bytes / 3)) + 'x'.repeat(bytes % 3);
+    const updated = buildUpdatePayload(state, saved);
+    expect(updated.issues).toEqual([]);
+    expect(updated.fields?.action).toBeDefined();
+    expect(updated.fields).not.toHaveProperty('trigger_event');
+    expect(updated.fields).not.toHaveProperty('sequence');
+    state.steps[0].taskDescription += 'x';
+    expect(buildUpdatePayload(state, saved)).toEqual({ fields: null, issues: [{ kind: 'taskContent', step: 0 }] });
+  });
+});
+
+describe('draft_mail', () => {
+  it.each(['codrive', 'gmail'])('pins the %s mailbox and per-message approval', provider => {
+    const state = filledForm('task_created', 'draft_mail');
+    Object.assign(state.steps[0], { provider, body: '完整內容\n第二行' });
+    const { action, issues } = buildAction(state);
+    expect(issues).toEqual([]);
+    expect(action).toMatchObject({ type: 'steps', steps: [{ provider, require_approval: true, mailbox: 'sales@example.test',
+      to: 'customer@example.test', body: '完整內容\n第二行' }] });
+    for (const change of [{ provider: 'other' }, { requireApproval: false }, { mailbox: '' },
+      { to: 'two@example.test,another@example.test' }, { subject: 'a\nb' }, { body: '  ' }]) {
+      expect(buildAction({ ...state, steps: [{ ...state.steps[0], ...change }] }).issues.length).toBeGreaterThan(0);
+    }
   });
 });

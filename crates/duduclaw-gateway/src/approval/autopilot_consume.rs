@@ -24,11 +24,20 @@ impl ApprovalBroker {
     /// withdrawn, edited) — do nothing. `Err`: store failure, or the card's
     /// employee incarnation no longer matches (the card is invalidated).
     pub async fn consume_autopilot_approval(&self, rec: &ApprovalRecord, reason: &str) -> Result<bool, String> {
+        self.consume_autopilot_approval_with(rec, reason, commit_live_write).await.map(|v| v.is_some())
+    }
+
+    /// The callback commits only the already checked, single-use decision.
+    /// A refused final authority check drops the transaction without consuming.
+    pub(crate) async fn consume_autopilot_approval_with<T>(
+        &self, rec: &ApprovalRecord, reason: &str,
+        publish: impl FnOnce(rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
         if rec.action_kind != crate::autopilot_approval::ACTION_KIND
             || rec.request_kind != RequestKind::Approval
             || rec.binding.is_some()
         {
-            return Ok(false);
+            return Ok(None);
         }
         let reason = duduclaw_core::truncate_chars(reason, 200);
         let mut conn = self.store.conn.lock().await;
@@ -44,7 +53,7 @@ impl ApprovalBroker {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let Some(stored) = stored else { return Ok(false) };
+        let Some(stored) = stored else { return Ok(None) };
         let home = self.store.db_path.as_deref().and_then(duduclaw_core::private_sqlite::database_home);
         if let Err((why, message)) = super::store::card_consumable(home, &rec.agent_id, stored) {
             tx.execute(
@@ -59,7 +68,8 @@ impl ApprovalBroker {
             .execute(
                 "UPDATE approvals SET status='invalidated', invalidated_reason=?1
                  WHERE id=?2 AND status='approved' AND action_kind=?3 AND agent_id=?4
-                   AND payload=?5 AND created_at=?6 AND ttl_seconds=?7 AND binding_json IS NULL",
+                   AND payload=?5 AND created_at=?6 AND ttl_seconds=?7 AND binding_json IS NULL
+                   AND (?8=0 OR (decided_by IS ?9 AND decided_at IS ?10))",
                 params![
                     reason,
                     rec.id.as_str(),
@@ -68,11 +78,14 @@ impl ApprovalBroker {
                     rec.payload.to_string(),
                     rec.created_at,
                     rec.ttl_seconds,
+                    rec.payload[crate::autopilot_approval::PAYLOAD_KEY]["action"]["type"] == "draft_mail",
+                    rec.decided_by,
+                    rec.decided_at,
                 ],
             )
             .map_err(|e| e.to_string())?;
-        commit_live_write(tx)?;
-        Ok(n == 1)
+        if n != 1 { return Ok(None); }
+        publish(tx).map(Some)
     }
 
     /// Every `autopilot_action` card (any status) whose payload names

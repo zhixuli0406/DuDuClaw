@@ -316,6 +316,20 @@ impl CronStore {
         commit_write(tx)
     }
 
+    pub(crate) fn read_delivery_schedule(home: &Path, id: &str) -> Result<Option<CronTaskRow>, String> {
+        use rusqlite::OpenFlags;
+        verify_io()?;
+        let path = home.join("cron_tasks.db");
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            _ => return Err("scheduled delivery store unavailable".into()),
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+            .map_err(|e| e.to_string())?;
+        read_cron_row(&conn, id)
+    }
+
     /// Open (or create) the cron store at `<home>/cron_tasks.db` and initialize the schema.
     pub fn open(home_dir: &Path) -> Result<Self, String> {
         verify_io()?;
@@ -371,6 +385,15 @@ impl CronStore {
             WHERE cron_id=NEW.id; END;")
             .map_err(|e| e.to_string())?;
 
+        // A proof minted from a live routed turn may authorize one new Cron
+        // record. Keep the binding after removal to prevent proof reuse.
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS cron_routed_sources_v1(
+            cron_id TEXT PRIMARY KEY,
+            proof TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL,
+            generation INTEGER NOT NULL DEFAULT 1
+        );").map_err(|error| format!("init cron route sources: {error}"))?;
+
         // v1.8.22 migration — add notify_* columns for cron-result channel
         // delivery (issue #15). v1.8.23 adds cron_timezone for Level 2 of
         // issue #16. SQLite does not support IF NOT EXISTS on ALTER TABLE
@@ -411,7 +434,29 @@ impl CronStore {
             CREATE INDEX IF NOT EXISTS idx_cron_scoped_creator ON cron_tasks(created_by_user_id,enabled);
             CREATE INDEX IF NOT EXISTS idx_cron_scoped_actor ON cron_tasks(scoped_by_user_id,enabled);
             CREATE INDEX IF NOT EXISTS idx_cron_scoped_principal ON cron_tasks(on_behalf_of,enabled);
-            CREATE INDEX IF NOT EXISTS idx_cron_scoped_agent ON cron_tasks(agent_id,enabled);")
+            CREATE INDEX IF NOT EXISTS idx_cron_scoped_agent ON cron_tasks(agent_id,enabled);
+            CREATE TRIGGER IF NOT EXISTS cron_routed_source_generation_v1 AFTER UPDATE ON cron_tasks
+            WHEN OLD.enabled IS NOT NEW.enabled
+                OR OLD.name IS NOT NEW.name
+                OR OLD.agent_id IS NOT NEW.agent_id
+                OR OLD.cron IS NOT NEW.cron
+                OR OLD.task IS NOT NEW.task
+                OR OLD.cron_timezone IS NOT NEW.cron_timezone
+                OR OLD.trigger_kind IS NOT NEW.trigger_kind
+                OR OLD.condition_script IS NOT NEW.condition_script
+                OR OLD.watch_command IS NOT NEW.watch_command
+                OR OLD.notify_channel IS NOT NEW.notify_channel
+                OR OLD.notify_chat_id IS NOT NEW.notify_chat_id
+                OR OLD.notify_thread_id IS NOT NEW.notify_thread_id
+                OR OLD.notify_sender IS NOT NEW.notify_sender
+                OR OLD.notify_origin IS NOT NEW.notify_origin
+                OR OLD.notify_origin_proof IS NOT NEW.notify_origin_proof
+                OR OLD.on_behalf_of IS NOT NEW.on_behalf_of
+                OR OLD.created_by_user_id IS NOT NEW.created_by_user_id
+                OR OLD.scoped_by_user_id IS NOT NEW.scoped_by_user_id
+            BEGIN
+                UPDATE cron_routed_sources_v1 SET generation=generation+1 WHERE cron_id=OLD.id;
+            END;")
             .map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -494,21 +539,7 @@ impl CronStore {
     pub async fn get(&self, id: &str) -> Result<Option<CronTaskRow>, String> {
         let conn = self.conn.lock().await;
         verify_io()?;
-        let row = conn
-            .query_row(
-                "SELECT id, name, agent_id, cron, task, enabled,
-                        created_at, updated_at, last_run_at, last_status, last_error,
-                        run_count, failure_count,
-                        notify_channel, notify_chat_id, notify_thread_id,
-                        cron_timezone,
-                        trigger_kind, condition_script, condition_state, watch_command, on_behalf_of, created_by_user_id, scoped_by_user_id, notify_sender, notify_origin, last_delivery_status, last_delivery_reason, notify_origin_proof
-                 FROM cron_tasks WHERE id = ?1",
-                params![id],
-                row_to_cron_task,
-            )
-            .optional()
-            .map_err(|e| format!("get cron task: {e}"))?;
-        Ok(row)
+        read_cron_row(&conn, id)
     }
 
     pub async fn get_by_name(&self, name: &str) -> Result<Option<CronTaskRow>, String> {
@@ -535,6 +566,7 @@ impl CronStore {
 
     /// Insert a new row. Fails if `id` already exists.
     pub async fn insert(&self, row: &CronTaskRow) -> Result<(), String> {
+        let route_proof = self.verified_creation_route(row);
         let mut guard = self.conn.lock().await;
         let tx = begin_write(&mut guard)?;
         // F6h writer gate (protected mode only): no schedule for a tombstoned label.
@@ -542,7 +574,48 @@ impl CronStore {
         scoped::check_write(&tx, row)?;
         scoped::record_creation(&tx, row, None)?;
         insert_cron_row(&tx, row)?;
+        if let Some(proof) = route_proof {
+            tx.execute(
+                "INSERT INTO cron_routed_sources_v1(cron_id,proof,created_at) VALUES (?1,?2,?3)",
+                params![row.id, proof, row.created_at],
+            ).map_err(|_| "could not bind the verified Cron source")?;
+        }
         commit_write(tx)
+    }
+
+    fn verified_creation_route(&self, row: &CronTaskRow) -> Option<String> {
+        if row.notify_channel.as_deref() != Some("googlechat") { return None; }
+        let home = self.db_path.parent()?;
+        let recipient = duduclaw_core::recipient_policy::channel_recipient(
+            "googlechat", row.notify_chat_id.as_deref()?,
+        )?;
+        let (proof, route) = crate::recipient_guard::origin::verify_scheduled_route(
+            home, &row.agent_id, &recipient, row.notify_origin_proof.as_deref(),
+        ).ok()?;
+        (row.notify_origin.as_deref() == Some(recipient.as_str())
+            && row.on_behalf_of.as_deref() == Some(format!("user:{}", proof.user_id).as_str())
+            && row.notify_thread_id.as_deref().is_none_or(|thread| {
+                crate::googlechat_conversation::thread_from_session(route.conversation()) == Some(thread)
+            })).then_some(proof.id)
+    }
+
+    pub(crate) async fn has_routed_source(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().await;
+        verify_io()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cron_routed_sources_v1 WHERE cron_id=?1)",
+            [id], |record| record.get(0),
+        ).map_err(|error| format!("read cron route source: {error}"))
+    }
+
+    pub(crate) async fn routed_source_generation(&self, row: &CronTaskRow) -> Result<Option<i64>, String> {
+        let Some(proof) = row.notify_origin_proof.as_deref() else { return Ok(None); };
+        let conn = self.conn.lock().await;
+        verify_io()?;
+        conn.query_row(
+            "SELECT generation FROM cron_routed_sources_v1 WHERE cron_id=?1 AND proof=?2 AND created_at=?3",
+            params![row.id, proof, row.created_at], |record| record.get(0),
+        ).optional().map_err(|error| format!("read cron route source: {error}"))
     }
 
     pub(crate) async fn insert_scoped(&self, row: &CronTaskRow) -> Result<(), String> {
@@ -1078,6 +1151,19 @@ fn commit_write(tx: rusqlite::Transaction<'_>) -> Result<(), String> {
 fn verify_io() -> Result<(), String> {
     duduclaw_mcp_boundary::io_authority::verify_before_io()
         .map_err(|_| "cron authority unavailable".to_owned())
+}
+
+fn read_cron_row(conn: &Connection, id: &str) -> Result<Option<CronTaskRow>, String> {
+    conn.query_row(
+        "SELECT id, name, agent_id, cron, task, enabled,
+                        created_at, updated_at, last_run_at, last_status, last_error,
+                        run_count, failure_count,
+                        notify_channel, notify_chat_id, notify_thread_id,
+                        cron_timezone,
+                        trigger_kind, condition_script, condition_state, watch_command, on_behalf_of, created_by_user_id, scoped_by_user_id, notify_sender, notify_origin, last_delivery_status, last_delivery_reason, notify_origin_proof
+                 FROM cron_tasks WHERE id = ?1",
+        [id], row_to_cron_task,
+    ).optional().map_err(|e| format!("get cron task: {e}"))
 }
 
 pub(crate) fn row_to_cron_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<CronTaskRow> {

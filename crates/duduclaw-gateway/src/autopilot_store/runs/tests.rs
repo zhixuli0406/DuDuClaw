@@ -422,27 +422,41 @@ fn run_states_are_closed_and_timestamps_have_fixed_precision() {
 }
 
 #[tokio::test]
-async fn reset_running_step_requires_current_live_lease() {
+async fn recovering_queue_keeps_first_start_across_repeated_reclaims() {
     let home = tempfile::tempdir().unwrap();
     let store = AutopilotStore::open(home.path()).unwrap();
-    insert(&store, "r", 2).await;
+    let (mut row, mut steps) = run("r", "rule", 2);
+    row.gateway_origin = true;
+    steps[0].detail = Some("delegate_unstarted_v1".into());
+    store.insert_run(&row, &steps, now()).await.unwrap();
     assert!(store.claim_run("r", "old", now()).await.unwrap());
-    assert!(!store.reset_running_step("r", 0, "old", now()).await.unwrap());
+    let active = store.get_run("r").await.unwrap().unwrap();
+    {
+        let fence = store.writer_fence().await.unwrap();
+        assert!(!fence.running_queue_step(&active, "old", now(), None).unwrap());
+    }
     assert!(store.mark_step_running("r", 0, "old", now()).await.unwrap());
-    assert!(!store.reset_running_step("r", 0, "other", now()).await.unwrap());
-    assert!(!store.reset_running_step("r", 1, "old", now()).await.unwrap());
-    let later = now() + Duration::seconds(RUN_LEASE_SECS + 1);
-    assert!(!store.reset_running_step("r", 0, "old", later).await.unwrap());
-    assert!(store.reclaim_expired_run("r", "new", later).await.unwrap());
-    assert!(!store.reset_running_step("r", 0, "old", later).await.unwrap());
-    assert!(store.reset_running_step("r", 0, "new", later).await.unwrap());
-    let steps = store.list_run_steps("r").await.unwrap();
-    assert_eq!(steps[0].state, STEP_PENDING);
-    assert!(steps[0].started_at.is_none());
-    assert!(store.mark_step_running("r", 0, "new", later).await.unwrap());
-    assert!(store.complete_step("r", "new", 0, STEP_DONE, None, None,
-        RunNext::Continue { step_index: 1 }, later).await.unwrap());
-    assert!(!store.reset_running_step("r", 0, "new", later).await.unwrap());
+    drop(store);
+    for (i, owner) in [(1, "second"), (2, "third")] {
+        let store = AutopilotStore::open(home.path()).unwrap();
+        let later = now() + Duration::seconds(i * (RUN_LEASE_SECS + 1));
+        assert!(store.reclaim_expired_run("r", owner, later).await.unwrap());
+        let current = store.get_run("r").await.unwrap().unwrap();
+        let fence = store.writer_fence().await.unwrap();
+        assert!(!fence.running_queue_step(&active, "old", later, None).unwrap());
+        assert!(!fence.running_queue_step(&current, "other", later, None).unwrap());
+        assert!(!fence.running_queue_step(&current, owner, later, Some("unexpected")).unwrap());
+        assert!(!fence.running_queue_step(&current, owner, later + Duration::seconds(61), None).unwrap());
+        assert!(fence.running_queue_step(&current, owner, later, None).unwrap());
+        fence.release().unwrap();
+        assert!(!store.defer_paused_step(&current, owner, later).await.unwrap());
+        assert!(!store.mark_step_running("r", 0, owner, later).await.unwrap());
+        let steps = store.list_run_steps("r").await.unwrap();
+        assert_eq!(steps[0].state, STEP_RUNNING);
+        assert_eq!(steps[0].started_at.as_deref(), Some(run_ts(now()).as_str()));
+        assert!(steps[0].detail.is_none());
+        assert!(store.list_paused_runs(later, 20).await.unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

@@ -80,7 +80,7 @@ On the shared Telegram bot, a one-to-one chat routed to the person's AI avatar (
 ## Group "mention only"
 
 - **LINE**: with **mention only** on, the bot answers only a mention of the bot itself, messages that call an employee by `@` (or ask for the `@` list), and the one message a called employee is waiting for. Before v1.76.0 this setting silenced the whole group. LINE does not tell a bot which of its own messages was quoted, so quoting the bot does not count.
-- **Telegram**: the shared bot also accepts employee mentions in mention-only groups, besides its own `@username` and replies to it. Per-employee bots keep their own `@username` rule.
+- **Telegram**: in mention-only groups, you can address the shared bot with its `@username` or by replying to it. You can also send `@employee` with the task in the same text message when you have permission to use that employee and an explicit route to them for this bot and chat or topic. A name alone does not address the bot through this route. Per-employee bots keep their own `@username` rule.
 
 ## Who answered
 

@@ -114,6 +114,11 @@ impl UserDb {
     /// The callback must not await or re-enter this database. It may block on
     /// another store only for the rest of [`ACL_DELIVERY_WAIT`], and only in
     /// the lock order users.db reservation → sessions.db write lock.
+    /// Autopilot step reservation is a separate, strictly nonblocking leaf:
+    /// shared home lease → users.db IMMEDIATE → edition try_read →
+    /// autopilot connection try_lock → autopilot.db IMMEDIATE (zero busy
+    /// timeout). Never combine the two leaves, enter with a rule writer,
+    /// await, perform transport I/O or re-enter an authority store here.
     ///
     /// Contention (both delivery connections in use, or another writer holding
     /// the reservation) waits within [`ACL_DELIVERY_WAIT`] instead of refusing
@@ -1165,6 +1170,11 @@ impl UserDb {
             bindings.push(UserAgentBinding { user_id: uid, agent_name: agent, access_level, bound_at: bound, is_primary });
         }
         Ok(bindings)
+    }
+
+    /// Read the database's Personal employee mirror without changing ownership.
+    pub fn recorded_personal_agent_owner(&self, agent: &str) -> Result<Option<String>, String> {
+        personal_agent_owner(&self.conn(), agent).map_err(|error| error.to_string())
     }
 
     /// Check a user's access level to an agent.

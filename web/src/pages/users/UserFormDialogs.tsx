@@ -175,6 +175,7 @@ export function EditUserDialog({
   const assignablePrimaryAgents = user.assignable_primary_agents ?? [];
   const primaryPersonalExcluded = user.primary_personal_excluded ?? false;
   const [primary, setPrimary] = useState(user.avatar_agent_id ?? '');
+  const [preferredAgent, setPreferredAgent] = useState(user.primary_agent_id ?? '');
   const savePrimary = async () => {
     setSubmitting(true);
     setError('');
@@ -191,6 +192,15 @@ export function EditUserDialog({
   const [newPassword, setNewPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const savePreferredAgent = async () => {
+    setSubmitting(true);
+    setError('');
+    try {
+      await api.users.setPrimaryAgent(preferredAgent || null, user.id);
+      onUpdated();
+    } catch (e) { setError(userWriteError(e, intl)); }
+    finally { setSubmitting(false); }
+  };
   const deptOptions = useDepartmentNames();
   const roles = roleOptions(intl);
 
@@ -290,6 +300,20 @@ export function EditUserDialog({
               {intl.formatMessage({ id: 'users.avatar.save' })}
             </Button>
           </DialogField>
+          {!user.avatar_agent_id && <DialogField label={intl.formatMessage({ id: 'users.primary.label' })}>
+            <Select value={preferredAgent || '__none__'} onValueChange={value => setPreferredAgent(value === '__none__' ? '' : String(value))}>
+              <SelectTrigger aria-label={intl.formatMessage({ id: 'users.primary.label' })}>
+                <SelectValue>{preferredAgent ? agentName(preferredAgent) : intl.formatMessage({ id: 'users.manager.none' })}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__none__">{intl.formatMessage({ id: 'users.manager.none' })}</SelectItem>
+                {assignablePrimaryAgents.map(agentId => <SelectItem key={agentId} value={agentId}>{agentName(agentId)}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            <Button variant="outline" disabled={submitting || preferredAgent === (user.primary_agent_id ?? '')} onClick={() => void savePreferredAgent()}>
+              {intl.formatMessage({ id: 'users.primary.save' })}
+            </Button>
+          </DialogField>}
           <RevokeUserSessions userId={user.id} name={user.display_name || user.email} />
         </div>
         <DialogFooter>

@@ -1024,7 +1024,11 @@ impl ComputerUseOrchestrator {
         self.config.persist_login = self.profile.is_some();
         let args = build_docker_run_args(&container_name, &self.config, &valid_domains, &labels);
 
-        let output = docker_output(&args, DOCKER_RUN_TIMEOUT, "Container start").await?;
+        let start = docker_output(&args, DOCKER_RUN_TIMEOUT, "Container start");
+        let output = match crate::computer_use_sessions::attended_call::browser_start_check(&self.agent_id) {
+            Some(check) => duduclaw_execution::command::with_native_spawn_check(check, start).await?,
+            None => start.await?,
+        };
 
         if !output.status.success() && self.config.workspace_mount.is_some() {
             // A container may exist in `created` state; remove it by name.

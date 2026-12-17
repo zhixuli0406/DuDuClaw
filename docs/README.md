@@ -187,11 +187,14 @@ Open standards that define the DuDuClaw agent ecosystem.
 
 ## User & Developer Guides
 
+- [v1.89.0 通道路由升級](guides/zh-TW/channel-route-upgrade.md)
+
 New: [Add teammates and first login](guides/user-management-and-first-login.md) · [繁體中文](guides/zh-TW/user-management-and-first-login.md) · [日本語](guides/ja-JP/user-management-and-first-login.md).
 
 | Document | Description | Status |
 |----------|-------------|--------|
 | [guides/tui.md](guides/tui.md) | Terminal control room with decision cards and streaming inbox; password or OTP login, SSH, security limits, settings and keys ([zh-TW](guides/zh-TW/tui.md), [ja-JP](guides/ja-JP/tui.md)) | Current |
+| [guides/zh-TW/inbox-web-push.md](guides/zh-TW/inbox-web-push.md) | Enterprise Inbox Web Push setup for iPhone and Android, including self-hosted HTTPS and delivery receipts | Current |
 | [guides/memory-and-knowledge.md](guides/memory-and-knowledge.md) | 記憶與知識庫完整使用說明（兩者差異、知識庫寫入/分類/L0–L3 層級、自動帶入 vs 主動搜尋、記憶刪除、FAQ） | Current |
 | [guides/memory-convert-script.md](guides/memory-convert-script.md) | Converting existing Simplified-Chinese memories to Traditional Chinese with `duduclaw memory convert-script` (v1.84.0): preview, `--yes`, `--agent`/`--all`, restore file and `--restore`, what is and is not converted ([zh-TW](guides/zh-TW/memory-convert-script.md), [ja-JP](guides/ja-JP/memory-convert-script.md)) | Current |
 | [guides/memory-vs-knowledge.html](guides/memory-vs-knowledge.html) | 記憶 vs 知識庫（終端使用者版，自包含 HTML，可直接寄給客戶；WP5c 全自動分流上線後改寫） | Current |

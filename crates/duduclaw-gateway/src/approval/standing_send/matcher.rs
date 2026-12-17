@@ -240,6 +240,9 @@ pub(crate) fn decide_in_transaction(tx: &Transaction<'_>, home: &Path, rec: &App
             params![rec.id.as_str(), FALLBACK]).map_err(|e| e.to_string())?
     };
     if changed != 1 { return Err("standing card changed during decision".into()); }
+    if entry.outcome == Outcome::Authorized {
+        crate::approval::lifecycle::record_resolution(tx, &rec.id, ApprovalStatus::Approved)?;
+    }
     Ok(())
 }
 

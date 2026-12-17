@@ -9,9 +9,9 @@
 //! - **Windows** — Credential Manager
 //! - **Linux** — Secret Service (GNOME Keyring / KWallet)
 //!
-//! It is gated behind the non-default `keychain` cargo feature so the default
-//! build has zero extra native dependencies. When the feature is **off**, every
-//! function degrades gracefully:
+//! Only the explicit `keychain` feature enables generic access and master-key
+//! precedence. `keychain-backend` alone exposes only a revision-bound webhook
+//! read. Without `keychain` the legacy API keeps the following behavior:
 //!
 //! - [`get_secret`] returns `Ok(None)` (no entry — caller uses the filesystem key)
 //! - [`store_secret`] returns `Err(KeychainError::NotBuilt)`
@@ -96,7 +96,7 @@ impl fmt::Debug for MasterKeySource {
 
 // ── Feature ON: real keyring-backed implementation ──────────────────────────
 
-#[cfg(feature = "keychain")]
+#[cfg(feature = "keychain-backend")]
 fn entry(service: &str, account: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(service, account).map_err(|e| KeychainError::Backend(e.to_string()))
 }
@@ -113,6 +113,11 @@ pub fn store_secret(service: &str, account: &str, secret: &str) -> Result<()> {
 /// exists (fail-open to the filesystem path), `Err` only on a real backend fault.
 #[cfg(feature = "keychain")]
 pub fn get_secret(service: &str, account: &str) -> Result<Option<String>> {
+    read_entry(service, account)
+}
+
+#[cfg(feature = "keychain-backend")]
+fn read_entry(service: &str, account: &str) -> Result<Option<String>> {
     match entry(service, account)?.get_password() {
         Ok(secret) => Ok(Some(secret)),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -166,6 +171,31 @@ pub const fn is_available() -> bool {
     cfg!(feature = "keychain")
 }
 
+pub const WEBHOOK_SERVICE: &str = "duduclaw.managed-webhook";
+
+/// Driver availability only. The caller still has to obtain the credential.
+pub const fn webhook_available() -> bool {
+    cfg!(feature = "keychain-backend")
+}
+
+/// The scoped API cannot name a service or arbitrary account. A failed
+/// lookup never consults the machine key, an environment or a second backend.
+pub fn webhook_secret(revision: &str) -> Result<Option<String>> {
+    if revision.len() != 64
+        || !revision.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(KeychainError::Backend("invalid webhook revision".into()));
+    }
+    #[cfg(feature = "keychain-backend")]
+    {
+        read_entry(WEBHOOK_SERVICE, revision)
+    }
+    #[cfg(not(feature = "keychain-backend"))]
+    {
+        Err(KeychainError::NotBuilt)
+    }
+}
+
 // ── Resolver ────────────────────────────────────────────────────────────────
 
 /// Decide where the master key should come from.
@@ -184,7 +214,17 @@ pub const fn is_available() -> bool {
 /// the existing encryption code; this resolver only signals which source to use.
 pub fn resolve_master_key(home_dir: &Path) -> MasterKeySource {
     let _ = home_dir;
-    match get_secret(MASTER_KEY_SERVICE, MASTER_KEY_ACCOUNT) {
+    resolve_master_key_with(get_secret)
+}
+
+fn resolve_master_key_with(
+    lookup: impl FnOnce(&str, &str) -> Result<Option<String>>,
+) -> MasterKeySource {
+    // Check the old opt-in before any OS lookup, even with a native driver.
+    if !cfg!(feature = "keychain") {
+        return MasterKeySource::Filesystem;
+    }
+    match lookup(MASTER_KEY_SERVICE, MASTER_KEY_ACCOUNT) {
         Ok(Some(secret)) => MasterKeySource::Keychain(secret),
         // Miss or backend error → fall back to the filesystem key (fail-safe).
         Ok(None) | Err(_) => MasterKeySource::Filesystem,
@@ -225,6 +265,49 @@ mod tests {
         assert!(matches!(src, MasterKeySource::Filesystem));
         // Debug output must never contain secret material.
         assert_eq!(format!("{src:?}"), "Filesystem");
+    }
+
+    #[test]
+    fn master_lookup_requires_the_legacy_opt_in() {
+        let same = "a".repeat(32);
+        let other = "b".repeat(32);
+        for value in [None, Some(same.as_str()), Some(other.as_str()), Some("malformed")] {
+            let mut queried = false;
+            let source = resolve_master_key_with(|service, account| {
+                queried = true;
+                assert_eq!((service, account), (MASTER_KEY_SERVICE, MASTER_KEY_ACCOUNT));
+                Ok(value.map(str::to_owned))
+            });
+            assert_eq!(queried, cfg!(feature = "keychain"));
+            match source {
+                MasterKeySource::Keychain(s) => {
+                    assert!(cfg!(feature = "keychain") && Some(s.as_str()) == value);
+                }
+                MasterKeySource::Filesystem => assert!(!cfg!(feature = "keychain") || value.is_none()),
+            }
+        }
+        let unavailable = resolve_master_key_with(|_, _| Err(KeychainError::Backend("locked".into())));
+        assert!(matches!(unavailable, MasterKeySource::Filesystem));
+        assert!(webhook_secret(MASTER_KEY_ACCOUNT).is_err());
+        assert!(webhook_secret(&"A".repeat(64)).is_err());
+        assert_eq!(is_available(), cfg!(feature = "keychain"));
+        assert_eq!(webhook_available(), cfg!(feature = "keychain-backend"));
+    }
+
+    #[cfg(feature = "keychain-backend")]
+    #[test]
+    #[ignore = "requires a disposable native credential store"]
+    fn native_webhook_keychain_roundtrip() {
+        // Fixture writes stay inside this test. The shipped scoped API is read-only.
+        let revision = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let token = uuid::Uuid::new_v4().to_string();
+        assert!(matches!(webhook_secret(&revision), Ok(None)));
+        let item = entry(WEBHOOK_SERVICE, &revision).unwrap();
+        assert!(item.set_password(&token).is_ok());
+        let matched = matches!(webhook_secret(&revision), Ok(Some(s)) if s == token);
+        assert!(item.delete_credential().is_ok());
+        assert!(matched);
+        assert!(matches!(webhook_secret(&revision), Ok(None)));
     }
 
     // Debug redaction holds for the keychain variant too.

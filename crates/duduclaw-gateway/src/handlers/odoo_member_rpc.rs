@@ -23,7 +23,7 @@ pub(super) fn owns(method: &str) -> bool {
 /// Explicit permission table, independent of member-key API authorization.
 pub(super) fn minimum_role(method: &str) -> Option<UserRole> {
     match method {
-        "me.odoo.status" | "me.odoo.connect" | "me.odoo.test" | "me.odoo.disconnect" => Some(UserRole::Employee),
+        "me.odoo.assignment_list" | "me.odoo.assignment_set" | "me.odoo.status" | "me.odoo.connect" | "me.odoo.test" | "me.odoo.disconnect" => Some(UserRole::Employee),
         "odoo.member_credentials.list" | "odoo.member_credentials.revoke" | "odoo.member_credentials.set_enabled" => Some(UserRole::Admin),
         _ => None,
     }
@@ -103,6 +103,11 @@ fn fresh(db: &UserDb, ctx: &UserContext, session: &str, role: UserRole) -> Resul
     acl::require_role(&live, role).map_err(|_| "只有管理員可以管理同仁的 Odoo 連線。".to_owned())?;
     Ok(live)
 }
+fn requires_new_personal_key(server: &Server, saved_fp: &str) -> bool {
+    server.json2 != duduclaw_odoo::rpc::json2::fingerprint_uses_json2(saved_fp)
+        || (server.json2 && server.fp != saved_fp)
+}
+
 fn status(db: &UserDb, home: &Path, user: &str, session: &str) -> Result<Value, String> {
     let enabled = member_credentials_enabled(home);
     // Status remains available even when config cannot be read. No destination
@@ -120,29 +125,45 @@ fn status(db: &UserDb, home: &Path, user: &str, session: &str) -> Result<Value, 
         }
     }
     if let Some(server) = &server { seen_server(home, user, session, &server.fp, true)?; }
-    Ok(json!({"member_credentials_enabled":enabled, "connected":row.is_some(), "state":row.as_ref().map(|r| &r.state),
+    let mut status = json!({"member_credentials_enabled":enabled, "connected":row.is_some(), "state":row.as_ref().map(|r| &r.state),
         "login":row.as_ref().map(|r| &r.login), "odoo_name":row.as_ref().map(|r| &r.odoo_name),
         "server":server.as_ref().map(|s| &s.destination), "database":server.as_ref().map(|s| &s.db),
         "verified_at":row.as_ref().map(|r| &r.verified_at),
-        "last_used_at":row.as_ref().and_then(|r| r.last_used_at.as_ref())}))
+        "last_used_at":row.as_ref().and_then(|r| r.last_used_at.as_ref())});
+    if let Some(server) = server {
+        use duduclaw_odoo::rpc::json2;
+        if server.json2 {
+            status["protocol"] = json!(json2::PROTOCOL);
+        }
+        if row.is_some_and(|row| requires_new_personal_key(&server, &row.server_fp)) {
+            status["requires_new_key"] = json!(true);
+        }
+    }
+    Ok(status)
 }
 
 #[derive(Clone, Copy)]
-enum Failure { AccessDenied, LoginMismatch, Unreachable, InvalidResponse, Changed }
+enum Failure { AccessDenied, LoginMismatch, Unreachable, InvalidResponse, Changed, Forbidden }
 impl Failure {
     fn reason(self) -> &'static str {
         match self { Self::AccessDenied => "access_denied", Self::LoginMismatch => "login_mismatch",
-            Self::Unreachable => "unreachable", Self::InvalidResponse => "invalid_response", Self::Changed => "changed" }
+            Self::Unreachable => "unreachable", Self::InvalidResponse => "invalid_response", Self::Changed => "changed", Self::Forbidden => "forbidden" }
     }
     fn message(self) -> &'static str {
         match self { Self::AccessDenied | Self::LoginMismatch => DENIED,
-            Self::Changed => CHANGED, _ => "目前無法確認 Odoo 連線，請稍後再試。" }
+            Self::Changed => CHANGED,
+            Self::Forbidden => "Odoo 拒絕讀取這個帳號的身分資料，請找 Odoo 管理員確認權限。", _ => "目前無法確認 Odoo 連線，請稍後再試。" }
     }
 }
 fn rpc_failure(message: String) -> Failure {
     // The existing RPC API exposes local, fixed classification strings. Match
     // them in full; never classify arbitrary remote text by substring.
+    use duduclaw_odoo::rpc::json2;
     match message.as_str() {
+        CHANGED => Failure::Changed,
+        json2::AUTH_DENIED => Failure::AccessDenied,
+        json2::ACL_DENIED => Failure::Forbidden,
+        json2::LOGIN_MISMATCH => Failure::LoginMismatch,
         "Authentication failed: invalid credentials or database. Retrying the same credentials will not succeed."
         | "Odoo server authentication gate denied this request. Ask an administrator to check the database, username and API key/password in the saved Odoo connection settings. Retrying the same credentials will not succeed. 使用相同憑證重試不會成功。" => Failure::AccessDenied,
         _ => Failure::Unreachable,
@@ -157,6 +178,13 @@ async fn verify(server: &Server, login: &str, key: &str, check: impl Fn() -> Res
     let http = builder.build().map_err(|_| Failure::Unreachable)?;
     check().map_err(|_| Failure::Changed)?;
     let url = server.url.trim_end_matches('/');
+    if server.json2 {
+        let check = &check;
+        return duduclaw_odoo::rpc::retry_authentication(|| {
+            duduclaw_odoo::rpc::json2::identity(&http, url, &server.db, login, key,
+                move || check().map_err(|_| CHANGED.into()))
+        }).await.map_err(|err| rpc_failure(err.message));
+    }
     let uid = duduclaw_odoo::rpc::authenticate(&http, url, &server.db, login, key).await.map_err(rpc_failure)?;
     check().map_err(|_| Failure::Changed)?;
     let result = duduclaw_odoo::rpc::execute_kw(&http, url, &server.db, uid, key, "res.users", "read",
@@ -190,6 +218,22 @@ impl MethodHandler {
             let live = fresh(&db, &ctx, &session, role)?;
             let user = &live.user_id;
             match method.as_str() {
+                "me.odoo.assignment_list" | "me.odoo.assignment_set" => {
+                    if ctx.origin!=acl::ContextOrigin::DashboardSession {return Err(LOGIN.into());}
+                    let change=if method=="me.odoo.assignment_set" {
+                        Some(serde_json::from_value(params).map_err(|_|STORE.to_owned())?)
+                    } else {
+                        serde_json::from_value::<Empty>(params).map_err(|_|STORE.to_owned())?;
+                        None
+                    };
+                    let result=crate::odoo_events::assignee::consent::manage(&home,user,change,||{
+                        fresh(&db,&ctx,&session,role).map(|_|())
+                    }).map_err(|_|CHANGED.to_owned())?;
+                    if method=="me.odoo.assignment_set" {
+                        audit(&home,"odoo_assignment_consent_changed",user,user,"owner_session");
+                    }
+                    Ok(result)
+                }
                 "me.odoo.status" => {
                     serde_json::from_value::<Empty>(params).map_err(|_| "請重新整理連線頁面。".to_owned())?;
                     status(&db, &home, user, &session)
@@ -255,7 +299,7 @@ impl MethodHandler {
                             audit(&home, "odoo_member_credential_rejected", user, user, "not_configured");
                             message
                         })?;
-                    let (login, secret, expected_rev, requires_confirmation) = if is_connect {
+                    let (login, secret, expected_rev, expected_uid, requires_confirmation) = if is_connect {
                         let args: Connect = serde_json::from_value(params).map_err(|_| {
                             audit(&home, "odoo_member_credential_rejected", user, user, "invalid_input");
                             "請填寫有效的 Odoo 登入名稱和金鑰。".to_owned()
@@ -267,7 +311,7 @@ impl MethodHandler {
                         if !seen_server(&home, user, &session, &server.fp, false)? {
                             return Err(CONFIRM_SERVER.into());
                         }
-                        (args.login, args.api_key, None, true)
+                        (args.login, args.api_key, None, None, true)
                     } else {
                         serde_json::from_value::<Empty>(params).map_err(|_| STORE.to_owned())?;
                         let row = db.odoo_credential_status(user).map_err(|_| STORE.to_owned())?.ok_or("你還沒有連接 Odoo，請先填寫登入名稱和金鑰。")?;
@@ -277,10 +321,14 @@ impl MethodHandler {
                                 return Err(CONFIRM_SERVER.into());
                             }
                         }
+                        if requires_new_personal_key(&server, &row.server_fp) {
+                            return Err(REENTER.into());
+                        }
                         let sealer = crate::odoo_credentials::Sealer::load(&home)?;
                         let opened = db.odoo_credential_unseal_for_reverification(user, row.rev, &sealer)
                             .map_err(|_| STORE.to_owned())?.ok_or(REENTER)?;
-                        (opened.login, opened.secret, Some(opened.rev), row.server_fp != server.fp)
+                        let expected_uid = (server.json2 && row.server_fp == server.fp).then_some(opened.odoo_uid);
+                        (opened.login, opened.secret, Some(opened.rev), expected_uid, row.server_fp != server.fp)
                     };
                     // Load the existing machine key before sending a newly entered secret.
                     let write_sealer = if is_connect {
@@ -301,11 +349,20 @@ impl MethodHandler {
                         }
                         Ok(())
                     };
-                    let verified = runtime.block_on(verify(&server, &login, &secret, &check));
+                    let verified = runtime.block_on(verify(&server, &login, &secret, &check))
+                        .and_then(|identity| {
+                            if expected_uid.is_some_and(|uid| uid != identity.0) {
+                                Err(Failure::LoginMismatch)
+                            } else {
+                                Ok(identity)
+                            }
+                        });
                     let (uid, name) = match verified {
                         Ok(identity) => identity,
                         Err(failure) => {
-                            if matches!(failure, Failure::AccessDenied) {
+                            if matches!(failure, Failure::AccessDenied)
+                                || (server.json2 && matches!(failure, Failure::LoginMismatch))
+                            {
                                 if let Some(rev) = expected_rev {
                                     db.odoo_credential_mark_state(user, rev, "invalid").map_err(|_| STORE.to_owned())?;
                                     audit(&home, "odoo_member_credential_invalidated", user, user, failure.reason());

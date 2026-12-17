@@ -69,6 +69,22 @@ describe('OdooPage saved-credential display', () => {
     ).toBeInTheDocument();
   });
 
+  it('uses the saved JSON-2 transport with API-key auth when testing or saving', async () => {
+    mockConfig({ protocol: 'JSON2', has_api_key: true });
+    renderWithProviders(<OdooPage />);
+
+    expect(await screen.findByText('Odoo 19 JSON-2 (read-only)')).toBeInTheDocument();
+    expect(screen.queryByText('Auth Method')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith(
+      'odoo.test', expect.objectContaining({ protocol: 'json2', auth_method: 'api_key' }),
+    ));
+    fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
+    await waitFor(() => expect(mockWsClient.call).toHaveBeenCalledWith(
+      'odoo.configure', expect.objectContaining({ protocol: 'json2', auth_method: 'api_key' }),
+    ));
+  });
+
   it('shows the internal-network switch off by default and on when stored', async () => {
     mockConfig({});
     const first = renderWithProviders(<OdooPage />);

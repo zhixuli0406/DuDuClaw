@@ -6,7 +6,7 @@ import { settingsRefusal } from '@/lib/settings-refusal';
 import { cn } from '@/lib/utils';
 import { api, type AutopilotRule, type AutopilotHistoryEntry } from '@/lib/api';
 import { useUserNames } from '@/lib/use-user-names';
-import { driveFolderId, type DriveWatchList, type DriveWatchSummary, windowSummary, type ActiveWindow, ruleActionTarget } from '@/lib/autopilot-rules';
+import { driveFolderId, type WebhookDestination, type DriveWatchList, type DriveWatchSummary, windowSummary, type ActiveWindow, ruleActionTarget } from '@/lib/autopilot-rules';
 import { canCancelRun, runStateMessageId, runReasonMessageId, type AutopilotRun, describeHistoryResult, HISTORY_TONE_CLASS } from '@/lib/autopilot-history';
 import { toast, formatError } from '@/lib/toast';
 import {
@@ -36,6 +36,7 @@ export function AutopilotTab({ departmentMode }: { departmentMode?: DepartmentRu
   const intl = useIntl();
   const { nameOf } = useUserNames();
   useCompanyTimeZone();
+  const [webhooks, setWebhooks] = useState<WebhookDestination[]>([]);
   const [rules, setRules] = useState<AutopilotRule[]>([]);
   const [loading, setLoading] = useState(true);
   // P05: `setRules([])` on failure made a broken fetch look like "no rules
@@ -56,8 +57,10 @@ export function AutopilotTab({ departmentMode }: { departmentMode?: DepartmentRu
   const fetchRules = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
+    setWebhooks([]);
     try {
       const result = await api.autopilot.list();
+      if (!departmentMode) setWebhooks(result?.webhook_destinations ?? []);
       setRules((result?.rules ?? []).filter(rule => !departmentMode || rule.owner_department === departmentMode.department));
     } catch (e) {
       setRules([]);
@@ -240,6 +243,7 @@ export function AutopilotTab({ departmentMode }: { departmentMode?: DepartmentRu
       {/* Create / Edit Rule Dialog */}
       {showCreate && (
         <AutopilotRuleDialog
+          webhooks={webhooks}
           departmentMode={departmentMode}
           onClose={() => setShowCreate(false)}
           onSaved={() => { setShowCreate(false); fetchRules(); }}
@@ -247,6 +251,7 @@ export function AutopilotTab({ departmentMode }: { departmentMode?: DepartmentRu
       )}
       {editRule && (
         <AutopilotRuleDialog
+          webhooks={webhooks}
           departmentMode={departmentMode}
           rule={editRule}
           onClose={() => setEditRule(null)}
@@ -402,7 +407,7 @@ function RuleRuns({ rule }: { rule: AutopilotRule }) {
           const minutes = action?.type === 'wait' && typeof action.minutes === 'number' ? action.minutes : undefined;
           return <li key={step.step_index} className="flex flex-wrap gap-x-3 gap-y-1">
             <span>{step.step_index + 1}</span>
-            <span>{step.step_type === 'wait' && minutes !== undefined ? t('autopilot.runs.waitMinutes', { minutes }) : ['delegate', 'notify', 'run_skill', 'wait'].includes(step.step_type) ? actionLabel(step.step_type) : t('autopilot.runs.step')}</span>
+            <span>{step.step_type === 'wait' && minutes !== undefined ? t('autopilot.runs.waitMinutes', { minutes }) : ['delegate', 'notify', 'run_skill', 'wait', 'webhook'].includes(step.step_type) ? actionLabel(step.step_type) : t('autopilot.runs.step')}</span>
             <span>{t(step.detail ? runReasonMessageId(step.detail) : runStateMessageId(step.state))}</span>
             {step.step_type === 'wait' && step.step_index === run.step_index && run.state === 'waiting' && run.next_at && <span>{t('autopilot.runs.resume', { time: formatDateTime(run.next_at, { locale: intl.locale, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) })}</span>}
           </li>;

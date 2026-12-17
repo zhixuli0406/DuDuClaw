@@ -74,6 +74,12 @@ impl KeychainSecretAdapter {
         Self
     }
 
+    /// Only the pinned webhook registration can select this read. Do not
+    /// route user-supplied secret URIs through the scoped driver.
+    pub fn managed_webhook(revision: &str) -> Option<crate::secret_ref::Secret> {
+        crate::secret_ref::Secret::new(duduclaw_core::keychain::webhook_secret(revision).ok()??)
+    }
+
     /// Blocking fetch shared by the async trait method and the synchronous
     /// resolver. The OS keychain call is a local IPC round-trip, so there is no
     /// async variant to wrap and no reason to maintain two code paths.

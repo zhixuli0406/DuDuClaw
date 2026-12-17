@@ -458,7 +458,9 @@ pub(crate) async fn gate_direct_reply(
     if let Some(reply) = check_user_access_gate(ctx, gate_session, user_id, text).await {
         return Some(reply);
     }
-    if crate::odoo_livechat::is_public_visitor_session(session_id) {
+    if crate::odoo_livechat::is_public_visitor_session(session_id)
+        || super::is_messaging_session(session_id)
+    {
         return None;
     }
     match crate::takeover::intercept(ctx, session_id, user_id, text).await {

@@ -13,7 +13,29 @@ pub struct RuntimeAuthorization {
     pub caller: Option<EmployeeId>,
     pub turn: Option<super::HostTurn>,
     pub authenticated_epoch: Option<u64>,
+    pub(super) attendance: Option<HostAttendance>,
 }
+
+/// In-memory witness pinned by authenticated routed ingress. It is never
+/// read from child arguments or inferred from a later route.
+pub(super) struct HostAttendance {
+    proof: crate::computer_use_sessions::attended::AttendedInputProof,
+    agent: String,
+    turn: String,
+}
+
+impl HostAttendance {
+    pub(super) fn new(proof: crate::computer_use_sessions::attended::AttendedInputProof,
+        agent: String, turn: String) -> Self {
+        Self { proof, agent, turn }
+    }
+
+    pub(super) fn verify(&self) -> Result<(), duduclaw_isolation::execution::BackendError> {
+        self.proof.valid_for(&self.agent, &self.turn)
+            .then_some(()).ok_or(duduclaw_isolation::execution::BackendError::Denied)
+    }
+}
+
 impl RuntimeAuthorization {
     /// A task-limited background run must not retain broad employee authority.
     /// Confined IO inputs become exact finite grants; no new service authority
@@ -127,7 +149,8 @@ async fn spawn_plan(authorization: RuntimeAuthorization, plan: duduclaw_isolatio
     -> Result<(crate::process_group::BackendChild, PromptWriter), String> {
     let launch = super::prepare_launch(super::LaunchInput { agent: authorization.agent, plan,
         grant: authorization.grant, roots: authorization.roots, origin: authorization.origin,
-        caller: authorization.caller, turn: authorization.turn, authenticated_epoch: authorization.authenticated_epoch })
+        caller: authorization.caller, turn: authorization.turn, authenticated_epoch: authorization.authenticated_epoch,
+        attendance: authorization.attendance })
         .await.map_err(|_| refusal())?;
     // This builder is only an adapter marker. A cannot execute it locally: the
     // protected latch is required and the root publication selects the binary.
@@ -267,7 +290,8 @@ async fn collect_native_pty(authorization: RuntimeAuthorization, plan: duduclaw_
     class: ExecutionClass, deadline: Duration) -> Result<Vec<u8>, String> {
     let launch = super::prepare_launch(super::LaunchInput { agent: authorization.agent, plan,
         grant: authorization.grant, roots: authorization.roots, origin: authorization.origin,
-        caller: authorization.caller, turn: authorization.turn, authenticated_epoch: authorization.authenticated_epoch })
+        caller: authorization.caller, turn: authorization.turn, authenticated_epoch: authorization.authenticated_epoch,
+        attendance: authorization.attendance })
         .await.map_err(|_| refusal())?;
     if !duduclaw_core::execution_gate::isolation_required() { return Err(refusal()); }
     let marker = portable_pty::CommandBuilder::new("root-selected-runtime");
@@ -339,7 +363,7 @@ mod tests {
             binding: EmployeeBinding::Shared(Text::new("tenant".into()).unwrap()), lane: Lane::Standard,
             tools: List::new(vec![]).unwrap(), resources: List::new(vec![]).unwrap(), policy_revision: 1,
             not_before: 1, expires_at: 2 }, roots: Arc::new(ResourceRoots::default()),
-            origin: WaitOrigin::Gateway, caller: None, turn: None, authenticated_epoch: None }
+            origin: WaitOrigin::Gateway, caller: None, turn: None, authenticated_epoch: None, attendance: None }
     }
     fn context() -> crate::runtime::RuntimeContext {
         crate::runtime::RuntimeContext {
@@ -349,6 +373,41 @@ mod tests {
             conversation_history: vec![], capabilities: None, account_pool: vec![], effort: None, effort_by_runtime: Default::default(), explicit_effort: false, default_effort: None,
             allow_cross_family_failover: true }
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn routed_host_handoff_refuses_a_retained_witness_after_revocation() {
+        use crate::computer_use_sessions::attended;
+        use duduclaw_isolation::execution::BackendError;
+        const AGENT: &str = "dudu";
+        const SENDER: &str = "U-host";
+        const SOURCE: &str = "line:U-host";
+        const TURN: &str = "host-handoff";
+        let home = tempfile::tempdir().unwrap();
+        crate::trigger_route::tests::write_agent(
+            &home.path().join("agents"), AGENT, "Fixture", "@dudu", "main", "",
+        );
+        let ctx = crate::agent_channels::e2e_tests::reply_ctx(home.path()).await;
+        let route = crate::channel_reply::entry_gate_test_helpers::bind_and_require_fixture_route(
+            &ctx, "line", "proof-host-app", SOURCE, SENDER, AGENT,
+        ).await;
+        let session_id = route.session_id();
+        let session = ctx.session_manager
+            .prepare_inbound_session(home.path(), &session_id, &route).await.unwrap();
+        attended::verified_channel_message(SOURCE, SENDER, false,
+            duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(Some(session_id.clone()), async {
+                assert!(attended::bind_routed_final_route(
+                    SOURCE, &session_id, AGENT, TURN, &route, home.path(), &session.created_at,
+                ));
+                let proof = attended::capture(AGENT, TURN).expect("active attendance");
+                let handoff = HostAttendance::new(proof, AGENT.into(), TURN.into());
+                assert!(handoff.verify().is_ok());
+                let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "host-handoff-revoke", &[]);
+                crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+                let result = tokio::task::spawn_blocking(move || handoff.verify()).await.unwrap();
+                assert!(matches!(result, Err(BackendError::Denied)));
+            })
+        ).await;
+    }
+
     #[tokio::test]
     async fn other_runtimes_refuse_missing_authority_before_boot_credentials_or_spawn() {
         let context = context();

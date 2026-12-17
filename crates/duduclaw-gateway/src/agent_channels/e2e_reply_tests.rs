@@ -251,6 +251,18 @@ async fn google_chat_sends_pick_the_app_that_is_in_the_space() {
     super::e2e_seam::arm(home.path());
     let app = crate::googlechat_agents::router(ctx.clone());
     let event = gchat::message_event("spaces/OWNONLY", "hi");
+    let session = "googlechat:spaces/OWNONLY:thread:spaces/OWNONLY/threads/T";
+    gchat::install_googlechat_routes(home.path(), &[(&email, session, "sales")]);
+    let route = crate::channel_routes::admit(&ctx, "googlechat", &email, session, "users/42").await.unwrap();
+    assert!(route.matches("googlechat", &email, session, "users/42"));
+    assert!(route.current(&ctx).await);
+    assert_eq!(route.agent(), "sales");
+    assert!(crate::channel_routes::admit(&ctx, "googlechat", &shared_email, session, "users/42").await.is_none());
+    assert_eq!(
+        gchat::post(&app, "sales", Some(&gchat::chat_jwt("777777777")), &event).await,
+        axum::http::StatusCode::UNAUTHORIZED,
+    );
+    assert!(super::e2e_seam::take_attendance(home.path()).is_empty());
     assert_eq!(
         gchat::post(&app, "sales", Some(&gchat::chat_jwt("666666666")), &event).await,
         axum::http::StatusCode::OK

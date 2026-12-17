@@ -58,9 +58,7 @@ export function OdooPage() {
   // Connection config
   const [url, setUrl] = useState('');
   const [db, setDb] = useState('');
-  // v1.68: the 通訊協定 select is gone — the connector only speaks JSON-RPC
-  // and the gateway now refuses `xmlrpc` instead of saving a value nothing read.
-  const protocol = 'jsonrpc';
+  const [protocol, setProtocol] = useState('jsonrpc');
   const [authMethod, setAuthMethod] = useState('api_key');
   const [username, setUsername] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -140,7 +138,9 @@ export function OdooPage() {
       if (configRes) {
         setUrl(configRes.url ?? '');
         setDb(configRes.db ?? '');
-        setAuthMethod(configRes.auth_method ?? 'api_key');
+        const useJson2 = configRes.protocol?.toLowerCase() === 'json2';
+        setProtocol(useJson2 ? 'json2' : 'jsonrpc');
+        setAuthMethod(useJson2 ? 'api_key' : configRes.auth_method ?? 'api_key');
         setUsername(configRes.username ?? '');
         setPollEnabled(configRes.poll_enabled ?? false);
         setPollInterval(String(configRes.poll_interval_seconds ?? 60));
@@ -328,6 +328,10 @@ export function OdooPage() {
     return m.model.toLowerCase().includes(q) || m.name.toLowerCase().includes(q);
   });
 
+  const protocolOptions: SelectOption[] = [
+    { value: 'jsonrpc', label: t('odoo.protocolLegacy') },
+    { value: 'json2', label: t('odoo.protocolJson2') },
+  ];
   const authOptions: SelectOption[] = [
     { value: 'api_key', label: t('odoo.authApiKey') },
     { value: 'password', label: t('odoo.authPassword') },
@@ -386,8 +390,14 @@ export function OdooPage() {
         <SettingsCard>
           <RowText label={t('odoo.url')} value={url} onChange={setUrl} placeholder="https://mycompany.odoo.com" tier="text" />
           <RowText label={t('odoo.db')} value={db} onChange={setDb} placeholder="mycompany" tier="text" />
-          <RowSelect label={t('odoo.authMethod')} value={authMethod} onChange={setAuthMethod} options={authOptions} />
-          <RowText label={t('odoo.username')} value={username} onChange={setUsername} placeholder="admin@mycompany.com" tier="text" />
+          <RowSelect label={t('odoo.protocol')} value={protocol} options={protocolOptions} onChange={value => {
+            setProtocol(value);
+            setApiKey('');
+            setPassword('');
+            if (value === 'json2') setAuthMethod('api_key');
+          }} />
+          {protocol === 'jsonrpc' && <RowSelect label={t('odoo.authMethod')} value={authMethod} onChange={setAuthMethod} options={authOptions} />}
+          <RowText label={t('odoo.username')} value={username} onChange={setUsername} placeholder="accounting@mycompany.com" tier="text" />
           <RowSwitch
             label={t('odoo.allowPrivateNetwork')}
             description={t('odoo.allowPrivateNetworkHint')}

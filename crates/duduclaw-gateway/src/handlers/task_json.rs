@@ -226,10 +226,15 @@ pub(crate) const AUTOPILOT_CREATE_TRIGGER_EVENTS: &[&str] = &[
     // before this; without the entry here a dashboard-authored rule could
     // not subscribe to an ERP change.
     "odoo_event",
+    crate::odoo_events::assignee::TRIGGER,
     // 2026-10-08 — `autopilot_engine::AutopilotEvent::McpEvent`, MCP Events
     // webhook deliveries accepted by `crate::mcp_events`.
     "mcp_event",
     "drive_file",
+    "approval_created",
+    "approval_resolved",
+    crate::autopilot_store::budget_events::TRIGGER,
+    crate::autopilot_store::delivery_failures::TRIGGER,
 ];
 
 /// Trigger events still accepted on stored rules (update / re-validation) but
@@ -348,10 +353,14 @@ fn validate_condition_node(node: &Value, path: &str, depth: usize) -> Result<(),
 ///
 /// Legacy actions remain valid; v1.86 features require a steps envelope.
 pub(crate) fn validate_autopilot_action(action: &Value) -> Result<(), String> {
-    validate_autopilot_action_inner(action, false)
+    validate_autopilot_action_inner(action, false, None)
 }
 
-fn validate_autopilot_action_inner(action: &Value, is_step: bool) -> Result<(), String> {
+pub(crate) fn validate_action_for_event(action: &Value, event: &str) -> Result<(), String> {
+    validate_autopilot_action_inner(action, false, Some(event))
+}
+
+fn validate_autopilot_action_inner(action: &Value, is_step: bool, event: Option<&str>) -> Result<(), String> {
     let obj = action
         .as_object()
         .ok_or_else(|| "action must be a JSON object".to_string())?;
@@ -398,7 +407,7 @@ fn validate_autopilot_action_inner(action: &Value, is_step: bool) -> Result<(), 
             let mut previous_wait = false;
             let mut has_action = false;
             for step in steps {
-                validate_autopilot_action_inner(step, true)?;
+                validate_autopilot_action_inner(step, true, event)?;
                 let is_wait = step.get("type").and_then(Value::as_str) == Some("wait");
                 if is_wait {
                     if previous_wait {
@@ -427,6 +436,23 @@ fn validate_autopilot_action_inner(action: &Value, is_step: bool) -> Result<(), 
             obj.get("minutes").and_then(Value::as_u64)
                 .filter(|n| (1..=1440).contains(n))
                 .ok_or("wait minutes must be an integer from 1 to 1440")?;
+        }
+        "draft_mail" if is_step => crate::autopilot_engine::draft_mail::validate(action)?,
+        "webhook" if is_step => crate::autopilot_webhook::validate_step(action)?,
+        "create_task" => {
+            if !is_step || obj.keys().any(|key| !matches!(key.as_str(),
+                "type" | "target_agent" | "title" | "description" | "require_approval"))
+            {
+                return Err("create_task requires a supported steps action".into());
+            }
+            obj.get("target_agent").and_then(Value::as_str)
+                .filter(|s| duduclaw_core::is_valid_agent_id(s)).ok_or("invalid task target")?;
+            let title = obj.get("title").and_then(Value::as_str).ok_or("invalid task title")?;
+            let description = match obj.get("description") {
+                None => "",
+                Some(value) => value.as_str().ok_or("invalid task description")?,
+            };
+            crate::autopilot_engine::validate_task_template(title, description, event)?;
         }
         "delegate" => {
             require_str("target_agent")?;
@@ -488,6 +514,35 @@ pub(crate) fn wrap_in_steps_envelope(mut action: Value) -> Value {
     envelope
 }
 
+fn parse_rule_sequence(raw: &str) -> Result<crate::cep_matcher::SequenceSpec, String> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| "invalid sequence JSON")?;
+    crate::cep_matcher::validate_sequence_spec(&value)?;
+    serde_json::from_value(value).map_err(|_| "invalid sequence".to_string())
+}
+
+/// CEP uses the second event's fields on a match, and only the first
+/// event's fields on a negated timeout. The rule trigger is a placeholder.
+pub(crate) fn validate_rule_action(action: &Value, rule: &AutopilotRuleRow) -> Result<(), String> {
+    if rule.owner_department.is_some() && action["steps"].as_array()
+        .is_some_and(|steps| steps.iter().any(|s| s["type"] == "draft_mail")) {
+        return Err("mail drafts require a company rule".into());
+    }
+    if action["steps"].as_array().is_some_and(|steps| steps.iter().any(|s| s["type"] == "webhook"))
+        && (rule.sequence.is_some() || rule.owner_department.is_some() || rule.metadata.is_some()
+            || crate::autopilot_scope::is_protected_trigger(&rule.trigger_event))
+    {
+        return Err("webhook requires an ordinary company event".into());
+    }
+    if let Some(raw) = rule.sequence.as_deref()
+        && action["steps"].as_array().is_some_and(|steps| steps.iter().any(|s| s["type"] == "create_task"))
+    {
+        let spec = parse_rule_sequence(raw)?;
+        let event = if spec.negate { &spec.first.event } else { &spec.then.event };
+        return validate_action_for_event(action, event);
+    }
+    validate_action_for_event(action, &rule.trigger_event)
+}
+
 /// Save validation and the field picker use the same authoritative context.
 /// Runtime further narrows tick fields to the actual triggering source.
 pub(crate) fn with_autopilot_field_context<T>(
@@ -496,12 +551,7 @@ pub(crate) fn with_autopilot_field_context<T>(
     sequence: Option<&str>,
     use_context: impl FnOnce(&str, &crate::autopilot_fields::FieldContext<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let spec = sequence.map(|s| {
-        let value: Value = serde_json::from_str(s).map_err(|_| "invalid sequence JSON")?;
-        crate::cep_matcher::validate_sequence_spec(&value)?;
-        serde_json::from_value::<crate::cep_matcher::SequenceSpec>(value)
-            .map_err(|_| "invalid sequence".to_string())
-    }).transpose()?;
+    let spec = sequence.map(parse_rule_sequence).transpose()?;
     let trigger = if spec.is_some() { "cep_trigger" } else { trigger_event };
     let then_event = spec.as_ref().map(|s| s.then.event.as_str());
     let effective_event = if trigger == "cep_trigger" { then_event.unwrap_or("") } else { trigger };
@@ -580,7 +630,8 @@ pub(crate) fn validate_drive_file_rule(home: &Path, rule: &AutopilotRuleRow) -> 
 pub(crate) fn validate_autopilot_rule_for_save(home: &Path, rule: &AutopilotRuleRow) -> Result<(), String> {
     validate_drive_file_rule(home, rule)?;
     let action: Value = serde_json::from_str(&rule.action).map_err(|_| "invalid action JSON")?;
-    validate_autopilot_action(&action)?;
+    validate_rule_action(&action, rule)?;
+    crate::autopilot_scope::validate_protected_rule(rule, &action)?;
     if (rule.active_window.is_some() || rule.run_policy.is_some() || rule.owner_department.is_some())
         && action.get("type").and_then(Value::as_str) != Some("steps") {
         return Err("rule extensions require a steps envelope".into());

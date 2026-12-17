@@ -169,6 +169,18 @@ pub(crate) async fn line_route(
     let (text, bot_mentioned) = routing_text(event);
     let assign_command = crate::chat_commands::is_assign_command(&text);
     let reg = state.ctx.registry.read().await;
+    if let Some(Some(route)) = crate::channel_routes::scoped_route() {
+        if !route.matches_turn(&session, sender) { return None; }
+        let fallback = route.agent().to_owned();
+        let mentioned = crate::trigger_route::may_mention(&text)
+            && matches!(crate::trigger_route::decide(&reg, &text,
+                &access::for_channel_sender(&state.home_dir, "line", sender), None),
+                crate::trigger_route::TriggerRoute::Routed { agent, .. } if agent == fallback);
+        return Some(LineRoute {
+            fallback, decision: TurnDecision::Default, one_shot: false,
+            bot_mentioned: bot_mentioned || mentioned, assign_command,
+        });
+    }
     let fallback = default_employee(&reg, &session, sender)?;
     if !routable(event) {
         return Some(LineRoute {

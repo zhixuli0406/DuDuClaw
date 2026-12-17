@@ -30,6 +30,7 @@ export const AUTOPILOT_HISTORY_RESULTS = [
   'screen_drop',
   'screen_unavailable',
   'paused_by_human',
+  'run_deferred',
 ] as const;
 
 export type AutopilotHistoryResult = (typeof AUTOPILOT_HISTORY_RESULTS)[number];
@@ -43,6 +44,7 @@ const TONE: Record<AutopilotHistoryResult, AutopilotHistoryTone> = {
   denied: 'neutral',
   screen_drop: 'neutral',
   paused_by_human: 'neutral',
+  run_deferred: 'warning',
   awaiting_approval: 'warning',
   expired: 'warning',
   stale_after_approval: 'warning',
@@ -111,18 +113,21 @@ export interface AutopilotRun {
   updated_at: string;
   steps: AutopilotRunStep[];
 }
-const RUN_STATES = new Set(['pending', 'waiting', 'awaiting_approval', 'running', 'completed', 'done', 'failed', 'skipped', 'expired', 'denied', 'settled']);
-const RUN_REASONS = new Set(['outside_window', 'outside_window_tz_unresolved', 'stale_rule_changed', 'rule_disabled', 'rule_removed', 'missed_late', 'param_injection_blocked', 'scope_denied', 'cancelled_by_admin', 'missing_field']);
+const RUN_STATES = new Set(['pending', 'waiting', 'deferred', 'awaiting_approval', 'running', 'completed', 'done', 'failed', 'skipped', 'expired', 'denied', 'settled']);
+const RUN_REASONS = new Set(['autonomy_paused', 'execution_uncertain', 'handoff_unknown', 'outside_window', 'outside_window_tz_unresolved', 'stale_rule_changed', 'rule_disabled', 'rule_removed', 'missed_late', 'param_injection_blocked', 'scope_denied', 'cancelled_by_admin', 'missing_field']);
 export function runStateMessageId(state: string): string {
   return `autopilot.runs.state.${RUN_STATES.has(state) ? state : 'unknown'}`;
 }
 /** Never expose untrusted details or internal codes, including parameter suffixes. */
 export function runReasonMessageId(code: string): string {
+  if (code === 'webhook_not_sent') return 'autopilot.webhook.notSent';
+  if (/^webhook_accepted_http_2[0-9]{2}$/.test(code)) return 'autopilot.webhook.accepted';
+  if (/^webhook_unknown(_http_[0-9]{3})?$/.test(code)) return 'autopilot.webhook.unknown';
   if (code === 'completed' || code === 'done') return runStateMessageId(code);
   const base = code.split(':')[0];
   const reason = base === 'param_missing' ? 'missing_field' : base;
   return `autopilot.runs.reason.${RUN_REASONS.has(reason) ? reason : 'unknown'}`;
 }
 export function canCancelRun(state: string): boolean {
-  return ['pending', 'waiting', 'awaiting_approval'].includes(state);
+  return ['pending', 'waiting', 'deferred', 'awaiting_approval'].includes(state);
 }

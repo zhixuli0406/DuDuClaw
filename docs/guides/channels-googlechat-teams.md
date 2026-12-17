@@ -32,17 +32,13 @@ If the gateway restarts during a reply, it attempts to change the existing “�
 
 Rendering has not been verified on a real Google Chat client (尚未在真實 Google Chat 用戶端驗證). Check desktop and mobile table lists, Chinese bold boundaries, multiline bold and placeholder replacement.
 
-## Share one Chat app across AI employees (v1.85)
+## Share one Chat app across AI employees
 
-In **Channels → Google Chat → Behavior**, an administrator can enable **Route by sender (shared Chat app)**. It is off by default and applies only to the company app, not an employee's own app. Saving takes effect on the next message without restarting the gateway.
+From v1.89, each ordinary message needs an explicit route for the Chat app's service-account email, the space or thread, and the sender's verified Google Chat user ID. For a company app's one-to-one DM, the administrator binds the Google Chat user ID to an active member under **Users**. The member needs direct Owner or Operator access to the employee named by the route. Follow the [route upgrade guide](zh-TW/channel-route-upgrade.md) to preview and apply these routes before upgrading.
 
-For a verified one-to-one DM, DuDuClaw first uses the event's Google Chat user id and the administrator's manual identity binding under **Users** to find the member and their AI avatar, or their primary AI when no avatar is configured. Only after that check passes are existing `@` mentions honored; without a mention, the message goes to that avatar or primary AI. The Google-account automatic matching option does not supply this avatar route. Display names, email text and message text cannot establish identity. Each employee keeps a separate conversation; `/new` and other session commands operate on the routed employee's conversation.
+The former **Route by sender** setting, the member's avatar or primary AI, and `@` mentions cannot supply or change the route. The shared app keeps its existing name and icon. Groups and employee-owned apps also require explicit routes for ordinary messages.
 
-If the binding cannot be read, the member has no usable avatar or primary AI, or the employee is archived, unavailable or restricted by protected Personal mode, the app sends only the configured **Reply for people without access**, even when the message contains an `@` mention. It does not call a model, create a conversation or fall back to the company default. Repeated notices are throttled per sender.
-
-The reply is plain text, up to 1,000 characters. The only supported placeholder is `{onboarding_url}`: it expands to the configured public dashboard URL only when that URL is valid HTTPS and has no credentials, query or fragment. Without a suitable URL, the placeholder is removed. **Anyone who can DM the app can see a dashboard URL included in this reply.** The default reply simply asks the sender to contact their administrator.
-
-**The Chat app's name and avatar are shared by the whole company.** Routing to a different AI employee does not change the app's appearance in Google Chat. Groups and spaces keep their existing behavior: a mentioned employee answers, otherwise the channel default answers. A group message never selects the sender's avatar; an unknown space type is treated as a shared space.
+When a route is unavailable, DuDuClaw does not start a model turn or create a conversation. A verified one-to-one HTTP DM can receive a fixed, rate-limited notice to contact the administrator, subject to the channel's access policy. Pub/Sub acknowledges unbound messages without sending this notice.
 
 ## Google Chat
 
@@ -212,6 +208,8 @@ teams_tenant_id = "<tenant id>"          # empty = legacy multi-tenant bot
   JWKS (`login.botframework.com`), audience = your App ID, and the token's
   `serviceUrl` claim must match the activity — with an Entra tenant-scoped
   fallback for single-tenant registrations.
+  Replies use the verified Teams Connector HTTPS URL in the public or GCC
+  cloud. Requests carrying bot credentials are confined to that origin.
 - Every inbound message persists a **conversation reference**
   (`~/.duduclaw/teams_conversations.json`, capped at 500 entries) so
   proactive sends — delegation callback forwarding and Computer Use

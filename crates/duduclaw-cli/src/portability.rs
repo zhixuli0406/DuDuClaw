@@ -48,6 +48,7 @@ fn is_excluded(name: &str) -> bool {
     // Authority state is local: archives would split lock identity, roll back
     // revocation epochs, and lose private Windows DACLs on extraction.
     if duduclaw_core::authority_coordinator::is_authority_namespace(name) { return true; }
+    if duduclaw_core::private_sqlite::is_web_push_private_name(name) { return true; }
     EXCLUDE_DIRS.contains(&name)
         || name.starts_with("backup_")
         || name.ends_with(".log")
@@ -57,6 +58,29 @@ fn is_excluded(name: &str) -> bool {
 
 fn io_err(ctx: &str, e: impl std::fmt::Display) -> DuDuClawError {
     DuDuClawError::Config(format!("{ctx}: {e}"))
+}
+
+fn append_export_directory(
+    builder: &mut tar::Builder<impl Write>,
+    path: &Path,
+    archive_path: &Path,
+) -> std::io::Result<()> {
+    builder.append_dir(archive_path, path)?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        // Restored or legacy state can also be nested under a protected home.
+        if duduclaw_core::private_sqlite::is_web_push_private_name(&name.to_string_lossy()) {
+            continue;
+        }
+        let archive_path = archive_path.join(name);
+        if entry.file_type()?.is_dir() {
+            append_export_directory(builder, &entry.path(), &archive_path)?;
+        } else {
+            builder.append_path_with_name(entry.path(), archive_path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Export `home` into a gzip-compressed tar archive at `out`.
@@ -89,8 +113,7 @@ pub fn export_home(home: &Path, out: &Path) -> Result<usize> {
             .file_type()
             .map_err(|e| io_err("export file_type", e))?;
         if ft.is_dir() {
-            builder
-                .append_dir_all(&name, &path)
+            append_export_directory(&mut builder, &path, Path::new(&name))
                 .map_err(|e| io_err(&format!("export append_dir {name_str}"), e))?;
         } else if ft.is_file() {
             builder
@@ -1171,6 +1194,20 @@ mod tests {
     }
 
     #[test]
+    fn web_push_export_excludes_current_and_nested_legacy_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        write(&home.join("web-push/vapid.pem"), "synthetic");
+        write(&home.join("secure-db/web-push.db-shm"), "synthetic");
+        write(&home.join("secure-db/ordinary.db"), "keep");
+        let backup = root.path().join("backup.tar.gz");
+        export_home(&home, &backup).unwrap();
+        let mut archive = tar::Archive::new(GzDecoder::new(File::open(backup).unwrap()));
+        let paths: Vec<_> = archive.entries().unwrap().map(|entry| entry.unwrap().path().unwrap().into_owned()).collect();
+        assert_eq!(paths, [PathBuf::from("secure-db"), PathBuf::from("secure-db/ordinary.db")]);
+    }
+
+    #[test]
     fn export_import_round_trip_preserves_data_and_drops_excluded() {
         let root = unique_tmp("roundtrip");
         let home1 = root.join("home1");
@@ -1796,6 +1833,10 @@ mod tests {
 }
 
 fn is_live_lock(path: &Path) -> bool {
+    if path.components().any(|part|
+        duduclaw_core::private_sqlite::is_web_push_private_name(&part.as_os_str().to_string_lossy())) {
+        return true;
+    }
     path.components().next().and_then(|part| part.as_os_str().to_str()).is_some_and(|name| {
         [duduclaw_core::autonomy_gate::ADMISSION_LOCK_FILE, "config.toml.lock", ".google-home-source.lock", "locks"]
             .iter().any(|lock| name.eq_ignore_ascii_case(lock))

@@ -295,7 +295,7 @@ fn validate_unix_owner_links(uid: u32, nlink: u64, effective_uid: u32) -> std::i
 }
 
 #[cfg(target_os = "macos")]
-fn reject_macos_acl(file: &std::fs::File) -> std::io::Result<()> {
+pub fn reject_macos_acl(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     // Darwin's extended ACL API is in libc, but not exposed by the libc crate.
     unsafe extern "C" {

@@ -362,8 +362,10 @@ fn extract_inner(
         }
         // Backups may be home-rooted or partition-rooted. Never materialize
         // an archived authority namespace at either depth, even in staging.
-        if raw_path.components().any(|part|
-            is_authority_namespace(&part.as_os_str().to_string_lossy())) {
+        if raw_path.components().any(|part| {
+            let name = part.as_os_str().to_string_lossy();
+            is_authority_namespace(&name) || duduclaw_core::private_sqlite::is_web_push_private_name(&name)
+        }) {
             continue;
         }
         let dest_path = dest_dir.join(&raw_path);
@@ -866,6 +868,12 @@ pub(crate) const AUTHORITY_BACKUP_EXCLUDES: &[&str] = &[
     ".[cC][oO][mM][pP][aA][nN][yY]-[tT][oO][oO][lL][sS]-[aA][uU][tT][hH][oO][rR][iI][tT][yY][. :]*",
     "*/.[cC][oO][mM][pP][aA][nN][yY]-[tT][oO][oO][lL][sS]-[aA][uU][tT][hH][oO][rR][iI][tT][yY]",
     "*/.[cC][oO][mM][pP][aA][nN][yY]-[tT][oO][oO][lL][sS]-[aA][uU][tT][hH][oO][rR][iI][tT][yY][. :]*",
+    // Machine-local Web Push state, including the former candidate's loose
+    // database and journals. Manual and scheduled archives share these globs.
+    "[wW][eE][bB]-[pP][uU][sS][hH]",
+    "[wW][eE][bB]-[pP][uU][sS][hH][. :]*",
+    "*/[wW][eE][bB]-[pP][uU][sS][hH]",
+    "*/[wW][eE][bB]-[pP][uU][sS][hH][. :]*",
 ];
 
 // Ignore Windows aliases too, even when this restore runs on Unix.
@@ -1082,7 +1090,9 @@ fn perform_pending_restore_swap_locked(
         std::fs::read_dir(&restore_root).map_err(|e| RestoreSwapError::Io(e.to_string()))?
     {
         let entry = entry.map_err(|e| RestoreSwapError::Io(e.to_string()))?;
-        if is_gateway_lock_directory(&entry.file_name()) {
+        if is_gateway_lock_directory(&entry.file_name())
+            || duduclaw_core::private_sqlite::is_web_push_private_name(&entry.file_name().to_string_lossy())
+        {
             continue;
         }
         let dest = home_dir.join(entry.file_name());
@@ -2146,6 +2156,33 @@ mod tests {
                 ordinary |= path.file_name().is_some_and(|name| name == "ordinary");
             }
             assert!(ordinary, "the backup must retain ordinary data");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_push_backup_excludes_credentials_at_home_and_parent_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("source");
+        let home = parent.join("home");
+        std::fs::create_dir_all(home.join("web-push/secure-db")).unwrap();
+        std::fs::write(home.join("web-push/vapid.pem"), b"synthetic").unwrap();
+        std::fs::write(home.join("web-push/secure-db/web-push.db"), b"synthetic").unwrap();
+        std::fs::write(home.join("WEB-PUSH.DB-WAL"), b"synthetic").unwrap();
+        std::fs::write(home.join("ordinary"), b"keep").unwrap();
+        for source in [&home, &parent] {
+            let archive = root.path().join("backup.tar.gz");
+            let mut command = std::process::Command::new("tar");
+            command.arg("-czf").arg(&archive);
+            for pattern in AUTHORITY_BACKUP_EXCLUDES {
+                command.arg("--exclude").arg(pattern);
+            }
+            assert!(command.arg("-C").arg(source).arg(".").status().unwrap().success());
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(std::fs::File::open(&archive).unwrap()));
+            let files: Vec<_> = archive.entries().unwrap().map(|entry| entry.unwrap().path().unwrap().into_owned()).collect();
+            assert!(files.iter().any(|path| path.ends_with("ordinary")));
+            assert!(files.iter().all(|path| !path.components().any(|part|
+                duduclaw_core::private_sqlite::is_web_push_private_name(&part.as_os_str().to_string_lossy()))));
         }
     }
 

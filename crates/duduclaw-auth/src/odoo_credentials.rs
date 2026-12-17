@@ -211,6 +211,48 @@ impl UserDb {
     }
 }
 
+/// A unique active identity and its authorized employee in one read snapshot.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OdooAssignee {
+    pub member: String,
+    pub login: String,
+    pub rev: i64,
+    pub epoch: i64,
+    pub verified_at: String,
+    pub target: String,
+    pub fallback: bool,
+}
+
+impl UserDb {
+    pub fn odoo_assignee(&self, fp: &str, uid: i64) -> Result<Option<OdooAssignee>, String> {
+        if fp.is_empty() || uid <= 0 { return Err(UNAVAILABLE.into()); }
+        self.conn().query_row(include_str!("odoo_assignee.sql"), params![fp, uid], |r| {
+            Ok(OdooAssignee {
+                member: r.get(0)?, login: r.get(1)?, rev: r.get(2)?, epoch: r.get(3)?,
+                verified_at: r.get(4)?, target: r.get(5)?, fallback: r.get(6)?,
+            })
+        }).optional().map_err(store_error)
+    }
+
+    /// Read-only CAS. Never re-verify, migrate or mark a different server's key.
+    pub fn odoo_assignee_secret(&self, fp: &str, uid: i64, member: &OdooAssignee,
+        sealer: &dyn OdooSecretSealer) -> Result<Zeroizing<String>, String> {
+        if self.odoo_assignee(fp, uid)?.as_ref() != Some(member) || member.member.contains('\0') {
+            return Err(UNAVAILABLE.into());
+        }
+        let ct: Vec<u8> = self.conn().query_row(
+            "SELECT c.secret_ct FROM member_odoo_credentials c JOIN users u ON u.id=c.user_id
+             WHERE c.user_id=?1 AND c.server_fp=?2 AND c.odoo_uid=?3 AND c.rev=?4
+             AND c.credential_epoch=?5 AND u.credential_epoch=?5 AND c.verified_at=?6
+             AND c.login=?7 AND c.state='ok' AND u.status='active' AND u.must_change_password=0",
+            params![member.member, fp, uid, member.rev, member.epoch, member.verified_at, member.login],
+            |r| r.get(0)).map_err(store_error)?;
+        let plain = sealer.open(&ct, &aad(&member.member)).map_err(|_| UNAVAILABLE.to_owned())?;
+        if plain.is_empty() { return Err(UNAVAILABLE.into()); }
+        Ok(Zeroizing::new(std::str::from_utf8(&plain).map_err(|_| UNAVAILABLE.to_owned())?.to_owned()))
+    }
+}
+
 #[cfg(test)]
 #[path = "odoo_credentials_tests.rs"]
 mod tests;

@@ -133,7 +133,7 @@ impl ConversationQueue {
     }
 
     #[cfg(test)]
-    fn active(&self) -> usize {
+    pub(crate) fn active(&self) -> usize {
         self.senders.lock().unwrap().len()
     }
 }

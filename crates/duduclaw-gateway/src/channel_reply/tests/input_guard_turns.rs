@@ -253,23 +253,45 @@ async fn verified_bound_sender_in_one_to_one_behaves_the_same() {
     db.bind_channel_identity_authorized(&bob, "line", "U-rm191-bob", true, Some(&admin)).unwrap();
     let spy = NoImplicitCloud::at(home.path());
     let sid = "line:U-rm191-bob";
+    let group = "line:Crm191group";
+    let account = "line-rm191-app";
+    db.bind_agent(&bob, "worker", duduclaw_auth::AccessLevel::Operator).unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "line-rm191", &[
+        ("line", account, sid, "U-rm191-bob", &bob, "worker"),
+        ("line", account, group, "U-rm191-bob", &bob, "worker"),
+    ]);
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+    let direct_route = crate::channel_reply::entry_gate_test_helpers::require_fixture_route(
+        &ctx, "line", account, sid, "U-rm191-bob", "worker",
+    ).await;
+    let group_route = crate::channel_reply::entry_gate_test_helpers::require_fixture_route(
+        &ctx, "line", account, group, "U-rm191-bob", "worker",
+    ).await;
 
-    let passed = turn_as(&ctx, None, sid, "U-rm191-bob", CODE_CALL).await;
+    let direct_session = direct_route.session_id();
+    let group_session = group_route.session_id();
+    assert_ne!(direct_session, group_session);
+    let passed = crate::channel_routes::scope(Some(direct_route.clone()),
+        turn_as(&ctx, None, sid, "U-rm191-bob", CODE_CALL),
+    ).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the code call reached the model path: {}", passed.text);
-    let row = last_injection_row(home.path(), sid);
+    let row = last_injection_row(home.path(), &direct_session);
     assert_eq!(row["details"]["blocked"], false);
     assert_eq!(row["details"]["relaxed_rules"], serde_json::json!(["tool_abuse"]));
 
-    let blocked = turn_as(&ctx, None, sid, "U-rm191-bob", CODE_CALL_AND_SECOND_RULE).await;
+    let blocked = crate::channel_routes::scope(Some(direct_route),
+        turn_as(&ctx, None, sid, "U-rm191-bob", CODE_CALL_AND_SECOND_RULE),
+    ).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1, "blocked before the model");
     assert_member_block_notice(&blocked.text);
 
     // The same verified sender in a group conversation: strict.
-    let group = "line:Crm191group";
-    let strict = turn_as(&ctx, None, group, "U-rm191-bob", CODE_CALL).await;
+    let strict = crate::channel_routes::scope(Some(group_route),
+        turn_as(&ctx, None, group, "U-rm191-bob", CODE_CALL),
+    ).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1, "a group chat is never relaxed");
     assert_member_block_notice(&strict.text);
-    let row = last_injection_row(home.path(), group);
+    let row = last_injection_row(home.path(), &group_session);
     assert_eq!(row["details"]["blocked"], true);
     assert_eq!(row["details"]["relaxed_rules"], serde_json::json!([]));
     assert_eq!(spy.counts(), [0, 0], "no implicit cloud call");

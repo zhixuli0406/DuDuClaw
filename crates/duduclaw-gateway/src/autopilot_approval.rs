@@ -234,6 +234,15 @@ pub enum FrozenAction {
         #[serde(default)]
         lane: Option<String>,
     },
+    /// `create_task`: one ordinary board task with a frozen title and description.
+    CreateTask {
+        owner_user_id: String,
+        target_agent: String,
+        title: String,
+        description: String,
+    },
+    /// The decision covers one saved draft. No send authority is conveyed.
+    DraftMail { draft: FrozenDraft },
     /// `notify`: one message to one chat.
     Notify {
         channel: String,
@@ -248,13 +257,30 @@ pub enum FrozenAction {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenDraft {
+    pub owner_user_id: String,
+    pub target_agent: String,
+    pub provider: String,
+    pub mailbox: String,
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+    pub identity_digest: String,
+    pub run_id: String,
+    pub step_index: i64,
+}
+
 impl FrozenAction {
     /// The employee a prompt goes to (`None` for messages).
     pub fn target_agent(&self) -> Option<&str> {
         match self {
-            Self::Delegate { target_agent, .. } | Self::RunSkill { target_agent, .. } => {
+            Self::Delegate { target_agent, .. } | Self::RunSkill { target_agent, .. }
+            | Self::CreateTask { target_agent, .. } => {
                 Some(target_agent)
             }
+            Self::DraftMail { draft } => Some(&draft.target_agent),
             Self::Notify { .. } | Self::ProactiveNotify { .. } => None,
         }
     }
@@ -271,6 +297,10 @@ impl FrozenAction {
             Self::RunSkill { target_agent, skill_name, .. } => {
                 format!("讓 AI 員工「{target_agent}」執行技能「{skill_name}」")
             }
+            Self::CreateTask { target_agent, .. } => {
+                format!("建立任務並交辦給 AI 員工「{target_agent}」")
+            }
+            Self::DraftMail { .. } => "只建立一封郵件草稿，不寄送（請至儀表板核對全文）".into(),
             Self::Notify { channel, chat_id, .. } => {
                 format!("傳一則訊息到 {channel}（{chat_id}）")
             }
@@ -397,7 +427,7 @@ pub fn credential_free(v: &Value) -> bool {
     }
 }
 
-fn digest_value(v: &Value) -> String {
+pub(crate) fn digest_value(v: &Value) -> String {
     hex::encode(Sha256::digest(canonical_json(v).as_bytes()))
 }
 
@@ -434,6 +464,13 @@ pub fn verify_card_payload(row: &AutopilotDispatchRow, payload: &Value) -> Resul
 
 // ── Rule revision, event reference, dedupe key ──────────────
 
+/// A rule runs task assignments as its last editor, falling back only
+/// when there has been no edit. Never normalize one account into another.
+pub(crate) fn task_owner(rule: &AutopilotRuleRow) -> Option<&str> {
+    rule.updated_by_user_id.as_deref().or(rule.created_by_user_id.as_deref())
+        .filter(|id| !id.trim().is_empty() && *id != "system" && !id.chars().any(char::is_control))
+}
+
 /// Revision hash of everything that decides what a rule does: id, trigger,
 /// conditions, action (including `require_approval`), sequence, and non-NULL
 /// active_window, run_policy and owner_department. Name,
@@ -447,10 +484,28 @@ pub fn rule_revision_hash(rule: &AutopilotRuleRow) -> String {
         "action": parse(&rule.action),
         "sequence": rule.sequence.as_deref().map(parse),
     });
+    // Keep workflows without task or mail steps byte-compatible.
+    if body["action"]["type"] == "steps"
+        && body["action"]["steps"].as_array().is_some_and(|steps| steps.iter().any(|s| matches!(s["type"].as_str(), Some("create_task" | "draft_mail"))))
+    {
+        body["task_owner"] = json!(task_owner(rule));
+    }
+    if body["action"]["type"] == "steps"
+        && body["action"]["steps"].as_array().is_some_and(|steps| steps.iter().any(|s| s["type"] == "webhook"))
+    {
+        body["webhook_editor"] = json!(task_owner(rule));
+        body["webhook_updated_at"] = json!(rule.updated_at);
+    }
     // Preserve the exact v1.82 body when all extension columns are NULL.
     if let Some(value) = &rule.active_window { body["active_window"] = parse(value); }
     if let Some(value) = &rule.run_policy { body["run_policy"] = parse(value); }
     if let Some(value) = &rule.owner_department { body["owner_department"] = Value::String(value.clone()); }
+    if crate::approval::lifecycle::is_trigger(&rule.trigger_event) || rule.trigger_event == crate::odoo_events::assignee::TRIGGER {
+        body["created_at"] = json!(rule.created_at);
+        body["updated_at"] = json!(rule.updated_at);
+        body["created_by_user_id"] = json!(rule.created_by_user_id);
+        body["updated_by_user_id"] = json!(rule.updated_by_user_id);
+    }
     digest_value(&body)
 }
 

@@ -34,6 +34,8 @@ use tracing::{info, warn};
 
 #[path = "reminder_isolation.rs"]
 mod isolation_authority;
+#[path = "routed_reminder_callback.rs"]
+pub(crate) mod routed_callback;
 use crate::claude_runner::call_claude_for_agent_with_type;
 use duduclaw_agent::registry::AgentRegistry;
 use duduclaw_security::input_guard;
@@ -80,9 +82,14 @@ pub enum ReminderStatus {
     Delivered,
     Failed,
     Cancelled,
+    NeedsReview,
 }
 
 impl ReminderStatus {
+    fn can_cancel(&self) -> bool {
+        matches!(self, Self::Pending | Self::NeedsReview)
+    }
+
     /// Match a status string (e.g. from MCP filter parameter).
     fn matches_str(&self, s: &str) -> bool {
         match self {
@@ -90,6 +97,7 @@ impl ReminderStatus {
             Self::Delivered => s == "delivered",
             Self::Failed => s == "failed",
             Self::Cancelled => s == "cancelled",
+            Self::NeedsReview => s == "needs_review",
         }
     }
 }
@@ -154,6 +162,7 @@ fn default_pending() -> ReminderStatus {
 /// Result of a single reminder delivery attempt.
 struct DeliveryResult {
     id: String,
+    routed_reminder: Option<Reminder>,
     status: ReminderStatus,
     error: Option<String>,
 }
@@ -643,7 +652,8 @@ pub async fn append_reminder_checked_admitted(
         let pending_count = reminders
             .iter()
             .filter(|existing| {
-                existing.status == ReminderStatus::Pending && existing.agent_id == agent
+                matches!(existing.status, ReminderStatus::Pending | ReminderStatus::NeedsReview)
+                    && existing.agent_id == agent
             })
             .count();
 
@@ -766,6 +776,7 @@ pub enum AppendResult {
 pub struct ReminderScheduler {
     home_dir: PathBuf,
     registry: Arc<RwLock<AgentRegistry>>,
+    reply_context: Option<Arc<crate::channel_reply::ReplyContext>>,
     /// Time-wheel: read-only cache rebuilt from disk on each reload.
     time_wheel: RwLock<BTreeMap<DateTime<Utc>, Vec<Reminder>>>,
     /// IDs of reminders that have been fired (prevents re-delivery if
@@ -786,6 +797,7 @@ impl ReminderScheduler {
         Self {
             home_dir,
             registry,
+            reply_context: None,
             time_wheel: RwLock::new(BTreeMap::new()),
             fired_ids: RwLock::new(HashSet::new()),
             http,
@@ -913,6 +925,7 @@ impl ReminderScheduler {
         // Deliver concurrently, collect results
         let mut handles = Vec::new();
         for reminder in to_fire {
+            let reply_context = self.reply_context.clone();
             let home = self.home_dir.clone();
             let registry = self.registry.clone();
             let sem = self.semaphore.clone();
@@ -927,11 +940,15 @@ impl ReminderScheduler {
                 // the 2s retry sleep — so a handful of slow callbacks could
                 // saturate `MAX_CONCURRENT_DELIVER` and stall every other
                 // reminder. Text generation now runs without holding a permit.
+                if crate::session::routed_takeover::is_routed_channel(&reminder.channel) {
+                    return deliver_routed_reminder(&home, reply_context.as_ref(), &registry, &sem, &reminder).await;
+                }
                 let result = deliver_reminder(&home, &http, &registry, &sem, &reminder).await;
 
                 match result {
                     Ok(()) => DeliveryResult {
                         id: reminder.id.clone(),
+                        routed_reminder: None,
                         status: ReminderStatus::Delivered,
                         error: None,
                     },
@@ -939,6 +956,7 @@ impl ReminderScheduler {
                         warn!(id = %reminder.id, "Reminder delivery failed: {e}");
                         DeliveryResult {
                             id: reminder.id.clone(),
+                            routed_reminder: None,
                             status: if e.starts_with(AUTONOMY_PAUSED) { ReminderStatus::Pending } else { ReminderStatus::Failed },
                             error: Some(e),
                         }
@@ -968,9 +986,17 @@ impl ReminderScheduler {
         let authority_home = home.clone();
         let update_ok = mutate_reminders(&home, move |reminders| {
             for result in results {
-                if let Some(r) = reminders.iter_mut().find(|r| r.id == result.id) {
+                let pending = match &result.routed_reminder {
+                    Some(source) => reminder_payload_digest(source).ok().and_then(|hash| {
+                        pending_reminder_for_receipt(reminders, &result.id, &hash)
+                    }),
+                    None => reminders.iter_mut().find(|r| r.id == result.id && r.status == ReminderStatus::Pending),
+                };
+                if let Some(r) = pending {
                     r.status = result.status;
-                    if r.status != ReminderStatus::Pending { isolation_authority::forget(&authority_home, &r.id); }
+                    if !matches!(r.status, ReminderStatus::Pending | ReminderStatus::NeedsReview) {
+                        isolation_authority::forget(&authority_home, &r.id);
+                    }
                     r.error = result.error;
                 }
             }
@@ -1021,7 +1047,7 @@ async fn run_gc(home_dir: &Path) {
 
         reminders.retain(|r| {
             // Always keep pending reminders
-            if r.status == ReminderStatus::Pending {
+            if matches!(r.status, ReminderStatus::Pending | ReminderStatus::NeedsReview) {
                 return true;
             }
             // Remove delivered/cancelled/failed older than 24h
@@ -1056,7 +1082,7 @@ async fn run_gc(home_dir: &Path) {
 /// without holding a permit so slow LLM callbacks cannot stall other reminders.
 const AUTONOMY_PAUSED: &str = "autonomy paused: ";
 
-async fn reminder_autonomy_check(home: &Path, registry: &Arc<RwLock<AgentRegistry>>, reminder: &Reminder) -> Result<String, String> {
+pub(crate) async fn reminder_autonomy_check(home: &Path, registry: &Arc<RwLock<AgentRegistry>>, reminder: &Reminder) -> Result<String, String> {
     if reminder.mode == ReminderMode::Direct {
         return Ok(reminder.agent_id.clone());
     }
@@ -1092,6 +1118,98 @@ async fn deliver_reminder(
         )).await
     })
     .await
+}
+
+async fn deliver_routed_reminder(
+    home: &Path, ctx: Option<&Arc<crate::channel_reply::ReplyContext>>,
+    registry: &Arc<RwLock<AgentRegistry>>,
+    semaphore: &Arc<tokio::sync::Semaphore>, reminder: &Reminder,
+) -> DeliveryResult {
+    use crate::session::scheduled_delivery::Delivery;
+    let result = async {
+        let ctx = ctx.ok_or("route delivery context unavailable")?;
+        if !reminder.isolation_bound || reminder.channel != "googlechat" {
+            return Err("reminder has no supported exact-route delivery authority".to_string());
+        }
+        crate::product_policy::require_channel(home, &reminder.channel)?;
+        let recipient = duduclaw_core::recipient_policy::channel_recipient(&reminder.channel, &reminder.chat_id)
+            .ok_or("invalid routed reminder destination")?;
+        if reminder.notify_origin.as_deref() != Some(recipient.as_str()) {
+            return Err("reminder destination is not its original route".into());
+        }
+        // The existing isolation record authenticates all immutable reminder
+        // fields, including the opaque gateway proof id and this occurrence.
+        let payload = isolation_payload(reminder)?;
+        let authority = isolation_authority::lookup(home, &reminder.id, &payload)?;
+        authority.verify().map_err(|error| error.to_string())?;
+        let (origin, route) = crate::recipient_guard::origin::verify_scheduled_route(
+            home, &reminder.agent_id, &recipient, reminder.notify_origin_proof.as_deref(),
+        ).map_err(|error| error.to_string())?;
+        if reminder.on_behalf_of.as_deref() != Some(format!("user:{}", origin.user_id).as_str()) {
+            return Err("reminder principal differs from the verified source".into());
+        }
+        let payload_hash = routed_reminder_digest(&payload)?;
+        if reminder.mode == ReminderMode::AgentCallback {
+            return authority.scope(routed_callback::deliver(
+                ctx, registry, semaphore, reminder, &payload_hash, origin, route,
+            )).await;
+        }
+        let text = reminder.message.as_deref().filter(|text| !text.trim().is_empty()
+            && !text.contains(crate::office_docs::DELIVER_MARKER))
+            .ok_or("routed text reminder has no plain text")?;
+        let _permit = semaphore.acquire().await.map_err(|_| "reminder delivery queue closed")?;
+        authority.scope(crate::session::scheduled_delivery::send_googlechat_reminder(
+            ctx, origin, &route, &reminder.id, &payload_hash, text, ReminderMode::Direct,
+        )).await
+    }.await;
+    let (status, error) = match result {
+        Ok(Delivery::Sent) => (ReminderStatus::Delivered, None),
+        Ok(Delivery::RetryBeforeSend) =>
+            (ReminderStatus::Pending, Some("scheduled_route_retry_before_send".into())),
+        Ok(Delivery::ReceiptPending) =>
+            (ReminderStatus::Pending, Some("scheduled_route_receipt_pending_review".into())),
+        Ok(Delivery::Review) =>
+            (ReminderStatus::NeedsReview, Some("scheduled_route_outcome_requires_review".into())),
+        Err(error) => {
+            // Keep the source row and isolate it from automatic delivery.
+            crate::session::routed_takeover::hold_unverified_background(
+                home, "reminder.deliver", &reminder.channel, &reminder.chat_id, &reminder.id,
+            );
+            warn!(id = %reminder.id, %error, "Routed reminder held for review");
+            (ReminderStatus::NeedsReview, Some("scheduled_route_authority_requires_review".into()))
+        }
+    };
+    DeliveryResult { id: reminder.id.clone(), routed_reminder: Some(reminder.clone()), status, error }
+}
+
+fn routed_reminder_digest(payload: &[u8]) -> Result<String, String> {
+    let payload = std::str::from_utf8(payload).map_err(|_| "invalid reminder payload")?;
+    Ok(crate::channel_ingress::digest(&["scheduled-reminder-v1", payload]))
+}
+
+fn reminder_payload_digest(reminder: &Reminder) -> Result<String, String> {
+    routed_reminder_digest(&isolation_payload(reminder)?)
+}
+
+/// A receipt can settle only the unique pending row that produced it.
+fn pending_reminder_for_receipt<'a>(
+    rows: &'a mut [Reminder], id: &str, digest: &str,
+) -> Option<&'a mut Reminder> {
+    let mut matches = rows.iter_mut().filter(|row| row.id == id);
+    let row = matches.next()?;
+    if matches.next().is_some() || row.status != ReminderStatus::Pending
+        || !reminder_payload_digest(row).is_ok_and(|live| live == digest)
+    {
+        return None;
+    }
+    Some(row)
+}
+
+/// Match the still-pending immutable work after waiting for a transport.
+pub(crate) fn pending_scheduled_delivery(home: &Path, id: &str, digest: &str) -> bool {
+    load_reminders_strict_sync(home).is_ok_and(|mut rows| {
+        pending_reminder_for_receipt(&mut rows, id, digest).is_some_and(|row| row.isolation_bound)
+    })
 }
 
 // Share admission and channel delivery with tests while replacing only the model call.
@@ -1419,7 +1537,7 @@ pub async fn cancel_reminder(
         let mut found = false;
 
         for r in &mut reminders {
-            if r.id == id_owned && r.status == ReminderStatus::Pending {
+            if r.id == id_owned && r.status.can_cancel() {
                 if let Some(ref caller) = caller_owned {
                     if r.agent_id != *caller {
                         return Err(
@@ -1427,6 +1545,7 @@ pub async fn cancel_reminder(
                         );
                     }
                 }
+                // Do not change an attempting/uncertain delivery receipt.
                 r.status = ReminderStatus::Cancelled;
                 found = true;
                 break;
@@ -1472,13 +1591,7 @@ pub(crate) async fn dashboard_reminders(
     let cancel = cancel.map(str::to_string);
     tokio::task::spawn_blocking(move || {
         let _lock = acquire_lock(&home)?;
-        let text = match std::fs::read_to_string(home.join("reminders.jsonl")) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e.to_string()),
-        };
-        let mut rows = text.lines().filter(|l| !l.trim().is_empty())
-            .map(serde_json::from_str::<Reminder>).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let mut rows = load_reminders_strict_sync(&home)?;
         let principal = format!("user:{}", ctx.user_id);
         // v1.81 P1g: another person's Personal employee's reminders are
         // neither listed nor cancelled through the Admin role or a stored
@@ -1490,7 +1603,7 @@ pub(crate) async fn dashboard_reminders(
             || department_grant_allows(&view, &r.agent_id, GrantGroup::Schedules, action);
         let mut grant_cancelled_agent = None;
         if let Some(id) = cancel {
-            let row = rows.iter_mut().find(|r| r.id == id && r.status == ReminderStatus::Pending
+            let row = rows.iter_mut().find(|r| r.id == id && r.status.can_cancel()
                 && allowed(r, duduclaw_auth::AccessLevel::Operator, GrantAction::Remove)).ok_or("permission denied")?;
             if !original_allowed(row, duduclaw_auth::AccessLevel::Operator) {
                 grant_cancelled_agent = Some(row.agent_id.clone());
@@ -1498,10 +1611,30 @@ pub(crate) async fn dashboard_reminders(
             row.status = ReminderStatus::Cancelled;
             save_reminders_sync(&home, &rows)?;
         }
+        // Take the view after releasing the JSON writer lock. An in-flight
+        // receipt stays in SQLite across cancellation or a process restart.
+        drop(_lock);
+        let conn = crate::session_origin::store::open_existing_sessions(
+            &home, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).ok();
         let visible = rows.into_iter()
             .filter(|r| allowed(r, duduclaw_auth::AccessLevel::Viewer, GrantAction::Read))
-            .map(|r| {
+            .map(|mut r| {
                 let can_manage = allowed(&r, duduclaw_auth::AccessLevel::Operator, GrantAction::Remove);
+                if r.status == ReminderStatus::Pending && r.isolation_bound && r.channel == "googlechat"
+                    && let Some(proof) = r.notify_origin_proof.as_deref()
+                {
+                    let reason = (|| {
+                        let conn = conn.as_ref().ok_or("receipt database unavailable")?;
+                        let hash = routed_reminder_digest(&isolation_payload(&r)?)?;
+                        crate::session::scheduled_delivery::review_state(conn, &r.id, proof, &hash)
+                            .map_err(|error| error.to_string())
+                    })().unwrap_or(Some("scheduled_route_receipt_unreadable"));
+                    if let Some(reason) = reason {
+                        r.status = ReminderStatus::NeedsReview;
+                        r.error = Some(reason.to_owned());
+                    }
+                }
                 (r, can_manage)
             }).collect();
         Ok((visible, grant_cancelled_agent))
@@ -1511,11 +1644,14 @@ pub(crate) async fn dashboard_reminders(
 // ── Entry point ─────────────────────────────────────────────
 
 /// Start the reminder scheduler as a background task.
-pub fn start_reminder_scheduler(
+pub(crate) fn start_reminder_scheduler(
     home_dir: PathBuf,
     registry: Arc<RwLock<AgentRegistry>>,
+    reply_context: Arc<crate::channel_reply::ReplyContext>,
 ) -> tokio::task::JoinHandle<()> {
-    let scheduler = Arc::new(ReminderScheduler::new(home_dir, registry));
+    let mut scheduler = ReminderScheduler::new(home_dir, registry);
+    scheduler.reply_context = Some(reply_context);
+    let scheduler = Arc::new(scheduler);
     let authority = duduclaw_mcp_boundary::io_authority::capture();
     tokio::spawn(async move { authority.scope(scheduler.run()).await })
 }
@@ -1589,6 +1725,82 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scheduler_holds_unverified_routed_callbacks_without_model_or_provider_io() {
+        use crate::agent_channels::{e2e_gchat_tests as chat, e2e_tests};
+
+        let home = crate::fs_safe::private_test_home().unwrap();
+        let google = chat::start_fake().await;
+        let telegram = crate::test_channel_provider::TestChannelProvider::start().await;
+        let app = "scheduler-callback-refusal@example.test";
+        let space = "googlechat:spaces/CALLBACK_REFUSAL";
+        let account = chat::service_account(&google, app);
+        let channel_config = format!(
+            "{}{}",
+            chat::googlechat_section(home.path(), "111111111", &account),
+            e2e_tests::telegram_section(home.path(), &telegram.token),
+        );
+        crate::trigger_route::tests::write_agent(
+            &home.path().join("agents"),
+            "worker",
+            "Worker",
+            "",
+            "specialist",
+            &channel_config,
+        );
+        chat::install_googlechat_routes(home.path(), &[(app, space, "worker")]);
+        let ctx = e2e_tests::reply_ctx(home.path()).await;
+        assert!(ctx.registry.read().await.get("worker").is_some());
+        let mut scheduler = ReminderScheduler::new(home.path().to_path_buf(), ctx.registry.clone());
+        scheduler.reply_context = Some(ctx);
+
+        let mut unbound = callback_reminder("worker", None);
+        unbound.id = "callback-unbound".into();
+        unbound.channel = "googlechat".into();
+        unbound.chat_id = "spaces/CALLBACK_REFUSAL".into();
+        unbound.notify_origin = Some(space.into());
+        let mut unproven = unbound.clone();
+        unproven.id = "callback-unproven".into();
+        unproven.isolation_bound = true;
+        let mut unsupported = unproven.clone();
+        unsupported.id = "callback-unsupported-provider".into();
+        unsupported.channel = "telegram".into();
+        unsupported.chat_id = "42".into();
+        unsupported.notify_origin = Some("telegram:42".into());
+        let reminders = [unbound, unproven, unsupported];
+        for reminder in &reminders {
+            assert!(reminder_autonomy_check(home.path(), &scheduler.registry, reminder).await.is_ok());
+        }
+        save_reminders_sync(home.path(), &reminders).unwrap();
+
+        let model_calls = crate::model_call_probe::calls();
+        scheduler.reload().await;
+        scheduler.fire_due_reminders().await;
+        let stored = load_reminders_strict_sync(home.path()).unwrap();
+        assert_eq!(stored.len(), reminders.len());
+        for (saved, original) in stored.iter().zip(&reminders) {
+            assert_eq!(saved.id, original.id);
+            assert_eq!(saved.prompt, original.prompt);
+            assert_eq!(saved.status, ReminderStatus::NeedsReview, "{}", saved.id);
+            assert_eq!(saved.error.as_deref(), Some("scheduled_route_authority_requires_review"));
+        }
+        let db = crate::session_origin::store::open_existing_sessions(
+            home.path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap();
+        let held: usize = db.query_row(
+            "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind = 'reminder.deliver'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        let claims: usize = db.query_row("SELECT COUNT(*) FROM routed_reminder_callbacks_v1", [], |row| row.get(0)).unwrap();
+        assert_eq!(held, reminders.len());
+        assert_eq!(claims, 0);
+        assert_eq!(crate::model_call_probe::calls(), model_calls);
+        assert!(chat::chat_queries(&google).is_empty());
+        assert!(telegram.requests().is_empty());
+    }
 
     #[tokio::test]
     async fn deliver_reminder_success_failure_and_disabled_history() {
@@ -1714,6 +1926,28 @@ mod tests {
             "channel": "test", "chat_id": "chat", "mode": "agent_callback", "prompt": "work",
             "on_behalf_of": principal,
         })).unwrap()
+    }
+
+    #[test]
+    fn reminder_receipt_only_matches_the_original_unique_pending_occurrence() {
+        let mut original = callback_reminder("worker", Some("user:fixture"));
+        original.isolation_bound = true;
+        let digest = reminder_payload_digest(&original).unwrap();
+
+        let mut changed = original.clone();
+        changed.chat_id = "new-conversation".into();
+        assert!(pending_reminder_for_receipt(
+            std::slice::from_mut(&mut changed), &original.id, &digest,
+        ).is_none());
+        let mut duplicate = [original.clone(), changed];
+        assert!(pending_reminder_for_receipt(&mut duplicate, &original.id, &digest).is_none());
+
+        let id = original.id.clone();
+        let mut rows = [original];
+        rows[0].error = Some("previous transient error".into());
+        let matching = pending_reminder_for_receipt(&mut rows, &id, &digest).unwrap();
+        matching.status = ReminderStatus::Delivered;
+        assert!(pending_reminder_for_receipt(&mut rows, &id, &digest).is_none());
     }
 
     #[test]

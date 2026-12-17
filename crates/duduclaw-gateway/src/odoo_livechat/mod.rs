@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 
 pub use state::{BridgeState, SessionState};
 pub use worker::spawn;
+pub(crate) use worker::legacy_connection;
 
 /// Session-id prefix for the reply pipeline
 /// (`odoolivechat:<instance tag>:<channel id>`, see [`session_key`]).
@@ -155,6 +156,16 @@ pub(crate) fn with_state<R>(home: &Path, f: impl FnOnce(&mut BridgeState) -> R) 
     out
 }
 
+/// Publish an authorization receipt before acting on it, with no network work under the lock.
+pub(crate) fn commit_state(home: &Path, update: impl FnOnce(&mut BridgeState) -> bool) -> bool {
+    let Ok(mut guard) = shared_state().lock() else { return false; };
+    let live = state_for(&mut guard, home);
+    let mut next = live.clone();
+    if !update(&mut next) || next.save(home).is_err() { return false; }
+    *live = next;
+    true
+}
+
 /// Read-only view of the shared state (no write-back).
 pub(crate) fn read_state<R>(home: &Path, f: impl FnOnce(&BridgeState) -> R) -> R {
     let mut guard = match shared_state().lock() {
@@ -166,6 +177,8 @@ pub(crate) fn read_state<R>(home: &Path, f: impl FnOnce(&BridgeState) -> R) -> R
 
 /// What the bridge needs to mark the bot offline at shutdown.
 pub(crate) struct PresenceHandle {
+    pub home: std::path::PathBuf,
+    pub revision: String,
     pub conn: Arc<OdooConnector>,
     pub api: PresenceApi,
     pub bot_uid: i64,
@@ -187,6 +200,7 @@ pub(crate) fn set_presence_handle(h: Option<Arc<PresenceHandle>>) {
 pub async fn go_offline_on_shutdown() {
     let handle = presence_cell().lock().ok().and_then(|g| g.clone());
     if let Some(h) = handle {
+        if !worker::transport_current(&h.home, &h.revision) { return; }
         match duduclaw_odoo::livechat::rpc::set_offline(&h.conn, h.api, h.bot_uid).await {
             Ok(()) => tracing::info!("odoo livechat: bot marked offline for shutdown"),
             Err(_) => tracing::warn!("odoo livechat: could not mark the bot offline"),

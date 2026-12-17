@@ -2,6 +2,8 @@
 //! selects an Odoo account; environment values only authenticate the employee.
 use std::{fmt, path::Path, time::Duration};
 use serde::Deserialize;
+use duduclaw_odoo::rpc::{Protocol, json2};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -28,6 +30,7 @@ pub(crate) struct OdooIdentity {
     pub url: Option<String>,
     pub db: Option<String>,
     pub server_fp: Option<String>,
+    pub protocol: Option<Protocol>,
     pub secret: Option<Zeroizing<String>>,
 }
 
@@ -45,6 +48,7 @@ impl OdooIdentity {
         let url = self.url.as_deref().ok_or(MALFORMED)?;
         let db = self.db.as_deref().ok_or(MALFORMED)?;
         let fp = self.server_fp.as_deref().ok_or(MALFORMED)?;
+        let protocol = self.protocol.ok_or(MALFORMED)?;
         let parsed = reqwest::Url::parse(url).map_err(|_| MALFORMED)?;
         if self.kind != IdentityKind::Personal || url.trim() != url || url.len() > 512
             || url.chars().any(char::is_control)
@@ -52,7 +56,7 @@ impl OdooIdentity {
             || !parsed.username().is_empty() || parsed.password().is_some()
             || parsed.query().is_some() || parsed.fragment().is_some()
             || !duduclaw_odoo::url_guard::is_valid_odoo_db(db)
-            || fp != format!("{:x}", Sha256::digest(format!("{url}|{db}").as_bytes()))
+            || fp != json2::server_fingerprint(url, db, protocol == Protocol::Json2)
         { return Err(MALFORMED.into()); }
         Ok((url, db, fp))
     }
@@ -83,6 +87,10 @@ fn refuse(message: &str) -> IdentityRefusal { IdentityRefusal { message: message
 fn secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Zeroizing<String>>, D::Error> {
     String::deserialize(d).map(|s| Some(Zeroizing::new(s)))
 }
+fn protocol<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Protocol>, D::Error> {
+    String::deserialize(d)?.parse::<Protocol>().map(Some).map_err(serde::de::Error::custom)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Response {
@@ -96,6 +104,8 @@ struct Response {
     url: Option<String>,
     db: Option<String>,
     server_fp: Option<String>,
+    #[serde(default, deserialize_with = "protocol")]
+    protocol: Option<Protocol>,
     #[serde(default, deserialize_with = "secret")]
     secret: Option<Zeroizing<String>>,
     code: Option<String>,
@@ -114,6 +124,16 @@ fn interpret(status: u16, body: &[u8], have_rev: Option<i64>) -> Result<OdooIden
     let kind = r.identity.ok_or_else(|| refuse(MALFORMED))?;
     let permission = r.permission.ok_or_else(|| refuse(MALFORMED))?;
     if r.code.is_some() || r.message.is_some() { return Err(refuse(MALFORMED)); }
+    let protocol = match r.protocol {
+        Some(protocol) => Some(protocol),
+        // Older gateways omit the transport. The Personal fingerprint below
+        // must still prove legacy, and Agent credentials are legacy by contract.
+        None if matches!(kind, IdentityKind::Personal | IdentityKind::Agent) => Some(Protocol::JsonRpc),
+        None => return Err(refuse(MALFORMED)),
+    };
+    if kind == IdentityKind::Agent && protocol != Some(Protocol::JsonRpc) {
+        return Err(refuse(MALFORMED));
+    }
     match kind {
         IdentityKind::Personal => {
             let valid_text = |s: &Option<String>| s.as_ref().is_some_and(|s|
@@ -131,7 +151,7 @@ fn interpret(status: u16, body: &[u8], have_rev: Option<i64>) -> Result<OdooIden
         }
     }
     let identity = OdooIdentity { kind, permission, user_id: r.user_id, odoo_uid: r.odoo_uid,
-        login: r.login, rev: r.rev, secret: r.secret, url: r.url, db: r.db, server_fp: r.server_fp };
+        login: r.login, rev: r.rev, secret: r.secret, url: r.url, db: r.db, server_fp: r.server_fp, protocol };
     if kind == IdentityKind::Personal { identity.personal_endpoint().map_err(|_| refuse(MALFORMED))?; }
     Ok(identity)
 }

@@ -149,6 +149,11 @@ pub(super) async fn build_reply_with_session_inner(
         Box::pin(build_reply_with_session_inner_impl(
             text, ctx, agent_override, session_id, user_id, on_progress,
         ))).await;
+    if super::CCR_TURN_DELIVERY.try_with(|delivery| {
+        delivery.route_notice_only.load(std::sync::atomic::Ordering::SeqCst)
+    }).unwrap_or(false) {
+        return reply;
+    }
     crate::google_authorization_requests::turn::flush(&notice).await;
     // WebChat assistant rows are provisional until publication. Reconcile
     // only after the delivery verdict, so a refresh sees the committed reply.
@@ -291,30 +296,88 @@ async fn build_reply_with_session_inner_impl(
     let public_visitor = super::assembly::public_session(session_id);
     if let Some(tk) = crate::chat_commands::parse_takeover(text)
         .filter(|command| !public_visitor && crate::entry_gate::takeover_is_exempt(command)) {
+        if super::is_messaging_session(ingress_session) {
+            let Some(route) = crate::channel_routes::scoped_route().flatten()
+                .filter(|route| route.matches_turn(ingress_session, user_id)) else {
+                super::mark_deliberate_silence();
+                return String::new();
+            };
+            let reply = crate::session::routed_takeover::command(
+                ctx, &route, crate::session::routed_takeover::provider_event(), &tk,
+            ).await;
+            let Some(guards) = crate::channel_routes::route_notice_lease(ctx, &route, ingress_session).await else {
+                super::mark_deliberate_silence();
+                return String::new();
+            };
+            if !crate::ccr_runtime::capture_delivery_guards(guards).await {
+                super::mark_deliberate_silence();
+                return String::new();
+            }
+            super::mark_route_notice_only();
+            return live_only_notice(reply);
+        }
         return crate::chat_commands::handle_takeover(ctx, gate_session, user_id, &tk).await;
     }
 
-    // ── W3-1 human takeover (D1/D2/D5) ──
-    // Placed immediately after the access gate and before any agent
-    // resolution / LLM work: a manager typing into this conversation IS the
-    // takeover declaration, and while somebody holds the conversation the AI
-    // must not merely stop *starting* work — it must not produce a reply at
-    // all. `Silent` returns an empty string, which every channel already
-    // treats as "send nothing" (the same contract the blocked-user and
-    // circuit-breaker paths use); the inbound turn is still recorded in the
-    // session so the AI resumes with full context.
-    let intercepted = if public_visitor {
-        None
-    } else {
-        crate::takeover::intercept(ctx, session_id, user_id, text).await
-    };
-    match intercepted {
-        Some(crate::takeover::Intercepted::Announce(msg)) => return msg,
-        Some(crate::takeover::Intercepted::Silent) => {
+    let explicit_route = if super::is_messaging_session(ingress_session) && owner_answer.is_none() {
+        let Some(route) = crate::channel_routes::scoped_route().flatten() else {
+            return live_only_notice(crate::channel_routes::SETUP_NOTICE.into());
+        };
+        if !route.matches_turn(ingress_session, user_id) || !route.current(ctx).await {
+            super::mark_route_notice_only();
+            return live_only_notice(crate::channel_routes::SETUP_NOTICE.into());
+        }
+        if let Some(direct) =
+            Box::pin(super::route_request::decide(ctx, &route, ingress_session, text, agent_override)).await
+        {
+            super::mark_route_notice_only();
+            if let Some((notice, guards)) =
+                super::route_request::render(ctx, &route, ingress_session, user_id, direct).await
+                && crate::ccr_runtime::capture_delivery_guards(guards).await
+            {
+                return notice;
+            }
             super::mark_deliberate_silence();
             return String::new();
         }
-        None => {}
+        if agent_override.is_some_and(|provided| provided != route.agent()) {
+            return live_only_notice(crate::channel_routes::SETUP_NOTICE.into());
+        }
+        Some(route)
+    } else {
+        None
+    };
+    let agent_override = explicit_route.as_ref().map(|route| route.agent()).or(agent_override);
+
+    // Routed pauses must never inherit the legacy destination-wide file.
+    let explicit_safety = crate::chat_commands::parse_safety_word_with_config(
+        text, &ctx.killswitch.safety_words,
+    ).is_some();
+    if let Some(route) = &explicit_route {
+        if !explicit_safety
+            && let Some(result) = crate::session::routed_takeover::intercept(ctx, route, text).await
+        {
+            if let Err(error) = result {
+                tracing::warn!(%error, "routed takeover was not recorded");
+                if let Some(guards) = crate::channel_routes::route_notice_lease(ctx, route, ingress_session).await
+                    && crate::ccr_runtime::capture_delivery_guards(guards).await
+                {
+                    super::mark_route_notice_only();
+                    return live_only_notice(crate::session::routed_takeover::SAVE_REFUSED.into());
+                }
+            }
+            super::mark_deliberate_silence();
+            return String::new();
+        }
+    } else if !public_visitor && !explicit_safety && !super::is_messaging_session(ingress_session) {
+        match crate::takeover::intercept(ctx, session_id, user_id, text).await {
+            Some(crate::takeover::Intercepted::Announce(msg)) => return msg,
+            Some(crate::takeover::Intercepted::Silent) => {
+                super::mark_deliberate_silence();
+                return String::new();
+            }
+            None => {}
+        }
     }
 
     // BLOCKER fix (review B1): use a fresh per-turn ID for citation tracking
@@ -515,67 +578,18 @@ async fn build_reply_with_session_inner_impl(
         }
         _ => session_id,
     };
-    if let Some(a) = agent {
-        crate::computer_use_sessions::attended::bind_final_route(
-            source_conversation, session_id, &a.config.agent.name, &turn_id,
-        );
-    }
-    if let Some(a) = agent {
-        if crate::googlechat_inbox::bind_reply_employee(&a.config.agent.name, session_id).is_err() {
-            tracing::warn!(failed = 1, "Google Chat reply identity persistence failed");
-            return "目前無法回覆，請稍後再試。".into();
-        }
-        crate::trigger_route::record_answered_by(crate::trigger_route::AnsweredBy {
-            id: a.config.agent.name.clone(),
-            display_name: crate::trigger_route::display_name(&reg, &a.config.agent.name),
-            via_trigger,
-            session_id: session_id.to_string(),
-        });
-    }
-
-    let authorization_generation = ctx.session_manager.turn_generation(session_id).await;
-    let _authorization_turn = agent.and_then(|a| authorization_generation.ok().and_then(|generation|
-        crate::google_authorization_requests::turn::register(&ctx.home_dir, &a.config.agent.name,
-            &turn_id, text, session_id, ctx.session_manager.clone(),generation)));
-    if let Some(a) = agent {
-        if let Some(tool) = crate::google_authorization_requests::hinted_tool(text) {
-            crate::google_authorization_requests::turn::missing(
-                &ctx.home_dir, &a.config.agent.name, Some(&turn_id), tool, "not_connected").await;
-            if crate::google_authorization_requests::turn::NOTICE.try_with(|n| n.lock().is_ok_and(|v|v.text.is_some())).unwrap_or(false) {
-                // The host pauses before the model can substitute another account.
-                return live_only_notice(String::new());
-            }
-        }
-    }
-
-    if let Some(a) = agent {
-        info!(
-            "Using agent: {} ({})",
-            a.config.agent.display_name, a.config.agent.name
-        );
-    }
-
-    // Test seam (per-employee channels e2e): stands in for the model turn
-    // after the session bucket is chosen, claiming the session the way the
-    // real turn does so a cross-employee session clash shows up.
-    #[cfg(test)]
-    if let Some(reply) = crate::agent_channels::e2e_seam::answer(
-        ctx,
-        agent.map(|a| a.config.agent.name.as_str()),
-        session_id,
-        &turn_id,
-    )
-    .await
-    {
-        return reply;
-    }
-
+    let require_session_owner = public_visitor || super::is_messaging_session(source_conversation);
+    let owner_refusal = if public_visitor {
+        crate::odoo_livechat::VISITOR_FALLBACK_MESSAGE
+    } else {
+        SELECTED_AGENT_UNAVAILABLE
+    };
     let agent_id = agent
         .map(|a| a.config.agent.name.clone())
         .unwrap_or_default();
 
-    // ── L0: Safety word check (highest priority, zero latency) ──
-    // Runs BEFORE session creation to avoid unnecessary DB writes for !STOP etc.
+    // Handle safety words after route and sender checks, before model
+    // validation or session creation so a broken employee can still be halted.
     let safety_action = duduclaw_security::safety_word::check(text, &ctx.killswitch.safety_words);
     if let Some(command) = crate::chat_commands::parse_safety_word_with_config(text, &ctx.killswitch.safety_words)
         .filter(crate::entry_gate::command_is_exempt)
@@ -666,6 +680,102 @@ async fn build_reply_with_session_inner_impl(
             }
             duduclaw_security::safety_word::SafetyWordAction::None => {}
         }
+    }
+
+    let safety_scope = session_id;
+    let storage_id = explicit_route.as_ref().map(crate::channel_routes::InboundRoute::session_id);
+    let session_id = storage_id.as_deref().unwrap_or(session_id);
+    let prepared_route_session = if let Some(route) = &explicit_route {
+        if !agent.is_some_and(|selected| selected.config.agent.name == route.agent()
+            && selected.config.agent.status.is_operational())
+        {
+            return live_only_notice(owner_refusal.into());
+        }
+        if let Err(refusal) = crate::entry_gate::resolve_and_check(&ctx.home_dir, &reg, route.agent()) {
+            let text = super::failure_notice::entry_refusal_text(ctx, session_id, route.agent(), &turn_id, &refusal).await;
+            return live_only_notice(format!("⚠️ {text}"));
+        }
+        if !route.matches_reply_session(session_id, user_id) {
+            return live_only_notice(owner_refusal.into());
+        }
+        // The registry already guards the exact selected employee here.
+        // The writer fences the route and identity again inside its transaction.
+        let Ok(session) = ctx.session_manager.prepare_inbound_session(&ctx.home_dir, session_id, route).await else {
+            return live_only_notice(owner_refusal.into());
+        };
+        Some(session)
+    } else {
+        None
+    };
+    if let Some(a) = agent {
+        if require_session_owner && explicit_route.is_none()
+            && !ctx
+                .session_manager
+                .session_matches_agent(session_id, &a.config.agent.name)
+                .await
+                .unwrap_or(false)
+        {
+            return live_only_notice(owner_refusal.into());
+        }
+        if let (Some(route), Some(session)) = (&explicit_route, &prepared_route_session) {
+            crate::computer_use_sessions::attended::bind_routed_final_route(
+                source_conversation, session_id, &a.config.agent.name, &turn_id, route,
+                &ctx.home_dir, &session.created_at,
+            );
+        } else {
+            crate::computer_use_sessions::attended::bind_final_route(
+                source_conversation, session_id, &a.config.agent.name, &turn_id,
+            );
+        }
+    }
+    if let Some(a) = agent {
+        if crate::googlechat_inbox::bind_reply_employee(&a.config.agent.name, session_id).is_err() {
+            tracing::warn!(failed = 1, "Google Chat reply identity persistence failed");
+            return "目前無法回覆，請稍後再試。".into();
+        }
+        crate::trigger_route::record_answered_by(crate::trigger_route::AnsweredBy {
+            id: a.config.agent.name.clone(),
+            display_name: crate::trigger_route::display_name(&reg, &a.config.agent.name),
+            via_trigger,
+            session_id: session_id.to_string(),
+        });
+    }
+
+    let authorization_generation = ctx.session_manager.turn_generation(session_id).await;
+    let _authorization_turn = agent.and_then(|a| authorization_generation.ok().and_then(|generation|
+        crate::google_authorization_requests::turn::register(&ctx.home_dir, &a.config.agent.name,
+            &turn_id, text, session_id, ctx.session_manager.clone(),generation)));
+    if let Some(a) = agent {
+        if let Some(tool) = crate::google_authorization_requests::hinted_tool(text) {
+            crate::google_authorization_requests::turn::missing(
+                &ctx.home_dir, &a.config.agent.name, Some(&turn_id), tool, "not_connected").await;
+            if crate::google_authorization_requests::turn::NOTICE.try_with(|n| n.lock().is_ok_and(|v|v.text.is_some())).unwrap_or(false) {
+                // The host pauses before the model can substitute another account.
+                return live_only_notice(String::new());
+            }
+        }
+    }
+
+    if let Some(a) = agent {
+        info!(
+            "Using agent: {} ({})",
+            a.config.agent.display_name, a.config.agent.name
+        );
+    }
+
+    // Test seam (per-employee channels e2e): stands in for the model turn
+    // after the session bucket is chosen, claiming the session the way the
+    // real turn does so a cross-employee session clash shows up.
+    #[cfg(test)]
+    if let Some(reply) = crate::agent_channels::e2e_seam::answer(
+        ctx,
+        agent.map(|a| a.config.agent.name.as_str()),
+        session_id,
+        &turn_id,
+    )
+    .await
+    {
+        return reply;
     }
 
     // One owned effective configuration for admission, routing and every
@@ -944,7 +1054,7 @@ async fn build_reply_with_session_inner_impl(
     if let Some(ref failsafe) = ctx.failsafe {
         // Check global halt first
         let global_level = failsafe.get_level("__global__").await;
-        let scope_level = failsafe.get_level(session_id).await;
+        let scope_level = failsafe.get_level(safety_scope).await;
         let effective_level = std::cmp::max(global_level, scope_level);
 
         use duduclaw_security::failsafe::FailsafeLevel;
@@ -1094,12 +1204,16 @@ async fn build_reply_with_session_inner_impl(
     // instead of being dropped silently. RM-191: a verified member in their
     // own conversation may paste code-call syntax (`super::input_guard_gate`);
     // every other sender is scanned strictly.
+    let trust = super::input_guard_gate::live_inbound_guard_trust_for_turn(
+        ctx, session_id, user_id, &agent_id,
+        explicit_route.as_ref().map(|route| (route, source_conversation)),
+    ).await;
     let scan = duduclaw_security::input_guard::scan_input_with_audit_in(
         text,
         duduclaw_security::input_guard::DEFAULT_BLOCK_THRESHOLD,
         &ctx.home_dir,
         &agent_id,
-        super::input_guard_gate::inbound_guard_trust_for_turn(session_id, user_id, &agent_id),
+        trust,
         &duduclaw_security::input_guard::InjectionAuditContext {
             session_id,
             turn_id: &turn_id,
@@ -1138,9 +1252,23 @@ async fn build_reply_with_session_inner_impl(
     // turn runs moves that row away; the reply must then be dropped, not
     // written into (or recreate) the fresh conversation.
     let mut redaction_incarnation_verified = true;
+    let session = if let (Some(route), Some(session)) = (&explicit_route, prepared_route_session) {
+        if !route
+            .session_current(ctx, session_id, &session.created_at)
+            .await
+        {
+            return live_only_notice(owner_refusal.into());
+        }
+        Ok(session)
+    } else {
+        crate::session_origin::ensure_turn_session(session_mgr, session_id, &agent_id).await
+    };
     let turn_generation: Option<String> =
-        match crate::session_origin::ensure_turn_session(session_mgr, session_id, &agent_id).await {
+        match session {
             Ok(session) => Some(session.created_at),
+            Err(_) if require_session_owner => {
+                return live_only_notice(owner_refusal.into());
+            }
             Err(e) => {
                 redaction_incarnation_verified = false;
                 warn!(session_id, error = %e, "turn session not ensured");
@@ -1156,6 +1284,16 @@ async fn build_reply_with_session_inner_impl(
                 }
             }
         };
+    if let (Some(route), Some(generation)) = (&explicit_route, &turn_generation)
+        && !crate::ccr_runtime::capture_delivery_guards(crate::channel_routes::session_delivery_lease(
+            &ctx.home_dir, route.clone(), session_id, generation,
+        )).await
+    {
+        return live_only_notice(owner_refusal.into());
+    }
+    if let (Some(route), Some(generation)) = (&explicit_route, &turn_generation) {
+        crate::channel_routes::bind_turn_status(route, session_id, generation);
+    }
     // The WebChat staged-reply fallback (`GuardedReply::persist_webchat`)
     // binds its write to the same generation.
     super::record_turn_generation(turn_generation.as_deref());
@@ -1385,19 +1523,27 @@ async fn build_reply_with_session_inner_impl(
     //
     // Async summaries belong in system context, never a forged assistant turn.
     let mut native_thread = super::history::ThreadMerge::unavailable();
-    let (compression_summary, async_summary, conversation_history) = match session_mgr.history_snapshot(session_id).await {
-        Ok(snapshot) => {
-            let (summary, history) = crate::session_summarizer::session_history(
-                session_id, &snapshot.messages, &snapshot.rolling_summary, snapshot.summarized_through_turn);
-            let mut thread = super::history::thread_history(&ctx.home_dir, session_mgr,
-                session_id, &agent_id, user_id, &snapshot, &history).await;
-            let history = thread.history.take().unwrap_or(history);
-            native_thread = thread;
-            (snapshot.compression_summary, summary, history)
-        }
-        Err(e) => {
-            warn!("Failed to load session history snapshot: {e}");
-            (String::new(), String::new(), vec![])
+    let (compression_summary, async_summary, conversation_history) = if let Some(history) =
+        crate::googlechat::public_thread::current_history(session_id, &agent_id)
+    {
+        // A group turn can reuse only the provider-visible conversation.
+        // Do not carry private session summaries or native resume across members.
+        (String::new(), String::new(), history)
+    } else {
+        match session_mgr.history_snapshot(session_id).await {
+            Ok(snapshot) => {
+                let (summary, history) = crate::session_summarizer::session_history(
+                    session_id, &snapshot.messages, &snapshot.rolling_summary, snapshot.summarized_through_turn);
+                let mut thread = super::history::thread_history(&ctx.home_dir, session_mgr,
+                    session_id, &agent_id, user_id, &snapshot, &history).await;
+                let history = thread.history.take().unwrap_or(history);
+                native_thread = thread;
+                (snapshot.compression_summary, summary, history)
+            }
+            Err(e) => {
+                warn!("Failed to load session history snapshot: {e}");
+                (String::new(), String::new(), vec![])
+            }
         }
     };
     let conversation_history = crate::runtime::cap_conversation_history(&conversation_history);
@@ -2336,7 +2482,8 @@ async fn build_reply_with_session_inner_impl(
         None if is_channel_session => {
             // The delivery address is the conversation, never the employee
             // bucket (`#agent:`); an own-bot turn also names its bot (B11).
-            let reply_channel = duduclaw_core::session_conversation(session_id).to_string();
+            let reply_channel = explicit_route.as_ref().map(|route| route.conversation())
+                .unwrap_or_else(|| duduclaw_core::session_conversation(session_id)).to_owned();
             if own_bot {
                 crate::claude_runner::REPLY_CHANNEL
                     .scope(
@@ -4993,7 +5140,13 @@ pub(crate) async fn resolve_fallback_agent_in<'r>(
         timestamp: chrono::Utc::now(),
         agent_id: None,
     };
-    if let Some(resolved) = AgentResolver::new(reg).resolve(&msg) {
+    let resolver = AgentResolver::new(reg);
+    let resolved = if crate::channel_settings::VALID_CHANNEL_TYPES.contains(&msg.channel.as_str()) {
+        resolver.resolve_messaging_default(&msg).ok()?
+    } else {
+        resolver.resolve(&msg)
+    };
+    if let Some(resolved) = resolved {
         return Some(resolved);
     }
     // Fallback: config.toml default_agent → main_agent()
@@ -5301,9 +5454,21 @@ mod turn_snapshot_tests {
                     std::fs::write(&snapshot.config_path, replacement).unwrap();
                     observed.store(true, std::sync::atomic::Ordering::SeqCst);
                 });
-                let reply = AFTER_ENTRY_SNAPSHOT.scope(hook,
-                    build_reply_for_agent("hello", &ctx, "worker", "discord:snapshot", "owned-user", None),
+                let sid = "discord:4100";
+                let route = super::super::entry_gate_test_helpers::bind_and_require_fixture_route(
+                    &ctx, "discord", "snapshot-app", sid, "owned-user", "worker",
                 ).await;
+                let guarded = AFTER_ENTRY_SNAPSHOT.scope(hook,
+                    crate::channel_routes::scope(Some(route),
+                        super::super::build_guarded_reply_for_agent("hello", &ctx, "worker", sid, "owned-user", None),
+                    ),
+                ).await;
+                if replacement == "[runtime" {
+                    assert!(!guarded.still_valid().await, "unreadable live profile revoked delivery");
+                } else {
+                    assert!(guarded.still_valid().await);
+                }
+                let reply = &guarded.text;
                 assert!(mutated.load(std::sync::atomic::Ordering::SeqCst));
                 assert_eq!(spy.counts(), [0, 0]);
                 let calls = calls.lock().unwrap();

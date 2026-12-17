@@ -263,7 +263,13 @@ impl SpawndBackend {
         Self::receive_io(&entry, run, &mut state).await?;
         state.mcp_fd.take().ok_or(BackendError::Denied)
     }
-    async fn spawn_inner(&self, policy: SpawnPolicy, workspace: Option<Arc<WorkspaceGuard>>) -> Result<RunHandle, BackendError> {
+    pub(crate) async fn spawn_protected(&self, policy: SpawnPolicy,
+        lifecycle: Arc<dyn crate::command::ProtectedLaunch>) -> Result<RunHandle, BackendError> {
+        self.spawn_inner(policy, None, Some(lifecycle)).await
+    }
+
+    async fn spawn_inner(&self, policy: SpawnPolicy, workspace: Option<Arc<WorkspaceGuard>>,
+        lifecycle: Option<Arc<dyn crate::command::ProtectedLaunch>>) -> Result<RunHandle, BackendError> {
         self.check_admission()?;
         // Only D's retained directory proof may request an H workspace mount.
         let selection = match &policy.workspace_delivery {
@@ -307,7 +313,16 @@ impl SpawndBackend {
             entry.connection.close().await;
             return Err(error);
         }
-        let packet = request_checked(&entry, request, &prepared.fds, workspace.as_ref()).await?;
+        let packet = match lifecycle {
+            Some(lifecycle) => {
+                let caller = crate::command::capture_native_spawn_check();
+                entry.connection.request_checked(request, &prepared.fds, Arc::new(move || {
+                    if let Some(check) = &caller { check()?; }
+                    lifecycle.verify_spawn_handoff()
+                })).await?
+            }
+            None => request_checked(&entry, request, &prepared.fds, workspace.as_ref()).await?,
+        };
         if let Err(error) = self.check_admission() {
             entry.connection.close().await;
             return Err(error);
@@ -369,7 +384,7 @@ impl ExecutionBackend for SpawndBackend {
     }
 
     fn spawn(&self, policy: SpawnPolicy) -> BackendFuture<'_, RunHandle> {
-        Box::pin(self.spawn_inner(policy, None))
+        Box::pin(self.spawn_inner(policy, None, None))
     }
 
     fn supports_authorized_workspace(&self) -> bool { self.workspace_bridge.is_some() }
@@ -400,7 +415,7 @@ impl ExecutionBackend for SpawndBackend {
                     .map_err(|_| BackendError::Timeout)?
             }).await?;
             let workspace = Arc::new(WorkspaceGuard::new(request, receipt, authority)?);
-            self.spawn_inner(policy, Some(workspace)).await
+            self.spawn_inner(policy, Some(workspace), None).await
 
         })
     }

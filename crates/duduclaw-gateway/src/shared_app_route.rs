@@ -69,11 +69,9 @@ pub(crate) async fn member_route_under(
             | crate::trigger_route::Sender::Account { user_id: id, .. } => id.clone(),
             _ => return None,
         };
-        let db = if channel == "googlechat" {
-            crate::decision_notify::open_user_db_read_only(&home).ok().flatten()?
-        } else {
-            crate::decision_notify::open_user_db(&home).ok().flatten()?
-        };
+        let db = crate::decision_notify::open_user_db_read_only(&home)
+            .ok()
+            .flatten()?;
         let primary = db.member_avatar_or_primary(&account).ok().flatten()?;
         Some((sender, primary))
     })

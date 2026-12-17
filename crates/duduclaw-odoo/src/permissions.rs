@@ -41,6 +41,15 @@ impl OdooConnector {
             || check_blocklist(model, AccessKind::Read, &self.access_unblocks).is_err() {
             return rights;
         }
+        if self.uses_json2() {
+            let method = AccessMethod::ModernRecordset;
+            rights.read = self.access_call(model, method, "read").await;
+            if rights.read.is_none() { return rights; }
+            rights.create = self.access_call(model, method, "create").await;
+            rights.write = self.access_call(model, method, "write").await;
+            rights.unlink = self.access_call(model, method, "unlink").await;
+            return rights;
+        }
         let (method, read_probed) = {
             let mut cached = self.access_method.lock().await;
             if let Some(method) = *cached { (method, false) } else {

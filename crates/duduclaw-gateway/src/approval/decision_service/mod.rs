@@ -284,6 +284,10 @@ async fn decide_locked(
         }
     };
     if rec.action_kind == crate::autopilot_approval::ACTION_KIND {
+        if approve && rec.payload[crate::autopilot_approval::PAYLOAD_KEY]["action"]["type"] == "draft_mail"
+            && !matches!(by, Decider::Dashboard(_)) {
+            return Err(DecisionRefusal::NotSupportedInChat);
+        }
         if let Decider::Dashboard(ctx) = by {
             let (home, ctx) = (env.home.clone(), ctx.clone());
             tokio::task::spawn_blocking(move || super::operator_cli_gate::require_admin_decider(&home, &ctx))

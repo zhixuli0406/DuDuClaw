@@ -730,15 +730,15 @@ pub fn discord_conversation_buttons(session_id: &str) -> Value {
             {
                 "type": 2,
                 "style": 2,
-                "label": "🤖 Switch Agent",
+                "label": "🤖 Server AI Preference",
                 "custom_id": "duduclaw:agent_menu"
             }
         ]
     })
 }
 
-/// Discord action row with a select menu for agent switching.
-/// Sent as an ephemeral response to the "Switch Agent" button.
+/// Discord action row for the server's AI employee preference.
+/// Sent as an ephemeral response to the "Server AI Preference" button.
 pub fn discord_agent_select_menu(agent_names: &[String]) -> Value {
     let options: Vec<Value> = agent_names
         .iter()
@@ -750,7 +750,7 @@ pub fn discord_agent_select_menu(agent_names: &[String]) -> Value {
         "components": [{
             "type": 3,
             "custom_id": "duduclaw:agent_select",
-            "placeholder": "選擇要切換的 Agent",
+            "placeholder": "選擇伺服器的 AI 員工偏好",
             "options": options
         }]
     })

@@ -264,16 +264,14 @@ fn save_state(path: &Path, state: &State) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Drop records whose window has closed. Called on every write so the file
-/// stays bounded and expiry is not merely a read-time filter.
-fn prune(state: &mut State, now: DateTime<Utc>) -> Vec<TakeoverRecord> {
-    let expired: Vec<TakeoverRecord> = state
-        .values()
-        .filter(|r| !r.is_active_at(now))
-        .cloned()
-        .collect();
-    state.retain(|_, r| r.is_active_at(now));
-    expired
+/// Keep legacy external records as evidence. Their conversation key cannot
+/// establish a contemporary external account or route.
+fn prune(state: &mut State, now: DateTime<Utc>) {
+    state.retain(|_, record| {
+        record.is_active_at(now) || matches!(record.channel.as_str(),
+            "telegram" | "discord" | "slack" | "line" | "googlechat" | "feishu" |
+            "dingtalk" | "teams" | "msteams" | "wecom" | "whatsapp")
+    });
 }
 
 // ── Reads ───────────────────────────────────────────────────────
@@ -454,7 +452,7 @@ pub fn extend(
     let path = state_path(home_dir);
     with_state(&path, |state| {
         prune(state, now);
-        let Some(rec) = state.get_mut(conversation) else {
+        let Some(rec) = state.get_mut(conversation).filter(|record| record.is_active_at(now)) else {
             return Ok(None);
         };
         // Ceiling is measured from `now`, not from `started_at`: the point of
@@ -477,7 +475,11 @@ pub fn end(
     let path = state_path(home_dir);
     with_state(&path, |state| {
         prune(state, now);
-        Ok(state.remove(conversation))
+        if state.get(conversation).is_some_and(|record| record.is_active_at(now)) {
+            Ok(state.remove(conversation))
+        } else {
+            Ok(None)
+        }
     })
 }
 
@@ -487,11 +489,22 @@ pub fn end(
 /// Read-modify-write under the lock, so two sweepers cannot both claim the
 /// same expiry and announce twice.
 pub fn sweep_expired(home_dir: &Path, now: DateTime<Utc>) -> Vec<TakeoverRecord> {
+    sweep_expired_where(home_dir, now, |_| true)
+}
+
+/// Leave ineligible legacy records in place for reconciliation.
+pub fn sweep_expired_where(
+    home_dir: &Path, now: DateTime<Utc>, may_sweep: impl Fn(&TakeoverRecord) -> bool,
+) -> Vec<TakeoverRecord> {
     let path = state_path(home_dir);
     if !path.exists() {
         return Vec::new();
     }
-    with_state(&path, |state| Ok(prune(state, now))).unwrap_or_default()
+    with_state(&path, |state| {
+        let ready: Vec<_> = state.values().filter(|row| !row.is_active_at(now) && may_sweep(row))
+            .map(|row| row.conversation.clone()).collect();
+        Ok(ready.iter().filter_map(|key| state.remove(key)).collect())
+    }).unwrap_or_default()
 }
 
 /// Locked read-modify-write. Persists only when the closure succeeded and the

@@ -53,15 +53,49 @@ pub(super) fn inbound_guard_trust(
 /// reply scoped (`Unknown` outside one), the session's public flag, the
 /// WebChat origin and the 1:1 test. `user_id` is the channel sender; a
 /// bound requester must be that same sender.
-pub(super) fn inbound_guard_trust_for_turn(session_id: &str, user_id: &str, agent_id: &str) -> ScanTrust {
+pub(super) fn inbound_guard_trust_for_turn(
+    session_id: &str,
+    user_id: &str,
+    agent_id: &str,
+    routed: Option<(&crate::channel_routes::InboundRoute, &str)>,
+) -> ScanTrust {
     let requester = crate::knowledge::turn_requesters::current_requester();
-    let same_sender = matches!(&requester, RequesterIdentity::ChannelUser { sender, .. } if sender == user_id);
+    let direct_conversation = match (routed, &requester) {
+        (Some((route, source)), RequesterIdentity::ChannelUser { sender, user_id: Some(member), .. })
+            if sender == user_id
+                && member == route.scoped_takeover_person()
+                && route.agent() == agent_id
+                && route.session_id() == session_id
+                && route.matches_turn(source, sender) => Some(source),
+        (None, RequesterIdentity::ChannelUser { sender, .. }) if sender == user_id => Some(session_id),
+        _ => None,
+    };
     inbound_guard_trust(
         &requester,
         super::assembly::public_session(session_id),
         !crate::scheduled_webchat::turn_origin(session_id, agent_id).is_empty(),
-        same_sender && crate::ccr_runtime::conversation_is_one_to_one(session_id, user_id),
+        direct_conversation.is_some_and(|conversation| {
+            crate::ccr_runtime::conversation_is_one_to_one(conversation, user_id)
+        }),
     )
+}
+
+/// The scan may relax only while the admitted exact route is still current.
+pub(super) async fn live_inbound_guard_trust_for_turn(
+    ctx: &super::ReplyContext,
+    session_id: &str,
+    user_id: &str,
+    agent_id: &str,
+    routed: Option<(&crate::channel_routes::InboundRoute, &str)>,
+) -> ScanTrust {
+    let trust = inbound_guard_trust_for_turn(session_id, user_id, agent_id, routed);
+    if trust == ScanTrust::VerifiedMemberOwnConversation
+        && let Some((route, _)) = routed
+        && !route.current(ctx).await
+    {
+        return ScanTrust::Strict;
+    }
+    trust
 }
 
 /// Channel recorded in the audit row: the session id's prefix (a label for

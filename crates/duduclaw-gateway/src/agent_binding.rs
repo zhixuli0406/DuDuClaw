@@ -267,6 +267,28 @@ impl AgentBindingStore {
         state.bindings.get(channel)?.get(user_id).cloned()
     }
 
+    /// Distinguish an absent binding from unreadable storage at a route boundary.
+    pub(crate) async fn inspect_bound_agent(
+        &self,
+        channel: &str,
+        user_id: &str,
+    ) -> std::io::Result<Option<String>> {
+        if let Some(path) = &self.persist_path {
+            let state = read_durable_state(path)?;
+            return Ok(state
+                .bindings
+                .get(channel)
+                .and_then(|users| users.get(user_id))
+                .cloned());
+        }
+        let state = self.state.read().await;
+        Ok(state
+            .bindings
+            .get(channel)
+            .and_then(|users| users.get(user_id))
+            .cloned())
+    }
+
     /// Remove a binding (operator revoke / employee handoff). Returns true when
     /// a binding was actually removed.
     pub async fn unbind(&self, channel: &str, user_id: &str) -> bool {
@@ -678,6 +700,33 @@ fn write_durable_state(path:&std::path::Path,state:&BindState)->std::io::Result<
     #[cfg(not(unix))]
     let _=parent;
     Ok(())
+}
+
+/// The upgrade inventory needs counts, without external-user keys or token digests.
+pub(crate) fn route_target_counts(
+    path: &std::path::Path,
+) -> std::io::Result<Vec<(&'static str, String, String, u64)>> {
+    let state = read_durable_state(path)?;
+    let mut counts = std::collections::BTreeMap::new();
+    for (channel, users) in state.bindings {
+        for agent in users.into_values() {
+            *counts
+                .entry(("shared_bot_link", channel.clone(), agent))
+                .or_default() += 1;
+        }
+    }
+    let now = Utc::now();
+    for token in state.tokens.into_values() {
+        if !token.is_expired(now) && !token.is_exhausted() {
+            *counts
+                .entry(("shared_bot_pending_link", token.channel, token.agent_id))
+                .or_default() += 1;
+        }
+    }
+    Ok(counts
+        .into_iter()
+        .map(|((source, channel, agent), count)| (source, channel, agent, count))
+        .collect())
 }
 
 // ── F6h (isolation_label_stores, S9): global channel routes to one label ──

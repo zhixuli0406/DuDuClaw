@@ -198,6 +198,42 @@ async fn two_employees_with_their_own_bots_answer_independently() {
     super::e2e_seam::arm(home.path());
 
     // The same person DMs both bots: Telegram gives them the same chat id.
+    // The poller combines its configured bot label with the provider /getMe id.
+    let users = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+    let user = users.create_user(
+        "two-bots@example.test", "Telegram member", "Synthetic-123456",
+        duduclaw_auth::UserRole::Employee,
+    ).unwrap();
+    users.bind_channel_identity(&user.id, "telegram", "555", true).unwrap();
+    let accounts = [
+        ("telegram:sales|7100001", "sales"),
+        ("telegram:hr|7100002", "hr"),
+    ];
+    for (_, employee) in accounts {
+        users.bind_agent(&user.id, employee, duduclaw_auth::AccessLevel::Operator).unwrap();
+    }
+    let bindings = accounts.map(|(account, employee)| {
+        ("telegram", account, "telegram:555", "555", user.id.as_str(), employee)
+    });
+    let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "two-bots", &bindings);
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+    let mut routes = Vec::with_capacity(accounts.len());
+    for (account, employee) in accounts {
+        let route = crate::channel_routes::admit(&ctx, "telegram", account, "telegram:555", "555").await.unwrap();
+        assert!(route.matches("telegram", account, "telegram:555", "555"));
+        assert!(route.current(&ctx).await);
+        assert_eq!(route.agent(), employee);
+        routes.push(route);
+    }
+    let [sales_route, hr_route]: [_; 2] = routes.try_into().ok().unwrap();
+    let sales_session = sales_route.session_id();
+    let hr_session = hr_route.session_id();
+    assert_ne!(sales_session, hr_session);
+    for wrong_account in ["telegram:sales|7100003", "7100001"] {
+        assert!(crate::channel_routes::admit(
+            &ctx, "telegram", wrong_account, "telegram:555", "555",
+        ).await.is_none());
+    }
     fake.state
         .push_update(&token_sales, dm(1, 555, "業務請回答"));
     fake.state.push_update(&token_hr, dm(1, 555, "人資請回答"));
@@ -222,11 +258,11 @@ async fn two_employees_with_their_own_bots_answer_independently() {
     let sales = reply_texts(&fake.state.sent_by(&token_sales)).join("\n");
     let hr = reply_texts(&fake.state.sent_by(&token_hr)).join("\n");
     assert!(
-        sales.contains("agent=sales session=telegram:555#agent:sales"),
+        sales.contains(&format!("agent=sales session={sales_session}")),
         "{sales}"
     );
     assert!(
-        hr.contains("agent=hr session=telegram:555#agent:hr"),
+        hr.contains(&format!("agent=hr session={hr_session}")),
         "{hr}"
     );
     assert!(!sales.contains("SESSION_CLASH") && !hr.contains("SESSION_CLASH"));
@@ -239,11 +275,11 @@ async fn two_employees_with_their_own_bots_answer_independently() {
         Some("bot_7100001")
     );
 
-    // The private DM bucket is still a private conversation.
-    assert!(duduclaw_core::is_private_session(
-        "telegram:555#agent:sales",
-        "555"
-    ));
+    // The provider DM stays private and each stored history belongs to its exact route.
+    assert!(duduclaw_core::is_private_session(sales_route.conversation(), "555"));
+    assert!(sales_route.allows_session(&ctx, &sales_session).await);
+    assert!(hr_route.allows_session(&ctx, &hr_session).await);
+    assert!(!sales_route.allows_session(&ctx, &hr_session).await);
 
     // Token revoked mid-run: the poller stops and says so.
     fake.state.revoke(&token_hr);

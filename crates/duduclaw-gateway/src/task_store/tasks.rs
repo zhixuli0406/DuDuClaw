@@ -251,6 +251,24 @@ impl TaskStore {
         commit_live_write(conn)
     }
 
+    pub(crate) async fn insert_routed_goal_tasks(
+        &self, rows: &[TaskRow], status: &crate::channel_routes::TurnStatus,
+    ) -> Result<(), String> {
+        use crate::channel_routes::LiveTransportCheck;
+
+        if !status.valid().await {
+            return Err("channel goal authority changed before task creation".into());
+        }
+        let mut connection = self.conn.lock().await;
+        // Match the task store's transaction-first admission order. Staged
+        // rows roll back if the route, isolation or conversation fence fails.
+        let tx = begin_live_write(&mut connection)?;
+        for row in rows {
+            insert_task_tx(&tx, row)?;
+        }
+        status.commit_discord_goal(|| commit_live_write(tx))
+    }
+
     /// Freeze this task's team spec, **once**.
     ///
     /// Returns `true` when this call is the one that wrote it, `false` when a

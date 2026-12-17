@@ -204,7 +204,13 @@ pub(crate) fn mapped_role(
     channel_user_id: &str,
 ) -> Option<UserRole> {
     let db = open_user_db(home_dir).ok().flatten()?;
-    let uid = crate::googlechat_identity::verified_user_id(home_dir, &db, channel, channel_user_id)
+    mapped_role_in(home_dir, &db, channel, channel_user_id)
+}
+
+fn mapped_role_in(
+    home_dir: &Path, db: &UserDb, channel: &str, channel_user_id: &str,
+) -> Option<UserRole> {
+    let uid = crate::googlechat_identity::verified_user_id(home_dir, db, channel, channel_user_id)
         .ok()
         .flatten()?;
     let u = db.get_user(&uid).ok().flatten()?;
@@ -239,6 +245,10 @@ pub(crate) fn has_recognisable_approver_identity(home_dir: &Path) -> bool {
         Ok(None) => return false,
         Err(_) => return true,
     };
+    has_recognisable_approver_in(home_dir, &db)
+}
+
+fn has_recognisable_approver_in(home_dir: &Path, db: &UserDb) -> bool {
     let Ok(users) = db.list_users() else {
         return true;
     };
@@ -260,6 +270,16 @@ pub(crate) fn has_recognisable_approver_identity(home_dir: &Path) -> bool {
         return false;
     }
     crate::googlechat_identity::any_derived_identity(home_dir, &approvers).unwrap_or(true)
+}
+
+/// Check the existing shared-reset rule without requesting another writer
+/// while the admitted route already reserves the identity database.
+pub(crate) fn bound_shared_reset_refused(home: &Path, channel: &str, sender: &str) -> bool {
+    let Ok(Some(db)) = open_user_db_read_only(home) else {
+        return true;
+    };
+    has_recognisable_approver_in(home, &db)
+        && !matches!(mapped_role_in(home, &db, channel, sender), Some(UserRole::Admin | UserRole::Manager))
 }
 
 // ── Authorization ───────────────────────────────────────────────
@@ -535,7 +555,7 @@ pub(crate) async fn deliver_outcome_guarded(
             DeliverOutcome::Failed
         };
     }
-    if deliver_now_as(home_dir, http, channel, token, chat_id, card, sender).await {
+    if deliver_now_with_origin(home_dir, http, channel, token, chat_id, card, sender, origin_proof).await {
         crate::notify_stats::record_push(
             home_dir,
             notify_type(card.source),
@@ -648,6 +668,19 @@ async fn deliver_googlechat_now(
         None => format!("{}\n\n{}", card.body, card.no_button_hint),
     };
     crate::googlechat::send_text_to_space_as(home_dir, sender, chat_id, &text).await.is_ok()
+}
+
+pub(crate) async fn deliver_now_with_origin(
+    home: &Path, http: &reqwest::Client, channel: &str, token: &str,
+    chat: &str, card: &DecisionCard<'_>, sender: Option<&str>, proof: Option<&str>,
+) -> bool {
+    let delivery = deliver_now_as(home, http, channel, token, chat, card, sender);
+    if card.source != DecisionSource::Goal {
+        return delivery.await;
+    }
+    crate::goal_notify::with_goal_transport(
+        home, http, sender.unwrap_or(""), channel, token, chat, proof, delivery,
+    ).await
 }
 
 pub(crate) async fn deliver_now_as(
@@ -2086,7 +2119,7 @@ pub(crate) mod native_loop_fixture {
     }
     impl NativeCuFixture {
         pub(crate) async fn new(token: &str) -> Self {
-            let home = tempfile::tempdir().unwrap();
+            let home = crate::fs_safe::private_test_home().unwrap();
             std::fs::create_dir_all(home.path().join("agents/alice")).unwrap();
             std::fs::write(
                 home.path().join("agents/alice/agent.toml"),
@@ -2130,6 +2163,36 @@ pub(crate) mod native_loop_fixture {
                 executed,
             }
         }
+        pub(crate) async fn prepare_channel_agent(&self) {
+            crate::trigger_route::tests::write_agent(
+                &self.home.path().join("agents"), "alice", "Alice", "@alice", "main",
+                "[capabilities]\ncomputer_use=true\n[capabilities.computer_use_config]\nallowed_apps=['Trusted Window']\n",
+            );
+            self.ctx.registry.write().await.scan().await.unwrap();
+        }
+
+        /// Install a verified manager and the routes required by the live adapter
+        /// so the fixture can exercise both ordinary work and approval.
+        pub(crate) async fn bind_channel_routes(
+            &self, channel: &str, account: &str, sender: &str, conversations: &[&str],
+        ) {
+            use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+            self.prepare_channel_agent().await;
+            let home = self.home.path();
+            let db = UserDb::new(&home.join("users.db")).unwrap();
+            let user = db.create_user(
+                "fixture-channel@example.test", "Fixture approver", "Synthetic-234567",
+                UserRole::Manager,
+            ).unwrap();
+            db.bind_channel_identity(&user.id, channel, sender, true).unwrap();
+            db.bind_agent(&user.id, "alice", AccessLevel::Operator).unwrap();
+            let bindings = conversations.iter().map(|&conversation|
+                (channel, account, conversation, sender, user.id.as_str(), "alice")
+            ).collect::<Vec<_>>();
+            let (plan, digest) = crate::channel_routes::fixture_plan(home, "native-adapter-fixture", &bindings);
+            crate::channel_routes::apply(home, &plan, &digest).unwrap();
+        }
+
         pub(crate) fn work(
             &self,
             turn: &str,

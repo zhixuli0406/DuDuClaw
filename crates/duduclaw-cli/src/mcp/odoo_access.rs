@@ -1,7 +1,7 @@
 //! RM-141 MCP policy adapter. Local availability never selects a runtime mode.
 use std::path::Path;
 use serde_json::Value;
-use duduclaw_odoo::{AgentOdooConfig, OdooConfig};
+use duduclaw_odoo::{AgentOdooConfig, OdooConfig, OdooConnector, rpc::{Protocol, json2}};
 use duduclaw_odoo::access_policy::{self as policy, *};
 use super::odoo_identity_client::{IdentityKind as DecisionKind, IdentityPermission, OdooIdentity};
 
@@ -10,9 +10,9 @@ const DENIED: &str = "這位 AI 員工目前沒有這項 Odoo 操作權限。";
 
 /// Bound connectors always intersect Engine policy, even without task-local
 /// isolation context (for example when called directly by a host adapter).
-pub(crate) fn odoo_bound_preconnect(home: &Path, agent: &str, tool: &str, params: &Value)
-    -> Result<(), String> {
-    ToolPolicy::load(home, agent)?.data_preconnect_engine(tool, params)
+pub(crate) fn odoo_bound_preconnect(home: &Path, agent: &str, tool: &str, params: &Value,
+    protocol: Protocol) -> Result<(), String> {
+    ToolPolicy::load(home, agent)?.data_preconnect_bound(tool, params, None, protocol)
 }
 
 #[derive(Clone)]
@@ -87,6 +87,18 @@ pub(super) fn operation<'a>(tool: &str, params: Option<&'a Value>) -> Option<(To
     })
 }
 
+fn transport_allows(protocol: Option<Protocol>, tool: &str, method: &str) -> bool {
+    protocol == Some(Protocol::JsonRpc) || matches!(tool, "odoo_connect" | "odoo_status")
+        || (method != "has_access" && json2::supports_method(method))
+}
+
+fn legacy_agent_candidate(global: &OdooConfig, agent: &AgentOdooConfig) -> bool {
+    agent.own_connection(global).is_ok_and(|config| {
+        config.is_configured() && duduclaw_odoo::url_guard::is_valid_odoo_db(&config.db)
+            && duduclaw_odoo::url_guard::check_url(&config.url, config.allow_private_network).is_ok()
+    })
+}
+
 impl ToolPolicy {
     pub fn load(home: &Path, agent_id: &str) -> Result<Self, String> {
         Self::load_inner(home, agent_id, false)
@@ -102,6 +114,7 @@ impl ToolPolicy {
         let table: toml::Table = raw.parse().map_err(|_| UNREADABLE)?;
         let global = table.get("odoo").cloned().ok_or(UNREADABLE)?
             .try_into::<OdooConfig>().map_err(|_| UNREADABLE)?;
+        global.transport().map_err(|_| UNREADABLE)?;
         let agent = if strict_identity {
             // Unlike availability, an absent employee file or database cannot
             // turn an unknown approval mode into Engine.
@@ -119,9 +132,7 @@ impl ToolPolicy {
             identities.owner_has_personal_credential = false;
             identities.requester_has_personal_credential = false;
         }
-        let populated = |value: &Option<String>| value.as_ref().is_some_and(|s| !s.trim().is_empty());
-        identities.has_agent_credential = populated(&agent.username)
-            && (populated(&agent.api_key_enc) || populated(&agent.password_enc));
+        identities.has_agent_credential = legacy_agent_candidate(&global, &agent);
         let chain = duduclaw_core::autonomy_gate::effective_identities(home, agent_id,
             duduclaw_core::autonomy_gate::AutonomyPath::Dispatcher).map_err(|_| DENIED)?;
         let parent = chain.last().ok_or(DENIED)?.clone();
@@ -138,6 +149,7 @@ impl ToolPolicy {
         // Keep endpoint and feature configuration, never a configured account.
         for key in ["username", "api_key_enc", "password_enc"] { fields.remove(key); }
         let global = config.try_into::<OdooConfig>().map_err(|_| UNREADABLE)?;
+        global.transport().map_err(|_| UNREADABLE)?;
         Ok(Self { person_key: true, agent_id: String::new(), agent: AgentOdooConfig::default(),
             access, global, identities: PossibleIdentities::default() })
     }
@@ -145,6 +157,10 @@ impl ToolPolicy {
     /// The gateway uses this same effective_mode (including the acknowledgement)
     /// for person keys. Availability never supplies a runtime identity.
     pub fn person_listed(&self, tool: &str, params: Option<&Value>) -> bool {
+        self.person_listed_for(tool, params, self.protocol_before_selection())
+    }
+
+    fn person_listed_for(&self, tool: &str, params: Option<&Value>, protocol: Option<Protocol>) -> bool {
         use duduclaw_core::mcp_person_tools::{person_tool, PersonToolHost};
         if !person_tool(tool).is_some_and(|t| t.executes_in == PersonToolHost::McpWithPersonalOdoo) {
             return false;
@@ -155,6 +171,7 @@ impl ToolPolicy {
         let candidates: Vec<String> = model.map(|m| vec![m.to_owned()]).unwrap_or_else(||
             (0..=self.access.always_refuse.len()).map(|n| format!("policy_model_{n}")).collect());
         let Some(method) = method else { return false };
+        if !transport_allows(protocol, tool, method) { return false; }
         candidates.iter().any(|model| self.common_tool(tool, model, method).is_ok()
             && (method != "search_read" || self.common(model, "fields_get").is_ok()))
             && self.auxiliary(tool).iter().all(|(m, v)|
@@ -172,6 +189,9 @@ impl ToolPolicy {
         if decision.permission == IdentityPermission::ReadOnly && class != ToolClass::Read {
             return Err("目前是唯讀模式，只能查詢 Odoo 資料，不能新增或修改。".into());
         }
+        if method.is_some_and(|method| !transport_allows(decision.protocol, tool, method)) {
+            return Err(json2::READ_ONLY.into());
+        }
         if let (Some(model), Some(method)) = (model, method) {
             self.common_tool(tool, model, method)?;
             if method == "search_read" { self.common(model, "fields_get")?; }
@@ -180,7 +200,7 @@ impl ToolPolicy {
             self.common(model, method)?;
             self.common(model, "fields_get")?;
         }
-        if !self.person_listed(tool, Some(params)) { return Err(DENIED.into()); }
+        if !self.person_listed_for(tool, Some(params), decision.protocol) { return Err(DENIED.into()); }
         Ok(())
     }
 
@@ -300,13 +320,36 @@ impl ToolPolicy {
         if crate::mcp_isolation::current().is_some() {
             let mut engine = self.clone();
             engine.access.permission_mode = PermissionMode::Engine;
-            engine.listed(tool, None)
+            engine.listed_for(tool, None, engine.protocol_before_selection())
         } else {
             self.listed(tool, None)
         }
     }
 
+    fn protocol_before_selection(&self) -> Option<Protocol> {
+        // The company and verified members share one configured transport.
+        // Agent overrides are legacy. Only legacy company mode proves that
+        // every selectable identity uses legacy without resolving an account.
+        self.global.transport().ok().filter(|protocol| *protocol == Protocol::JsonRpc)
+    }
+
     pub fn listed(&self, tool: &str, params: Option<&Value>) -> bool {
+        if self.listed_for(tool, params, self.protocol_before_selection()) {
+            return true;
+        }
+        if self.person_key || !self.global.uses_json2() || !self.identities.has_agent_credential {
+            return false;
+        }
+        // A configured legacy Agent may qualify by its own grants. A possible
+        // Follow or company identity cannot authorize a legacy-only operation
+        // for that Agent. The gateway still chooses the identity for each call.
+        let mut agent_only = self.clone();
+        agent_only.access.company_key_agents.clear();
+        agent_only.identities = PossibleIdentities { has_agent_credential: true, ..Default::default() };
+        agent_only.listed_for(tool, params, Some(Protocol::JsonRpc))
+    }
+
+    pub(super) fn listed_for(&self, tool: &str, params: Option<&Value>, protocol: Option<Protocol>) -> bool {
         let Some((class, model, method)) = operation(tool, params) else { return false };
         // Quantify over actual candidates so feature/block gates and the pure
         // predicate cannot authorize two different models independently.
@@ -325,7 +368,8 @@ impl ToolPolicy {
         }
         if let Some(method) = method { methods = vec![method.to_owned()]; }
         let allowed = candidates.iter().any(|model| methods.iter().any(|method| {
-            self.common_tool(tool, model, method).is_ok()
+            transport_allows(protocol, tool, method)
+                && self.common_tool(tool, model, method).is_ok()
                 && (method != "search_read" || self.common(model, "fields_get").is_ok())
                 && self.pure(tool, class, Some(model), Some(method), false)
                 && (self.prospective_follow() || self.engine_model(tool, model, method))
@@ -349,17 +393,22 @@ impl ToolPolicy {
     /// against the actual decision before connection.
     pub fn data_preconnect(&self, tool: &str, params: &Value,
         registered: Option<AgentOdooConfig>) -> Result<(), String> {
-        self.data_preconnect_mode(tool, params, registered, crate::mcp_isolation::current().is_some())
+        self.data_preconnect_mode(tool, params, registered, crate::mcp_isolation::current().is_some(),
+            self.protocol_before_selection())
     }
 
-    pub fn data_preconnect_engine(&self, tool: &str, params: &Value) -> Result<(), String> {
-        self.data_preconnect_mode(tool, params, None, true)
+    pub(super) fn data_preconnect_bound(&self, tool: &str, params: &Value,
+        registered: Option<AgentOdooConfig>, protocol: Protocol) -> Result<(), String> {
+        self.data_preconnect_mode(tool, params, registered, true, Some(protocol))
     }
 
     fn data_preconnect_mode(&self, tool: &str, params: &Value,
-        registered: Option<AgentOdooConfig>, isolation: bool) -> Result<(), String> {
+        registered: Option<AgentOdooConfig>, isolation: bool, protocol: Option<Protocol>) -> Result<(), String> {
         let mut local = self.clone();
-        if let Some(agent) = registered { local.agent = agent; }
+        if let Some(agent) = registered {
+            local.identities.has_agent_credential &= legacy_agent_candidate(&local.global, &agent);
+            local.agent = agent;
+        }
         let (_, model, method) = operation(tool, Some(params)).ok_or(DENIED)?;
         if let (Some(model), Some(method)) = (model, method) {
             // Preserve the established diagnostic for the immutable metadata fence.
@@ -398,7 +447,7 @@ impl ToolPolicy {
         }
         // Includes the pure Engine table/action predicate and dedicated tool
         // grants. Possible Follow credentials must not relax bound execution.
-        if isolation { local.check_call(tool, params, None)?; }
+        if isolation { local.check_call_for(tool, params, None, protocol)?; }
         if !local.identities.has_agent_credential
             && !local.identities.owner_has_personal_credential
             && !(local.agent.act_as_requester && local.identities.requester_has_personal_credential)
@@ -409,20 +458,45 @@ impl ToolPolicy {
             }
             return Err(format!("Odoo not connected. {}", not_connected_message(person)));
         }
-        local.precheck(tool, params)
+        local.precheck(tool, params, protocol)
     }
 
-    pub fn precheck(&self, tool: &str, params: &Value) -> Result<(), String> {
+    pub(super) fn precheck(&self, tool: &str, params: &Value, protocol: Option<Protocol>) -> Result<(), String> {
         let (_, model, method) = operation(tool, Some(params)).ok_or(DENIED)?;
+        if tool == "odoo_execute" && (model.is_none_or(str::is_empty) || method.is_none_or(str::is_empty)) {
+            return Err("model and method are required".into());
+        }
         if let (Some(model), Some(method)) = (model, method) {
             self.common_tool(tool, model, method)?;
             if method == "search_read" { self.common(model, "fields_get")?; }
         }
         for (model, method) in self.auxiliary(tool) { self.common(model, method)?; }
-        if self.listed(tool, Some(params)) { Ok(()) } else { Err(DENIED.into()) }
+        let allowed = match protocol {
+            Some(_) => self.listed_for(tool, Some(params), protocol),
+            None => self.listed(tool, Some(params)),
+        };
+        if allowed { Ok(()) } else { Err(DENIED.into()) }
     }
 
     pub fn check_call(&self, tool: &str, params: &Value, decision: Option<&OdooIdentity>) -> Result<(), String> {
+        let protocol = decision.map_or_else(|| self.protocol_before_selection(), |identity| identity.protocol);
+        self.check_call_for(tool, params, decision, protocol)
+    }
+
+    pub fn check_connected_call(&self, tool: &str, params: &Value, decision: Option<&OdooIdentity>,
+        connector: &OdooConnector) -> Result<(), String> {
+        let protocol = Some(connector.transport());
+        if decision.is_some_and(|identity| identity.protocol != protocol) {
+            return Err("Selected Odoo protocol changed".into());
+        }
+        self.check_call_for(tool, params, decision, protocol)
+    }
+
+    pub(super) fn check_call_for(&self, tool: &str, params: &Value, decision: Option<&OdooIdentity>,
+        protocol: Option<Protocol>) -> Result<(), String> {
+        if decision.is_some_and(|selected| selected.protocol.is_none() || selected.protocol != protocol) {
+            return Err("Unable to verify the selected Odoo protocol".into());
+        }
         if self.person_key { return self.check_person_call(tool, params, decision); }
         let (class, model, method) = operation(tool, Some(params)).ok_or(DENIED)?;
         if let (Some(model), Some(method)) = (model, method) {
@@ -430,6 +504,9 @@ impl ToolPolicy {
             if method == "search_read" { self.common(model, "fields_get")?; }
         }
         let permission = decision.map_or(IdentityPermission::Engine, |d| d.permission);
+        if method.is_some_and(|method| !transport_allows(protocol, tool, method)) {
+            return Err(json2::READ_ONLY.into());
+        }
         if permission == IdentityPermission::ReadOnly && class != ToolClass::Read {
             return Err("目前是唯讀模式，只能查詢 Odoo 資料，不能新增、修改或執行操作。".into());
         }
@@ -455,7 +532,7 @@ impl ToolPolicy {
                 if !self.engine_model(tool, model, method) { return Err(DENIED.into()); }
             }
         }
-        self.precheck(tool, params)?;
+        self.precheck(tool, params, protocol)?;
         if permission == IdentityPermission::ReadOnly {
             let mut access = self.access.clone();
             access.company_key_agents.clear();

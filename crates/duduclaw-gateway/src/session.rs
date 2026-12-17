@@ -11,6 +11,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::Mutex;
 use tracing::info;
 
+#[path = "session/routed_takeover.rs"]
+pub(crate) mod routed_takeover;
+#[path = "session/scheduled_delivery.rs"]
+pub(crate) mod scheduled_delivery;
+
 /// Threshold (in tokens) above which a session should be compressed.
 const COMPRESSION_THRESHOLD: u32 = 50_000;
 
@@ -24,6 +29,7 @@ fn gdpr_like_escape(s: &str) -> String {
 
 /// Number of connections in the pool.
 const POOL_SIZE: usize = 4;
+const FORCE_COMPRESS_SUMMARY: &str = "[Session force-compressed — history cleared to free token budget]";
 
 // Cancellation records are UI/audit metadata, not the approval fencing store.
 const WEBCHAT_CANCEL_RETENTION_DAYS: u64 = 90;
@@ -190,6 +196,14 @@ const SESSION_TITLE_MAX_CHARS: usize = 80;
 /// caller cannot force an unbounded scan/response.
 const SESSION_LIST_MAX_LIMIT: usize = 200;
 
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RoutedHistoryChange {
+    Cleared,
+    Compressed(u32),
+    SharedOnly,
+}
+
 /// SQLite-backed session manager with a simple connection pool (BE-H1).
 pub struct SessionManager {
     pool: Vec<Mutex<Connection>>,
@@ -202,6 +216,11 @@ impl SessionManager {
     pub fn new(db_path: &Path) -> Result<Self> {
         let first = Connection::open(db_path).map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         Self::init_tables(&first)?;
+        first.execute_batch(routed_takeover::SCHEMA)
+            .and_then(|_| first.execute_batch(scheduled_delivery::SCHEMA))
+            .and_then(|_| first.execute_batch(crate::reminder_scheduler::routed_callback::SCHEMA))
+            .and_then(|_| first.execute_batch(crate::cron_scheduler::routed::SCHEMA))
+            .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         // F6fb item 2: every write of every pool connection that carries a
         // label (directly or through its session) passes the F6 writer gate,
         // including writers without an explicit check (failure records,
@@ -818,7 +837,7 @@ impl SessionManager {
     /// user clear (`archived_at` = `cleared_at`; `user_cleared_at` =
     /// `cleared_at` unless already set). Must run inside a transaction (or savepoint) — the
     /// foreign keys are deferred to its commit. Returns the new id.
-    fn move_to_cleared(
+    pub(crate) fn move_to_cleared(
         tx: &Connection,
         session_id: &str,
         mut stamp: i64,
@@ -901,6 +920,7 @@ impl SessionManager {
             agent_id,
             &crate::session_origin::SessionOrigin::unknown(),
             false,
+            None,
         )
         .await
     }
@@ -1041,6 +1061,20 @@ impl SessionManager {
 
         Self::check_delivery_incarnation_in(&conn, session_id, generation)?;
 
+        let message_id = Self::insert_delivery_message(
+            &conn, session_id, role, content, tokens, client_msg_id, pending, turn_id, card_json, &now,
+        )?;
+        conn.commit()
+            .map_err(|e| DuDuClawError::Gateway(format!("commit transaction: {e}")))?;
+        Ok(message_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_delivery_message(
+        conn: &Connection, session_id: &str, role: &str, content: &str, tokens: u32,
+        client_msg_id: Option<&str>, pending: bool, turn_id: Option<String>,
+        card_json: Option<String>, now: &str,
+    ) -> Result<i64> {
         // G4 checkpoint: every user turn starts a (potentially file-writing)
         // agent run, so record the turn-id watermark just before it. We
         // cannot know in advance which runs will write files (the CLI
@@ -1062,7 +1096,7 @@ impl SessionManager {
                                           client_msg_id, delivery_pending, undone_at, turn_id, card_ref)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![session_id, role, content, tokens, now, client_msg_id, pending,
-                pending.then_some(&now), turn_id, card_json],
+                pending.then_some(now), turn_id, card_json],
         )
         .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
         let message_id = conn.last_insert_rowid();
@@ -1082,8 +1116,6 @@ impl SessionManager {
         )
         .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
 
-        conn.commit()
-            .map_err(|e| DuDuClawError::Gateway(format!("commit transaction: {e}")))?;
         Ok(message_id)
     }
 
@@ -1500,16 +1532,29 @@ impl SessionManager {
     async fn compress_checked(
         &self, session_id: &str, summary: &str, expected_ids: Option<&[i64]>,
     ) -> Result<()> {
+        let conn = self.acquire().await;
+        Self::compress_on(&conn, session_id, summary, expected_ids)
+    }
+
+    fn compress_on(
+        conn: &Connection, session_id: &str, summary: &str, expected_ids: Option<&[i64]>,
+    ) -> Result<()> {
+        let tx = conn.unchecked_transaction()
+            .map_err(|e| DuDuClawError::Gateway(format!("begin transaction: {e}")))?;
+        Self::compress_in(&tx, session_id, summary, expected_ids)?;
+        tx.commit().map_err(|e| DuDuClawError::Gateway(format!("commit transaction: {e}")))?;
+        info!(session_id, "Session compressed");
+        Ok(())
+    }
+
+    fn compress_in(
+        tx: &rusqlite::Transaction<'_>, session_id: &str, summary: &str, expected_ids: Option<&[i64]>,
+    ) -> Result<()> {
         let masked_summary = duduclaw_security::credential_detect::mask(summary);
         let summary = masked_summary.as_str();
-        let conn = self.acquire().await;
         // F6fb: refused before anything is deleted (the triggers would abort the insert too).
-        crate::isolation_label_stores::check_session_writable(&conn, session_id).map_err(DuDuClawError::Gateway)?;
+        crate::isolation_label_stores::check_session_writable(tx, session_id).map_err(DuDuClawError::Gateway)?;
         let now = chrono::Utc::now().to_rfc3339();
-
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| DuDuClawError::Gateway(format!("begin transaction: {e}")))?;
 
         let pending: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM session_messages WHERE session_id=?1 AND delivery_pending=1)",
@@ -1561,10 +1606,6 @@ impl SessionManager {
         )
         .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
 
-        tx.commit()
-            .map_err(|e| DuDuClawError::Gateway(format!("commit transaction: {e}")))?;
-
-        info!(session_id, "Session compressed");
         Ok(())
     }
 
@@ -1585,8 +1626,7 @@ impl SessionManager {
                 .unwrap_or(0)
             };
 
-            let summary = "[Session force-compressed — history cleared to free token budget]";
-            self.compress(session_id, summary).await?;
+            self.compress(session_id, FORCE_COMPRESS_SUMMARY).await?;
             Ok::<u32, DuDuClawError>(tokens)
         })
         .await;
@@ -1648,44 +1688,47 @@ impl SessionManager {
     /// (`None`: nothing to clear).
     pub async fn clear_for_user(&self, session_id: &str) -> Result<Option<String>> {
         let conn = self.acquire().await;
-        // Scope the connection guard + transaction so neither is held
-        // across the `.await` below (keeps the future `Send`).
-        let new_id = {
-            let now = chrono::Utc::now();
-            let now_str = now.to_rfc3339();
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|e| DuDuClawError::Gateway(format!("begin transaction: {e}")))?;
-            let already_cleared: Option<bool> = tx
-                .query_row(
-                    "SELECT archived_at IS NOT NULL AND archive_reason IS 'user'
-                            AND instr(id, ?2) > 0
-                     FROM sessions WHERE id = ?1",
-                    params![session_id, CLEARED_ID_MARKER],
-                    |row| row.get::<_, Option<bool>>(0).map(|v| v.unwrap_or(false)),
-                )
-                .optional()
-                .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
-            if already_cleared != Some(false) {
-                tx.commit()
-                    .map_err(|e| DuDuClawError::Gateway(format!("commit transaction: {e}")))?;
-                None
-            } else {
-                let new_id =
-                    Self::move_to_cleared(&tx, session_id, now.timestamp_millis(), &now_str)?;
-                tx.commit()
-                    .map_err(|e| DuDuClawError::Gateway(format!("commit transaction: {e}")))?;
-                info!(session_id, cleared_to = %new_id, "Session cleared by user (moved + archived)");
-                Some(new_id)
-            }
-        };
+        let new_id = Self::clear_for_user_on(&conn, session_id)?;
         drop(conn);
+        self.finish_clear_for_user(session_id, new_id).await
+    }
+
+    fn clear_for_user_on(conn: &Connection, session_id: &str) -> Result<Option<String>> {
+        let tx = conn.unchecked_transaction()
+            .map_err(|e| DuDuClawError::Gateway(format!("begin transaction: {e}")))?;
+        let result = Self::clear_for_user_in(&tx, session_id)?;
+        tx.commit().map_err(|e| DuDuClawError::Gateway(format!("commit transaction: {e}")))?;
+        Ok(result)
+    }
+
+    fn clear_for_user_in(tx: &rusqlite::Transaction<'_>, session_id: &str) -> Result<Option<String>> {
+        let already_cleared: Option<bool> = tx
+            .query_row(
+                "SELECT archived_at IS NOT NULL AND archive_reason IS 'user'
+                        AND instr(id, ?2) > 0
+                 FROM sessions WHERE id = ?1",
+                params![session_id, CLEARED_ID_MARKER],
+                |row| row.get::<_, Option<bool>>(0).map(|v| v.unwrap_or(false)),
+            )
+            .optional()
+            .map_err(|e| DuDuClawError::Gateway(e.to_string()))?;
+        if already_cleared != Some(false) {
+            return Ok(None);
+        }
+        let now = chrono::Utc::now();
+        Self::move_to_cleared(tx, session_id, now.timestamp_millis(), &now.to_rfc3339()).map(Some)
+    }
+
+    async fn finish_clear_for_user(
+        &self, session_id: &str, new_id: Option<String>,
+    ) -> Result<Option<String>> {
         if let Some(home) = self.db_path.parent() {
             crate::native_sessions::sweep::session_deleted(home, session_id);
         }
         let Some(new_id) = new_id else {
             return Ok(None);
         };
+        info!(session_id, cleared_to = %new_id, "Session cleared by user (moved + archived)");
         if let Some(home) = self.db_path.parent() {
             crate::owner_ask::chat::cancel_session(home, session_id)
                 .map_err(DuDuClawError::Gateway)?;
@@ -1704,6 +1747,62 @@ impl SessionManager {
             }
         }
         Ok(Some(new_id))
+    }
+
+    /// Acquire a session connection before taking the route fence, just like
+    /// opening an inbound turn. The optional side effect and both history
+    /// operations then use that same authorization snapshot.
+    pub(crate) async fn clear_routed_history(
+        &self, home: &Path, route: &crate::channel_routes::InboundRoute,
+        session: &str, compact: bool, shared_history: bool,
+        before: impl FnOnce() -> std::result::Result<(), String>,
+    ) -> std::result::Result<std::result::Result<RoutedHistoryChange, String>, String> {
+        if !route.covers_session(session) {
+            return Err("channel route does not own this session".into());
+        }
+        let scoped = route.session_id();
+        let session = scoped.as_str();
+        let mut conn = self.acquire().await;
+        let updated = crate::channel_routes::commit_local(home, route, || {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let owner = route.owner_digest();
+            let identity = crate::session_origin::store::inbound_identity(&tx, session)
+                .map_err(|error| error.to_string())?;
+            let owns_local_history = identity.is_none_or(|(agent, _, stamp)| {
+                agent == route.agent() && stamp.as_deref() == Some(owner.as_str())
+            });
+            if !owns_local_history && !shared_history {
+                return Err("channel route no longer owns this history".into());
+            }
+            before()?;
+            if !owns_local_history {
+                // Only the verified public history is shared. The local
+                // session can still contain another member's private state.
+                return Ok(Ok((RoutedHistoryChange::SharedOnly, None)));
+            }
+            let update = (|| -> Result<_> {
+                let outcome = if compact {
+                    let tokens = tx.query_row(
+                        "SELECT total_tokens FROM sessions WHERE id = ?1", [session], |row| row.get::<_, u32>(0),
+                    ).unwrap_or(0);
+                    Self::compress_in(&tx, session, FORCE_COMPRESS_SUMMARY, None)?;
+                    (RoutedHistoryChange::Compressed(tokens), None)
+                } else {
+                    (RoutedHistoryChange::Cleared, Self::clear_for_user_in(&tx, session)?)
+                };
+                tx.commit().map_err(|error| DuDuClawError::Gateway(error.to_string()))?;
+                Ok(outcome)
+            })();
+            Ok(update.map_err(|error| error.to_string()))
+        })?;
+        drop(conn);
+        match updated {
+            Ok((RoutedHistoryChange::Cleared, archived)) => Ok(self.finish_clear_for_user(session, archived).await
+                .map(|_| RoutedHistoryChange::Cleared).map_err(|error| error.to_string())),
+            Ok((outcome, _)) => Ok(Ok(outcome)),
+            Err(error) => Ok(Err(error)),
+        }
     }
 
     /// Un-archive a session so it reappears in normal listings.

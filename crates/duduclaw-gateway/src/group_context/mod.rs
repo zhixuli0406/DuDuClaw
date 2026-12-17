@@ -8,6 +8,7 @@ use crate::channel_reply::ReplyContext;
 
 mod prompt;
 pub use prompt::{format_context, prompt_context, prompt_context_before};
+pub(crate) use prompt::prompt_context_after_reset;
 #[cfg(test)]
 mod tests;
 
@@ -283,6 +284,15 @@ pub(crate) async fn blocking<T: Send + 'static>(job: impl FnOnce() -> Result<T,S
 pub async fn capture(ctx: &ReplyContext, channel: &str, scope: &str, group_id: &str,
     thread_id: Option<&str>, message_id: &str, sender_id: &str, sender_name: &str, text: &str, direction: &str)
 {
+    capture_at(ctx, channel, scope, group_id, thread_id, message_id, sender_id,
+        sender_name, text, direction, chrono::Utc::now().timestamp()).await;
+}
+
+pub(crate) async fn capture_at(
+    ctx: &ReplyContext, channel: &str, scope: &str, group_id: &str, thread_id: Option<&str>,
+    message_id: &str, sender_id: &str, sender_name: &str, text: &str, direction: &str,
+    timestamp: i64,
+) {
     // Bound input before cloning it into the blocking task. Truncation happens
     // after masking, so cutting a secret cannot defeat detection.
     if text.len() > 128 * 1024 || sender_name.len() > 4096 { return; }
@@ -293,7 +303,7 @@ pub async fn capture(ctx: &ReplyContext, channel: &str, scope: &str, group_id: &
     let message = BufferedMessage {
         id:0,channel:channel.into(),group_id:group_id.into(),thread_id:thread_id.map(str::to_owned),
         message_id:message_id.into(),sender_id:sender_id.into(),sender_name:sender_name.into(),text:text.into(),
-        timestamp:chrono::Utc::now().timestamp(),direction:direction.into(),
+        timestamp,direction:direction.into(),
     };
     if let Err(error) = blocking(move || capture_message(&home,fallback_manager,&scope,message)).await {
         tracing::warn!(channel,group_id,error=%error,"group context capture skipped");

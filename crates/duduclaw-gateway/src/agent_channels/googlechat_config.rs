@@ -125,6 +125,17 @@ pub(crate) async fn verify_subscription(
     raw_key: &str,
     subscription: &str,
 ) -> Result<(), String> {
+    verify_subscription_before(creds, raw_key, subscription, std::future::ready(true)).await
+}
+
+pub(crate) async fn verify_subscription_before(
+    creds: &crate::googlechat::GoogleChatCreds,
+    raw_key: &str,
+    subscription: &str,
+    before_send: impl std::future::Future<Output = bool>,
+) -> Result<(), String> {
+    use crate::isolation_http::LiveRequest;
+
     let expected = expected_topic(raw_key, subscription)?;
     if client_email(raw_key).as_deref() != Some(creds.client_email()) {
         return Err("Pub/Sub 驗證使用的服務帳戶與設定不符。".into());
@@ -132,10 +143,13 @@ pub(crate) async fn verify_subscription(
     let base = "https://pubsub.googleapis.com".to_string();
     #[cfg(test)]
     let base = crate::googlechat::test_routes::api(creds.client_email()).unwrap_or(base);
-    let token = creds.pubsub_token().await
-        .map_err(|_| "無法取得 Pub/Sub 驗證權杖，請檢查服務帳戶金鑰。".to_string())?;
+    let token = creds.pubsub_token().await;
+    if !before_send.await {
+        return Err("Pub/Sub 訂閱設定已變更，停止驗證。".into());
+    }
+    let token = token.map_err(|_| "無法取得 Pub/Sub 驗證權杖，請檢查服務帳戶金鑰。".to_string())?;
     let mut response = creds.http.get(format!("{base}/v1/{subscription}"))
-        .bearer_auth(token).send().await
+        .bearer_auth(token).send_authorized().await
         .map_err(|_| "無法讀取 Pub/Sub 訂閱，請檢查網路及服務帳戶權限。".to_string())?;
     if !response.status().is_success() {
         return Err(format!("無法驗證 Pub/Sub 訂閱（{}），請確認服務帳戶具有 pubsub.subscriptions.get 權限。", response.status()));

@@ -6,6 +6,8 @@ mod migration_bootstrap;
 mod a2a_http;
 #[path = "server_invites.rs"]
 mod server_invites;
+#[path = "web_push/mod.rs"]
+pub(crate) mod web_push;
 #[cfg(test)]
 mod data_exports_http_tests;
 #[cfg(test)]
@@ -577,22 +579,6 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         duduclaw_core::root_key::recovery::initialize(&home_dir);
     }
 
-    // Import legacy installations only after the restore and singleton lock,
-    // before any channel or dispatcher can start third-party tools. Failure
-    // leaves the registry unavailable; built-ins and the Admin recovery UI stay up.
-    if singleton_held {
-        let migration_home = home_dir.clone();
-        match tokio::task::spawn_blocking(move || {
-            crate::company_tools_migrate::initialize_on_boot(&migration_home)
-        }).await {
-            Ok(status) if status.registry_state != crate::company_tools_migrate::RegistryState::Ok => {
-                warn!(state = ?status.registry_state, "Company tools registry unavailable; administrator recovery required");
-            }
-            Err(_) => warn!("Company tools registry initialization task failed"),
-            _ => {}
-        }
-    }
-
     let _identity_listener = if singleton_held {
         Some(crate::run_identity::start_listener(&home_dir).await
             .map_err(duduclaw_core::error::DuDuClawError::Security)?)
@@ -770,14 +756,6 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         });
     }
 
-    // ── MCP Events: keep subscriptions alive (2026-10-08) ─────────
-    // Re-calls `events/subscribe` before each grant runs out; does nothing
-    // on an install with no subscriptions file.
-    crate::mcp_events::service::spawn_refresh_sweep(home_dir.clone());
-    // Poll-mode subscriptions: only the process holding the gateway lock
-    // polls (see `mcp_events::poll`).
-    crate::mcp_events::poll::spawn_poll_loop(home_dir.clone());
-
     let extension = config.extension.clone();
     let edition_override = config.edition;
     // Verify/seed the license before choosing defaults: a fresh licensed team
@@ -822,6 +800,31 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             "Failed to initialize user database: {e}"
         ))
     })?);
+
+    // Publish the company-tools marker after UserDb has migrated the
+    // isolation policy epoch. Keep this before any MCP poller, channel or
+    // dispatcher can use third-party tools. Failure leaves those tools
+    // unavailable and the Admin recovery UI available.
+    if singleton_held {
+        let migration_home = home_dir.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::company_tools_migrate::initialize_on_boot(&migration_home)
+        }).await {
+            Ok(status) if status.registry_state != crate::company_tools_migrate::RegistryState::Ok => {
+                warn!(state = ?status.registry_state, "Company tools registry unavailable; administrator recovery required");
+            }
+            Err(_) => warn!("Company tools registry initialization task failed"),
+            _ => {}
+        }
+    }
+
+    // ── MCP Events: keep subscriptions alive (2026-10-08) ─────────
+    // Re-calls `events/subscribe` before each grant runs out; does nothing
+    // on an install with no subscriptions file.
+    crate::mcp_events::service::spawn_refresh_sweep(home_dir.clone());
+    // Poll-mode subscriptions: only the process holding the gateway lock
+    // polls (see `mcp_events::poll`).
+    crate::mcp_events::poll::spawn_poll_loop(home_dir.clone());
 
     // RM-134 (v1.82) — move dashboard-issued `[mcp_keys]` entries into the
     // hashed key store (`mcp_keys.db`) and out of config.toml. Runs after the
@@ -1795,6 +1798,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     // Webhook channels (LINE, WhatsApp, Feishu, Google Chat, Teams, WeCom,
     // DingTalk) — global only for now. Per-agent webhook routing requires
     // multi-path routers (TODO-per-agent-channels.md)
+    tokio::spawn(crate::session::routed_takeover::sweep(reply_ctx.clone()));
     let line_router = crate::line::start_line_bot(&home_dir, reply_ctx.clone()).await;
     // WP-E2: box-side relay client — no-ops unless `[relay] enabled` resolves
     // true (default off; default on under DUDUCLAW_APPLIANCE=1). When active,
@@ -2111,6 +2115,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         home_dir.clone(),
         cron_store.clone(),
         handler.registry().clone(),
+        reply_ctx.clone(),
     );
     handler.set_cron_scheduler(cron_scheduler).await;
     bg_handles.push(cron_handle);
@@ -2899,6 +2904,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     bg_handles.push(crate::reminder_scheduler::start_reminder_scheduler(
         home_dir.clone(),
         handler.registry().clone(),
+        reply_ctx.clone(),
     ));
     info!("Reminder scheduler started");
 
@@ -3012,6 +3018,7 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         let schema_state = state.clone();
         tokio::spawn(async move { schema_state.handler.run_odoo_schema_background().await; });
     }
+    let web_push_state = state.clone();
 
 
     // Google provisioning maintenance belongs exclusively to the lock holder.
@@ -3156,6 +3163,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         .route("/api/session/remember", post(remembered_sessions::remember))
         .route("/api/session/refresh", post(remembered_sessions::refresh))
         .route("/api/session/logout", post(remembered_sessions::logout))
+        .route("/api/web-push", post(web_push::device)
+            .layer::<_, std::convert::Infallible>(axum::Extension(reply_ctx.clone()))
+            .layer(DefaultBodyLimit::max(4096)))
         .route("/api/session/devices", get(remembered_sessions::devices))
         .route("/api/session/revoke", post(remembered_sessions::revoke))
         .route("/api/me", get(handle_me))
@@ -3903,6 +3913,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         }
     }
     let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let web_push_worker = duduclaw_core::gateway_instance::held(&home_dir)
+        .then(|| tokio::spawn(web_push::run(web_push_state, reply_ctx)));
+    let stop_web_push = web_push_worker.as_ref().map(tokio::task::JoinHandle::abort_handle);
     let serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -3915,6 +3928,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             } => {},
+        }
+        if let Some(worker) = stop_web_push {
+            worker.abort();
         }
         info!("Shutdown signal received, flushing state...");
         // sd_notify STOPPING=1 — best-effort, no-op off-systemd.
@@ -3980,6 +3996,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         }
     }
 
+    if let Some(worker) = web_push_worker {
+        worker.abort();
+    }
     // Recovery needs a fresh root launcher, never an unprivileged re-exec.
     // The monitor has already zeroized the key and durably charged the budget.
     if duduclaw_core::root_key::recovery::restart_requested()

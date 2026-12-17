@@ -101,7 +101,8 @@ def build_command(target, tool, protected=False):
     command = [tool, "build", "--locked", "--release", "--target", target,
                "--no-default-features", "--features",
                "duduclaw-gateway/dashboard,duduclaw-cli/dashboard,"
-               "duduclaw-gateway/vendored-openssl,duduclaw-parse-worker/engine,"
+               "duduclaw-gateway/vendored-openssl,duduclaw-gateway/managed-webhook-keychain,"
+               "duduclaw-parse-worker/engine,"
                "duduclaw-api-worker/native-tls"]
     for package in dict.fromkeys([*BIN_PACKAGES.values(), "duduclaw-gateway"]):
         command.extend(["-p", package])
@@ -207,6 +208,10 @@ def sha256(path):
 
 
 def create_archive(binary_dir, python_dir, target, output_dir):
+    spec = importlib.util.spec_from_file_location("linux_vendor_notices", ROOT / "scripts/linux_vendor_notices.py")
+    notices = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(notices)
+    vendor_notices = notices.source_notices()
     # Validate the whole set before creating any release output.
     for name in BIN_PACKAGES:
         validate_binary(binary_dir / name)
@@ -232,6 +237,7 @@ def create_archive(binary_dir, python_dir, target, output_dir):
             for name in [*BIN_PACKAGES, *ARCHIVE_ALIASES]:
                 bundle.add(stage / name, arcname=name)
             bundle.add(python_dir, arcname="python")
+            notices.add_to_archive(bundle, vendor_notices)
         digest = sha256(staged_archive)
         # Exclusive creation avoids silently replacing a previously signed file.
         with archive.open("xb") as destination, staged_archive.open("rb") as source:

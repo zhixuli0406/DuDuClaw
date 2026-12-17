@@ -144,6 +144,16 @@ describe('MailPage — Agent Mail 信箱 (P2-d)', () => {
     expect(await screen.findByText(/hallmarks of a manipulation attempt/i)).toBeInTheDocument();
   });
 
+  it('shows a saved CoDrive draft without a send decision', async () => {
+    mockMail({ drafts: [{ ...pendingDraft, status: 'draft', draft_mailbox: 'sales@example.test' }] });
+    renderPage();
+    await userEvent.setup().click(await screen.findByRole('tab', { name: /Waiting to send/i }));
+    expect(await screen.findByText(en['mail.status.draft'])).toBeInTheDocument();
+    expect(screen.getByText(/sales@example.test/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Confirm and send/i })).not.toBeInTheDocument();
+    expect(screen.queryByText('Waiting for you')).not.toBeInTheDocument();
+  });
+
   it('never claims an outgoing draft was sent while it is still pending', async () => {
     mockMail({ drafts: [pendingDraft] });
     renderPage();

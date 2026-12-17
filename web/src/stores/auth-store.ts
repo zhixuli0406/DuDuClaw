@@ -1,5 +1,6 @@
 import { isGrantGroup, type DepartmentGrant, type GrantGroup, type MeGrantFields } from '@/lib/dept-grants-types';
 import { dashboardEndpoint } from '@/lib/dashboard-base';
+import { answerPushOwnerQueries, beginPushOwnerIntent, hasPendingPushDeparture, pushOwner, reconcilePushOwner, retryPushOwner } from '@/lib/web-push';
 import { create } from 'zustand';
 import { client } from '@/lib/ws-client';
 import { refreshBrandRevision } from '@/stores/brand-store';
@@ -133,13 +134,15 @@ interface AuthStore {
    * every other kind of install this is expected to be refused, and a refusal
    * simply means "show the login form".
    */
-  tryLocalSession: () => Promise<boolean>;
+  tryLocalSession: (restoreIntent?: ReturnType<typeof beginPushOwnerIntent>) => Promise<boolean>;
   /** First-run onboarding: is this instance unclaimed (needs an admin password)? */
   firstRunStatus: () => Promise<boolean>;
   /** First-run onboarding: set the initial admin password, then establish the
    *  session (no console one-time password needed). */
   firstRunClaim: (email: string, password: string) => Promise<LoginResult>;
-  logout: () => void;
+  logout: () => Promise<void>;
+  readonly pushRevocationPending: boolean;
+  retryPushRevocation: () => Promise<void>;
   refresh: () => Promise<void>;
   loadFromStorage: () => Promise<boolean>;
   setUser: (user: AuthUser, bindings: AgentBinding[], me?: MeGrantFields) => void;
@@ -327,6 +330,25 @@ let refreshPromise: Promise<void> | null = null;
 // tab is open — retrying on every AuthGuard re-mount would be pure noise
 // against an endpoint that answers 403.
 let localSessionTried = false;
+let pendingPushIntent: ReturnType<typeof beginPushOwnerIntent> | undefined;
+let stagedPushIdentity: { jwt: string | null; attempt: number } | undefined;
+let signingOut: Promise<void> | undefined;
+let restoringSession: Promise<boolean> | null = null;
+
+function stagePushOwner(
+  jwt: string | null, previousJwt: string | null, attempt: number, isCurrent: () => boolean,
+): Promise<boolean> {
+  stagedPushIdentity = { jwt, attempt };
+  const intent = pendingPushIntent ?? beginPushOwnerIntent();
+  pendingPushIntent = undefined;
+  return reconcilePushOwner(pushOwner(jwt), intent, pushOwner(previousJwt, false) ?? undefined, isCurrent,
+    previousJwt ?? undefined);
+}
+
+function restoreDashboardSession(run: () => Promise<boolean>): Promise<boolean> {
+  restoringSession ??= run().finally(() => { restoringSession = null; });
+  return restoringSession;
+}
 
 /** Test seam: forget the one-shot probe result. */
 export function resetLocalSessionProbe(): void {
@@ -345,6 +367,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   refreshToken: null,
   isAuthenticated: false,
   initialized: false,
+  pushRevocationPending: hasPendingPushDeparture(),
   bindings: [],
   loading: false,
   authAttempt: 0,
@@ -368,10 +391,20 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     if (!token) throw new Error('Missing session credential');
     const me = await apiGet<AuthMe>('/api/me', data.access_token);
     if (attempt !== get().authAttempt || !isActive()) return false;
+    const confirmed = await stagePushOwner(data.access_token, get().jwt, attempt, () => get().authAttempt === attempt && isActive());
+    if (attempt !== get().authAttempt || !isActive()) return false;
+    if (!confirmed) {
+      stopRefreshTimer();
+      client.disconnect();
+      refreshTokenStorage.clear();
+      set({ ...grantState(), jwt: null, refreshToken: null, user: null, bindings: [],
+        isAuthenticated: false, initialized: true, pushRevocationPending: true });
+      return false;
+    }
     refreshTokenStorage.set(token);
     pendingRemember = null;
     set({ ...grantState(me), user: me.user, jwt: data.access_token, refreshToken: token,
-      isAuthenticated: true, initialized: true, bindings: me.bindings });
+      isAuthenticated: true, initialized: true, pushRevocationPending: false, bindings: me.bindings });
     startRefreshTimer(get().refresh);
     return true;
   },
@@ -408,6 +441,8 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     const attempt = get().authAttempt + 1;
     set({ loading: true, authAttempt: attempt });
     try {
+      await pendingPushIntent;
+      if (attempt !== get().authAttempt) return;
       const data = await apiPost<SessionTokens | LoginChallenge>('/api/login', { email, password });
       if (attempt !== get().authAttempt) return;
       if ('mfa_required' in data || 'mfa_enrollment_required' in data) return data;
@@ -421,6 +456,8 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     const attempt = get().authAttempt + 1;
     set({ loading: true, authAttempt: attempt });
     try {
+      await pendingPushIntent;
+      if (attempt !== get().authAttempt) return { result: 'failed' };
       const data = await apiPost<SessionTokens | LoginChallenge | { result: string }>(
         '/api/login/google/complete', { ticket },
       );
@@ -444,6 +481,8 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     const attempt = get().authAttempt + 1;
     set({ loading: true, authAttempt: attempt });
     try {
+      await pendingPushIntent;
+      if (attempt !== get().authAttempt) return;
       const data = await apiPost<SessionTokens | LoginChallenge>('/api/otp/verify', { challenge_id: challengeId, code });
       if (attempt !== get().authAttempt) return;
       if ('mfa_required' in data || 'mfa_enrollment_required' in data) return data;
@@ -451,12 +490,15 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     } finally { if (attempt === get().authAttempt) set({ loading: false }); }
   },
 
-  tryLocalSession: async () => {
+  tryLocalSession: async (restoreIntent) => {
     if (localSessionTried) return false;
     localSessionTried = true;
     const attempt = get().authAttempt + 1;
     set({ authAttempt: attempt });
+    if (restoreIntent) pendingPushIntent = restoreIntent;
     try {
+      await pendingPushIntent;
+      if (attempt !== get().authAttempt) return false;
       const res = await fetch(dashboardEndpoint('/api/session/local'), {
         method: 'POST',
         headers: { [LOCAL_SESSION_HEADER]: '1' },
@@ -502,23 +544,44 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   },
 
   // R2 fix: disconnect WebSocket on logout (via client singleton, avoids circular dep)
-  logout: () => {
+  logout: async () => {
+    if (signingOut && !get().isAuthenticated) return signingOut;
     const remembered = (get().refreshToken ?? refreshTokenStorage.get()) === COOKIE_SESSION || cookieOperationsPending > 0;
     pendingRemember = null;
     if (remembered) void cookieOperation(() => apiPost('/api/session/logout', {})).catch(() => { /* Local logout remains immediate; retry on the next explicit sign-in. */ });
-    set({ authAttempt: get().authAttempt + 1 });
+    const attempt = get().authAttempt + 1;
+    const previousJwt = get().jwt;
+    set({ authAttempt: attempt });
     stopRefreshTimer();
     client.disconnect();
     refreshTokenStorage.clear();
+    const publication = stagePushOwner(null, previousJwt, attempt, () => get().authAttempt === attempt);
+    const completion = publication.then((confirmed) => {
+      if (signingOut === completion) signingOut = undefined;
+      if (get().authAttempt === attempt) set({ initialized: true, pushRevocationPending: !confirmed });
+    });
+    signingOut = completion;
     set({
       ...grantState(),
       user: null,
       jwt: null,
       refreshToken: null,
       isAuthenticated: false,
-      initialized: true, // keep initialized=true so AuthGuard redirects to login
+      initialized: false,
       bindings: [],
     });
+    return completion;
+  },
+
+  retryPushRevocation: async () => {
+    const attempt = get().authAttempt;
+    const confirmed = await retryPushOwner();
+    if (get().authAttempt !== attempt) return;
+    if (confirmed) set({ pushRevocationPending: false });
+    else if (confirmed === null && hasPendingPushDeparture()) {
+      set({ initialized: false });
+      await get().loadFromStorage();
+    }
   },
 
   // H8 fix: singleton Promise prevents concurrent refresh calls
@@ -527,10 +590,13 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     if (refreshPromise) return refreshPromise;
     refreshPromise = (async () => {
       const refreshToken = get().refreshToken ?? refreshTokenStorage.get();
-      const stillCurrent = () => refreshToken === (get().refreshToken ?? refreshTokenStorage.get());
+      const authAttempt = get().authAttempt;
+      // Remembered sessions share a local sentinel across accounts.
+      const stillCurrent = () => authAttempt === get().authAttempt
+        && refreshToken === (get().refreshToken ?? refreshTokenStorage.get());
       try {
         if (!refreshToken) {
-          get().logout();
+          await get().logout();
           return;
         }
 
@@ -545,6 +611,18 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         );
 
         if (!stillCurrent()) return;
+        if (pushOwner(data.access_token) !== pushOwner(get().jwt, false)) {
+          const confirmed = await stagePushOwner(data.access_token, get().jwt, authAttempt, stillCurrent);
+          if (!stillCurrent()) return;
+          if (!confirmed) {
+            stopRefreshTimer();
+            client.disconnect();
+            refreshTokenStorage.clear();
+            set({ ...grantState(), jwt: null, refreshToken: null, user: null, bindings: [],
+              isAuthenticated: false, initialized: true, pushRevocationPending: true });
+            return;
+          }
+        }
         set({
           jwt: data.access_token,
           ...grantState(me),
@@ -562,7 +640,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         // still valid (we refresh at 25min for a 30min TTL) and the next timer
         // tick (or an on-demand call) retries. Never bounce to login here (#1).
         if (stillCurrent() && !isRetryableAuthError(err)) {
-          get().logout();
+          await get().logout();
         }
       } finally {
         // Defer cleanup by one microtask so all concurrent awaiters
@@ -577,17 +655,35 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   // C6 fix: verifies JWT via server, uses refresh token to get fresh access token.
   // Sets `initialized: true` when done (regardless of success/failure) so AuthGuard
   // only runs this once (R2 AuthGuard re-mount fix).
-  loadFromStorage: async () => {
+  loadFromStorage: () => restoreDashboardSession(async () => {
+    if (signingOut) {
+      await signingOut;
+      return get().isAuthenticated;
+    }
     if (get().initialized) return get().isAuthenticated;
+    const restoreIntent = beginPushOwnerIntent();
+    pendingPushIntent = restoreIntent;
+    const authAttempt = get().authAttempt;
+    const restoring = () => get().authAttempt === authAttempt && !get().initialized;
+    const signedOut = async () => {
+      const local = get().tryLocalSession(restoreIntent);
+      const localAttempt = get().authAttempt;
+      if (await local) return true;
+      if (get().authAttempt === localAttempt && !get().initialized) {
+        const confirmed = await stagePushOwner(null, get().jwt, localAttempt, () => get().authAttempt === localAttempt);
+        if (get().authAttempt === localAttempt && !get().initialized) set({ initialized: true, pushRevocationPending: !confirmed });
+      }
+      return get().isAuthenticated;
+    };
 
+    await restoreIntent;
+    if (!restoring()) return get().isAuthenticated;
     const refreshToken = refreshTokenStorage.get();
     if (!refreshToken) {
       // WP-F1: no stored session. On a Personal install reached over loopback
       // the gateway issues one here and the operator never sees a password
       // prompt; everywhere else this is refused and we fall through to /login.
-      if (await get().tryLocalSession()) return true;
-      set({ initialized: true });
-      return false;
+      return signedOut();
     }
 
     // Retry transient failures with backoff so a `/api/refresh` rate-limit
@@ -595,6 +691,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     // the token and bounce a valid session to /login (#1). Only an explicit
     // 401/403 clears the token.
     for (let attempt = 0; attempt < RETRY_MAX_ATTEMPTS; attempt++) {
+      if (!restoring()) return get().isAuthenticated;
       try {
         const data = refreshToken === COOKIE_SESSION
           ? await cookieOperation(() => apiPost<SessionTokens>('/api/session/refresh', {}))
@@ -605,6 +702,14 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           data.access_token
         );
 
+        if (!restoring()) return get().isAuthenticated;
+        const confirmed = await stagePushOwner(data.access_token, get().jwt, authAttempt, () => get().authAttempt === authAttempt);
+        if (!restoring()) return get().isAuthenticated;
+        if (!confirmed) {
+          refreshTokenStorage.clear();
+          set({ initialized: true, isAuthenticated: false, jwt: null, refreshToken: null, pushRevocationPending: true });
+          return false;
+        }
         set({
           ...grantState(me),
           user: me.user,
@@ -612,18 +717,18 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           refreshToken,
           isAuthenticated: true,
           initialized: true,
+          pushRevocationPending: false,
           bindings: me.bindings,
         });
         startRefreshTimer(get().refresh);
         return true;
       } catch (err) {
+        if (!restoring()) return get().isAuthenticated;
         if (!isRetryableAuthError(err)) {
           // 401/403: the refresh token is genuinely invalid — re-login. On a
           // Personal loopback install "re-login" is passwordless.
           refreshTokenStorage.clear();
-          if (await get().tryLocalSession()) return true;
-          set({ initialized: true });
-          return false;
+          return signedOut();
         }
         // Transient: back off and retry, but KEEP the token.
         if (attempt < RETRY_MAX_ATTEMPTS - 1) {
@@ -635,10 +740,8 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     // Retries exhausted (persistent 429/network). Preserve the token so the
     // next reload re-establishes the session without a fresh login; surface
     // login for now but never wipe the credential.
-    if (await get().tryLocalSession()) return true;
-    set({ initialized: true });
-    return false;
-  },
+    return restoring() ? signedOut() : get().isAuthenticated;
+  }),
 
   refreshMe: async () => {
     const { authAttempt, jwt, user } = get();
@@ -668,6 +771,44 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     set({ user, bindings, ...(me === undefined ? {} : grantState(me)) });
   },
 }));
+
+useAuthStore.subscribe((state, previous) => {
+  // Allocate the durable ticket before the login/restore request. A slow
+  // completion can never overtake a newer committed login in another tab.
+  if (state.authAttempt !== previous.authAttempt) {
+    stagedPushIdentity = undefined;
+    pendingPushIntent = beginPushOwnerIntent();
+  }
+  if (state.jwt === previous.jwt && state.initialized === previous.initialized) return;
+  if (state.pushRevocationPending) return;
+  const owner = pushOwner(state.jwt);
+  const oldOwner = pushOwner(previous.jwt, false);
+  if (owner !== oldOwner || (state.initialized && !previous.initialized)
+    || (!state.isAuthenticated && previous.isAuthenticated)) {
+    if (stagedPushIdentity?.jwt === state.jwt && stagedPushIdentity.attempt === state.authAttempt) return;
+    const intent = pendingPushIntent ?? beginPushOwnerIntent();
+    pendingPushIntent = undefined;
+    const attempt = state.authAttempt;
+    void reconcilePushOwner(owner, intent, oldOwner ?? undefined,
+      () => useAuthStore.getState().authAttempt === attempt, previous.jwt ?? undefined).then((confirmed) => {
+      if (!confirmed && useAuthStore.getState().authAttempt === attempt) {
+        useAuthStore.setState({ pushRevocationPending: true });
+      }
+    });
+  }
+});
+
+answerPushOwnerQueries(() => {
+  const { jwt, initialized } = useAuthStore.getState();
+  return { owner: pushOwner(jwt), initialized };
+});
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    const { pushRevocationPending, retryPushRevocation } = useAuthStore.getState();
+    if (pushRevocationPending) void retryPushRevocation().catch(() => {});
+  });
+}
 
 /** Stable store-owned union; never create a Set inside a Zustand selector. */
 export function useDeptGroups(): ReadonlySet<GrantGroup> {

@@ -224,13 +224,25 @@ async fn handle(
         }
     };
     let budget = op_budget(&request);
-    let attendance = serde_json::from_slice::<Value>(&body).ok()
-        .and_then(|body|body.get("principal_context").and_then(Value::as_str).map(str::to_owned))
-        .and_then(|reference|crate::on_behalf_of::context::attended_call(sessions.home(),&agent_id,&reference))
-        .filter(|call|match &request {
-            Request::Start{turn_id,..}|Request::Action{turn_id,..}=>turn_id.as_deref().is_some_and(|turn|call.matches_turn(&agent_id,turn)),
-            _=>true,
-        });
+    let host_context = serde_json::from_slice::<Value>(&body).ok()
+        .and_then(|body| body.get("principal_context").and_then(Value::as_str).map(str::to_owned));
+    let attendance = match &request {
+        Request::Start { turn_id, .. } => match crate::on_behalf_of::context::browser_start_attendance(
+            sessions.home(), &agent_id, host_context.as_deref(), turn_id.as_deref(),
+        ) {
+            Ok(call) => call,
+            Err(()) => return error_response(&OpError::new(
+                ErrorCode::Forbidden, super::attended_call::BROWSER_ROUTE_REVOKED,
+            )),
+        },
+        _ => host_context.as_deref().and_then(|reference|
+            crate::on_behalf_of::context::attended_call(sessions.home(), &agent_id, reference))
+            .filter(|call| match &request {
+                Request::Action { turn_id, .. } => turn_id.as_deref()
+                    .is_some_and(|turn| call.matches_turn(&agent_id, turn)),
+                _ => true,
+            }),
+    };
     let principal = request_principal(sessions.home(), &agent_id, &request);
     let host_task = serde_json::from_slice::<Value>(&body).ok()
         .and_then(|body| body.get("principal_context").and_then(Value::as_str).map(str::to_owned))

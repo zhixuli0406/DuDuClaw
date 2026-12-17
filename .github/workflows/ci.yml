@@ -92,6 +92,11 @@ jobs:
           sudo fallocate -l 16G /mnt/duduclaw-swap || sudo dd if=/dev/zero of=/mnt/duduclaw-swap bs=1M count=16384
           sudo chmod 600 /mnt/duduclaw-swap && sudo mkswap /mnt/duduclaw-swap && sudo swapon /mnt/duduclaw-swap
           free -h
+      - name: Bound Cargo build concurrency (Linux)
+        # Limit peak rustc and linker memory from the first Linux Cargo invocation.
+        if: ${{ needs.settle.outputs.rust_mode != 'skip' && (runner.os == 'Linux') }}
+        shell: bash
+        run: printf '%s\n' 'CARGO_BUILD_JOBS=2' >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         if: ${{ needs.settle.outputs.rust_mode != 'skip' }}
         # NOTE: dtolnay/rust-toolchain is maintained by a trusted Rust community
@@ -559,6 +564,7 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p 'test_*distributor*.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_delivery.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_workflow_guards.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_managed_webhook_release.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_signing.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_pro_gate.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_edition_guard.py' -v

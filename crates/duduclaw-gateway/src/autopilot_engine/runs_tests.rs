@@ -196,6 +196,253 @@ async fn restart_mid_step_no_duplicate_enqueue() {
 }
 
 #[tokio::test]
+async fn webhook_never_resumes_from_a_paused_queue_marker() {
+    let h = Harness::new();
+    let engine = h.engine();
+    let rule = h.rule(json!({"type":"steps","steps":[
+        {"type":"webhook","destination":"inventory","revision":"a".repeat(64),"fields":["state"]},
+        {"type":"delegate","target_agent":"plain","prompt":"never"}
+    ]})).await;
+    engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), now()).await.unwrap();
+    let id = h.run().await.run_id;
+    let later = now() + ChronoDuration::minutes(5);
+    {
+        // Model a legacy interrupted pause, without registering a destination.
+        let db = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+        assert_eq!(db.execute("UPDATE autopilot_runs SET state='deferred', detail='autonomy_paused',
+            next_at=created_at WHERE run_id=?1", [&id]).unwrap(), 1);
+    }
+    assert!(!h.store.claim_run(&id, "fixture", later).await.unwrap());
+    {
+        let db = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+        assert_eq!(db.execute("UPDATE autopilot_runs SET state='pending' WHERE run_id=?1", [&id]).unwrap(), 1);
+    }
+    h.acquire();
+    for offset in [0, 120] {
+        h.engine().resume_runs_once(later + ChronoDuration::seconds(offset)).await.unwrap();
+        h.assert_outcome("execution_uncertain", 0).await;
+        assert!(h.store.list_run_steps(&id).await.unwrap().iter().all(|s| s.started_at.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn webhook_crash_never_resends_or_advances() {
+    let h = Harness::new();
+    let engine = h.engine();
+    let rule = h.rule(json!({"type":"steps","steps":[
+        {"type":"webhook","destination":"inventory","revision":"a".repeat(64),"fields":["state"]},
+        {"type":"delegate","target_agent":"plain","prompt":"never"}
+    ]})).await;
+    engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), now()).await.unwrap();
+    let run = h.run().await;
+    h.acquire();
+    assert!(h.store.claim_run(&run.run_id, "crashed", now()).await.unwrap());
+    {
+        let mut claimed = h.run().await;
+        let (fence, _) = h.store.fence_rule(&rule.id).await.unwrap();
+        assert!(fence.matches_webhook_input(&claimed).unwrap());
+        claimed.fields_json = "{}".into();
+        assert!(!fence.matches_webhook_input(&claimed).unwrap());
+        fence.release().unwrap();
+    }
+    assert!(h.store.mark_step_running(&run.run_id, 0, "crashed", now()).await.unwrap());
+    drop(engine);
+    for seconds in [61, 122] {
+        // Reopen both stores, including the done/unknown receipt on the second restart.
+        let (_, rx) = tokio::sync::broadcast::channel(16);
+        let reopened = AutopilotEngine::new(h.home.clone(), Arc::new(AutopilotStore::open(&h.home).unwrap()),
+            Arc::new(TaskStore::open(&h.home).unwrap()), Some(h.mq.clone()), rx);
+        reopened.resume_runs_once(now() + ChronoDuration::seconds(seconds)).await.unwrap();
+        h.assert_outcome("execution_uncertain", 0).await;
+    }
+    let steps = h.store.list_run_steps(&run.run_id).await.unwrap();
+    assert_eq!(steps[0].state, STEP_FAILED);
+    assert_eq!(steps[0].detail.as_deref(), Some("webhook_unknown"));
+    assert!(steps[1].started_at.is_none());
+}
+
+#[tokio::test]
+async fn webhook_pause_before_running_does_not_start_the_step() {
+    let h = Harness::new();
+    let engine = h.engine();
+    let db = duduclaw_auth::UserDb::new(&h.home.join("users.db")).unwrap();
+    let owner = db.create_user("operator@example.invalid", "Operator", "isolated-password",
+        duduclaw_auth::UserRole::Admin).unwrap();
+    let step = json!({"type":"webhook","destination":"inventory","revision":"a".repeat(64),"fields":["state"]});
+    let row = h.rule(json!({"type":"steps","steps":[step]})).await;
+    let rule = h.store.replace_rule_definition(&row.id, &row, Some(&owner.id), &run_ts(now())).await.unwrap().unwrap();
+    engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), now()).await.unwrap();
+    let id = h.run().await.run_id;
+    h.acquire();
+    assert!(h.store.claim_run(&id, runs::lease_owner(), now()).await.unwrap());
+    let run = h.run().await;
+    let home = h.home.clone();
+    *engine.before_webhook_admission_hook.lock().unwrap() = Some(Box::new(move || {
+        duduclaw_core::autonomy_gate::set_pause(&home, None, "test pause", "admin").unwrap();
+    }));
+    let result = engine.checked_run_step(&run, &fields(), now(), None, false, None, None,
+        &rule, &[step], false, false).await.unwrap();
+    assert!(matches!(result, Err((code, _)) if code == "operator_pause"));
+    assert!(engine.before_webhook_admission_hook.lock().unwrap().is_none());
+    assert!(h.store.list_run_steps(&id).await.unwrap()[0].started_at.is_none());
+}
+
+#[tokio::test]
+async fn webhook_pause_after_last_point_check_blocks_handoff() {
+    for paused in [None, Some("plain")] {
+        let h = Harness::new();
+        let engine = h.engine();
+        let step = json!({"type":"webhook"});
+        let mut fields = fields();
+        fields.insert("agent_id".into(), json!("plain"));
+        assert!(engine.autonomy_check(&step, &fields).is_ok());
+        let home = h.home.clone();
+        *engine.before_webhook_admission_hook.lock().unwrap() = Some(Box::new(move || {
+            duduclaw_core::autonomy_gate::set_pause(&home, paused, "test pause", "admin").unwrap();
+        }));
+        let mut queued = 0;
+        assert!(engine.webhook_handoff(&step, &fields, || {
+            queued += 1;
+            Some(())
+        }).await.is_none());
+        assert_eq!(queued, 0);
+        assert!(engine.before_webhook_admission_hook.lock().unwrap().is_none());
+        duduclaw_core::autonomy_gate::resume(&h.home, paused).unwrap();
+        assert_eq!(engine.webhook_handoff(&step, &fields, || {
+            queued += 1;
+            Some(())
+        }).await, Some(()));
+        assert_eq!(queued, 1);
+    }
+}
+
+#[tokio::test]
+async fn webhook_handoff_releases_admission_while_response_is_pending() {
+    let h = Harness::new();
+    let engine = h.engine();
+    let step = json!({"type":"webhook"});
+    let (entered, poll_started) = tokio::sync::oneshot::channel();
+    let (reply, response) = tokio::sync::oneshot::channel::<()>();
+    let response = engine.webhook_handoff(&step, &fields(), || {
+        Some(async move {
+            entered.send(()).unwrap();
+            response.await.unwrap();
+        })
+    }).await.expect("authorized response future");
+
+    let in_flight = tokio::spawn(response);
+    tokio::time::timeout(Duration::from_secs(5), poll_started)
+        .await.expect("response entered polling").unwrap();
+    assert!(!in_flight.is_finished());
+
+    let home = h.home.clone();
+    tokio::time::timeout(Duration::from_secs(10), tokio::task::spawn_blocking(move || {
+        duduclaw_core::autonomy_gate::set_pause(&home, None, "test pause", "admin")
+    })).await.expect("pause writer completed with a pending response").unwrap().unwrap();
+    assert!(!in_flight.is_finished());
+    assert!(engine.autonomy_check(&step, &fields()).is_err());
+
+    reply.send(()).unwrap();
+    in_flight.await.unwrap();
+}
+
+#[tokio::test]
+async fn webhook_pause_before_running_records_not_sent() {
+    let h = Harness::new();
+    let engine = h.engine();
+    let db = duduclaw_auth::UserDb::new(&h.home.join("users.db")).unwrap();
+    let owner = db.create_user("operator@example.invalid", "Operator", "isolated-password",
+        duduclaw_auth::UserRole::Admin).unwrap();
+    // An unregistered destination makes preparation stop before DNS or TLS.
+    let step = json!({"type":"webhook","destination":"inventory","revision":"a".repeat(64),"fields":["state"]});
+    let row = h.rule(json!({"type":"steps","steps":[step]})).await;
+    let rule = h.store.replace_rule_definition(&row.id, &row, Some(&owner.id), &run_ts(now())).await.unwrap().unwrap();
+    h.acquire();
+    let home = h.home.clone();
+    *engine.before_webhook_admission_hook.lock().unwrap() = Some(Box::new(move || {
+        duduclaw_core::autonomy_gate::set_pause(&home, None, "test pause", "admin").unwrap();
+    }));
+    engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), now()).await.unwrap();
+    engine.resume_runs_once(now()).await.unwrap();
+
+    let run = h.run().await;
+    assert!(engine.before_webhook_admission_hook.lock().unwrap().is_none());
+    assert_eq!(run.state, RUN_SETTLED);
+    assert_eq!(run.outcome.as_deref(), Some("operator_pause"));
+    assert_eq!(run.detail.as_deref(), Some("webhook_not_sent"));
+    assert!(h.store.list_run_steps(&run.run_id).await.unwrap()[0].started_at.is_none());
+}
+
+#[tokio::test]
+async fn webhook_running_is_revocable_up_to_enqueue() {
+    for case in ["unchanged", "disabled", "edited", "removed", "generation", "demoted", "inactive",
+                 "edition", "local_writer", "other_writer", "busy_acl", "last_check"] {
+        let h = Harness::new();
+        let engine = h.engine();
+        let db = duduclaw_auth::UserDb::new(&h.home.join("users.db")).unwrap();
+        let owner = db.create_user("operator@example.invalid", "Operator", "isolated-password",
+            duduclaw_auth::UserRole::Admin).unwrap();
+        let step = json!({"type":"webhook","destination":"inventory","revision":"a".repeat(64),"fields":["state"]});
+        let row = h.rule(json!({"type":"steps","steps":[step]})).await;
+        let rule = h.store.replace_rule_definition(&row.id, &row, Some(&owner.id), &run_ts(now())).await.unwrap().unwrap();
+        engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), now()).await.unwrap();
+        let id = h.run().await.run_id;
+        assert!(h.store.claim_run(&id, "fixture", now()).await.unwrap());
+        let snapshot = h.run().await;
+        let proof = engine.task_authority(&rule, &[step], 0, true).await.unwrap().unwrap();
+        proof.with_rule(&h.store, &rule.id, |fence, _| {
+            assert!(fence.matches_webhook_input(&snapshot)?);
+            assert!(fence.mark_step_running(&id, 0, "fixture", now())?);
+            Ok(Ok::<_, ()>(()))
+        }).unwrap().unwrap();
+        let other = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+        let accounts = rusqlite::Connection::open(h.home.join("users.db")).unwrap();
+        for db in [&other, &accounts] { db.busy_timeout(Duration::ZERO).unwrap(); }
+        let _local = if case == "local_writer" { Some(h.store.writer_fence().await.unwrap()) } else { None };
+        match case {
+            "edition" => {
+                crate::team_edition::record(&h.home, duduclaw_core::EditionProfile::Enterprise);
+                crate::team_edition::record(&h.home, duduclaw_core::EditionProfile::Personal);
+            }
+            "other_writer" => other.execute_batch("BEGIN IMMEDIATE").unwrap(),
+            "busy_acl" => accounts.execute_batch("BEGIN IMMEDIATE").unwrap(),
+            "disabled" => { h.store.update_rule(&rule.id, &json!({"enabled":false})).await.unwrap(); }
+            "edited" => { h.store.update_rule(&rule.id, &json!({"conditions":{"all":[]}})).await.unwrap(); }
+            "removed" => { assert!(h.store.remove_rule(&rule.id).await.unwrap()); }
+            "generation" | "demoted" | "inactive" => {
+                // Isolated fixture models an independently committed authority change.
+                let mut writer = rusqlite::Connection::open(h.home.join("users.db")).unwrap();
+                let tx = writer.transaction().unwrap();
+                if case == "demoted" {
+                    tx.execute("UPDATE users SET role='employee' WHERE id=?1", [&owner.id]).unwrap();
+                }
+                if case == "inactive" {
+                    tx.execute("UPDATE users SET status='suspended' WHERE id=?1", [&owner.id]).unwrap();
+                }
+                tx.execute("UPDATE auth_meta SET value=value+1 WHERE key='acl_generation'", []).unwrap();
+                tx.commit().unwrap();
+            }
+            _ => {}
+        }
+        let mut queued = 0;
+        let allowed = engine.webhook_enqueue(&proof, &snapshot, |_| case != "last_check", &mut || {
+            for db in [&other, &accounts] {
+                assert_eq!(db.execute_batch("BEGIN IMMEDIATE").unwrap_err().sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy));
+            }
+            queued += 1;
+        });
+        assert_eq!(allowed, case == "unchanged", "{case}");
+        drop(_local);
+        for db in [&other, &accounts] {
+            if !db.is_autocommit() { db.execute_batch("ROLLBACK").unwrap(); }
+            db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+        }
+        assert_eq!(queued, usize::from(case == "unchanged"), "{case}");
+    }
+}
+
+#[tokio::test]
 async fn notify_crash_settles_uncertain() {
     // A malformed timestamp/real channel call would fail this test: recovery
     // must never attempt preparation or delivery for these running steps.
@@ -420,11 +667,11 @@ async fn deterministic_queue_id_requires_exact_delivery() {
     let h = Harness::new();
     let engine = h.engine();
     let id = runs::queue_id("test", 0);
-    engine.enqueue_prompt_with_id("plain", "one", None, Some(&id), now(), None).await.unwrap();
-    engine.enqueue_prompt_with_id("plain", "one", None, Some(&id), now(), None).await.unwrap();
-    assert!(engine.enqueue_prompt_with_id("other", "two", None, Some(&id), now(), None).await.is_err());
-    assert!(engine.enqueue_prompt_with_id("plain", "two", None, Some(&id), now(), None).await.is_err());
-    assert!(engine.enqueue_prompt_with_id("plain", "one", Some("explore".into()), Some(&id), now(), None).await.is_err());
+    engine.enqueue_prompt_with_id("plain", "one", None, Some(&id), now(), None, None).await.unwrap();
+    engine.enqueue_prompt_with_id("plain", "one", None, Some(&id), now(), None, None).await.unwrap();
+    assert!(engine.enqueue_prompt_with_id("other", "two", None, Some(&id), now(), None, None).await.is_err());
+    assert!(engine.enqueue_prompt_with_id("plain", "two", None, Some(&id), now(), None, None).await.is_err());
+    assert!(engine.enqueue_prompt_with_id("plain", "one", Some("explore".into()), Some(&id), now(), None, None).await.is_err());
     assert_eq!(h.queued().await.len(), 1);
 }
 
@@ -437,7 +684,7 @@ async fn recovery_queue_target_mismatch_fails_closed() {
     let started = now() + ChronoDuration::seconds(61);
     assert!(h.store.claim_run(&run.run_id, "crashed", started).await.unwrap());
     assert!(h.store.mark_step_running(&run.run_id, 2, "crashed", started).await.unwrap());
-    engine.enqueue_prompt_with_id("plain", "wrong recipient", None, Some(&runs::queue_id(&run.run_id, 2)), started, None).await.unwrap();
+    engine.enqueue_prompt_with_id("plain", "wrong recipient", None, Some(&runs::queue_id(&run.run_id, 2)), started, None, None).await.unwrap();
     engine.resume_runs_once(started + ChronoDuration::seconds(61)).await.unwrap();
     h.assert_outcome("step_failed", 2).await;
     assert!(h.queued().await.iter().all(|m| m.target == "plain"));
@@ -472,7 +719,22 @@ async fn later_step_rechecks_global_target_and_event_autonomy() {
         assert_eq!(h.run().await.state, RUN_WAITING);
         duduclaw_core::autonomy_gate::set_pause(&h.home, paused, "test pause", "admin").unwrap();
         engine.resume_runs_once(now() + ChronoDuration::seconds(61)).await.unwrap();
-        h.assert_outcome("autonomy_paused", 1).await;
+        let parked = h.run().await;
+        assert_eq!(parked.state, "deferred");
+        assert_eq!(parked.next_at, Some(run_ts(now() + ChronoDuration::minutes(1))));
+        assert_eq!(h.queued().await.len(), 1);
+        drop(engine);
+        let engine = h.engine();
+        engine.resume_runs_once(now() + ChronoDuration::seconds(80)).await.unwrap();
+        assert_eq!(h.run().await.next_at, parked.next_at);
+        assert_eq!(h.queued().await.len(), 1);
+        duduclaw_core::autonomy_gate::resume(&h.home, paused).unwrap();
+        engine.resume_runs_once(now() + ChronoDuration::seconds(100)).await.unwrap();
+        engine.resume_runs_once(now() + ChronoDuration::seconds(120)).await.unwrap();
+        assert_eq!(h.assert_outcome("completed", 2).await.run_id, parked.run_id);
+        assert_eq!(h.store.get_rule("r").await.unwrap().unwrap().trigger_count, 1);
+        assert_eq!(h.store.list_history(Some("r"), 100).await.unwrap().iter()
+            .filter(|row| row.result == "run_deferred").count(), 1);
     }
 }
 
@@ -1280,7 +1542,7 @@ async fn exact_enqueue_reuses_only_identical_masked_delivery() {
     // A completed row still proves the identical delivery, without a new row.
     h.mq.complete(&msg.id, "done").await.unwrap();
     assert_eq!(h.mq.enqueue_or_verify_exact(&msg).await.unwrap(), EnqueueOutcome::AlreadyPresent);
-    h.engine().enqueue_prompt_with_id("other", &prompt, None, Some(&msg.id), now(), None).await.unwrap();
+    h.engine().enqueue_prompt_with_id("other", &prompt, None, Some(&msg.id), now(), None, None).await.unwrap();
     for field in ["target", "payload", "lane", "sender", "origin_agent", "sender_agent", "delegation_depth"] {
         let mut different = msg.clone();
         change_delivery(&mut different, field);
@@ -1573,4 +1835,662 @@ async fn legacy_department_run_without_gateway_provenance_cannot_resume() {
     engine.resume_runs_once(now()).await.unwrap();
     assert_eq!(h.run().await.outcome.as_deref(), Some("scope_denied"));
     assert!(h.queued().await.is_empty());
+}
+
+async fn rm138_account(h: &Harness) -> (
+    Arc<tokio::sync::RwLock<duduclaw_agent::registry::AgentRegistry>>,
+    duduclaw_auth::UserDb, String,
+) {
+    use duduclaw_agent::registry::AgentRegistry;
+    use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+    use tokio::sync::RwLock;
+    let dir = h.home.join("agents");
+    crate::trigger_route::tests::write_agent(
+        &dir,
+        "plain",
+        "Sales",
+        "@sales",
+        "specialist",
+        "",
+    );
+    std::fs::write(
+        h.home.join("config.toml"),
+        "[general]\ndefault_agent='main'\n",
+    )
+    .unwrap();
+    let mut registry = AgentRegistry::new(dir);
+    registry.scan().await.unwrap();
+    assert!(registry.get("plain").is_some());
+    let registry = Arc::new(RwLock::new(registry));
+    let users = UserDb::new(&h.home.join("users.db")).unwrap();
+    let owner = users
+        .create_user(
+            "rm138-fixture@example.invalid",
+            "Owner",
+            "isolated-fixture-password",
+            UserRole::Employee,
+        )
+        .unwrap();
+    users
+        .bind_agent(&owner.id, "plain", AccessLevel::Operator)
+        .unwrap();
+    (registry, users, owner.id)
+}
+
+#[tokio::test]
+async fn rm138_automation_task_reopens_exact_receipt_and_refuses_revoked_caller() {
+
+    for case in ["new", "committed", "revoked", "committed_revoked", "removed", "wrong_owner",
+        "mismatch", "read_error", "tail", "edited_after_commit", "approved_write", "approved_revoked", "approved_epoch_retry"] {
+        let already_committed = !matches!(case, "new" | "revoked");
+        let revoke = matches!(case, "revoked" | "committed_revoked" | "removed" | "tail");
+        let h = Harness::new();
+        let (registry, users, owner_id) = rm138_account(&h).await;
+        let gated = matches!(case, "approved_write" | "approved_revoked" | "approved_epoch_retry");
+        let step = json!({"type":"create_task","target_agent":"plain", "title":"Follow up",
+            "description":"Review {{task.title}}", "require_approval":gated});
+        let mut steps = vec![step.clone()];
+        if case == "tail" {
+            steps.push(json!({"type":"delegate", "target_agent":"plain", "prompt":"must not run"}));
+        }
+        let mut rule = h.rule(json!({"type":"steps","steps":steps})).await;
+        assert!(h.store.remove_rule(&rule.id).await.unwrap());
+        rule.created_by_user_id = Some(owner_id.clone());
+        h.store.insert_rule(&rule).await.unwrap();
+        let engine = h.approval_engine().with_registry(registry.clone());
+        if gated {
+            h.acquire();
+            engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), Utc::now()).await.unwrap();
+            let card = h.cards().await.pop().unwrap();
+            h.broker().decide(&card.id, true, "dashboard:admin").await.unwrap();
+            if case == "approved_revoked" { users.unbind_agent(&owner_id, "plain").unwrap(); }
+            let restarted = h.approval_engine().with_registry(registry);
+            if case == "approved_epoch_retry" {
+                let home = h.home.clone();
+                *restarted.after_task_authority_hook.lock().unwrap() = Some(Box::new(move || {
+                    crate::team_edition::record(&home, duduclaw_core::EditionProfile::Personal);
+                    crate::team_edition::record(&home, duduclaw_core::EditionProfile::Enterprise);
+                }));
+                restarted.resume_approvals_once().await;
+                let run = h.run().await;
+                assert_eq!(h.step_dispatch(&run).await.state, DISPATCH_AWAITING);
+                assert_eq!(h.cards().await[0].status, crate::approval::ApprovalStatus::Approved);
+                assert!(h.tasks.autopilot_task_receipt(&run.run_id, 0).await.unwrap().is_none());
+                assert!(h.tasks.list_tasks(None, None, None).await.unwrap().is_empty());
+            }
+            restarted.resume_approvals_once().await;
+            restarted.resume_approvals_once().await;
+            let tasks = h.tasks.list_tasks(None, Some("plain"), None).await.unwrap();
+            if case == "approved_revoked" {
+                assert!(tasks.is_empty());
+                assert_eq!(h.run().await.outcome.as_deref(), Some("step_failed"));
+            } else {
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].created_by, owner_id);
+                assert_eq!(h.run().await.outcome.as_deref(), Some("completed"));
+            }
+            continue;
+        }
+        engine
+            .start_run(
+                EventOrigin::gateway(),
+                &rule,
+                "task_created",
+                &fields(),
+                now(),
+            )
+            .await
+            .unwrap();
+        let run = h.run().await;
+        h.acquire();
+        assert!(
+            h.store
+                .claim_run(&run.run_id, "crashed-process", now())
+                .await
+                .unwrap()
+        );
+        let action = task_action::prepare_task_action(&rule, &step, &fields(), None).unwrap();
+        let binding = task_action::intent(&action, false).unwrap();
+        let (fence, _) = h.store.fence_rule(&rule.id).await.unwrap();
+        assert!(fence.mark_step_running(&run.run_id, 0, "crashed-process", now()).unwrap());
+        fence.pin_task_intent(&run, &serde_json::to_string(&binding).unwrap()).unwrap();
+        fence.release().unwrap();
+        let run = h.run().await;
+        let first = if already_committed {
+            let authority = engine.task_authority(&rule, std::slice::from_ref(&step), 0, true)
+                .await.unwrap().unwrap();
+            Some(engine.perform_task_step(&rule, &run, &action, &authority).await.unwrap())
+        } else { None };
+        if case == "removed" {
+            assert!(h.tasks.remove_task(&first.as_ref().unwrap().task_id).await.unwrap());
+        }
+        if case == "edited_after_commit" {
+            h.store.replace_rule_definition("r", &rule, Some("new-editor"), &run_ts(now())).await.unwrap();
+        }
+        if matches!(case, "mismatch" | "wrong_owner") {
+            let mut other = binding;
+            other.owner = "another".into();
+            let digest = if case == "mismatch" { "0".repeat(64) } else { other.digest(&run) };
+            rusqlite::Connection::open(h.home.join("tasks.db")).unwrap()
+                .execute("UPDATE autopilot_task_receipts SET intent_sha256=?1", [digest]).unwrap();
+        }
+        if revoke {
+            users.unbind_agent(&owner_id, "plain").unwrap();
+        }
+        drop(engine);
+        let (_, rx) = tokio::sync::broadcast::channel(16);
+        let reopened_tasks = Arc::new(TaskStore::open(&h.home).unwrap());
+        let restarted = AutopilotEngine::new(
+            h.home.clone(),
+            Arc::new(AutopilotStore::open(&h.home).unwrap()),
+            reopened_tasks.clone(),
+            Some(h.mq.clone()),
+            rx,
+        )
+        .with_registry(registry);
+        if case == "read_error" {
+            rusqlite::Connection::open(h.home.join("tasks.db")).unwrap()
+                .execute("ALTER TABLE autopilot_task_receipts RENAME TO unavailable", []).unwrap();
+        }
+        for seconds in [61, 62] {
+            restarted
+                .resume_runs_once(now() + ChronoDuration::seconds(seconds))
+                .await
+                .unwrap();
+        }
+
+        let final_run = h.run().await;
+        let tasks = reopened_tasks
+            .list_tasks(None, Some("plain"), None)
+            .await
+            .unwrap();
+        assert!(h.queued().await.is_empty());
+        if case == "read_error" {
+            assert_eq!(final_run.state, crate::autopilot_store::RUN_RUNNING);
+            assert_eq!(tasks.len(), 1);
+            assert!(reopened_tasks.autopilot_task_receipt(&run.run_id, 0).await.is_err());
+            continue;
+        }
+        let receipt = reopened_tasks
+            .autopilot_task_receipt(&run.run_id, 0)
+            .await
+            .unwrap();
+        assert_eq!(final_run.state, RUN_SETTLED);
+        if matches!(case, "wrong_owner" | "mismatch") {
+            assert_eq!(final_run.outcome.as_deref(), Some("invalid_state"));
+            assert_eq!(tasks.len(), 1);
+        } else if case == "tail" {
+            assert_eq!(final_run.outcome.as_deref(), Some("scope_denied"));
+            assert_eq!(h.store.list_run_steps(&run.run_id).await.unwrap()[0].state, STEP_DONE);
+            assert_eq!(tasks.len(), 1);
+        } else if case == "removed" {
+            assert_eq!(final_run.outcome.as_deref(), Some("completed"));
+            assert!(tasks.is_empty());
+            let receipt = receipt.unwrap();
+            assert!(!receipt.task_exists);
+            assert_eq!(receipt.task_id, first.unwrap().task_id);
+            assert_eq!(h.store.list_run_steps(&run.run_id).await.unwrap()[0].detail, Some(receipt.detail()));
+        } else if revoke && !already_committed {
+            assert_eq!(final_run.outcome.as_deref(), Some("step_failed"));
+            assert!(tasks.is_empty() && receipt.is_none());
+        } else {
+            assert_eq!(final_run.outcome.as_deref(), Some("completed"));
+            assert_eq!(tasks.len(), 1);
+            let task = &tasks[0];
+            let receipt = receipt.unwrap();
+            assert_eq!(receipt.task_id, task.id);
+            if let Some(first) = first {
+                assert_eq!(first, receipt);
+            }
+            assert_eq!(task.title, "Follow up");
+            assert!(
+                task.description.contains("凍結標題"),
+                "{}",
+                task.description
+            );
+            assert_eq!(task.created_by, owner_id);
+            assert_eq!(
+                task.on_behalf_of.as_deref(),
+                Some(format!("user:{}", owner_id).as_str())
+            );
+            assert_eq!(task.created_via.as_deref(), Some("autopilot"));
+            let steps = h.store.list_run_steps(&run.run_id).await.unwrap();
+            assert_eq!(
+                steps[0].detail.as_deref(),
+                Some(format!("task_id={}", task.id).as_str())
+            );
+        }
+        assert!(
+            h.queued().await.is_empty(),
+            "the step creates a task, not a prompt delivery"
+        );
+    }
+}
+
+async fn rm138_rule(h: &Harness, gated: bool) -> AutopilotRuleRow {
+    let mut rule = h.rule(json!({"type":"steps","steps":[{
+        "type":"create_task", "target_agent":"plain", "title":"追蹤", "require_approval":gated
+    }]})).await;
+    assert!(h.store.remove_rule("r").await.unwrap());
+    rule.created_by_user_id = Some("creator".into());
+    rule.updated_by_user_id = Some("editor".into());
+    h.store.insert_rule(&rule).await.unwrap();
+    rule
+}
+
+#[tokio::test]
+async fn rm138_editor_change_invalidates_pending_run_and_cards() {
+    for phase in ["run", "pending", "approved"] {
+        let h = Harness::new();
+        let engine = h.approval_engine();
+        let rule = rm138_rule(&h, phase != "run").await;
+        if phase != "run" { h.acquire(); }
+        engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), Utc::now()).await.unwrap();
+        let run = h.run().await;
+        if phase == "run" {
+            assert_eq!(run.state, RUN_PENDING);
+            assert_eq!(h.store.list_run_steps(&run.run_id).await.unwrap()[0].detail.as_deref(), Some("editor"));
+            h.acquire();
+        } else {
+            assert_eq!(run.state, RUN_AWAITING_APPROVAL);
+            let card = h.cards().await.pop().unwrap();
+            assert_eq!(card.payload["autopilot_dispatch"]["action"]["owner_user_id"], "editor");
+            let mut altered = card.payload.clone();
+            altered["autopilot_dispatch"]["action"]["owner_user_id"] = json!("second-editor");
+            assert!(gate::verify_card_payload(&h.step_dispatch(&run).await, &altered).is_err());
+            if phase == "approved" { h.broker().decide(&card.id, true, "dashboard:admin").await.unwrap(); }
+        }
+        let changed = h.store.replace_rule_definition("r", &rule, Some("second-editor"), &run_ts(now()))
+            .await.unwrap().unwrap();
+        assert_ne!(gate::rule_revision_hash(&changed), run.rule_hash);
+        let restarted = h.approval_engine();
+        restarted.resume_approvals_once().await;
+        restarted.resume_runs_once(Utc::now()).await.unwrap();
+        assert_eq!(h.run().await.outcome.as_deref(), Some("stale_rule_changed"), "{phase}");
+        assert!(h.tasks.list_tasks(None, None, None).await.unwrap().is_empty());
+        if phase != "run" {
+            assert_eq!(h.step_dispatch(&run).await.outcome.as_deref(), Some(gate::RESULT_STALE));
+        }
+        let mut legacy = rule.clone();
+        legacy.action = flow().to_string();
+        let old = gate::rule_revision_hash(&legacy);
+        legacy.updated_by_user_id = Some("another".into());
+        assert_eq!(gate::rule_revision_hash(&legacy), old);
+    }
+}
+
+#[tokio::test]
+async fn rm138_consumed_approval_requires_exact_receipt() {
+    for case in ["absent", "exact", "mismatch", "read_error", "unconsumed"] {
+        let h = Harness::new();
+        let rule = rm138_rule(&h, true).await;
+        h.acquire();
+        let engine = h.approval_engine();
+        engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), Utc::now()).await.unwrap();
+        let run = h.run().await;
+        let row = h.step_dispatch(&run).await;
+        let id = h.cards().await.pop().unwrap().id;
+        h.broker().decide(&id, true, "dashboard:admin").await.unwrap();
+        assert!(h.store.transition_dispatch(&row.dispatch_id, DISPATCH_AWAITING, DISPATCH_EXECUTING).await.unwrap());
+        if case != "unconsumed" {
+            let rec = h.broker().get(&id).await.unwrap().unwrap();
+            assert!(h.broker().consume_autopilot_approval(&rec,
+                &format!("{}{}", gate::CONSUMED_PREFIX, row.dispatch_id)).await.unwrap());
+        }
+        let conn = rusqlite::Connection::open(h.home.join("tasks.db")).unwrap();
+        if matches!(case, "exact" | "mismatch") {
+            let frozen: FrozenDispatch = serde_json::from_str(&row.frozen_json).unwrap();
+            let mut intent = task_action::intent(&frozen.action, true).unwrap();
+            if case == "mismatch" { intent.owner = "other".into(); }
+            conn.execute("INSERT INTO autopilot_task_receipts(run_id,step_index,task_id,intent_sha256)
+                VALUES (?1,0,'deleted-task',?2)", rusqlite::params![run.run_id, intent.digest(&run)]).unwrap();
+        } else if case == "read_error" {
+            conn.execute("ALTER TABLE autopilot_task_receipts RENAME TO unavailable", []).unwrap();
+        }
+        h.approval_engine().recover_approval_dispatches().await;
+        let recovered = h.step_dispatch(&run).await;
+        match case {
+            "read_error" => assert_eq!(recovered.state, DISPATCH_EXECUTING),
+            "unconsumed" => assert_eq!(recovered.state, DISPATCH_AWAITING),
+            "exact" => assert_eq!(recovered.outcome.as_deref(), Some(gate::RESULT_SUCCESS)),
+            _ => assert_eq!(recovered.outcome.as_deref(), Some(gate::RESULT_UNCERTAIN)),
+        }
+        assert!(h.tasks.list_tasks(None, None, None).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn rm138_task_template_and_rendered_byte_limits() {
+    let h = Harness::new();
+    let rule = rm138_rule(&h, false).await;
+    let valid = |title: &str, description: &str| crate::handlers::validate_autopilot_action(
+        &json!({"type":"steps","steps":[{"type":"create_task","target_agent":"plain",
+            "title":title,"description":description}]}));
+    for (event, reserve) in [("mcp_event", MCP_EVENT_BANNER.len() + 2),
+        ("drive_file", EVENT_DATA_BANNER.len() + 2), ("agent_idle", 0)] {
+        let action = |len| json!({"type":"steps", "steps":[{"type":"create_task",
+            "target_agent":"plain", "title":"任務", "description":"x".repeat(len)}]});
+        assert!(crate::handlers::validate_action_for_event(&action(16_000 - reserve), event).is_ok());
+        assert!(crate::handlers::validate_action_for_event(&action(16_001 - reserve), event).is_err());
+    }
+    let title = "任".repeat(132) + "🐾";
+    let limit = 16_000 - EVENT_DATA_BANNER.len() - 2;
+    let description = "文".repeat(limit / 3) + &"x".repeat(limit % 3);
+    assert!(valid(&title, &description).is_ok());
+    assert!(valid(&title, "").is_ok());
+    assert!(valid(" ", "").is_err());
+    assert!(valid("a\u{85}b", "").is_err());
+    assert!(valid("a\nb", "").is_err());
+    assert!(valid(&(title.clone() + "x"), "").is_err());
+    assert!(valid(&title, &(description.clone() + "x")).is_err());
+    let mut step = json!({"type":"create_task","target_agent":"plain","title":title,"description":description});
+    let frozen = task_action::prepare_task_action(&rule, &step, &fields(), None).unwrap();
+    let FrozenAction::CreateTask { description, .. } = frozen else { panic!() };
+    assert_eq!(description.len(), 16_000);
+    step["description"] = json!("{{task.title}}");
+    let mut event = fields();
+    event["task"]["title"] = json!("a".repeat(limit + 1));
+    assert!(task_action::prepare_task_action(&rule, &step, &event, None).is_err());
+    step["description"] = json!("");
+    step["title"] = json!("{{task.title}}");
+    for invalid in ["".to_owned(), "a\nb".to_owned(), "任".repeat(134)] {
+        event["task"]["title"] = json!(invalid);
+        assert!(task_action::prepare_task_action(&rule, &step, &event, None).is_err());
+    }
+}
+
+#[tokio::test]
+async fn rm138_sequence_task_budget_follows_supplied_fields() {
+    let h = Harness::new();
+    let mut rule = rm138_rule(&h, false).await;
+    for (first, then, negate, limit) in [
+        ("agent_idle", "task_created", false, 15_832usize),
+        ("task_created", "mcp_event", false, 15_827),
+        ("mcp_event", "agent_idle", true, 15_827),
+        ("task_updated", "mcp_event", true, 15_832),
+        ("agent_idle", "task_created", true, 16_000),
+        ("mcp_event", "agent_idle", false, 16_000),
+    ] {
+        rule.trigger_event = if limit == 16_000 { "mcp_event" } else { "cron_tick" }.into();
+        rule.sequence = Some(json!({
+            "first":{"event":first}, "then":{"event":then}, "negate":negate, "within_secs":60
+        }).to_string());
+        let text = "界".repeat(limit / 3) + &"x".repeat(limit % 3);
+        for (suffix, valid) in [("", true), ("x", false)] {
+            rule.action = json!({"type":"steps", "steps":[{
+                "type":"create_task", "title":"追蹤", "target_agent":"plain",
+                "description":format!("{text}{suffix}")
+            }]}).to_string();
+            assert_eq!(crate::handlers::validate_autopilot_rule_for_save(&h.home, &rule).is_ok(), valid);
+            assert_eq!(runs::steps_action(&rule).is_ok(), valid);
+        }
+    }
+}
+
+async fn rm138_waiting_tail(h: &Harness, gated: bool) -> (AutopilotEngine, DateTime<Utc>, String) {
+    let (registry, _, owner) = rm138_account(h).await;
+    let mut rule = h.rule(json!({"type":"steps","steps":[
+        {"type":"create_task","title":"原始任務","target_agent":"plain"},
+        {"type":"wait","minutes":1},
+        {"type":"delegate","target_agent":"other","prompt":"follow up","require_approval":gated}
+    ]})).await;
+    assert!(h.store.remove_rule("r").await.unwrap());
+    rule.created_by_user_id = Some(owner.clone());
+    h.store.insert_rule(&rule).await.unwrap();
+    h.acquire();
+    let engine = h.approval_engine().with_registry(registry);
+    let start = Utc::now();
+    engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), start).await.unwrap();
+    assert_eq!(h.run().await.state, RUN_WAITING);
+    let due = start + ChronoDuration::seconds(61);
+    if gated {
+        engine.resume_runs_once(due).await.unwrap();
+        assert_eq!(h.run().await.state, RUN_AWAITING_APPROVAL);
+        let id = h.cards().await.pop().unwrap().id;
+        h.broker().decide(&id, true, "dashboard:admin").await.unwrap();
+    }
+    (engine, due, owner)
+}
+
+#[tokio::test]
+async fn rm138_prior_task_generation_barrier_preserves_receipt_and_blocks_tail() {
+    for gated in [false, true] {
+        let h = Harness::new();
+        let (engine, due, owner) = rm138_waiting_tail(&h, gated).await;
+        let run = h.run().await;
+        let receipt = h.tasks.autopilot_task_receipt(&run.run_id, 0).await.unwrap().unwrap();
+        let home = h.home.clone();
+        *engine.after_task_authority_hook.lock().unwrap() = Some(Box::new(move || {
+            // Model an independently committed generation change in the isolated fixture.
+            // A normal binding writer would wait for this very lease.
+            let mut db = rusqlite::Connection::open(home.join("users.db")).unwrap();
+            let tx = db.transaction().unwrap();
+            assert_eq!(tx.execute("DELETE FROM user_agent_bindings WHERE user_id=?1 AND agent_name='plain'",
+                [owner]).unwrap(), 1);
+            assert_eq!(tx.execute("UPDATE auth_meta SET value=value+1 WHERE key='acl_generation'", []).unwrap(), 1);
+            tx.commit().unwrap();
+        }));
+        if gated {
+            engine.resume_approvals_once().await;
+            assert_eq!(h.step_dispatch(&run).await.state, DISPATCH_AWAITING);
+            assert_eq!(h.cards().await[0].status, crate::approval::ApprovalStatus::Approved);
+            engine.resume_approvals_once().await;
+        } else {
+            engine.resume_runs_once(due).await.unwrap();
+            assert!(h.run().await.outcome.is_none());
+            assert_eq!(h.store.list_run_steps(&run.run_id).await.unwrap()[2].state,
+                crate::autopilot_store::STEP_PENDING);
+            engine.resume_runs_once(due + ChronoDuration::seconds(61)).await.unwrap();
+        }
+        assert!(engine.after_task_authority_hook.lock().unwrap().is_none());
+        assert_eq!(h.run().await.outcome.as_deref(), Some("scope_denied"));
+        assert!(h.queued().await.is_empty());
+        assert_eq!(h.tasks.list_tasks(None, None, None).await.unwrap().len(), 1);
+        assert_eq!(h.tasks.autopilot_task_receipt(&run.run_id, 0).await.unwrap(), Some(receipt));
+    }
+}
+
+#[tokio::test]
+async fn rm138_busy_authority_admission_is_recoverable() {
+    for gated in [false, true] {
+        let h = Harness::new();
+        let (engine, due, _) = rm138_waiting_tail(&h, gated).await;
+        let seat = duduclaw_core::agent_seats::SeatAdmission::acquire(&h.home).unwrap();
+        if gated {
+            engine.resume_approvals_once().await;
+            assert_eq!(h.step_dispatch(&h.run().await).await.state, DISPATCH_AWAITING);
+        } else {
+            engine.resume_runs_once(due).await.unwrap();
+        }
+        assert!(h.run().await.outcome.is_none());
+        assert!(h.queued().await.is_empty());
+        drop(seat);
+        if gated {
+            engine.resume_approvals_once().await;
+        } else {
+            engine.resume_runs_once(due + ChronoDuration::seconds(61)).await.unwrap();
+        }
+        assert_eq!(h.run().await.outcome.as_deref(), Some("completed"));
+        assert_eq!(h.queued().await.len(), 1);
+        assert_eq!(h.tasks.list_tasks(None, None, None).await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn rm138_approval_waits_for_authority_before_rule_fence() {
+    use fs2::FileExt;
+    let h = Harness::new();
+    let (engine, _, _) = rm138_waiting_tail(&h, true).await;
+    let rule = h.store.get_rule("r").await.unwrap().unwrap();
+    let actions = runs::steps_action(&rule).unwrap();
+    let first = engine.task_authority(&rule, &actions, 0, true).await.unwrap().unwrap();
+    // Register writer intent as in AuthorityCoordinator's writer-order test.
+    let intent = std::fs::OpenOptions::new().read(true).write(true)
+        .open(h.home.join(".google-authority/intent")).unwrap();
+    FileExt::lock_shared(&intent).unwrap();
+    let (signal, ready) = tokio::sync::oneshot::channel();
+    *engine.before_task_lease_hook.lock().unwrap() = Some(Box::new(move || {
+        signal.send(()).unwrap();
+    }));
+    let writer = async {
+        tokio::time::timeout(Duration::from_secs(5), ready).await.unwrap().unwrap();
+        // The older reader can still finish its local rule transaction
+        // while the approval reader waits behind the registered writer.
+        let db = rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(
+            &h.home, "autopilot.db")).unwrap();
+        db.busy_timeout(Duration::ZERO).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
+        drop(first);
+        let resource = std::fs::OpenOptions::new().read(true).write(true)
+            .open(h.home.join(".google-authority/resource")).unwrap();
+        FileExt::try_lock_exclusive(&resource).unwrap();
+        drop(resource);
+        drop(intent);
+    };
+    let (changed, ()) = tokio::join!(engine.resume_approvals_once(), writer);
+    assert_eq!(changed, 1);
+    assert_eq!(h.run().await.outcome.as_deref(), Some("completed"));
+    assert_eq!(h.queued().await.len(), 1);
+}
+
+mod draft_mail_tests;
+
+#[tokio::test]
+async fn paused_admission_is_deduped_cancellable_and_expires_from_first_admission() {
+    for outcome in ["missed_late", "rule_disabled", "cancelled_by_admin", "completed"] {
+        let h = Harness::new();
+        h.acquire();
+        let engine = h.engine();
+        let rule = h.rule(json!({"type":"steps","steps":[
+            {"type":"delegate","target_agent":"plain","prompt":"internal"}
+        ]})).await;
+        duduclaw_core::autonomy_gate::set_pause(&h.home, None, "test", "admin").unwrap();
+        for _ in 0..2 {
+            engine.fire_matched_rule_delivery(EventOrigin::gateway(), &rule, "task_created",
+                &fields(), now(), None).await.unwrap();
+        }
+        let run = h.run().await;
+        assert_eq!(run.state, "deferred");
+        assert_eq!(h.store.count_unsettled_runs(Some("r")).await.unwrap(), 1);
+        assert_eq!(h.queued().await.len(), 0);
+        engine.resume_runs_once(now() + ChronoDuration::minutes(59)).await.unwrap();
+        assert_eq!(h.run().await.next_at, Some(run_ts(now())));
+        if outcome == "rule_disabled" {
+            h.store.update_rule("r", &json!({"enabled":false})).await.unwrap();
+        } else if outcome == "cancelled_by_admin" {
+            assert!(h.store.settle_unclaimed_run(&run.run_id, &["deferred"], outcome, None,
+                now() + ChronoDuration::minutes(59)).await.unwrap());
+        }
+        duduclaw_core::autonomy_gate::resume(&h.home, None).unwrap();
+        let later = now() + ChronoDuration::minutes(if outcome == "missed_late" { 61 } else { 60 });
+        h.engine().resume_runs_once(later).await.unwrap();
+        assert_eq!(h.run().await.outcome.as_deref(), Some(outcome));
+        assert_eq!(h.queued().await.len(), usize::from(outcome == "completed"));
+    }
+}
+
+#[tokio::test]
+async fn paused_replay_rejects_entire_mixed_workflow_and_external_origin() {
+    let h = Harness::new();
+    let rule = h.rule(flow()).await;
+    assert!(!runs::replayable(EventOrigin::external(), &rule, "task_created", &flow(), &fields()));
+    for step in [
+        json!({"type":"delegate","require_approval":true}),
+        json!({"type":"create_task","require_approval":"false"}),
+        json!({"type":"run_skill"}), json!({"type":"notify"}), json!({"type":"proactive_notify"}),
+        json!({"type":"email"}), json!({"type":"webhook"}), json!({"type":"future"}),
+    ] {
+        let mut action = flow();
+        action["steps"][2] = step;
+        assert!(!runs::replayable(EventOrigin::gateway(), &rule, "task_created", &action, &fields()));
+    }
+    let mut action = flow();
+    action["screen"] = json!({});
+    assert!(!runs::replayable(EventOrigin::gateway(), &rule, "task_created", &action, &fields()));
+}
+
+#[tokio::test]
+async fn paused_task_reacquires_authority_before_committing_a_single_receipt() {
+    for revoke in [false, true] {
+        let h = Harness::new();
+        let (registry, users, owner) = rm138_account(&h).await;
+        let mut rule = h.rule(json!({"type":"steps","steps":[
+            {"type":"create_task","target_agent":"plain","title":"Review","description":"Review {{task.title}}"}
+        ]})).await;
+        assert!(h.store.remove_rule(&rule.id).await.unwrap());
+        rule.created_by_user_id = Some(owner.clone());
+        h.store.insert_rule(&rule).await.unwrap();
+        h.acquire();
+        duduclaw_core::autonomy_gate::set_pause(&h.home, Some("plain"), "test", "admin").unwrap();
+        h.approval_engine().with_registry(registry.clone()).start_run(EventOrigin::gateway(), &rule,
+            "task_created", &fields(), now()).await.unwrap();
+        let run = h.run().await;
+        assert_eq!(run.state, "deferred");
+        assert!(h.tasks.autopilot_task_receipt(&run.run_id, 0).await.unwrap().is_none());
+        if revoke { users.unbind_agent(&owner, "plain").unwrap(); }
+        duduclaw_core::autonomy_gate::resume(&h.home, Some("plain")).unwrap();
+        for minute in [1, 2] {
+            h.approval_engine().with_registry(registry.clone()).resume_runs_once(
+                now() + ChronoDuration::minutes(minute)).await.unwrap();
+        }
+        assert_eq!(h.tasks.autopilot_task_receipt(&run.run_id, 0).await.unwrap().is_some(), !revoke);
+        assert_eq!(h.tasks.list_tasks(None, Some("plain"), None).await.unwrap().len(), usize::from(!revoke));
+    }
+}
+
+#[tokio::test]
+async fn legacy_reset_without_start_proof_is_uncertain_after_upgrade() {
+    for paused in [true, false] {
+        let h = Harness::new();
+        h.acquire();
+        let run = h.waiting(&h.engine()).await;
+        let started = now() + ChronoDuration::seconds(61);
+        assert!(h.store.claim_run(&run.run_id, "legacy", started).await.unwrap());
+        assert!(h.store.mark_step_running(&run.run_id, 2, "legacy", started).await.unwrap());
+        // Reconstruct the old writer's interrupted reset. Never stamp a new
+        // unstarted token when opening, importing or reclaiming this row.
+        rusqlite::Connection::open(duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db"))
+            .unwrap().execute("UPDATE autopilot_run_steps SET state='pending',started_at=NULL,detail=NULL
+                WHERE run_id=?1 AND step_index=2", [&run.run_id]).unwrap();
+        if paused {
+            duduclaw_core::autonomy_gate::set_pause(&h.home, None, "test", "admin").unwrap();
+        }
+        for attempt in [1, 2] {
+            let mut engine = h.engine();
+            engine.store = Arc::new(AutopilotStore::open(&h.home).unwrap());
+            engine.resume_runs_once(started + ChronoDuration::seconds(61 * attempt)).await.unwrap();
+            assert_eq!(h.run().await.outcome.as_deref(), Some("execution_uncertain"));
+            assert_eq!(h.queued().await.len(), 1);
+            assert!(engine.store.list_paused_runs(started + ChronoDuration::minutes(5), 20).await.unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn paused_task_event_rechecks_source_and_recipient_at_queue_publication() {
+    for paused in [None, Some("plain"), Some("other")] {
+        let h = Harness::new();
+        h.acquire();
+        let engine = h.engine();
+        let rule = h.rule(json!({"type":"steps","steps":[
+            {"type":"delegate","target_agent":"other","prompt":"review"}
+        ]})).await;
+        let mut event = fields();
+        event.get_mut("task").unwrap()["assigned_to"] = json!("plain");
+        duduclaw_core::autonomy_gate::set_pause(&h.home, None, "test", "admin").unwrap();
+        engine.start_run(EventOrigin::gateway(), &rule, "task_created", &event, now()).await.unwrap();
+        assert_eq!(h.run().await.state, "deferred");
+        duduclaw_core::autonomy_gate::resume(&h.home, None).unwrap();
+        let home = h.home.clone();
+        *engine.before_queue_admission_hook.lock().unwrap() = Some(Box::new(move || {
+            duduclaw_core::autonomy_gate::set_pause(&home, paused, "race", "admin").unwrap();
+        }));
+        engine.resume_runs_once(now() + ChronoDuration::seconds(16)).await.unwrap();
+        assert!(engine.before_queue_admission_hook.lock().unwrap().is_none());
+        assert!(h.queued().await.is_empty());
+        duduclaw_core::autonomy_gate::resume(&h.home, paused).unwrap();
+        h.engine().resume_runs_once(now() + ChronoDuration::minutes(2)).await.unwrap();
+        assert!(h.queued().await.is_empty());
+        assert_eq!(h.run().await.state, RUN_SETTLED);
+    }
 }

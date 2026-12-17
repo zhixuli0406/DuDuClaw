@@ -59,13 +59,13 @@ COPY web/src/pages/agent-form/__fixtures__/authority-fields.json web/src/pages/a
 COPY web/src/lib/canvas-doc.ts web/src/lib/canvas-doc.ts
 # Copy pre-built frontend assets for dashboard embedding
 COPY --from=frontend-builder /build/crates/duduclaw-dashboard/dist/ crates/duduclaw-dashboard/dist/
-# Build release binary with dashboard only (desktop feature excluded —
+# Build release binary with dashboard and managed webhook secrets (desktop feature excluded —
 # Computer Use / screen capture lives in the dedicated Dockerfile.computer-use
 # image; pulling xcap/enigo here would drag in wayland/pipewire/gbm on Linux).
 RUN if [ -n "$CARGO_JOBS" ]; then export CARGO_BUILD_JOBS="$CARGO_JOBS"; fi && \
     cargo build --release \
     --no-default-features \
-    --features duduclaw-gateway/dashboard \
+    --features duduclaw-gateway/dashboard,duduclaw-gateway/managed-webhook-keychain \
     -p duduclaw-cli -p duduclaw-gateway $EXTRA_PACKAGES
 
 # Stage 3a: CLI tooling — everything the runtime needs that does NOT depend on
@@ -133,6 +133,9 @@ RUN groupadd -r duduclaw && useradd -r -g duduclaw -u 1000 duduclaw
 
 # Copy built Rust binary
 COPY --from=rust-builder /build/target/release/duduclaw /usr/local/bin/
+COPY --from=rust-builder /build/vendor/libdbus-sys/README.vendor.md /build/vendor/libdbus-sys/LICENSE-APACHE /build/vendor/libdbus-sys/LICENSE-MIT /usr/share/doc/duduclaw/vendor/libdbus-sys/
+COPY --from=rust-builder /build/vendor/libdbus-sys/vendor/dbus/COPYING /usr/share/doc/duduclaw/vendor/libdbus-sys/vendor/dbus/COPYING
+COPY --from=rust-builder /build/vendor/libdbus-sys/vendor/dbus/LICENSES/ /usr/share/doc/duduclaw/vendor/libdbus-sys/vendor/dbus/LICENSES/
 
 # Copy Python extensions (pure Python parts)
 COPY python/ /opt/duduclaw/python/
@@ -161,6 +164,7 @@ RUN mkdir -p \
 # Inspect the actual runtime image bytes before the exporter can push them.
 # The signed source context is mounted read-only and does not enter the layer.
 RUN --mount=type=bind,source=.,target=/release-source \
+    python3 -I -B /release-source/scripts/linux_vendor_notices.py --directory /usr/share/doc/duduclaw/vendor/libdbus-sys && \
     case "$RELEASE_TEST_TRUST_CHECK" in \
         "") ;; \
         v1.88.0|enabled) python3 -I -B /release-source/scripts/refuse-test-license-build.py /usr/local/bin/duduclaw ;; \

@@ -27,9 +27,9 @@ impl BoundConnectorExecutor for OdooBoundExecutor {
         -> Pin<Box<dyn Future<Output = Result<Value, VerificationError>> + Send + 'a>> {
         Box::pin(async move {
             if !self.supports(call.name()) { return Err(VerificationError::Unavailable); }
-            selected.verify_call(&call)?;
+            let protocol = self.provider.selected_protocol(&selected, &call)?;
             if let Err(error) = crate::mcp::odoo_bound_preconnect(
-                self.provider.home(), self.provider.agent(), call.name(), call.arguments())
+                self.provider.home(), self.provider.agent(), call.name(), call.arguments(), protocol)
             {
                 return Ok(serde_json::json!({"isError":true,"content":[{"type":"text","text":error}]}));
             }
@@ -47,13 +47,13 @@ impl BoundConnectorExecutor for OdooBoundExecutor {
             // commands, archiving, ids) refuse here, before any credential.
             if generic_write
                 && let Err(refused) = crate::mcp::generic_write_local_gate(call.name(), call.arguments(),
-                    self.provider.home(), self.provider.agent())
+                    self.provider.home(), self.provider.agent(), protocol)
             {
                 return Ok(refused);
             }
             if matches!(call.name(), "odoo_activity_create" | "odoo_note_post" | "odoo_message_send") {
                 if let Err(error) = crate::mcp::odoo_writeback_precheck(
-                    self.provider.home(), self.provider.agent(), call.name(), call.arguments())
+                    self.provider.home(), self.provider.agent(), call.name(), call.arguments(), protocol)
                 {
                     return Ok(serde_json::json!({"isError":true,"content":[{"type":"text","text":error}]}));
                 }

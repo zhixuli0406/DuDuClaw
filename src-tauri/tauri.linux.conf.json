@@ -1,0 +1,14 @@
+{
+  "bundle": {
+    "resources": {
+      "../vendor/libdbus-sys/README.vendor.md": "share/licenses/duduclaw/vendor/libdbus-sys/README.vendor.md",
+      "../vendor/libdbus-sys/LICENSE-APACHE": "share/licenses/duduclaw/vendor/libdbus-sys/LICENSE-APACHE",
+      "../vendor/libdbus-sys/LICENSE-MIT": "share/licenses/duduclaw/vendor/libdbus-sys/LICENSE-MIT",
+      "../vendor/libdbus-sys/vendor/dbus/COPYING": "share/licenses/duduclaw/vendor/libdbus-sys/vendor/dbus/COPYING",
+      "../vendor/libdbus-sys/vendor/dbus/LICENSES/AFL-2.1.txt": "share/licenses/duduclaw/vendor/libdbus-sys/vendor/dbus/LICENSES/AFL-2.1.txt",
+      "../vendor/libdbus-sys/vendor/dbus/LICENSES/GPL-2.0-or-later.txt": "share/licenses/duduclaw/vendor/libdbus-sys/vendor/dbus/LICENSES/GPL-2.0-or-later.txt",
+      "../vendor/libdbus-sys/vendor/dbus/LICENSES/LGPL-2.1-or-later.txt": "share/licenses/duduclaw/vendor/libdbus-sys/vendor/dbus/LICENSES/LGPL-2.1-or-later.txt",
+      "../vendor/libdbus-sys/vendor/dbus/LICENSES/MIT.txt": "share/licenses/duduclaw/vendor/libdbus-sys/vendor/dbus/LICENSES/MIT.txt"
+    }
+  }
+}

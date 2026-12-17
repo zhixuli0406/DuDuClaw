@@ -503,6 +503,10 @@ impl WriteTransport {
             Ok(request) => request,
             Err(reason) => return WriteResult::NotSent(reason),
         };
+        // Chat document delivery inherits the turn's live transport check.
+        if !crate::channel_routes::before_transport().await {
+            return WriteResult::NotSent(NotSentReason::BoundaryUnavailable);
+        }
         self.requests += 1;
         // Includes response streaming; dropping the future does not prove that
         // Google did not apply the write. There is exactly one send invocation.

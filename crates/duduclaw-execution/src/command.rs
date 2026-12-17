@@ -60,6 +60,8 @@ pub trait ProtectedLaunch: Send + Sync {
     fn wait_origin(&self) -> WaitOrigin;
     /// None only for host-originated work; required even across backend clients.
     fn caller_employee(&self) -> Option<EmployeeId>;
+    /// Revalidate any retained ingress authority at the control socket handoff.
+    fn verify_spawn_handoff(&self) -> Result<(), BackendError> { Ok(()) }
     fn prepare<'a>(&'a self, run: RunHandle, class: ExecutionClass, runtime: RuntimeKind,
         native: &'a NativeCommandSnapshot, pty: bool) -> BackendFuture<'a, SpawnPolicy>;
     #[cfg(target_os = "linux")]
@@ -67,11 +69,27 @@ pub trait ProtectedLaunch: Send + Sync {
     fn revoke(&self, run: RunHandle) -> BackendFuture<'_, ()>;
 }
 
+pub type NativeSpawnCheck = Arc<dyn Fn() -> Result<(), BackendError> + Send + Sync>;
+
 tokio::task_local! {
+    static NATIVE_SPAWN_CHECK: NativeSpawnCheck;
     static CONTEXT: Option<Arc<dyn ProtectedLaunch>>;
     static RUNTIME: RuntimeKind;
     static CLASS: Option<ExecutionClass>;
     static MEMORY_LIMIT: Option<u64>;
+}
+
+/// Attach a host check only to this dispatch. Nesting preserves both checks.
+pub async fn with_native_spawn_check<F: Future>(check: NativeSpawnCheck, future: F) -> F::Output {
+    let check = match capture_native_spawn_check() {
+        Some(outer) => Arc::new(move || { outer()?; check() }) as NativeSpawnCheck,
+        None => check,
+    };
+    NATIVE_SPAWN_CHECK.scope(check, future).await
+}
+
+pub(crate) fn capture_native_spawn_check() -> Option<NativeSpawnCheck> {
+    NATIVE_SPAWN_CHECK.try_with(Clone::clone).ok()
 }
 
 pub fn capture_context() -> Option<Arc<dyn ProtectedLaunch>> { CONTEXT.try_with(Clone::clone).ok().flatten() }
@@ -488,7 +506,7 @@ async fn protected(native: NativeCommandSnapshot, class: ExecutionClass, pty: bo
         rollback(&backend, run, lifecycle.as_ref()).await;
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
     }
-    if let Err(reason) = backend.spawn(policy).await {
+    if let Err(reason) = backend.spawn_protected(policy, lifecycle.clone()).await {
         rollback(&backend, run, lifecycle.as_ref()).await;
         return Err(error(reason));
     }
@@ -514,6 +532,20 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::process::Stdio;
+
+    #[tokio::test]
+    async fn native_spawn_checks_preserve_outer_denial_through_a_nested_scope() {
+        let mut command = Command::new("duduclaw-synthetic-no-such-command");
+        // Keep the command future from being stored inline in both task-local scopes.
+        let spawn_attempt = Box::pin(spawn(&mut command, ExecutionClass::EmployeeTool, false));
+        let result = with_native_spawn_check(Arc::new(|| Err(BackendError::Denied)),
+            with_native_spawn_check(Arc::new(|| Ok(())), spawn_attempt)).await;
+        let error = match result {
+            Ok(_) => panic!("denied native command reached spawn"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
 
     #[tokio::test]
     async fn native_registration_preserves_argv_environment_removal_and_cwd() {

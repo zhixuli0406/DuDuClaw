@@ -235,7 +235,7 @@ async fn otp_brand_is_delivered_literally_without_parse_mode() {
     let provider = TestChannelProvider::start().await;
     let home = tempfile::tempdir().unwrap();
     let sender = crate::channel_sender::TelegramSender {
-        home_dir: home.path().into(), bot_token: provider.token.clone(), chat_id: "1".into(), http: reqwest::Client::new(),
+        home_dir: home.path().into(), bot_token: provider.token.clone(), chat_id: "1".into(), thread: None, http: reqwest::Client::new(),
     };
     let text = crate::otp_delivery::message("telegram", "A&B_* @brand", "123456");
     sender.send_text_context(&text, "otp", "1").await.unwrap();
@@ -471,4 +471,152 @@ async fn cron_rich_preserves_literal_prefix_and_thread() {
             assert!(html.contains("<b>Name: 貓</b>"));
         }
     }
+}
+
+#[tokio::test]
+async fn cron_delivery_failure_requires_explicit_refusal_for_body_and_fallback() {
+    let refusal = json!({"__status":400,"ok":false,"error_code":400,"description":"Bad Request: message is too long"});
+    for (fallback, confirmed) in [
+        (refusal.clone(), true),
+        (json!({"ok":true,"result":{"message_id":1}}), false),
+        (json!({"__status":403,"ok":false,"error_code":403,"description":"Forbidden"}), false),
+    ] {
+        let provider = TestChannelProvider::start().await;
+        provider.enqueue_response("sendMessage", refusal.clone());
+        provider.enqueue_response("sendMessage", fallback);
+        let home = tempfile::tempdir().unwrap();
+        let error = send_cron(&reqwest::Client::new(), &crate::telegram::telegram_poll_api_base(&provider.token),
+            "1", "synthetic", "synthetic", "synthetic", home.path()).await.unwrap_err();
+        assert_eq!(error.confirmed_rejection(), confirmed);
+        assert_eq!(provider.requests().len(), 2);
+    }
+}
+
+fn payload_too_large() -> Value {
+    json!({"__status":413,"ok":false,"error_code":413,"description":"Payload Too Large"})
+}
+
+#[tokio::test]
+async fn cron_delivery_failure_413_requires_small_same_thread_notice_outcome() {
+    for (fallback, evidence) in [
+        (payload_too_large(), DeliveryEvidence::Rejected),
+        (json!({"ok":true,"result":{"message_id":2}}), DeliveryEvidence::Accepted),
+        (json!({"__status":413,"__raw":"malformed provider body"}), DeliveryEvidence::Unknown),
+        (json!({"__status":403,"ok":false,"error_code":403}), DeliveryEvidence::Suppressed),
+    ] {
+        let provider = TestChannelProvider::start().await;
+        provider.enqueue_response("sendMessage", payload_too_large());
+        provider.enqueue_response("sendMessage", fallback);
+        let home = tempfile::tempdir().unwrap();
+        let error = send_cron_in_thread(&reqwest::Client::new(),
+            &crate::telegram::telegram_poll_api_base(&provider.token), "-123",
+            "ordinary result", "synthetic", "fixture", home.path(), Some(27)).await.unwrap_err();
+        assert_eq!(error.evidence, evidence);
+        assert_eq!(error.confirmed_rejection(), evidence == DeliveryEvidence::Rejected);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| request.body["message_thread_id"] == 27));
+        assert!(!requests[1].body["text"].as_str().unwrap().contains("ordinary result"));
+        assert!(requests[1].body.get("parse_mode").is_none());
+    }
+}
+
+#[tokio::test]
+async fn cron_delivery_failure_without_required_notice_is_suppressed() {
+    let provider = TestChannelProvider::start().await;
+    provider.enqueue_response("sendMessage", payload_too_large());
+    let home = tempfile::tempdir().unwrap();
+    let error = send_cron(&reqwest::Client::new(), &crate::telegram::telegram_poll_api_base(&provider.token),
+        "odoolivechat:fixture", "fixture", "fixture", "fixture", home.path()).await.unwrap_err();
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(error.evidence, DeliveryEvidence::Suppressed);
+}
+
+#[tokio::test]
+async fn cron_delivery_failure_never_overwrites_rich_timeout_with_later_refusals() {
+    let provider = TestChannelProvider::start().await;
+    provider.enqueue_response("sendRichMessage", json!({"__delay_millis":60000,"ok":true}));
+    provider.enqueue_response("sendMessage", payload_too_large());
+    provider.enqueue_response("sendMessage", payload_too_large());
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "[channels]
+telegram_table_format = 'rich'
+").unwrap();
+    let client = reqwest::Client::new();
+    let base = crate::telegram::telegram_poll_api_base(&provider.token);
+    tokio::time::pause();
+    let delivery = send_cron(&client, &base, "1", "| Name | Value |
+| --- | --- |
+| one | two |",
+        "fixture", "fixture", home.path());
+    let clock = async {
+        wait_for_request(&provider, 0).await;
+        tokio::time::advance(Duration::from_secs(46)).await;
+        // Keep the paused runtime runnable while socket I/O settles. Otherwise
+        // it can jump straight to the outer deadline before either fallback.
+        let started = std::time::Instant::now();
+        loop {
+            assert!(started.elapsed() < Duration::from_secs(20),
+                "Telegram fallbacks did not settle after the rich timeout");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::pin!(delivery);
+    let result = tokio::select! {
+        result = &mut delivery => result,
+        () = clock => unreachable!("the clock guard runs until delivery settles"),
+    };
+    tokio::time::resume();
+    let error = result.unwrap_err();
+    assert_eq!(error.evidence, DeliveryEvidence::Unknown);
+    assert_eq!(error.http_status, Some(413));
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].path.ends_with("/sendRichMessage"));
+    assert!(requests[1..].iter().all(|request| request.path.ends_with("/sendMessage")));
+}
+
+#[tokio::test]
+async fn cron_delivery_failure_cannot_erase_an_accepted_chunk() {
+    let provider = TestChannelProvider::start().await;
+    provider.enqueue_response("sendMessage", json!({"ok":true,"result":{"message_id":1}}));
+    provider.enqueue_response("sendMessage", payload_too_large());
+    provider.enqueue_response("sendMessage", payload_too_large());
+    let home = tempfile::tempdir().unwrap();
+    let error = send_cron(&reqwest::Client::new(), &crate::telegram::telegram_poll_api_base(&provider.token),
+        "1", &"a".repeat(LIMIT * 2), "fixture", "fixture", home.path()).await.unwrap_err();
+    assert_eq!(error.delivered_chunks, 1);
+    assert_eq!(error.evidence, DeliveryEvidence::Accepted);
+    assert_eq!(provider.requests().len(), 3);
+}
+
+#[test]
+fn cron_delivery_failure_provider_evidence_requires_an_explicit_classifiable_response() {
+    for (status, data, expected) in [
+        (400, json!({"ok":false,"error_code":400,"description":"Bad Request: chat not found"}), DeliveryEvidence::Suppressed),
+        (401, json!({"ok":false,"error_code":401}), DeliveryEvidence::Suppressed),
+        (403, json!({"ok":false,"error_code":403}), DeliveryEvidence::Suppressed),
+        (429, json!({"ok":false,"error_code":429}), DeliveryEvidence::Suppressed),
+        (408, json!({"ok":false,"error_code":408}), DeliveryEvidence::Unknown),
+        (502, json!({"ok":false,"error_code":502}), DeliveryEvidence::Unknown),
+        (413, json!({"ok":false,"error_code":400}), DeliveryEvidence::Unknown),
+        (413, Value::Null, DeliveryEvidence::Unknown),
+        (400, json!({"ok":false,"error_code":400,"description":"Bad Request: text mentioned message is too long"}), DeliveryEvidence::Suppressed),
+    ] {
+        assert_eq!(response_evidence(status, &data), expected, "HTTP {status}");
+    }
+}
+
+#[tokio::test]
+async fn cron_delivery_failure_keeps_an_unknown_ordinary_retry() {
+    let provider = TestChannelProvider::start().await;
+    provider.enqueue_response("sendMessage", json!({"__status":502,"ok":false,"error_code":502}));
+    provider.enqueue_response("sendMessage", payload_too_large());
+    provider.enqueue_response("sendMessage", payload_too_large());
+    let home = tempfile::tempdir().unwrap();
+    let error = send_cron(&reqwest::Client::new(), &crate::telegram::telegram_poll_api_base(&provider.token),
+        "1", "fixture", "fixture", "fixture", home.path()).await.unwrap_err();
+    assert_eq!(provider.requests().len(), 3);
+    assert_eq!(error.evidence, DeliveryEvidence::Unknown);
+    assert!(!error.confirmed_rejection());
 }

@@ -44,6 +44,7 @@ impl AttendedCall {
     pub(crate) fn turn(&self) -> &str { &self.turn }
     pub(crate) fn session(&self) -> Option<&str> { self.session.as_deref() }
     pub(crate) fn verified_webchat(&self) -> bool { self.proof.verified_webchat() }
+    pub(crate) fn routed(&self) -> bool { self.proof.routed() }
 
     pub(crate) fn valid_for(&self, agent: &str) -> bool {
         self.runtime_live.load(Ordering::Acquire) && self.agent == agent && self.proof.valid_for(agent,&self.turn)
@@ -51,6 +52,17 @@ impl AttendedCall {
     pub(crate) fn invalidate(&self) {self.runtime_live.store(false,Ordering::Release);}
     pub(crate) fn matches_turn(&self, agent:&str,turn:&str)->bool {self.valid_for(agent) && self.turn==turn}
 }
+pub(crate) fn browser_start_check(agent: &str) -> Option<duduclaw_execution::command::NativeSpawnCheck> {
+    let call = CURRENT_CALL.try_with(Clone::clone).ok().flatten().filter(AttendedCall::routed)?;
+    let agent = agent.to_owned();
+    Some(Arc::new(move || {
+        call.valid_for(&agent).then_some(())
+            .ok_or(duduclaw_isolation::execution::BackendError::Denied)
+    }))
+}
+
+pub(crate) const BROWSER_ROUTE_REVOKED: &str = "原通道路由已失效，請由仍有權的會話重新發起電腦操作。";
+
 pub(crate) fn current(agent: &str) -> bool {
     CURRENT_CALL.try_with(|call| call.as_ref().is_some_and(|call| call.valid_for(agent))).unwrap_or(false)
 }

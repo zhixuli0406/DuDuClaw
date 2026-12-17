@@ -932,6 +932,12 @@ pub async fn finalize(
     user_text: &str,
     reply_text: &str,
 ) -> String {
+    if session_id.starts_with("discord:route:")
+        && crate::channel_routes::TurnStatus::active_discord_goal(session_id).is_none()
+    {
+        return strip_goal_suggest_tag(reply_text).0;
+    }
+
     match action {
         GoalIntentAction::None => reply_text.to_string(),
         GoalIntentAction::DirectSuggest => {
@@ -977,13 +983,15 @@ async fn surface_suggestion(
 ) {
     commit_cooldown(session_id);
     commit_daily_cap(agent_id);
-    store_pending(
-        session_id,
-        agent_id,
-        description,
-        suggest_ttl_minutes_for(ctx, agent_id).await,
-        reply_had_numbered_list,
+    let status = crate::channel_routes::TurnStatus::active_discord_goal(session_id);
+    let binding = status.as_ref().and_then(|status| status.discord_goal_binding(session_id));
+    let nonce = store_pending_with_binding(
+        session_id, agent_id, description, suggest_ttl_minutes_for(ctx, agent_id).await,
+        reply_had_numbered_list, binding,
     );
+    if let Some(status) = status {
+        status.remember_goal_nonce(nonce);
+    }
     crate::metrics::global_metrics()
         .goal_intent_event("suggested")
         .await;
@@ -1043,6 +1051,7 @@ async fn post_activity(
 
 #[derive(Debug, Clone)]
 struct PendingSuggest {
+    discord_binding: Option<crate::channel_routes::DiscordGoalBinding>,
     agent_id: String,
     description: String,
     created_at: DateTime<Utc>,
@@ -1064,6 +1073,7 @@ fn pending_store() -> &'static Mutex<HashMap<String, PendingSuggest>> {
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(test)]
 fn store_pending(
     session_id: &str,
     agent_id: &str,
@@ -1071,18 +1081,33 @@ fn store_pending(
     ttl_minutes: i64,
     reply_had_numbered_list: bool,
 ) {
+    store_pending_with_binding(session_id, agent_id, description, ttl_minutes,
+        reply_had_numbered_list, None);
+}
+
+fn store_pending_with_binding(
+    session_id: &str,
+    agent_id: &str,
+    description: &str,
+    ttl_minutes: i64,
+    reply_had_numbered_list: bool,
+    discord_binding: Option<crate::channel_routes::DiscordGoalBinding>,
+) -> String {
+    let nonce = uuid::Uuid::new_v4().to_string();
     let entry = PendingSuggest {
+        discord_binding,
         agent_id: agent_id.to_string(),
         description: description.to_string(),
         created_at: Utc::now(),
         ttl_minutes,
         reply_had_numbered_list,
-        nonce: uuid::Uuid::new_v4().to_string(),
+        nonce: nonce.clone(),
     };
     pending_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(session_id.to_string(), entry);
+    nonce
 }
 
 /// Test hook: leave a live goal suggestion for `session_id`, as a previous
@@ -1102,6 +1127,7 @@ pub(crate) fn store_pending_with_numbered_list_for_test(
     store_pending(session_id, agent_id, description, 10, true);
 }
 
+#[cfg(test)]
 fn take_pending(session_id: &str) -> Option<PendingSuggest> {
     pending_store()
         .lock()
@@ -1121,9 +1147,112 @@ fn take_pending_by_nonce(nonce: &str) -> Option<(String, PendingSuggest)> {
     let mut store = pending_store().lock().unwrap_or_else(|e| e.into_inner());
     let session_id = store
         .iter()
-        .find(|(_, p)| p.nonce == nonce)
+        .find(|(_, p)| p.nonce == nonce && p.discord_binding.is_none())
         .map(|(k, _)| k.clone())?;
     store.remove(&session_id).map(|p| (session_id, p))
+}
+
+fn discord_button_binding(
+    session: &str, nonce: &str,
+) -> Option<crate::channel_routes::DiscordGoalBinding> {
+    let store = pending_store().lock().unwrap_or_else(|e| e.into_inner());
+    let pending = store.get(session)?;
+    if pending.nonce != nonce {
+        return None;
+    }
+    pending.discord_binding.clone()
+}
+
+fn take_discord_button(
+    session: &str, nonce: &str, binding: &crate::channel_routes::DiscordGoalBinding,
+) -> Option<PendingSuggest> {
+    let mut store = pending_store().lock().unwrap_or_else(|e| e.into_inner());
+    let pending = store.get(session)?;
+    if pending.nonce != nonce || pending.discord_binding.as_ref() != Some(binding) {
+        return None;
+    }
+    store.remove(session)
+}
+
+pub(crate) fn discord_button_nonce<'a>(
+    session: &str, status: &'a crate::channel_routes::TurnStatus,
+) -> Option<&'a str> {
+    let nonce = status.goal_nonce()?;
+    let binding = status.discord_goal_binding(session)?;
+    (discord_button_binding(session, nonce).as_ref() == Some(&binding)).then_some(nonce)
+}
+
+tokio::task_local! {
+    static DISCORD_GOAL_CONFIRMATION: std::sync::Arc<crate::channel_routes::TurnStatus>;
+}
+
+pub(crate) fn discord_confirmation_source() -> Option<(String, Option<String>)> {
+    DISCORD_GOAL_CONFIRMATION.try_with(|status| {
+        status.discord_goal_source().map(|(channel, guild)| {
+            (channel.to_owned(), guild.map(str::to_owned))
+        })
+    }).ok().flatten()
+}
+
+pub(crate) async fn persist_confirmed_tasks(
+    store: &crate::task_store::TaskStore, rows: &[crate::task_store::TaskRow],
+) -> Result<(), String> {
+    if let Ok(status) = DISCORD_GOAL_CONFIRMATION.try_with(Clone::clone) {
+        let mut rows = rows.to_vec();
+        for row in &mut rows {
+            // Deleting a task revokes its own proof, not a sibling's grant.
+            row.source_origin_proof = Some(status.mint_discord_goal_proof().await?);
+        }
+        // Failed mint or task transactions can leave orphan proofs for GC.
+        return store.insert_routed_goal_tasks(&rows, &status).await;
+    }
+    for row in rows {
+        store.insert_task(row).await?;
+    }
+    Ok(())
+}
+
+async fn settle_discord_confirmation(
+    ctx: &ReplyContext, session_id: &str, pending: &PendingSuggest,
+    choice: GIntentChoice, confirmation: Confirmation<'_>,
+    status: std::sync::Arc<crate::channel_routes::TurnStatus>,
+) -> String {
+    DISCORD_GOAL_CONFIRMATION.scope(status.clone(), crate::autonomous_runtime::scope_with_handoff_check(
+        &ctx.home_dir, &pending.agent_id, status,
+        settle_pending(ctx, session_id, pending, choice, confirmation),
+    )).await
+}
+
+/// The adapter establishes the exact room and presser before presenting a receipt.
+pub(crate) async fn handle_routed_discord_button(
+    ctx: &ReplyContext, session: &str, nonce: &str, choice: GIntentChoice,
+    status: std::sync::Arc<crate::channel_routes::TurnStatus>,
+    defer: impl std::future::Future<Output = bool>,
+) -> Option<String> {
+    use crate::channel_routes::LiveTransportCheck;
+
+    let binding = discord_button_binding(session, nonce)?;
+    if !status.bind_discord_goal(session, &binding) || !status.valid().await {
+        return None;
+    }
+    let pending = take_discord_button(session, nonce, &binding)?;
+    if !defer.await {
+        return None;
+    }
+    let lang = lang_for(&ctx.home_dir);
+    if (Utc::now() - pending.created_at).num_minutes() >= pending.ttl_minutes.max(1) {
+        record_outcome(ctx, "expired", &pending, None).await;
+        return Some(invalid_suggestion(lang, true).to_string());
+    }
+    let sender = status.discord_goal_sender()?;
+    let access = crate::trigger_route::access::for_channel_sender(&ctx.home_dir, "discord", sender);
+    let principal = crate::trigger_route::assign::principal_of(&access)
+        .map(|who| (who, "discord".to_string()));
+    Some(crate::chat_commands::with_goal_principal(
+        principal, settle_discord_confirmation(
+            ctx, session, &pending, choice, Confirmation::Button(choice.word(lang)), status,
+        ),
+    ).await)
 }
 
 /// The nonce of the CURRENTLY pending suggestion for `session_id`, without
@@ -1428,7 +1557,16 @@ pub async fn intercept_pending_confirmation(
     if duduclaw_core::is_system_sender(user_id) {
         return None;
     }
-    let pending = take_pending(session_id)?;
+    let status = crate::channel_routes::TurnStatus::active_discord_goal(session_id);
+    let binding = status.as_ref().and_then(|status| status.discord_goal_binding(session_id));
+    let pending = {
+        let mut store = pending_store().lock().unwrap_or_else(|e| e.into_inner());
+        let pending = store.get(session_id)?;
+        if pending.discord_binding.is_some() && pending.discord_binding != binding {
+            return parse_choice(text.trim()).map(|_| invalid_suggestion(lang_for(&ctx.home_dir), false).to_string());
+        }
+        store.remove(session_id)?
+    };
     let trimmed = text.trim();
     let age_minutes = (Utc::now() - pending.created_at).num_minutes();
     let expired = age_minutes >= pending.ttl_minutes.max(1);
@@ -1453,16 +1591,30 @@ pub async fn intercept_pending_confirmation(
     }
 
     // A confirmed suggestion records the person it was created for, like a
-    // typed `/goal` (the sender's verified dashboard account, if any).
+    // typed goal, and routed Discord text shares the button's live fence.
     let principal = crate::chat_commands::channel_principal(&ctx.home_dir, session_id, user_id)
         .or_else(|| crate::chat_commands::goal_principal_for_session(session_id));
-    Some(
-        crate::chat_commands::with_goal_principal(
-            principal,
-            settle_pending(ctx, session_id, &pending, choice, Confirmation::Text(trimmed)),
-        )
-        .await,
-    )
+    let confirmation = Confirmation::Text(trimmed);
+    let reply = crate::chat_commands::with_goal_principal(principal, async {
+        if let Some(binding) = &pending.discord_binding {
+            use crate::channel_routes::LiveTransportCheck;
+
+            let Some(status) = crate::channel_routes::TurnStatus::active_discord_goal(session_id)
+            else {
+                return invalid_suggestion(lang_for(&ctx.home_dir), false).to_string();
+            };
+            if status.discord_goal_binding(session_id).as_ref() != Some(binding)
+                || !status.valid().await
+            {
+                return invalid_suggestion(lang_for(&ctx.home_dir), false).to_string();
+            }
+            return settle_discord_confirmation(
+                ctx, session_id, &pending, choice, confirmation, status,
+            ).await;
+        }
+        settle_pending(ctx, session_id, &pending, choice, confirmation).await
+    }).await;
+    Some(reply)
 }
 
 async fn record_outcome(
@@ -1559,10 +1711,12 @@ async fn accept_as_goal(ctx: &ReplyContext, session_id: &str, pending: &PendingS
         ctx, session_id, &pending.agent_id, &pending.description,
         None, None, None, None, false,
     ).await;
-    record_outcome(ctx, "accepted", pending, None).await;
     match created {
-        Ok(created) => created_reply(lang_for(&ctx.home_dir), confirmation,
-            &pending.description, created.dispatch_enabled, created.steps),
+        Ok(created) => {
+            record_outcome(ctx, "accepted", pending, None).await;
+            created_reply(lang_for(&ctx.home_dir), confirmation,
+                &pending.description, created.dispatch_enabled, created.steps)
+        }
         Err(reply) => reply,
     }
 }
@@ -1581,7 +1735,13 @@ fn build_plan_first_task(
     pending: &PendingSuggest,
     plan_result: Result<String, String>,
 ) -> crate::task_store::TaskRow {
-    let (channel, chat_id) = crate::chat_commands::source_from_session(session_id);
+    let (channel, chat_id, discord_guild) = match discord_confirmation_source() {
+        Some((chat, guild)) => ("discord".to_owned(), chat, guild),
+        None => {
+            let (channel, chat) = crate::chat_commands::source_from_session(session_id);
+            (channel, chat, None)
+        }
+    };
     let task_id = uuid::Uuid::new_v4().to_string();
     let title = duduclaw_core::truncate_chars(&pending.description, 60);
     // Same `"goal:{channel}"` provenance convention as `handle_goal_create` /
@@ -1618,6 +1778,7 @@ fn build_plan_first_task(
     if !chat_id.is_empty() {
         task.source_chat_id = Some(chat_id);
     }
+    task.source_discord_guild_id = discord_guild;
     if let Some((who, via)) = crate::chat_commands::goal_principal_for_session(session_id) {
         task.on_behalf_of = Some(who);
         task.created_via = Some(via);
@@ -1660,7 +1821,7 @@ async fn accept_as_plan_first(
     let mut task = build_plan_first_task(&ctx.home_dir, session_id, pending, plan_result);
     task.plan_review = plan_review;
 
-    if let Err(e) = store.insert_task(&task).await {
+    if let Err(e) = persist_confirmed_tasks(&store, std::slice::from_ref(&task)).await {
         return format!("⚠️ 無法建立目標任務：{e}");
     }
     record_outcome(ctx, "plan_first", pending, Some(task.id.clone())).await;
@@ -2476,6 +2637,7 @@ mod tests {
         pending_store().lock().unwrap().insert(
             session.clone(),
             PendingSuggest {
+                discord_binding: None,
                 agent_id: "agent-a".to_string(),
                 description: "整理報表".to_string(),
                 created_at: Utc::now() - chrono::Duration::minutes(20),
@@ -2529,6 +2691,7 @@ mod tests {
     #[test]
     fn build_plan_first_task_ok_freezes_baseline_and_stamps_source() {
         let pending = PendingSuggest {
+            discord_binding: None,
             agent_id: "agent-a".to_string(),
             description: "整理客戶資料成月報並寄出".to_string(),
             created_at: Utc::now(),
@@ -2561,6 +2724,7 @@ mod tests {
     #[test]
     fn build_plan_first_task_err_fails_closed_to_infra_with_no_plan() {
         let pending = PendingSuggest {
+            discord_binding: None,
             agent_id: "agent-a".to_string(),
             description: "整理客戶資料成月報並寄出".to_string(),
             created_at: Utc::now(),
@@ -2591,6 +2755,7 @@ mod tests {
     async fn goal_intent_confirmations_build_the_criteria_ledger_unless_off() {
         use crate::goal_loop::criteria_ledger::CriteriaLedger;
         let pending = PendingSuggest {
+            discord_binding: None,
             agent_id: "agent-g".to_string(),
             description: "整理客戶資料成月報並寄出".to_string(),
             created_at: Utc::now(),
@@ -2708,6 +2873,192 @@ mod tests {
     }
 
     // ── P1: nonce-keyed pending lookup ──────────────────────────────────
+
+    #[tokio::test]
+    async fn rm246_discord_goal_button_claim_requires_exact_live_conversation() {
+        use crate::channel_routes::{self, TurnStatus};
+
+        let (home, ctx, _runtime, _calls) =
+            crate::channel_reply::entry_gate_test_helpers::owned_channel(
+                duduclaw_core::types::RuntimeType::Codex,
+            ).await;
+        let ctx = std::sync::Arc::new(ctx);
+        let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let user = db.create_user(
+            "goal-test@example.test", "Goal test", "Synthetic-234567",
+            duduclaw_auth::UserRole::Employee,
+        ).unwrap();
+        db.bind_channel_identity(&user.id, "discord", "42", true).unwrap();
+        db.bind_agent(&user.id, "worker", duduclaw_auth::AccessLevel::Operator).unwrap();
+        let conversation = "discord:123";
+        let rows = [("discord", "321", conversation, "42", user.id.as_str(), "worker")];
+        let (path, digest) = channel_routes::fixture_plan(home.path(), "goal-card", &rows);
+        channel_routes::apply(home.path(), &path, &digest).unwrap();
+        let route = channel_routes::admit(&ctx, "discord", "321", conversation, "42").await.unwrap();
+        let session = route.session_id();
+        let first = route.open_turn_session(&ctx, conversation).await.unwrap();
+        let status = TurnStatus::new(
+            ctx.clone(), Some(route.clone()), conversation, "42",
+            Some(crate::discord::StatusAccess::new("321", "123", "42", "", None)),
+        ).await;
+        status.scope(async { channel_routes::bind_turn_status(&route, &session, &first.created_at) }).await;
+        let binding = status.discord_goal_binding(&session).unwrap();
+        let superseded = store_pending_with_binding(&session, "worker", "First goal", 10, false, Some(binding.clone()));
+        let nonce = store_pending_with_binding(&session, "worker", "Second goal", 10, false, Some(binding.clone()));
+        assert!(take_pending_by_nonce(&nonce).is_none());
+        assert!(take_discord_button("discord:unrelated", &nonce, &binding).is_none());
+        assert!(take_discord_button(&session, &superseded, &binding).is_none());
+
+        let outcome = handle_routed_discord_button(
+            &ctx, &session, &nonce, GIntentChoice::DismissChat,
+            status.clone(), std::future::ready(true),
+        ).await;
+        assert!(outcome.is_some());
+        assert!(take_discord_button(&session, &nonce, &binding).is_none());
+
+        let store = crate::task_store::TaskStore::open(home.path()).unwrap();
+        let task = |id: &str| crate::task_store::TaskRow::new(
+            id.to_owned(), "Goal task".into(), "Plan the report".into(), "medium".into(),
+            "worker".into(), "goal:discord".into(),
+        );
+        let opened = task("opened");
+        store.insert_routed_goal_tasks(std::slice::from_ref(&opened), &status).await.unwrap();
+
+        let stale = store_pending_with_binding(&session, "worker", "Before reset", 10, false, Some(binding));
+        ctx.session_manager.clear_routed_history(home.path(), &route, &session, false, false, || Ok(()))
+            .await.unwrap().unwrap();
+        assert!(handle_routed_discord_button(
+            &ctx, &session, &stale, GIntentChoice::DismissChat,
+            status.clone(), std::future::ready(true),
+        ).await.is_none());
+        let denied = task("denied");
+        assert!(store.insert_routed_goal_tasks(std::slice::from_ref(&denied), &status).await.is_err());
+        assert!(store.get_task("opened").await.unwrap().is_some());
+        assert!(store.get_task("denied").await.unwrap().is_none());
+        assert!(discord_button_binding(&session, &stale).is_some());
+        let _ = take_pending(&session);
+    }
+
+
+    #[tokio::test]
+    async fn rm246_discord_removing_a_subtask_keeps_sibling_origin_authority() {
+        use crate::channel_routes::{self, TurnStatus};
+        use crate::goal_plan::{PlannedSubtask, plan_is_dag, plan_to_tasks};
+        use crate::recipient_guard::origin::discord_delivery_route;
+        use duduclaw_auth::{AccessLevel, UserContext, UserDb, UserRole};
+        use std::sync::Arc;
+
+        let (home, ctx, _runtime, _calls) =
+            crate::channel_reply::entry_gate_test_helpers::owned_channel(
+                duduclaw_core::types::RuntimeType::Codex,
+            )
+            .await;
+        let home = home.path();
+        let ctx = Arc::new(ctx);
+        let db = UserDb::new(&home.join("users.db")).unwrap();
+        let user = db
+            .create_user(
+                "multi-goal@example.test",
+                "Goal owner",
+                "Synthetic-234567",
+                UserRole::Employee,
+            )
+            .unwrap();
+        db.bind_channel_identity(&user.id, "discord", "42", true)
+            .unwrap();
+        db.bind_agent(&user.id, "worker", AccessLevel::Operator)
+            .unwrap();
+        let (path, digest) = channel_routes::fixture_plan(
+            home,
+            "goal-multistep",
+            &[("discord", "321", "discord:123", "42", &user.id, "worker")],
+        );
+        channel_routes::apply(home, &path, &digest).unwrap();
+        let route = channel_routes::admit(&ctx, "discord", "321", "discord:123", "42")
+            .await
+            .unwrap();
+        let session = route.session_id();
+        let row = route.open_turn_session(&ctx, "discord:123").await.unwrap();
+        let status = TurnStatus::new(
+            ctx,
+            Some(route.clone()),
+            "discord:123",
+            "42",
+            Some(crate::discord::StatusAccess::new(
+                "321", "123", "42", "", None,
+            )),
+        )
+        .await;
+        status
+            .scope(async {
+                channel_routes::bind_turn_status(&route, &session, &row.created_at);
+            })
+            .await;
+
+        let plan = [
+            PlannedSubtask {
+                title: "Collect".into(),
+                description: "Collect the source rows".into(),
+                acceptance_criteria: None,
+                deps: vec![],
+            },
+            PlannedSubtask {
+                title: "Review".into(),
+                description: "Review the collected rows".into(),
+                acceptance_criteria: None,
+                deps: vec![0],
+            },
+        ];
+        assert!(plan_is_dag(&plan));
+        let rows = plan_to_tasks(
+            &plan,
+            "worker",
+            "goal:discord",
+            "Produce a checked report",
+            Some("discord"),
+            Some("123"),
+        );
+        let store = Arc::new(crate::task_store::TaskStore::open(home).unwrap());
+        DISCORD_GOAL_CONFIRMATION
+            .scope(status, persist_confirmed_tasks(&store, &rows))
+            .await
+            .unwrap();
+        let first = store.get_task(&rows[0].id).await.unwrap().unwrap();
+        let second = store.get_task(&rows[1].id).await.unwrap().unwrap();
+        let first_proof = first.source_origin_proof.as_deref().unwrap();
+        let second_proof = second.source_origin_proof.as_deref().unwrap();
+        assert_ne!(first_proof, second_proof);
+        for proof in [first_proof, second_proof] {
+            assert!(discord_delivery_route(home, "worker", "123", proof).is_ok());
+        }
+
+        let handler = crate::handlers::MethodHandler::new(home.to_path_buf()).await;
+        handler.set_task_store(store.clone()).await;
+        let mut caller = UserContext::admin_fallback();
+        caller.user_id = user.id;
+        caller.email = user.email;
+        caller.role = user.role;
+        caller
+            .agent_access
+            .insert("worker".into(), AccessLevel::Operator);
+        let remove = |task_id: &str| {
+            handler.handle_tasks_remove(serde_json::json!({"task_id":task_id}), &caller)
+        };
+        assert!(matches!(
+            remove(&first.id).await,
+            crate::protocol::WsFrame::Response { ok: true, .. }
+        ));
+        assert!(store.get_task(&first.id).await.unwrap().is_none());
+        assert!(store.get_task(&second.id).await.unwrap().is_some());
+        assert!(discord_delivery_route(home, "worker", "123", first_proof).is_err());
+        assert!(discord_delivery_route(home, "worker", "123", second_proof).is_ok());
+
+        assert!(matches!(
+            remove(&second.id).await,
+            crate::protocol::WsFrame::Response { ok: true, .. }
+        ));
+        assert!(discord_delivery_route(home, "worker", "123", second_proof).is_err());
+    }
 
     #[test]
     fn take_pending_by_nonce_finds_and_consumes_the_right_slot() {
@@ -2854,6 +3205,7 @@ mod tests {
         pending_store().lock().unwrap().insert(
             session.clone(),
             PendingSuggest {
+                discord_binding: None,
                 agent_id: "agent-a".to_string(),
                 description: "整理報表".to_string(),
                 created_at: Utc::now() - chrono::Duration::minutes(20),

@@ -282,7 +282,12 @@ async fn odoo_rescan_enumerates_employee_specific_connection() {
     table.insert("odoo".into(), toml::Value::Table(toml::from_str(
         "url = 'https://projects.example.com'\ndb = 'projects'\nusername = 'project-user'\ncompany_ids = [2]\n"
     ).unwrap()));
-    std::fs::write(path, toml::to_string(&table).unwrap()).unwrap();
+    std::fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
+    let (targets, failures) = handler.effective_odoo_scan_targets().await;
+    assert!(!targets.iter().any(|target| target.employee == "project-agent"));
+    assert!(failures.iter().any(|row| row["employee"] == "project-agent"));
+    table["odoo"].as_table_mut().unwrap().insert("api_key".into(), toml::Value::String("project-fixture-key".into()));
+    std::fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
     let (targets, failures) = handler.effective_odoo_scan_targets().await;
     assert!(failures.is_empty(), "{failures:?}");
     let global = targets.iter().find(|t| t.employee == "default").unwrap();
@@ -291,6 +296,8 @@ async fn odoo_rescan_enumerates_employee_specific_connection() {
     assert_eq!(agent.cfg.url, "https://projects.example.com");
     assert_eq!(agent.cfg.db, "projects");
     assert_eq!(agent.cfg.username, "project-user");
+    table["odoo"].as_table_mut().unwrap().remove("api_key");
+    std::fs::write(path, toml::to_string(&table).unwrap()).unwrap();
     // Missing credentials are reported per employee without attempting either
     // connection. No network access is needed for this failure case.
     std::fs::write(home.path().join("config.toml"), "[odoo]\nurl = 'https://global.example.com'\ndb = 'global'\n").unwrap();
@@ -307,7 +314,15 @@ async fn odoo_rescan_saves_distinct_global_and_employee_snapshots() {
     async fn rpc(axum::Json(body): axum::Json<Value>) -> axum::Json<Value> {
         let args = &body["params"]["args"];
         let result = match body["params"]["method"].as_str().unwrap_or("") {
-            "authenticate" => json!(if args[0] == "projects" { 2 } else { 1 }),
+            "authenticate" => {
+                if args[0] == "projects" {
+                    assert!(args[2] == "project-fixture-key");
+                    json!(2)
+                } else {
+                    assert!(args[2] == "global-key");
+                    json!(1)
+                }
+            },
             "version" => json!({"server_version":"19.0"}),
             "execute_kw" => {
                 let model = args[3].as_str().unwrap_or("");
@@ -359,7 +374,7 @@ async fn odoo_rescan_saves_distinct_global_and_employee_snapshots() {
     let path = handler.registry.read().await.get("project-agent").unwrap().dir.join("agent.toml");
     let mut agent: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
     agent.insert("odoo".into(), toml::Value::Table(toml::from_str(
-        "db = 'projects'\nusername = 'project-user'\ncompany_ids = [2]\n"
+        "db = 'projects'\nusername = 'project-user'\ncompany_ids = [2]\napi_key='project-fixture-key'\n"
     ).unwrap()));
     std::fs::write(path, toml::to_string(&agent).unwrap()).unwrap();
     let body = payload(handler.handle_odoo_schema_scan().await);
@@ -371,7 +386,7 @@ async fn odoo_rescan_saves_distinct_global_and_employee_snapshots() {
     let mut employee_cfg = global_cfg.clone();
     duduclaw_odoo::AgentOdooConfig::from_table(&agent).unwrap().unwrap().apply_to(&mut employee_cfg).unwrap();
     let global = duduclaw_odoo::OdooConnector::connect(&global_cfg, "global-key").await.unwrap();
-    let employee = duduclaw_odoo::OdooConnector::connect(&employee_cfg, "global-key").await.unwrap().with_company_ids(vec![2]);
+    let employee = duduclaw_odoo::OdooConnector::connect(&employee_cfg, "project-fixture-key").await.unwrap().with_company_ids(vec![2]);
     let global_profile = global.schema_profile("default");
     let employee_profile = employee.schema_profile("default");
     assert_ne!(global_profile, employee_profile);
@@ -382,5 +397,156 @@ async fn odoo_rescan_saves_distinct_global_and_employee_snapshots() {
     assert_eq!(global_saved.models.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(), vec!["crm.lead"]);
     let stored = serde_json::to_string(&global_saved).unwrap();
     assert!(!stored.contains("res.partner") && !stored.contains("hr.job"), "{stored}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn odoo_test_and_configure_share_selected_credential_scope() {
+    let (home, handler) = handler_with_stored_credentials().await;
+    let path = home.path().join("config.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let admin = UserContext::admin_fallback();
+    let mut form = json!({"url":"https://mycompany.odoo.com","db":"mycompany",
+        "protocol":"JSON2","auth_method":"api_key","username":"admin@mycompany.com"});
+
+    let mut non_admin = UserContext::admin_fallback();
+    non_admin.role = UserRole::Employee;
+    for method in ["odoo.configure", "odoo.test"] {
+        assert!(matches!(handler.handle(method, form.clone(), &non_admin).await,
+            WsFrame::Response { ok: false, .. }));
+    }
+
+    for (field, value) in [("protocol", "JSON2"), ("url", "https://other.example.com"),
+        ("db", "other_db"), ("username", "other@example.com"), ("auth_method", "password")] {
+        let mut changed = form.clone();
+        changed["protocol"] = json!("JSONRPC");
+        changed[field] = json!(value);
+        changed[if field == "auth_method" { "api_key" } else { "password" }] = json!("unselected-field");
+        let tested = payload(handler.handle("odoo.test", changed.clone(), &admin).await);
+        assert_eq!(tested["success"], false);
+        assert!(tested["message"].as_str().unwrap().contains("selected Odoo credential"));
+        let saved = handler.handle("odoo.configure", changed, &admin).await;
+        assert!(matches!(saved, WsFrame::Response { ok: false, .. }));
+        assert!(std::fs::read_to_string(&path).unwrap() == original);
+    }
+
+    form["api_key"] = json!("fresh-json2-fixture-secret");
+    let saved = payload(handler.handle("odoo.configure", form.clone(), &admin).await);
+    assert_eq!(saved["success"], true);
+    let json2_save = std::fs::read_to_string(&path).unwrap();
+    let table = json2_save.parse::<toml::Table>().unwrap();
+    assert_eq!(table["odoo"]["protocol"].as_str(), Some("json2"));
+    assert!(table["odoo"].get("password_enc").is_none());
+    assert!(handler.resolve_odoo_credential(&table).as_deref() == Some("fresh-json2-fixture-secret"));
+    assert!(!json2_save.contains("fresh-json2-fixture-secret"));
+
+    form["protocol"] = json!("JsonRpc");
+    form["auth_method"] = json!("password");
+    let tested = payload(handler.handle("odoo.test", form.clone(), &admin).await);
+    assert_eq!(tested["success"], false);
+    assert!(tested["message"].as_str().unwrap().contains("selected Odoo credential"));
+    assert!(matches!(handler.handle("odoo.configure", form.clone(), &admin).await,
+        WsFrame::Response { ok: false, .. }));
+    form["password"] = json!("fresh-legacy-fixture-secret");
+    payload(handler.handle("odoo.configure", form.clone(), &admin).await);
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let table = raw.parse::<toml::Table>().unwrap();
+    assert_eq!(table["odoo"]["protocol"].as_str(), Some("jsonrpc"));
+    assert!(table["odoo"].get("api_key_enc").is_none());
+    assert!(handler.resolve_odoo_credential(&table).as_deref() == Some("fresh-legacy-fixture-secret"));
+
+    form.as_object_mut().unwrap().remove("password");
+    payload(handler.handle("odoo.configure", form, &admin).await);
+    let kept = std::fs::read_to_string(path).unwrap().parse::<toml::Table>().unwrap();
+    assert!(table["odoo"]["password_enc"] == kept["odoo"]["password_enc"]);
+}
+
+#[tokio::test]
+async fn odoo_configure_allows_personal_only_transport_changes() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, "[odoo]\nmember_credentials=true\nurl='https://fixture.example'\ndb='old'\n").unwrap();
+    let handler = MethodHandler::new(home.path().into()).await;
+    let admin = UserContext::admin_fallback();
+    for protocol in ["JSON2", "JSONRPC"] {
+        let form = json!({"url":"https://fixture.example","db":"new_db","protocol":protocol,"auth_method":"api_key"});
+        let result = payload(handler.handle("odoo.configure", form.clone(), &admin).await);
+        assert_eq!(result["success"], true);
+        let test = payload(handler.handle("odoo.test", form, &admin).await);
+        assert_eq!(test["success"], false);
+        assert!(test["message"].as_str().unwrap().contains("No Odoo credential configured"));
+        let table = std::fs::read_to_string(&path).unwrap().parse::<toml::Table>().unwrap();
+        assert_eq!(table["odoo"]["member_credentials"].as_bool(), Some(true));
+        assert!(table["odoo"].get("api_key_enc").is_none());
+    }
+}
+
+#[tokio::test]
+async fn odoo_agent_test_uses_only_selected_credential_and_matching_company_scope() {
+    use std::sync::{Arc, Mutex};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed = seen.clone();
+    let app = axum::Router::new().route("/jsonrpc", axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+        let observed = observed.clone();
+        async move {
+            let result = match request["params"]["method"].as_str() {
+                Some("authenticate") => {
+                    observed.lock().unwrap().push(request["params"]["args"][2].as_str().unwrap().to_owned());
+                    json!(7)
+                }
+                Some("version") => json!({"server_version":"18.0"}),
+                Some("execute_kw") => json!([]),
+                _ => panic!("unexpected legacy RPC method"),
+            };
+            axum::Json(json!({"result":result}))
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let home = tempfile::tempdir().unwrap();
+    let encrypt = |secret| crate::config_crypto::encrypt_value(secret, home.path()).unwrap();
+    let password = encrypt("fixture-own-password");
+    let key = encrypt("fixture-own-api-key");
+    let global = home.path().join("config.toml");
+    let company = encrypt("fixture-company-password");
+    let raw = format!("[odoo]\nurl='{url}'\ndb='test'\nusername='user'\nprotocol='JSONRPC'\nauth_method='password'\npassword_enc='{company}'\n");
+    std::fs::write(&global, &raw).unwrap();
+    let handler = MethodHandler::new(home.path().into()).await;
+    let admin = UserContext::admin_fallback();
+    payload(handler.handle_agents_create_as(json!({"name":"odoo-test","display_name":"Odoo test"}), Some(&admin)).await);
+    let path = handler.registry.read().await.get("odoo-test").unwrap().dir.join("agent.toml");
+    let both = format!("api_key_enc='{key}'\npassword_enc='{password}'\n");
+    let plain = "password='fixture-legacy-plaintext'\n";
+    for (agent, expected) in [
+        (both.clone(), Some("fixture-own-password")),
+        (format!("auth_method='api_key'\n{both}"), Some("fixture-own-api-key")),
+        (format!("auth_method='password'\n{plain}"), Some("fixture-legacy-plaintext")),
+        ("".to_owned(), Some("fixture-company-password")),
+        (format!("auth_method='password'\npassword_enc='invalid-ciphertext'\n{plain}"), None),
+        ("auth_method='api_key'\n".to_owned(), None),
+        ("db='other_db'\n".to_owned(), None),
+        ("username='other-user'\n".to_owned(), None),
+    ] {
+        std::fs::write(&path, format!("[agent]\nname='odoo-test'\n[odoo]\n{agent}")).unwrap();
+        let before = seen.lock().unwrap().len();
+        let frame = handler.handle("odoo.agent_test", json!({"agent_id":"odoo-test"}), &admin).await;
+        let body = payload(frame);
+        assert_eq!(body["success"], expected.is_some());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), before + usize::from(expected.is_some()));
+        if let Some(expected) = expected {
+            assert!(seen.last().is_some_and(|secret| secret == expected));
+            assert!(!body.to_string().contains(expected));
+        }
+    }
+
+    let json2_key = encrypt("fixture-company-json2-secret");
+    std::fs::write(&global, format!("[odoo]\nurl='{url}'\ndb='test'\nusername='user'\nprotocol='JSON2'\napi_key_enc='{json2_key}'\n")).unwrap();
+    std::fs::write(path, format!("[agent]\nname='odoo-test'\n[odoo]\nusername='user'\nauth_method='password'\napi_key_enc='{key}'\n")).unwrap();
+    let before = seen.lock().unwrap().len();
+    let result = payload(handler.handle("odoo.agent_test", json!({"agent_id":"odoo-test"}), &admin).await);
+    assert_eq!(result["success"], false);
+    assert_eq!(seen.lock().unwrap().len(), before);
     server.abort();
 }

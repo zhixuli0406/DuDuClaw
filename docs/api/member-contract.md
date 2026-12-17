@@ -518,7 +518,7 @@ The conversation option gates `chat.sessions.list`, `chat.sessions.history`, `ch
 
 ### MCP credentials
 
-Use `Authorization: Bearer <member-key>` on MCP HTTP or `DUDUCLAW_MCP_API_KEY` for stdio. Never use URL query credentials. Effective scopes are the stored grant intersected with current `allow_mcp_scopes`. Only `my_tasks_list`, `my_agents_status` and the documented personal Odoo subset are available; see [MCP tools](../guides/mcp-tools.md). Personal Odoo calls always use the key holder's own connected account and have no employee/company fallback. Personal writes require acknowledged `follow_odoo_account`; otherwise only reads are available. OAuth consent refuses personal keys in this release. `/api/internal/person-key` is a loopback-only internal bridge, not a client API.
+Use `Authorization: Bearer <member-key>` on MCP HTTP or `DUDUCLAW_MCP_API_KEY` for stdio. Never use URL query credentials. Effective scopes are the stored grant intersected with current `allow_mcp_scopes`. Only `my_tasks_list`, `my_agents_status` and the documented personal Odoo subset are available; see [MCP tools](../guides/mcp-tools.md). Personal Odoo calls always use the key holder's own connected account and have no employee/company fallback. Personal writes over legacy JSON-RPC require acknowledged `follow_odoo_account`. Personal JSON-2 connections support read queries even in Follow mode. OAuth consent refuses personal keys in this release. `/api/internal/person-key` is a loopback-only internal bridge, not a client API.
 
 ### Browser-only personal Odoo RPCs
 
@@ -526,9 +526,9 @@ These methods require a live authenticated browser session and cannot be called 
 
 | RPC | Parameters / result |
 | --- | --- |
-| `me.odoo.status` | `{}` → `member_credentials_enabled`, `connected`, `state`, `login`, `odoo_name`, `server`, `database`, `verified_at`, `last_used_at`; no secret. |
-| `me.odoo.connect` | `{login, api_key}`; verifies the Odoo identity against the company's configured URL/database and stores an owner/epoch-bound sealed credential. |
-| `me.odoo.test` | `{}`; tests the stored credential. After a server change, read status in the same browser session before testing against the new destination. |
+| `me.odoo.status` | `{}` → `member_credentials_enabled`, `connected`, `state`, `login`, `odoo_name`, `server`, `database`, `verified_at`, `last_used_at`. JSON-2 adds `protocol: "json2"`. A change to the protocol or to a JSON-2 destination adds `requires_new_key: true` when a key is stored. |
+| `me.odoo.connect` | `{login, api_key}` verifies the Odoo identity against the company's configured URL, database and protocol, then stores an owner/epoch-bound sealed credential. |
+| `me.odoo.test` | `{}` tests the stored credential. After a legacy server change, read status in the same browser session before testing against the new destination. When status requires a new key, use `me.odoo.connect` with a newly entered key. |
 | `me.odoo.disconnect` | `{}` → `{disconnected:true}`; removes the saved credential, including while the feature is off. |
 | `odoo.member_credentials.list` | Admin, `{}` → `{credentials:[...], enabled}`; metadata only. |
 | `odoo.member_credentials.revoke` | Admin, `{user_id}` → `{revoked:boolean}`. |

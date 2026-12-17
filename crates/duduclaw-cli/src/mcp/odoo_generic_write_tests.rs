@@ -924,7 +924,7 @@ fn generic_write_local_gate_refuses_before_credentials() {
     let home = home_with(NEVER_RESOLVE, Some(LEAD_FULL));
     let ok = serde_json::json!({"model": "crm.lead", "ids": [1], "values": {"name": "x", "tag_ids": [[4, 1]]}});
     for tool in ["odoo_create", "odoo_write"] {
-        assert!(generic_write_local_gate(tool, &ok, home.path(), "agnes").is_ok(), "{tool}");
+        assert!(generic_write_local_gate(tool, &ok, home.path(), "agnes", duduclaw_odoo::rpc::Protocol::JsonRpc).is_ok(), "{tool}");
     }
     assert_eq!(classify_generic_write_call("odoo_create", &ok), Some(("create", "crm.lead".to_string())));
     assert_eq!(classify_generic_write_call("odoo_write", &ok), Some(("write", "crm.lead".to_string())));
@@ -939,20 +939,20 @@ fn generic_write_local_gate_refuses_before_credentials() {
         ("odoo_write", serde_json::json!({"model": "crm.lead", "ids": [1], "values": {"active": false}}), "archives the record"),
         ("odoo_search", serde_json::json!({"model": "crm.lead"}), "is not offered"),
     ] {
-        let refused = generic_write_local_gate(tool, &params, home.path(), "agnes").unwrap_err();
+        let refused = generic_write_local_gate(tool, &params, home.path(), "agnes", duduclaw_odoo::rpc::Protocol::JsonRpc).unwrap_err();
         assert!(refused["isError"].as_bool().unwrap(), "{tool} {params}");
         assert!(text_of(&refused).contains(expected), "{tool} {params}: {}", text_of(&refused));
     }
     // The opt-in, the module switch and the block list are read from the files too.
     write_agnes_odoo(home.path(), "allowed_models = ['crm.lead']\nallowed_actions = ['create', 'write']");
-    assert!(text_of(&generic_write_local_gate("odoo_create", &ok, home.path(), "agnes").unwrap_err())
+    assert!(text_of(&generic_write_local_gate("odoo_create", &ok, home.path(), "agnes", duduclaw_odoo::rpc::Protocol::JsonRpc).unwrap_err())
         .contains("generic write opt-in gate"));
     write_agnes_odoo(home.path(), LEAD_FULL);
     std::fs::write(home.path().join("config.toml"), format!("{NEVER_RESOLVE}features_crm = false\n")).unwrap();
-    assert!(text_of(&generic_write_local_gate("odoo_create", &ok, home.path(), "agnes").unwrap_err())
+    assert!(text_of(&generic_write_local_gate("odoo_create", &ok, home.path(), "agnes", duduclaw_odoo::rpc::Protocol::JsonRpc).unwrap_err())
         .contains("switched off"));
     std::fs::write(home.path().join("config.toml"), "not toml [[[").unwrap();
-    assert!(generic_write_local_gate("odoo_create", &ok, home.path(), "agnes").is_err(), "unreadable global fails closed");
+    assert!(generic_write_local_gate("odoo_create", &ok, home.path(), "agnes", duduclaw_odoo::rpc::Protocol::JsonRpc).is_err(), "unreadable global fails closed");
 }
 
 
@@ -1012,7 +1012,7 @@ async fn rm141_follow_and_engine_write_success_refusal_matrix() {
                     kind: super::odoo_identity_client::IdentityKind::Personal,
                     permission: super::odoo_identity_client::IdentityPermission::Engine,
                     url: Some(url.clone()), db: Some("test".into()),
-                    server_fp: Some(super::odoo_identity_client::tests::fingerprint(&url, "test")),
+                    server_fp: Some(super::odoo_identity_client::tests::fingerprint(&url, "test")), protocol: Some(duduclaw_odoo::rpc::Protocol::JsonRpc),
                     user_id: Some("alice".into()), odoo_uid: Some(7), login: Some("alice".into()), rev: Some(1), secret: None,
                 };
                 let connector = pool.cached_connector("agnes", &decision).await.unwrap();

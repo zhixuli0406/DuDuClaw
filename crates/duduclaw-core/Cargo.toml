@@ -60,10 +60,11 @@ installation-policy-test-hooks = []
 # its runners, so the platform binary does not compile it. The OS recipe turns it
 # on through `duduclaw-cli`'s own `app-compat` feature.
 app-compat = []
-# Optional OS keychain storage for the master secret (see src/keychain.rs).
-# NOT in default features — keeps the default build free of native credential
-# store dependencies. Enable per-platform with `--features keychain`.
-keychain = ["dep:keyring"]
+# Compile the native driver for scoped credentials. This alone must never
+# enable general keychain access or change the source of the machine key.
+keychain-backend = ["dep:keyring"]
+# Legacy, explicit opt-in, including master-key precedence (src/keychain.rs).
+keychain = ["keychain-backend"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -77,7 +78,7 @@ keyring = { version = "3", optional = true, features = ["apple-native"] }
 keyring = { version = "3", optional = true, features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", optional = true, features = ["sync-secret-service"] }
+keyring = { version = "3", optional = true, features = ["sync-secret-service", "vendored"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

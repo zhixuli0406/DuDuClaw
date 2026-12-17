@@ -16,6 +16,7 @@ struct AdmissionContext {
     home: PathBuf,
     agent: String,
     callers: Vec<String>,
+    handoff_checks: Vec<Arc<dyn crate::channel_routes::LiveTransportCheck>>,
 }
 
 type PauseCapture = Arc<std::sync::Mutex<Option<Box<PauseInfo>>>>;
@@ -111,6 +112,25 @@ pub(crate) fn scope<'a, F: Future + 'a>(
     callers: &'a [String],
     future: F,
 ) -> impl Future<Output = F::Output> + 'a {
+    scope_inner(home, agent, callers, None, future)
+}
+
+pub(crate) fn scope_with_handoff_check<'a, F: Future + 'a>(
+    home: &'a Path,
+    agent: &'a str,
+    check: Arc<dyn crate::channel_routes::LiveTransportCheck>,
+    future: F,
+) -> impl Future<Output = F::Output> + 'a {
+    scope_inner(home, agent, &[], Some(check), future)
+}
+
+fn scope_inner<'a, F: Future + 'a>(
+    home: &'a Path,
+    agent: &'a str,
+    callers: &'a [String],
+    handoff_check: Option<Arc<dyn crate::channel_routes::LiveTransportCheck>>,
+    future: F,
+) -> impl Future<Output = F::Output> + 'a {
     // Allocate before constructing the async frame: model futures can be large,
     // and embedding them through nested identity scopes overflows worker stacks.
     let future = Box::pin(future);
@@ -130,11 +150,16 @@ pub(crate) fn scope<'a, F: Future + 'a>(
         }
         merged.sort();
         merged.dedup();
+        let mut handoff_checks = inherited.as_ref()
+            .map(|parent| parent.handoff_checks.clone())
+            .unwrap_or_default();
+        handoff_checks.extend(handoff_check);
         let scoped = CONTEXT.scope(
             AdmissionContext {
                 home: home.to_path_buf(),
                 agent: agent.to_string(),
                 callers: merged,
+                handoff_checks,
             },
             transport_scope(future),
         );
@@ -316,6 +341,7 @@ fn check_context(context: &AdmissionContext) -> Result<(), String> {
 pub(crate) async fn admit_current() -> Result<Option<AdmissionGuard>, String> {
     crate::isolation_readiness::check_execution()?;
     let Ok(context) = CONTEXT.try_with(Clone::clone) else {
+        duduclaw_core::autonomy_handoff::check_foreground_model().await?;
         return Ok(None);
     };
     let path = AutonomyPath::Background;
@@ -333,6 +359,13 @@ pub(crate) async fn admit_current() -> Result<Option<AdmissionGuard>, String> {
                 .map_err(|error| format!("round start could not be recorded: {error}"))?;
         }
     }
+    for check in &context.handoff_checks {
+        if !check.valid().await {
+            let _ = DENIED.try_with(|flag| flag.store(true, Ordering::Relaxed));
+            return Err("autonomous request authority changed before handoff".into());
+        }
+    }
+    duduclaw_core::autonomy_handoff::check_foreground_model().await?;
     Ok(Some(guard))
 }
 
@@ -544,6 +577,38 @@ mod tests {
         let dir = home.join("agents").join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("agent.toml"), "[agent]\nstatus = \"active\"\n").unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_handoff_rechecks_source_after_nested_scope_and_detach() {
+        struct LiveSource(AtomicBool);
+        #[async_trait::async_trait]
+        impl crate::channel_routes::LiveTransportCheck for LiveSource {
+            async fn valid(&self) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        employee(home.path(), "alice");
+        employee(home.path(), "bob");
+        let check = Arc::new(LiveSource(AtomicBool::new(true)));
+        scope_with_handoff_check(home.path(), "alice", check.clone(), async {
+            let detached = scope(home.path(), "bob", &[], async {
+                drop(admit_current().await.unwrap().unwrap());
+                duduclaw_core::autonomy_handoff::capture().unwrap()
+            }).await;
+            check.0.store(false, Ordering::SeqCst);
+            let result = tokio::spawn(duduclaw_core::autonomy_handoff::restore(
+                Some(detached), async {
+                    duduclaw_core::autonomy_handoff::admit_autonomy().await.err()
+                },
+            )).await.unwrap();
+            assert_eq!(result.as_deref(), Some("autonomous request authority changed before handoff"));
+            assert!(was_denied());
+            assert!(!was_handed_off());
+        }).await;
+        assert!(admit_current().await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ describe('autopilot history statuses', () => {
       'success', 'failure', 'skipped', 'awaiting_approval', 'blocked_no_approval_service',
       'approval_error', 'denied', 'expired', 'stale_after_approval', 'execution_uncertain',
       'blocked_breaker_open', 'circuit_open', 'circuit_half_open', 'circuit_closed',
-      'screen_drop', 'screen_unavailable', 'paused_by_human',
+      'screen_drop', 'screen_unavailable', 'paused_by_human', 'run_deferred',
     ]) {
       expect(AUTOPILOT_HISTORY_RESULTS).toContain(status);
     }
@@ -53,7 +53,7 @@ describe('autopilot history statuses', () => {
 
 describe('multi-step run translations', () => {
   it('translates every state and falls back without exposing unknown codes', () => {
-    for (const state of ['pending', 'waiting', 'awaiting_approval', 'running', 'completed', 'done', 'failed', 'skipped', 'expired', 'denied', 'settled']) {
+    for (const state of ['pending', 'waiting', 'deferred', 'awaiting_approval', 'running', 'completed', 'done', 'failed', 'skipped', 'expired', 'denied', 'settled']) {
       expect(runStateMessageId(state)).toBe(`autopilot.runs.state.${state}`);
     }
     expect(runStateMessageId('new_private_code')).toBe('autopilot.runs.state.unknown');
@@ -62,7 +62,7 @@ describe('multi-step run translations', () => {
     expect(runReasonMessageId('param_missing:private_name')).toBe('autopilot.runs.reason.missing_field');
     expect(runReasonMessageId('param_injection_blocked')).toBe('autopilot.runs.reason.param_injection_blocked');
     expect(runReasonMessageId('raw_private_detail')).toBe('autopilot.runs.reason.unknown');
-    expect(['pending', 'waiting', 'awaiting_approval'].every(canCancelRun)).toBe(true);
+    expect(['pending', 'waiting', 'deferred', 'awaiting_approval'].every(canCancelRun)).toBe(true);
     expect(['running', 'settled', 'failed'].some(canCancelRun)).toBe(false);
   });
 });
