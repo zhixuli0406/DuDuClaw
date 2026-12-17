@@ -155,7 +155,15 @@ class SigningContractTests(unittest.TestCase):
             self.assertIn(script, workflow)
         self.assertLess(workflow.index('Check binary is portable (macOS)'), workflow.index('Import macOS gateway'))
         self.assertLess(workflow.index('verify-gateway-signature.sh'), workflow.index('name: Package (macOS)'))
-        self.assertIn('matrix.artifact }}.app.zip.sig', workflow)
+        sign_job = workflow.split('\n  sign:\n', 1)[1].split('\n  release:\n', 1)[0]
+        for artifact in ('duduclaw-darwin-arm64', 'duduclaw-darwin-x64'):
+            self.assertRegex(sign_job, rf'- artifact: {artifact}\n\s+extension: tar\.gz\n\s+app_bundle: true')
+        self.assertIn('APP_ZIP: ${{ matrix.artifact }}.app.zip', sign_job)
+        self.assertIn('files+=("$APP_ZIP")', sign_job)
+        self.assertIn('--output-signature "$f.sig"', sign_job)
+        self.assertIn('--output-certificate "$f.pem"', sign_job)
+        self.assertIn('mv -- "$f" "$f.sha256" "$f.sig" "$f.pem" checked/', sign_job)
+        self.assertIn('path: sign-inputs/checked/*', sign_job)
         self.assertIn('for f in duduclaw-*.tar.gz duduclaw-*.zip', workflow)
         self.assertIn('            duduclaw-*.zip', workflow)
         for secret in ('APPLE_CERTIFICATE', 'APPLE_CERTIFICATE_PASSWORD', 'APPLE_SIGNING_IDENTITY', 'APPLE_ID', 'APPLE_PASSWORD', 'APPLE_TEAM_ID'):

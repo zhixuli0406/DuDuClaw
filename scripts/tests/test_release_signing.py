@@ -1,15 +1,24 @@
 """Keep release signing recoverable without rebuilding, using offline cosign stubs."""
 
+import hashlib
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
+import zipfile
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+MARKER_SPEC = importlib.util.spec_from_file_location(
+    'release_marker', ROOT / 'scripts/verify_release_marker.py')
+MARKER = importlib.util.module_from_spec(MARKER_SPEC)
+MARKER_SPEC.loader.exec_module(MARKER)
 
 
 class ReleaseSigningTests(unittest.TestCase):
@@ -21,37 +30,50 @@ class ReleaseSigningTests(unittest.TestCase):
         cls.sign_step = next(step for step in cls.jobs['sign']['steps']
                              if step.get('name') == 'Sign and verify archive with retry')
 
-    def action(self, job, action):
+    def action(self, job, action, *, name=None):
         return next(step for step in self.jobs[job]['steps']
-                    if step.get('uses', '').startswith(f'actions/{action}@'))
+                    if step.get('uses', '').startswith(f'actions/{action}@')
+                    and (name is None or step.get('name') == name))
 
     def test_build_preserves_unsigned_outputs_without_cosign_or_oidc(self):
         build = self.jobs['build']
         self.assertNotIn('cosign', json.dumps(build))
         self.assertNotIn('id-token', build['permissions'])
-        upload = self.action('build', 'upload-artifact')
+        upload = self.action('build', 'upload-artifact', name='Preserve unsigned archives and checksums')
+        guarded_upload = self.action('build', 'upload-artifact', name='Upload only the checked archives')
+        check = next(step for step in build['steps']
+                     if step.get('name') == 'Check the release archives before artifact upload')
         self.assertEqual(upload['with']['name'], 'unsigned-${{ matrix.artifact }}')
         self.assertEqual(upload['with']['if-no-files-found'], 'error')
         self.assertEqual(upload['with']['path'].splitlines(), [
             'duduclaw-*.tar.gz', 'duduclaw-*.zip', 'duduclaw-*.sha256'])
-        # Packaging is the last work on either OS before saving the build outputs.
-        self.assertEqual(build['steps'][-1], upload)
-        self.assertEqual([s['name'] for s in build['steps'][-3:-1]],
+        self.assertEqual(guarded_upload['with'], {
+            'name': upload['with']['name'],
+            'path': 'checked-unsigned/*',
+            'if-no-files-found': 'error',
+        })
+        self.assertEqual(upload['if'], "needs.delivery-gate.outputs.asset_guard_tag == ''")
+        self.assertEqual(check['if'], "needs.delivery-gate.outputs.asset_guard_tag != ''")
+        self.assertEqual(guarded_upload['if'], check['if'])
+        self.assertEqual(build['steps'][-3:], [check, upload, guarded_upload])
+        self.assertEqual([step['name'] for step in build['steps'][-5:-3]],
                          ['Package (macOS)', 'Package (Windows)'])
 
     def test_sign_matrix_keeps_artifact_contract_and_publish_dependencies(self):
         sign = self.jobs['sign']
-        self.assertEqual(sign['needs'], 'build')
+        self.assertEqual(sign['needs'], ['build', 'delivery-gate'])
         self.assertEqual(sign['permissions'], {'contents': 'read', 'id-token': 'write'})
         self.assertEqual(sign['strategy']['fail-fast'], 'false')
         builds = self.jobs['build']['strategy']['matrix']['include']
         self.assertEqual(sign['strategy']['matrix']['include'], [
             {'artifact': row['artifact'],
-             'extension': 'zip' if row['os'] == 'windows-latest' else 'tar.gz'}
+             'extension': 'zip' if row['os'] == 'windows-latest' else 'tar.gz',
+             **({'app_bundle': 'true'} if row['os'] == 'macos-latest' else {})}
             for row in builds])
         self.assertEqual(self.action('sign', 'download-artifact')['with']['name'],
                          'unsigned-${{ matrix.artifact }}')
-        upload = self.action('sign', 'upload-artifact')
+        upload = self.action('sign', 'upload-artifact', name='Upload verified signed archive')
+        guarded_upload = self.action('sign', 'upload-artifact', name='Upload only the checked and signed archives')
         self.assertEqual(upload['with']['name'], '${{ matrix.artifact }}')
         self.assertEqual(upload['with']['overwrite'], 'true')
         self.assertEqual(upload['with']['if-no-files-found'], 'error')
@@ -59,6 +81,15 @@ class ReleaseSigningTests(unittest.TestCase):
             'duduclaw-*.tar.gz', 'duduclaw-*.zip', 'duduclaw-*.sha256',
             'duduclaw-*.sig', 'duduclaw-*.pem'])
         self.assertGreater(sign['steps'].index(upload), sign['steps'].index(self.sign_step))
+        self.assertGreater(sign['steps'].index(guarded_upload), sign['steps'].index(self.sign_step))
+        self.assertEqual(upload['if'], "needs.delivery-gate.outputs.asset_guard_tag == ''")
+        self.assertEqual(guarded_upload['if'], "needs.delivery-gate.outputs.asset_guard_tag != ''")
+        self.assertEqual(guarded_upload['with'], {
+            'name': upload['with']['name'],
+            'overwrite': 'true',
+            'path': 'sign-inputs/checked/*',
+            'if-no-files-found': 'error',
+        })
         self.assertEqual(self.jobs['release']['needs'], ['sign', 'delivery-gate'])
         for job in ('release', 'npm-publish'):
             download = self.action(job, 'download-artifact')['with']
@@ -71,9 +102,32 @@ class ReleaseSigningTests(unittest.TestCase):
         self.assertEqual(self.jobs['pypi-publish']['permissions']['id-token'], 'write')
         self.assertNotIn('id-token', self.workflow['permissions'])
 
-    def run_signing(self, sign_failures=0, verify_failures=0, checksum_failure=0):
+    def release_archive(self, root, name, version):
+        path = root / name
+        payload = MARKER.HEADER + version.encode('ascii') + MARKER.SUFFIX
+        if name.endswith('.zip'):
+            executable = ('DuDuClaw Gateway.app/Contents/MacOS/duduclaw'
+                          if name.endswith('.app.zip') else 'duduclaw.exe')
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr(executable, payload)
+        else:
+            with tarfile.open(path, 'w:gz') as archive:
+                entry = tarfile.TarInfo('duduclaw')
+                entry.size = len(payload)
+                archive.addfile(entry, io.BytesIO(payload))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        root.joinpath(name + '.sha256').write_text(f'{digest}  {name}\n')
+
+    def run_signing(self, sign_failures=0, verify_failures=0, checksum_failure=0,
+                    *, guarded=False, app_bundle=False, version='1.89.0'):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
+            archive = 'duduclaw-darwin-arm64.tar.gz' if app_bundle else 'duduclaw-windows-x64.zip'
+            app_zip = 'duduclaw-darwin-arm64.app.zip'
+            self.release_archive(root, archive, version)
+            if app_bundle:
+                self.release_archive(root, app_zip, version)
+            (root / 'scripts').symlink_to(ROOT / 'scripts', target_is_directory=True)
             stubs = {
                 'cosign': '''#!/bin/bash
 set -eu
@@ -89,7 +143,12 @@ case "$command" in
   verify-blob) failures=$VERIFY_FAILURES ;;
   *) exit 99 ;;
 esac
-[ "$count" -gt "$failures" ]
+[ "$count" -gt "$failures" ] || exit 1
+if [ "$command" = sign-blob ]; then
+  while [ "$#" -gt 1 ]; do shift; done
+  printf '%s\n' "fixture signature" > "$1.sig"
+  printf '%s\n' "fixture certificate" > "$1.pem"
+fi
 ''',
                 'sleep': '#!/bin/bash\necho "$1" >> delays\n',
                 'sha256sum': '#!/bin/bash\nexit "$CHECKSUM_FAILURE"\n',
@@ -100,7 +159,11 @@ esac
                 path.chmod(0o755)
             result = subprocess.run(['bash', '-c', self.sign_step['run']], cwd=root,
                                     env={**os.environ, 'PATH': f'{root}:{os.environ["PATH"]}',
-                                         'ARCHIVE': 'duduclaw-windows-x64.zip',
+                                         'ARCHIVE': archive,
+                                         'APP_ZIP': app_zip,
+                                         'APP_BUNDLE': 'true' if app_bundle else 'false',
+                                         'DUDUCLAW_RELEASE_ASSET_TAG': 'v1.89.0' if guarded else '',
+                                         'GITHUB_WORKSPACE': str(ROOT),
                                          'CERTIFICATE_IDENTITY': 'https://github.com/repo/workflow@ref',
                                          'SIGN_FAILURES': str(sign_failures),
                                          'VERIFY_FAILURES': str(verify_failures),
@@ -109,10 +172,12 @@ esac
             def lines(name):
                 path = root / name
                 return path.read_text().splitlines() if path.exists() else []
-            return result, lines('calls'), lines('delays')
+            checked = root / 'checked'
+            outputs = sorted(path.name for path in checked.iterdir()) if checked.exists() else []
+            return result, lines('calls'), lines('delays'), outputs
 
     def test_transient_sign_and_verify_errors_retry_independently(self):
-        result, calls, delays = self.run_signing(sign_failures=2, verify_failures=1)
+        result, calls, delays, _ = self.run_signing(sign_failures=2, verify_failures=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(delays, ['30', '60', '30'])
         self.assertEqual(sum(c.startswith('sign-blob ') for c in calls), 3)
@@ -130,17 +195,36 @@ esac
     def test_exhausted_sign_or_verify_fails_closed_with_bounded_backoff(self):
         for sign_failures, verify_failures, expected_calls in ((6, 0, 6), (0, 6, 7)):
             with self.subTest(sign_failures=sign_failures):
-                result, calls, delays = self.run_signing(sign_failures, verify_failures)
+                result, calls, delays, outputs = self.run_signing(sign_failures, verify_failures)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(len(calls), expected_calls)
                 self.assertEqual(delays, ['30', '60', '120', '240', '480'])
                 self.assertIn('failed after 6 attempts', result.stdout)
+                self.assertEqual(outputs, [])
 
     def test_checksum_failure_prevents_signing(self):
-        result, calls, delays = self.run_signing(checksum_failure=1)
+        result, calls, delays, outputs = self.run_signing(checksum_failure=1)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(calls, [])
         self.assertEqual(delays, [])
+        self.assertEqual(outputs, [])
+
+    def test_guarded_signing_verifies_and_stages_both_mac_archives(self):
+        result, calls, delays, outputs = self.run_signing(guarded=True, app_bundle=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archives = ['duduclaw-darwin-arm64.tar.gz', 'duduclaw-darwin-arm64.app.zip']
+        self.assertEqual([call.split()[-1] for call in calls],
+                         [archive for archive in archives for _ in range(2)])
+        self.assertEqual([call.split()[0] for call in calls], ['sign-blob', 'verify-blob'] * 2)
+        self.assertEqual(delays, [])
+        self.assertEqual(outputs, sorted(
+            archive + suffix for archive in archives for suffix in ('', '.sha256', '.sig', '.pem')))
+
+    def test_guarded_signing_rejects_the_wrong_build_version(self):
+        result, calls, delays, outputs = self.run_signing(guarded=True, version='1.88.0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('binary marker does not match release tag', result.stderr)
+        self.assertEqual((calls, delays, outputs), ([], [], []))
 
 
 if __name__ == '__main__':

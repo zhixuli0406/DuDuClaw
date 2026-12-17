@@ -93,6 +93,12 @@ bundle. GitHub Release and npm download only these bundles, excluding `unsigned-
 PyPI builds its own package and waits for the release job. Minisign remains in the
 release job, and PyPI retains its separate Trusted Publisher OIDC permission.
 
+For public tags from `v1.88.0` onward, the signed delivery gate supplies the
+validated tag to the archive and GHCR checks. The release jobs verify the
+binary version marker and exact archive inventory, and npm checks the signed
+originals before packing. The GHCR manifest uses the named AMD64 and ARM64
+digests from the verified build jobs.
+
 ## Main platform CI preflight
 
 PR Rust CI runs only on Ubuntu. Main pushes, the daily 18:00 UTC schedule and

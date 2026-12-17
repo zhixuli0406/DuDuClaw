@@ -558,6 +558,8 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_*distributor*.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_delivery.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_release_workflow_guards.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_release_signing.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_pro_gate.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_edition_guard.py' -v
           bash -n scripts/release.sh
