@@ -1121,7 +1121,7 @@ async fn downstream_sqlite_running_stop_is_terminal_and_callback_is_untouched() 
     assert!(row.response.is_none());
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM delegation_callbacks WHERE message_id=?1", [&key], |r| r.get::<_, i64>(0)).unwrap(), 1);
     rig.queue.reset_to_pending(&key).await.unwrap();
-    sweep_stale_messages(&rig.queue).await.unwrap();
+    sweep_stale_messages(rig.dir.path(), &rig.queue).await.unwrap();
     assert_eq!(rig.queue.get_by_id(&key).await.unwrap().unwrap().status, MessageStatus::Failed);
 }
 

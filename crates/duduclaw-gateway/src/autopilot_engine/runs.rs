@@ -10,6 +10,7 @@ use crate::autopilot_store::{
     STEP_PENDING, STEP_RUNNING, STEP_DONE, STEP_FAILED, STEP_SKIPPED,
 };
 use crate::autopilot_window::{rule_window_decision, WindowDecision};
+use crate::autopilot_store::approval_queue::{Projection, material_hash};
 
 static RUN_LEASE_OWNER: OnceLock<String> = OnceLock::new();
 
@@ -43,16 +44,9 @@ impl AutopilotEngine {
         self.start_run_delivery(origin, rule, event_name, fields, now, None).await
     }
 
-    pub(super) async fn accept_drive_run(
+    pub(super) async fn start_run_delivery(
         &self, origin: EventOrigin, rule: &AutopilotRuleRow, event_name: &str,
-        fields: &serde_json::Map<String, Value>, now: DateTime<Utc>, row_id: i64,
-    ) -> Result<(), String> {
-        self.start_run_delivery(origin, rule, event_name, fields, now, Some(row_id)).await
-    }
-
-    async fn start_run_delivery(
-        &self, origin: EventOrigin, rule: &AutopilotRuleRow, event_name: &str,
-        fields: &serde_json::Map<String, Value>, now: DateTime<Utc>, drive_row: Option<i64>,
+        fields: &serde_json::Map<String, Value>, now: DateTime<Utc>, delivery: Option<DurableDelivery<'_>>,
     ) -> Result<(), String> {
         if !self.admit_department_rule(origin, rule, fields, now).await { return Ok(()); }
         let actions = match steps_action(rule) {
@@ -65,13 +59,13 @@ impl AutopilotEngine {
                 }).await;
             }
         };
-        let run_id = drive_row.map_or_else(|| uuid::Uuid::new_v4().to_string(),
-            |id| format!("drive-outbox:{id}:{}", rule.id));
+        let run_id = delivery.map_or_else(|| uuid::Uuid::new_v4().to_string(),
+            |delivery| delivery.run_id(&rule.id));
         let rule_hash = rule_revision_hash(rule);
         let run = AutopilotRunRow {
-            dedupe_key: drive_row.map_or_else(
+            dedupe_key: delivery.map_or_else(
                 || run_dedupe_key(&rule.id, &rule_hash, event_name, fields),
-                |id| format!("drive-outbox:{id}:{}", rule.id)),
+                |_| run_id.clone()),
             event_ref: event_ref(event_name, fields), run_id: run_id.clone(),
             rule_id: rule.id.clone(), rule_name: rule.name.clone(), rule_hash,
             event_name: event_name.into(), fields_json: serde_json::to_string(fields).map_err(|e| e.to_string())?,
@@ -87,7 +81,29 @@ impl AutopilotEngine {
             idempotency_key: step_idempotency_key(&run_id, i as i64), dispatch_id: None,
             queue_message_id: None, started_at: None, finished_at: None, detail: None,
         }).collect();
-        match self.store.insert_run(&run, &steps, now).await? {
+        let mut circuit_update = None;
+        let outcome = if matches!(delivery, Some(DurableDelivery::Approval(_))) {
+            self.store.insert_run_with_admission(&run, &steps, now, || {
+                // The transaction has already checked duplicate and capacity.
+                // Try-lock under the writer fence to avoid inverting locks.
+                let guard = self.circuit.try_lock().map_err(|_| "approval circuit state busy")?;
+                let mut next = guard.get(&rule.id).cloned().unwrap_or_else(CircuitState::new_closed);
+                let (allowed, transition) = next.admit(Instant::now());
+                circuit_update = Some((guard, next, transition));
+                Ok(allowed)
+            }).await?
+        } else {
+            self.store.insert_run(&run, &steps, now).await?
+        };
+        // No in-memory count takes effect if the writer transaction rolled back.
+        if let Some((mut guard, next, transition)) = circuit_update {
+            guard.insert(rule.id.clone(), next);
+            drop(guard);
+            if let Some(transition) = transition {
+                self.record_circuit_transition(rule, now, transition, false).await;
+            }
+        }
+        match outcome {
             RunInsertOutcome::Inserted => {
                 // The only fire-counter increment for an admitted steps run.
                 self.store.append_history(&AutopilotHistoryRow {
@@ -95,23 +111,29 @@ impl AutopilotEngine {
                     triggered_at: run_ts(now), result: "run_started".into(),
                     details: Some(format!("run {run_id}: {} steps ({event_name})", steps.len())),
                 }).await?;
-                if drive_row.is_none() && duduclaw_core::gateway_instance::held(&self.home_dir)
+                if delivery.is_none() && duduclaw_core::gateway_instance::held(&self.home_dir)
                     && self.store.claim_run(&run_id, lease_owner(), now).await?
                 {
                     self.advance_run(&run_id, now).await?;
                 }
             }
             RunInsertOutcome::Duplicate => debug!(%run_id, "autopilot: duplicate event run ignored"),
+            RunInsertOutcome::CircuitDeferred => return Err("approval admission deferred by circuit breaker".into()),
             outcome => {
                 // Backpressure keeps the outbox row; the next attempt reuses
                 // each accepted rule's key even after a partial batch/crash.
-                if drive_row.is_some() {
+                if matches!(delivery, Some(DurableDelivery::Drive(_))) {
                     return Err(format!("Drive run admission deferred: {outcome:?}"));
+                }
+                if matches!(delivery, Some(DurableDelivery::Approval(_)))
+                    && matches!(outcome, RunInsertOutcome::RuleLimit | RunInsertOutcome::GlobalLimit)
+                {
+                    return Err("approval rule admission deferred by run capacity".into());
                 }
                 let result = match outcome {
                     RunInsertOutcome::RuleLimit | RunInsertOutcome::GlobalLimit => "run_limit",
                     RunInsertOutcome::FieldsTooLarge => "fields_too_large",
-                    RunInsertOutcome::Inserted | RunInsertOutcome::Duplicate => unreachable!(),
+                    RunInsertOutcome::Inserted | RunInsertOutcome::Duplicate | RunInsertOutcome::CircuitDeferred => unreachable!(),
                 };
                 self.store.append_step_history(&AutopilotHistoryRow {
                     id: format!("run:{run_id}:rejected"), rule_id: rule.id.clone(), rule_name: rule.name.clone(),
@@ -126,6 +148,9 @@ impl AutopilotEngine {
         // Defense in depth for callers outside the main resume tick.
         if !duduclaw_core::gateway_instance::held(&self.home_dir) {
             return Ok(());
+        }
+        if let Some(queue) = &self.message_queue {
+            self.store.recover_previous_approval_handoffs(queue, now).await?;
         }
         self.reconcile_approval_runs_once(now).await?;
         self.announce_run_notices_once(now).await?;
@@ -254,6 +279,7 @@ impl AutopilotEngine {
     async fn checked_run_step(
         &self, run: &AutopilotRunRow, fields: &serde_json::Map<String, Value>, now: DateTime<Utc>,
         wait_deadline: Option<DateTime<Utc>>, reconcile_only: bool,
+        approval_message: Option<(&str, &Projection, bool)>,
     ) -> Result<Result<bool, (String, String)>, String> {
         let (fence, rule) = self.store.fence_rule(&run.rule_id).await?;
         let checked: Result<(), (String, String)> = async {
@@ -292,7 +318,12 @@ impl AutopilotEngine {
             drop(fence);
             return Ok(Err(denied));
         }
-        let changed = if let Some(next_at) = wait_deadline {
+        let changed = if let Some((message_id, projection, recovering)) = approval_message {
+            if !fence.seal_approval_message(run, lease_owner(), now, message_id, projection, recovering)? {
+                return Ok(Err(("queue_receipt_changed".into(), "核准事件的佇列憑據已失效".into())));
+            }
+            true
+        } else if let Some(next_at) = wait_deadline {
             fence.complete_wait_step(&run.run_id, run.step_index, lease_owner(), next_at, now)?
         } else if reconcile_only {
             true
@@ -368,7 +399,11 @@ impl AutopilotEngine {
             }
             let gated = crate::approval::rule_requires_approval(action);
             let queue_action = matches!(step.step_type.as_str(), "delegate" | "run_skill");
-            let message_id = queue_id(id, run.step_index);
+            let message_id = if crate::approval::lifecycle::is_trigger(&run.event_name) {
+                format!("{}{}:{}", crate::autopilot_scope::APPROVAL_QUEUE_PREFIX, id, run.step_index)
+            } else {
+                queue_id(id, run.step_index)
+            };
             let wait_deadline = if step.step_type == "wait" {
                 let minutes = action["minutes"].as_i64().filter(|n| (1..=1440).contains(n))
                     .ok_or("invalid wait minutes")?;
@@ -392,6 +427,22 @@ impl AutopilotEngine {
             } else {
                 self.prepare_action(&rule.id, &rule.name, action, &fields, effective, banner).await
             };
+            let approval_projection = if crate::approval::lifecycle::is_trigger(&run.event_name) && queue_action {
+                use crate::autopilot_approval::FrozenAction;
+                let (target, prompt, lane, skill) = match &prepared {
+                    Ok(Some(FrozenAction::Delegate { target_agent, prompt, lane })) =>
+                        (target_agent, prompt, lane, None),
+                    Ok(Some(FrozenAction::RunSkill { target_agent, prompt, lane, skill_name, skill_hash: Some(hash) })) =>
+                        (target_agent, prompt, lane, Some((skill_name.clone(), hash.clone()))),
+                    _ => return self.settle_run(&run, "invalid_action", Some("approval queue rendering failed"), now).await,
+                };
+                let mut message = Self::prompt_queue_message(target, prompt, lane.clone(), Some(&message_id), now, Some(&rule));
+                message.payload = duduclaw_security::credential_detect::mask(&message.payload);
+                Some(Projection { target: target.clone(), kind: step.step_type.clone(),
+                    material_hash: material_hash(&message), skill })
+            } else {
+                None
+            };
             // Reuse the approval executor's one-shot race seam after rendering.
             #[cfg(test)]
             {
@@ -402,7 +453,7 @@ impl AutopilotEngine {
                 if !matches!(step.state.as_str(), STEP_PENDING | STEP_RUNNING) {
                     return self.settle_run(&run, "invalid_state", Some("unexpected gated step state"), now).await;
                 }
-                match self.checked_run_step(&run, &fields, now, None, step.state == STEP_RUNNING).await? {
+                match self.checked_run_step(&run, &fields, now, None, step.state == STEP_RUNNING, None).await? {
                     Ok(true) => {}
                     Ok(false) => return Ok(()),
                     Err((outcome, detail)) => return self.settle_run(&run, &outcome, Some(&detail), now).await,
@@ -455,23 +506,29 @@ impl AutopilotEngine {
                             | Ok(Some(FrozenAction::RunSkill { target_agent, prompt, lane, .. })) => {
                                 let expected = Self::prompt_queue_message(target_agent, prompt,
                                     lane.clone(), Some(&message_id), now, Some(&rule));
-                                if existing.matches_enqueue(&expected) { Ok(()) }
+                                if approval_projection.as_ref().map_or_else(
+                                    || existing.matches_enqueue(&expected),
+                                    |projection| projection.material_hash == material_hash(&existing),
+                                ) { Ok(()) }
                                 else { Err("queue id delivery mismatch".to_string()) }
                             }
                             Err(error) => Err(error.clone()),
                             _ => Err("queue recovery could not render a delivery".to_string()),
                         });
                     }
-                    None => {
+                    None if approval_projection.is_none() => {
                         if !self.store.reset_running_step(id, run.step_index, lease_owner(), now).await? {
                             return Ok(());
                         }
                     }
+                    None => {} // Reuse the approval receipt and original running fence.
                 }
             } else if step.state != STEP_PENDING && !(step.state == STEP_RUNNING && wait_deadline.is_some()) {
                 return self.settle_run(&run, "unsupported_state", Some("unexpected current step state"), now).await;
             }
-            match self.checked_run_step(&run, &fields, now, wait_deadline, reconciled.is_some()).await {
+            let approval_message = approval_projection.as_ref().map(|projection|
+                (message_id.as_str(), projection, step.state == STEP_RUNNING));
+            match self.checked_run_step(&run, &fields, now, wait_deadline, reconciled.is_some(), approval_message).await {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => return Ok(()),
                 Ok(Err((outcome, detail))) => return self.settle_run(&run, &outcome, Some(&detail), now).await,
@@ -491,7 +548,12 @@ impl AutopilotEngine {
             if let Some(verified) = reconciled {
                 if let Err(detail) = verified {
                     return self.finish_run_step(&run, STEP_FAILED, Some(&detail), None,
-                        RunNext::Settle { outcome: "step_failed".into(), detail: Some(detail.clone()) }, now).await.map(|_| ());
+                        RunNext::Settle { outcome: if approval_message.is_some() { "delivery_failed" } else { "step_failed" }.into(),
+                            detail: Some(detail.clone()) }, now).await.map(|_| ());
+                }
+                if approval_message.is_some() {
+                    self.store.park_approval_handoff(&run, lease_owner(), &message_id, now).await?;
+                    return Ok(());
                 }
                 if !self.finish_run_step(&run, STEP_DONE, None, Some(&message_id), Self::next_run_step(&run), now).await? {
                     return Ok(());
@@ -506,6 +568,10 @@ impl AutopilotEngine {
                 Err(error) => Err(error),
             };
             match outcome {
+                Ok(STEP_DONE) if approval_message.is_some() => {
+                    self.store.park_approval_handoff(&run, lease_owner(), &message_id, now).await?;
+                    return Ok(());
+                }
                 Ok(state) => {
                     if !self.finish_run_step(&run, state, None, queue_message_id, Self::next_run_step(&run), now).await? {
                         return Ok(());
@@ -513,7 +579,8 @@ impl AutopilotEngine {
                 }
                 Err(detail) => {
                     self.finish_run_step(&run, STEP_FAILED, Some(&detail), None,
-                        RunNext::Settle { outcome: "step_failed".into(), detail: Some(detail.clone()) }, now).await?;
+                        RunNext::Settle { outcome: if approval_message.is_some() { "delivery_failed" } else { "step_failed" }.into(),
+                            detail: Some(detail.clone()) }, now).await?;
                     return Ok(());
                 }
             }
@@ -570,6 +637,9 @@ impl AutopilotEngine {
     }
 
     async fn announce_run_notice(&self, run: &AutopilotRunRow, now: DateTime<Utc>) -> Result<(), String> {
+        if crate::approval::lifecycle::is_trigger(&run.event_name) {
+            return self.store.retire_local_run_notice(&run.run_id).await;
+        }
         if crate::autopilot_scope::notice_targets(&self.home_dir, &self.store,
             &run.rule_id, run.owner_department.as_deref()).await.is_err()
         {

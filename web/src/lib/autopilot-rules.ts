@@ -43,6 +43,8 @@ export const SERVER_TRIGGER_EVENTS = [
   'odoo_event',
   'mcp_event',
   'drive_file',
+  'approval_created',
+  'approval_resolved',
 ] as const;
 
 /**
@@ -61,6 +63,10 @@ export type AutopilotTriggerEvent =
 
 /** Triggers the rule form offers. */
 export const FORM_TRIGGER_EVENTS: readonly AutopilotCreateTriggerEvent[] = SERVER_TRIGGER_EVENTS;
+
+export function isApprovalRuleTrigger(trigger: string): boolean {
+  return trigger === 'approval_created' || trigger === 'approval_resolved';
+}
 
 export const CONDITION_OPS = [
   'eq',
@@ -220,6 +226,8 @@ export const TRIGGER_FIELD_SUGGESTIONS: Record<AutopilotTriggerEvent, readonly s
   security_event: ['severity', 'event_type', 'agent_id', 'source'],
   odoo_event: ['event_type', 'model', 'record_id'],
   drive_file: ['watch_id', 'kind', 'mime_type', 'file_id', 'name', 'modified_time', 'web_link'],
+  approval_created: ['status', 'agent_id', 'approval_id', 'event_id'],
+  approval_resolved: ['status', 'agent_id', 'approval_id', 'event_id'],
   mcp_event: ['server', 'name', 'agent_id', 'lane', 'suspicious'],
 };
 
@@ -303,6 +311,7 @@ export type BuildIssue =
   | { kind: 'paramFieldsUnavailable'; step: number; row: number }
   | { kind: 'missing'; field: string; step?: number }
   | { kind: 'stepCount' | 'waitDuration' | 'waitOrder'; steps: number[] }
+  | { kind: 'approvalQueueStep'; step: number }
   | { kind: 'conditionField'; row: number }
   | { kind: 'conditionValue'; row: number }
   | { kind: 'conditionNumber'; row: number };
@@ -467,6 +476,9 @@ export function buildAction(
 
   const steps = drafts.map((step, index): AutopilotAction => {
     if (step.actionType === 'wait') return { type: 'wait', minutes: step.minutes };
+    if (isApprovalRuleTrigger(state.triggerEvent) && (step.actionType === 'notify' || step.requireApproval)) {
+      issues.push({ kind: 'approvalQueueStep', step: index });
+    }
     const rest = Object.fromEntries(Object.entries(step.original ?? {}).filter(([key]) => !FORM_OWNED_ACTION_KEYS.has(key)));
     const values: Record<string, string> = {
       target_agent: step.targetAgent, prompt: step.prompt, skill_name: step.skillName,

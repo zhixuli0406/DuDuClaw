@@ -26,6 +26,7 @@ import {
   TRIGGER_FIELD_SUGGESTIONS,
   buildCreatePayload,
   buildUpdatePayload,
+  isApprovalRuleTrigger,
   emptyRuleForm,
   emptyStep,
   formStateFromRule,
@@ -130,7 +131,8 @@ export interface DepartmentRuleMode {
   notifyDestinations: ReadonlyArray<AutopilotNotifyDestination>;
 }
 
-export const DEPARTMENT_TRIGGER_EVENTS = ['task_created', 'task_updated', 'task_status_changed'] as const;
+export const DEPARTMENT_TRIGGER_EVENTS = ['task_created', 'task_updated', 'task_status_changed',
+  'approval_created', 'approval_resolved'] as const;
 
 /**
  * Create / edit dialog for an autopilot rule. The payload is built by
@@ -278,10 +280,12 @@ export function AutopilotRuleDialog({
   const fieldSuggestions =
     TRIGGER_FIELD_SUGGESTIONS[form.triggerEvent as AutopilotTriggerEvent] ?? [];
   const conditionsEditable = !form.conditionsLocked && !form.sequenceRule;
+  const approvalTrigger = isApprovalRuleTrigger(form.triggerEvent);
 
   const issueText = (issue: BuildIssue): string => {
     switch (issue.kind) {
       case 'driveWatch': case 'driveKinds': case 'driveMime':
+      case 'approvalQueueStep':
       case 'windowTime': case 'windowDays': case 'windowZone': case 'windowZoneInvalid':
       case 'paramCount': case 'paramName': case 'paramDuplicate': case 'paramSyntax': case 'paramLength': case 'paramFieldsUnavailable':
         return t(`autopilot.validation.${issue.kind}`);
@@ -609,7 +613,7 @@ export function AutopilotRuleDialog({
                         </FieldBlock>
                       )}
                       <label className="flex items-center gap-2 text-sm">
-                        <input type="checkbox" checked={step.requireApproval} onChange={e => patchStep(index, { requireApproval: e.target.checked })} />
+                        <input type="checkbox" checked={step.requireApproval} disabled={approvalTrigger && !step.requireApproval} onChange={e => patchStep(index, { requireApproval: e.target.checked })} />
                         {t('autopilot.steps.approval')}
                       </label>
                     </>)}
@@ -621,7 +625,7 @@ export function AutopilotRuleDialog({
                   {t('autopilot.steps.add')}
                 </DropdownMenuTrigger>
                 <DropdownMenuContent aria-label={t('autopilot.steps.add')}>
-                  {[...FORM_ACTION_TYPES, 'wait' as const].map(type => (
+                  {[...FORM_ACTION_TYPES, 'wait' as const].filter(type => !approvalTrigger || type !== 'notify').map(type => (
                     <DropdownMenuItem key={type} onClick={() => {
                       patch({ steps: [...form.steps, emptyStep(type, agents[0]?.name)] });
                     }}>{type === 'wait' ? t('autopilot.steps.waitMenu') : type === 'delegate' ? t('autopilot.steps.delegate') : actionLabel(type)}</DropdownMenuItem>

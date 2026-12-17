@@ -39,7 +39,7 @@ MCP bridge         ─┘                                   1. イベント一�
 
 ## イベント型
 
-ルールは 14 種類の `AutopilotEvent` を購読できます。各イベントは payload を運び、条件が照合できるフィールドマップに平坦化されます：
+ルールは次の `AutopilotEvent` を購読できます。各イベントは payload を運び、条件が照合できるフィールドマップに平坦化されます：
 
 | イベント | `event_name` | 発火タイミング | 主なフィールド |
 |----------|--------------|----------------|----------------|
@@ -57,8 +57,16 @@ MCP bridge         ─┘                                   1. イベント一�
 | **SecurityEvent** | `security_event` | warning / critical レベルの監査イベント、またはセキュリティ態勢の変化（ゲートウェイ内部で発生したもののみ。「ゲートウェイ内部限定のイベント」を参照） | `severity`、`event_type`、`agent_id`、`source` |
 | **OdooEvent** | `odoo_event` | Odoo のポーリングまたは `POST /webhook/odoo` が ERP の変更を報告 | `event_type`、`model`、`record_id`、`record`（トップレベルのスカラー値も平坦化） |
 | **DriveFileEvent** | `drive_file` | 監視中の会社の Google ドライブフォルダでファイルが追加・変更・削除された（v1.88.0。下の「Google ドライブフォルダの監視」を参照） | `watch_id`、`file_id`、`name`、`mime_type`、`kind`（created / modified / removed）、`modified_time`、`web_link` |
+| **ApprovalLifecycle** | `approval_created` | 承認リクエストが保留状態で保存された | `event_id`, `approval_id`, `agent_id`, `status` |
+| **ApprovalLifecycle** | `approval_resolved` | 承認リクエストの判断が保存された | `event_id`, `approval_id`, `agent_id`, `status` |
 
-ルールは関心のある `trigger_event` を宣言するため、`channel_message` ルールが `task_created` を目にすることはありません。`autopilot.create` は `cron_tick` 以外の 13 の名前を受け付けます。`autopilot.update` は保存済みルールのトリガーがすでに `cron_tick` の場合に限り受け付けるため、そのルールは保存し直せます。他のルールを `cron_tick` に変更すると、作成時と同じメッセージで拒否されます。定時に実行したい作業はスケジューラ（「例行工作」ページ、または `schedule` 付きの `tasks_create`）を使ってください。`drive_file` 以外の名前は、引き続き `sequence` ルールの `first` / `then` に使えます。エンジンには内部イベント `cep_trigger` もあり、シーケンスマッチャーが一致したルールを発火させるために出しますが、`trigger_event` には使えません。
+ルールは関心のある `trigger_event` を宣言するため、`channel_message` ルールが `task_created` を目にすることはありません。`autopilot.create` は表にある `cron_tick` 以外のトリガーを受け付けます。`autopilot.update` は保存済みルールのトリガーがすでに `cron_tick` の場合に限り受け付けるため、そのルールは保存し直せます。他のルールを `cron_tick` に変更すると、作成時と同じメッセージで拒否されます。定時に実行したい作業はスケジューラ（「例行工作」ページ、または `schedule` 付きの `tasks_create`）を使ってください。`drive_file`、`approval_created`、`approval_resolved` 以外の名前は、 `sequence` ルールの `first` / `then` に使えます。エンジンには内部イベント `cep_trigger` もあり、シーケンスマッチャーが一致したルールを発火させるために出しますが、`trigger_event` には使えません。
+
+### 承認リクエストのライフサイクル（v1.89.0）
+
+「承認リクエストの作成」または「承認リクエストの決着」で、従業員への委任、スキル実行、待機を設定できます。作成時の `status` は `pending` です。決着時は `approved`、`denied`、`expired`、`cancelled` を使えます。最後の有効な WebChat ターンのキャンセルによって保留中の承認が取り消された場合は `cancelled`、通常の取り下げは `denied` になります。
+
+ゲートウェイはアップグレード後に作成された承認を対象とし、ルール作成・編集者の承認の閲覧権限と対象従業員の操作権限を確認します。部門ルールでは発生元と対象の両方の所属範囲も確認します。ルールの保存後に発生したイベントだけを受け付け、ルールごとに同一イベントから実行を開始するのは一度までです。最後の有効なターンが承認を取り下げると、未取得の作成イベントの作業は実行できなくなり、取り消しイベントは引き続きルールを起動できます。サーキットブレーカーが開いている場合や実行上限に達した場合は受付を延期します。キューに入ったステップは、ディスパッチ結果を受け取ってから次へ進みます。確認済みの失敗は `delivery_failed`、取得済みで再起動後に結果を確認できない作業は `handoff_unknown` として記録し、自動再送しません。
 
 ### Google ドライブフォルダの監視（v1.88.0）
 

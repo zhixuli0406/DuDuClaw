@@ -316,8 +316,11 @@ duduclaw-gateway/approval/standing_send/lifecycle.rs::seal#1|model-transport|Mod
 duduclaw-gateway/audio_bridge.rs::run_wpctl_bin_with_env#1|process|Process launch/wait candidate; retained for sink review|467dde1948d3da74|transport:output=1
 duduclaw-gateway/audit_export.rs::send#1|model-transport|Model/HTTP transport candidate; retained for sink review|f15039dc9acd1066|transport:post=1,transport:send=1,transport:status=1
 duduclaw-gateway/autonomous_runtime.rs::task_caller#1|process|Process launch/wait candidate; retained for sink review|107e99a90ece6c16|transport:status=1
+duduclaw-gateway/autopilot_engine.rs::fire_matched_rule_delivery#1|model-transport|Checks replay scope, department admission, autonomy window and circuit limits before dispatch|ca35bb631239e1d9|transport:start_run=1
+duduclaw-gateway/autopilot_engine.rs::record_circuit_transition#1|model-transport|Persists the circuit change before scheduling a scoped notification|60abd832234de3fd|transport:spawn=1
 duduclaw-gateway/autopilot_engine/approval_gate.rs::gate_on_approval#1|model-transport|Model/HTTP transport candidate; retained for sink review|a3349dbd6608c8ac|transport:request=1
 duduclaw-gateway/autopilot_engine/approval_gate.rs::gate_step_on_approval#1|model-transport|Model/HTTP transport candidate; retained for sink review|2954d90dd938b453|transport:request=1
+duduclaw-gateway/autopilot_engine/runs.rs::announce_run_notice#1|model-transport|Retires internal notices locally and holds a scoped lease for other outbound notifications|0c83a893db133c5e|transport:spawn=1
 duduclaw-gateway/backup_schedule.rs::tar_backup_excluding#1|process|Process launch/wait candidate; retained for sink review|0108019956dca459|transport:status=1
 duduclaw-gateway/causal_extraction_runner.rs::extract_candidates_with_provider#1|model-transport|Model/HTTP transport candidate; retained for sink review|684c8ecda2892695|transport:complete=1
 duduclaw-gateway/channel_decision_route/test_support.rs::legacy_card#1|model-transport|Model/HTTP transport candidate; retained for sink review|8752c333788165d5|transport:request=1
@@ -478,7 +481,7 @@ duduclaw-gateway/discovery/tests_protocol.rs::call#1|model-transport|Model/HTTP 
 duduclaw-gateway/discovery/tests_protocol.rs::write#1|model-transport|Model/HTTP transport candidate; retained for sink review|d693c1e1511c5ef4|transport:send=1
 duduclaw-gateway/discovery/tests_service.rs::register_accounts#1|model-transport|Model/HTTP transport candidate; retained for sink review|497b9ae6f4b6a07b|transport:execute=1
 duduclaw-gateway/dispatcher.rs::forward_to_channel_as#1|model-transport|Model/HTTP transport candidate; retained for sink review|b635730515ca784e|transport:post=6,transport:send=7,transport:status=10
-duduclaw-gateway/dispatcher.rs::poll_and_dispatch_sqlite#1|process|Process launch/wait candidate; retained for sink review|a0b8208ac7ad8ee4|transport:complete=1,transport:spawn=1
+duduclaw-gateway/dispatcher.rs::poll_and_dispatch_sqlite#1|model-transport|Checks exact queue source, target and ownership before and after claiming the run|ce83fc35f69c1d02|transport:complete=1,transport:execute=1,transport:spawn=1
 duduclaw-gateway/distributor_brand/runtime.rs::fetch_inner#1|model-transport|Model/HTTP transport candidate; retained for sink review|29e7b1ff600f20b9|transport:request=1,transport:send=1,transport:status=1
 duduclaw-gateway/distributor_notice/runtime.rs::fetch_once#1|model-transport|Model/HTTP transport candidate; retained for sink review|5ba0ba1a2ebdb40d|transport:request=1,transport:send=1,transport:status=1
 duduclaw-gateway/doctor_probes.rs::grok_probe#1|process|Process launch/wait candidate; retained for sink review|14a7a8580461a5f6|transport:output=1

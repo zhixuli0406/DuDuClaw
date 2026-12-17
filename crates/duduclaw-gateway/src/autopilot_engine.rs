@@ -1,11 +1,11 @@
 //! Autopilot trigger engine — evaluates rules against events and executes actions.
 //!
 //! The `AutopilotEngine` subscribes to a `broadcast::Receiver<AutopilotEvent>`
-//! fed by two sources:
+//! fed by the ordinary event sources:
 //!   1. In-process: WebSocket handlers call `sender.send(...)` when the
 //!      dashboard RPC mutates a task / activity.
 //!   2. Out-of-process: the MCP subprocess appends events to
-//!      `~/.duduclaw/events.jsonl`, and a tail task parses + re-emits
+//!      `events.db`, and a tail task parses + re-emits
 //!      them onto the same broadcast bus.
 //!
 //! Each received event is matched against enabled rules by `trigger_event`,
@@ -17,7 +17,8 @@
 //! v1.82: an action with `require_approval` never runs at trigger time; it
 //! is frozen into one Admin approval and executed once after approval (see
 //! [`crate::autopilot_approval`] and the `approval_gate` child module).
-//! `security_event` is gateway-only ([`GATEWAY_ONLY_EVENTS`]).
+//! The gateway also polls private Drive and approval outboxes directly into
+//! ordinary rules. Their durable receipts do not depend on broadcast delivery.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,8 @@ mod runs;
 mod runs_tests;
 #[cfg(test)]
 mod drive_delivery_tests;
+#[cfg(test)]
+mod approval_events_tests;
 #[cfg(test)]
 mod approval_gate_tests;
 
@@ -218,6 +221,9 @@ pub enum AutopilotEvent {
         #[serde(skip)]
         origin: EventOrigin,
     },
+    /// Private broker outbox delivery. Neither JSON nor the event bus admits it.
+    #[serde(skip)]
+    ApprovalLifecycle(crate::approval::lifecycle::RuleEvent),
     /// G4 (2026-09 feature audit): one Odoo ERP change observed by the
     /// `odoo_events` bridge — either the background poller
     /// (`config.toml [odoo] poll_enabled`, default **off**) or the
@@ -271,8 +277,8 @@ pub enum AutopilotEvent {
 ///   = external), so no JSON — from `events.db` or anywhere else — can carry it;
 /// - is constructed only by in-process producers inside the gateway
 ///   (security events and authorized task RPC mutations), or after verifying
-///   the gateway MAC on a durable Drive record. `row_to_event` itself never
-///   constructs it and refuses gateway-only names (pinned by tests).
+///   the gateway MAC on a durable Drive record. Approval lifecycle receipts
+///   come directly from the private broker outbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EventOrigin {
     gateway: bool,
@@ -299,12 +305,10 @@ impl EventOrigin {
 /// ([`EventOrigin::gateway`]); unauthenticated rows of these names read from
 /// `events.db` are dropped and logged. Drive uses a separate MAC-verifying bridge.
 ///
-/// Hook for future gateway-only events (RM-139: `approval_created`,
-/// `approval_resolved`, `budget_threshold`, `delivery_failed`): add the name
-/// here, give the variant an `#[serde(skip)] origin: EventOrigin` field
-/// returned by [`AutopilotEvent::origin`], stamp `EventOrigin::gateway()` at
-/// the single in-process emitter, and do NOT add a `row_to_event` arm.
-pub const GATEWAY_ONLY_EVENTS: &[&str] = &["security_event", "drive_file"];
+pub const GATEWAY_ONLY_EVENTS: &[&str] = &[
+    "security_event", "drive_file",
+    crate::approval::lifecycle::CREATED, crate::approval::lifecycle::RESOLVED,
+];
 
 /// Whether `name` is in [`GATEWAY_ONLY_EVENTS`] (exact match).
 pub fn is_gateway_only_event(name: &str) -> bool {
@@ -319,6 +323,7 @@ impl AutopilotEvent {
             Self::SecurityEvent { origin, .. } | Self::DriveFileEvent { origin, .. }
             | Self::TaskCreated { origin, .. } | Self::TaskUpdated { origin, .. }
             | Self::TaskStatusChanged { origin, .. } => *origin,
+            Self::ApprovalLifecycle(_) => EventOrigin::gateway(),
             _ => EventOrigin::external(),
         }
     }
@@ -341,6 +346,7 @@ impl AutopilotEvent {
             Self::RunAtRisk { .. } => "run_at_risk",
             Self::OsFileEvent { .. } => "os_file",
             Self::DriveFileEvent { .. } => "drive_file",
+            Self::ApprovalLifecycle(event) => event.name(),
             Self::OsFrontmostEvent { .. } => "os_frontmost",
             Self::Tick { .. } => "tick",
             Self::CepTrigger { .. } => "cep_trigger",
@@ -355,6 +361,12 @@ impl AutopilotEvent {
         let mut map = serde_json::Map::new();
         map.insert("event".into(), Value::String(self.event_name().into()));
         match self {
+            Self::ApprovalLifecycle(event) => {
+                map.insert("event_id".into(), Value::String(event.event_id()));
+                map.insert("approval_id".into(), Value::String(event.approval_id.clone()));
+                map.insert("agent_id".into(), Value::String(event.agent_id.clone()));
+                map.insert("status".into(), Value::String(event.status().into()));
+            }
             Self::DriveFileEvent { watch_id, file_id, name, mime_type, kind, modified_time, web_link, .. } => {
                 for (key, value) in [("watch_id", watch_id), ("file_id", file_id), ("name", name),
                     ("mime_type", mime_type), ("kind", kind), ("modified_time", modified_time), ("web_link", web_link)] {
@@ -976,6 +988,46 @@ impl CircuitState {
     fn new_closed() -> Self {
         Self::Closed { fires: Vec::new() }
     }
+
+    fn admit(&mut self, now: Instant) -> (bool, Option<&'static str>) {
+        match self {
+            CircuitState::Closed { fires } => {
+                fires.retain(|t| now.duration_since(*t) < CIRCUIT_WINDOW);
+                if fires.len() >= CIRCUIT_MAX_FIRES {
+                    *self = CircuitState::Open { opened_at: now, opened_at_utc: Some(chrono::Utc::now()) };
+                    return (false, Some("open"));
+                }
+                fires.push(now);
+                (true, None)
+            }
+            CircuitState::Open { opened_at, opened_at_utc } => {
+                if now.duration_since(*opened_at) < CIRCUIT_OPEN_COOLDOWN {
+                    (false, None)
+                } else {
+                    // Cooldown elapsed → enter HalfOpen and allow one probe.
+                    *self = CircuitState::HalfOpen { probed_at: now, opened_at_utc: *opened_at_utc };
+                    (true, Some("half_open"))
+                }
+            }
+            CircuitState::HalfOpen { probed_at, .. } => {
+                if now.duration_since(*probed_at) < CIRCUIT_HALF_OPEN_PROBE_WINDOW {
+                    // Any fire within the probe window → re-trip to Open.
+                    // Tagged distinctly from a fresh Closed→Open trip
+                    // ("open_retrip", not "open") so the circuit-open
+                    // notification can dedup: a probe re-trip continues the
+                    // SAME open episode and must never push a second notice
+                    // for it — see `autopilot_notify` module docs.
+                    *self = CircuitState::Open { opened_at: now, opened_at_utc: Some(chrono::Utc::now()) };
+                    (false, Some("open_retrip"))
+                } else {
+                    // Probe window elapsed without re-trip → reset to Closed
+                    // and count this fire as the first of a fresh window.
+                    *self = CircuitState::Closed { fires: vec![now] };
+                    (true, Some("closed"))
+                }
+            }
+        }
+    }
 }
 
 /// A weak, read-only view that cannot keep a stopped engine alive.
@@ -1119,6 +1171,21 @@ pub(crate) fn trigger_runtime_plan(home: &std::path::Path) -> TriggerRuntimePlan
     }
 }
 
+#[derive(Clone, Copy)]
+enum DurableDelivery<'a> {
+    Drive(i64),
+    Approval(&'a str),
+}
+
+impl DurableDelivery<'_> {
+    fn run_id(self, rule_id: &str) -> String {
+        match self {
+            Self::Drive(row) => format!("drive-outbox:{row}:{rule_id}"),
+            Self::Approval(event) => format!("approval-outbox:{event}:{rule_id}"),
+        }
+    }
+}
+
 impl AutopilotEngine {
     pub fn new(
         home_dir: PathBuf,
@@ -1258,43 +1325,7 @@ impl AutopilotEngine {
             .entry(rule_id.to_string())
             .or_insert_with(CircuitState::new_closed);
 
-        match state {
-            CircuitState::Closed { fires } => {
-                fires.retain(|t| now.duration_since(*t) < CIRCUIT_WINDOW);
-                if fires.len() >= CIRCUIT_MAX_FIRES {
-                    *state = CircuitState::Open { opened_at: now, opened_at_utc: Some(chrono::Utc::now()) };
-                    return (false, Some("open"));
-                }
-                fires.push(now);
-                (true, None)
-            }
-            CircuitState::Open { opened_at, opened_at_utc } => {
-                if now.duration_since(*opened_at) < CIRCUIT_OPEN_COOLDOWN {
-                    (false, None)
-                } else {
-                    // Cooldown elapsed → enter HalfOpen and allow one probe.
-                    *state = CircuitState::HalfOpen { probed_at: now, opened_at_utc: *opened_at_utc };
-                    (true, Some("half_open"))
-                }
-            }
-            CircuitState::HalfOpen { probed_at, .. } => {
-                if now.duration_since(*probed_at) < CIRCUIT_HALF_OPEN_PROBE_WINDOW {
-                    // Any fire within the probe window → re-trip to Open.
-                    // Tagged distinctly from a fresh Closed→Open trip
-                    // ("open_retrip", not "open") so the circuit-open
-                    // notification can dedup: a probe re-trip continues the
-                    // SAME open episode and must never push a second notice
-                    // for it — see `autopilot_notify` module docs.
-                    *state = CircuitState::Open { opened_at: now, opened_at_utc: Some(chrono::Utc::now()) };
-                    (false, Some("open_retrip"))
-                } else {
-                    // Probe window elapsed without re-trip → reset to Closed
-                    // and count this fire as the first of a fresh window.
-                    *state = CircuitState::Closed { fires: vec![now] };
-                    (true, Some("closed"))
-                }
-            }
-        }
+        state.admit(now)
     }
 
     pub async fn run(mut self) {
@@ -1323,6 +1354,9 @@ impl AutopilotEngine {
                 _ = drive.tick() => {
                     if let Err(error) = self.process_drive_outbox().await {
                         warn!(%error, "Drive event delivery deferred");
+                    }
+                    if let Err(error) = self.process_approval_outbox().await {
+                        warn!(%error, "approval lifecycle delivery deferred");
                     }
                     continue;
                 },
@@ -1401,6 +1435,9 @@ impl AutopilotEngine {
         if matches!(event, AutopilotEvent::DriveFileEvent { .. }) && drive_row.is_none() {
             return Ok(());
         }
+        if matches!(event, AutopilotEvent::ApprovalLifecycle(_)) {
+            return Ok(());
+        }
         // v1.82: a gateway-only event (`security_event`) that did not come
         // from inside the gateway is never matched against any rule.
         if !event.admissible() {
@@ -1434,7 +1471,7 @@ impl AutopilotEngine {
                 return Ok(());
             }
             // Drive rules only accept authenticated outbox delivery, never CEP.
-            if rule.trigger_event == "drive_file" {
+            if rule.trigger_event == "drive_file" || crate::approval::lifecycle::is_trigger(&rule.trigger_event) {
                 return Ok(());
             }
             // CEP has no trustworthy single employee subject. Even a forged
@@ -1448,17 +1485,22 @@ impl AutopilotEngine {
             return Ok(());
         }
 
-        let event_name = event.event_name();
-        let fields = event.to_fields();
-
         // P3-4: `[os_watch] goal_template` kickoff — independent of the
         // ordinary trigger_event/conditions rule-dispatch loop below. Runs
         // once for every os_file event, for whichever agent it belongs to,
         // regardless of whether any autopilot rule also matches the event.
         if let AutopilotEvent::OsFileEvent { agent_id, .. } = event {
-            self.maybe_kickoff_os_watch_goal(agent_id, &fields).await;
+            self.maybe_kickoff_os_watch_goal(agent_id, &event.to_fields()).await;
         }
 
+        self.process_ordinary_rules(event, drive_row.map(DurableDelivery::Drive)).await
+    }
+
+    async fn process_ordinary_rules(
+        &self, event: &AutopilotEvent, delivery: Option<DurableDelivery<'_>>,
+    ) -> Result<(), String> {
+        let event_name = event.event_name();
+        let fields = event.to_fields();
         let rules = self.store.list_rules().await?;
         for rule in rules.iter().filter(|r| {
             r.enabled
@@ -1469,18 +1511,30 @@ impl AutopilotEngine {
                 // this event's name (it's an unused placeholder for such rules).
                 && r.sequence.is_none()
         }) {
+            if let AutopilotEvent::ApprovalLifecycle(receipt) = event {
+                // Do not backfill into a rule created or revised after the source event.
+                let occurred = receipt.occurred_at();
+                let valid_revision = [Some(rule.created_at.as_str()), rule.updated_at.as_deref()]
+                    .into_iter().flatten().all(|at| chrono::DateTime::parse_from_rfc3339(at)
+                        .is_ok_and(|at| at.with_timezone(&chrono::Utc) <= occurred));
+                if !valid_revision { continue; }
+            }
             if crate::handlers::validate_drive_file_rule(&self.home_dir, rule).is_err() {
                 continue;
             }
             if !self.admit_department_rule(event.origin(), rule, &fields, chrono::Utc::now()).await {
                 continue;
             }
-            let conditions: Value = serde_json::from_str(&rule.conditions).unwrap_or(Value::Null);
+            let conditions: Value = match serde_json::from_str(&rule.conditions) {
+                Ok(value) => value,
+                Err(_) if matches!(delivery, Some(DurableDelivery::Approval(_))) => continue,
+                Err(_) => Value::Null,
+            };
             if !evaluate(&conditions, &fields) {
                 continue;
             }
             self.fire_matched_rule_delivery(event.origin(), rule, event_name, &fields,
-                chrono::Utc::now(), drive_row).await?;
+                chrono::Utc::now(), delivery).await?;
         }
         Ok(())
     }
@@ -1502,7 +1556,7 @@ impl AutopilotEngine {
                 debug!(reason = %reason, "autopilot: department scope denied");
                 if matches!(reason.as_str(), "origin_untrusted" | "subject_missing" | "subject_invalid"
                     | "subject_unavailable" | "subject_outside_department"
-                    | "trigger_unsupported" | "department_invalid" | "department_missing")
+                    | "trigger_unsupported" | "department_invalid" | "department_missing" | "approval_scope_denied")
                 { return false; }
                 let mut markers = self.department_denials.lock().await;
                 if markers.get(&rule.id) == Some(&reason)
@@ -1550,18 +1604,102 @@ impl AutopilotEngine {
         }
     }
 
+    async fn record_circuit_transition(
+        &self, rule: &AutopilotRuleRow, now: chrono::DateTime<chrono::Utc>,
+        new_state: &str, allow_notice: bool,
+    ) {
+        if matches!(new_state, "open" | "open_retrip") {
+            crate::dashboard_feedback::emit_live(&self.home_dir, "autopilot.breaker_open",
+                serde_json::json!({ "rule_id": rule.id }));
+        }
+        info!(
+            rule = %rule.name,
+            rule_id = %rule.id,
+            new_state,
+            "autopilot: circuit breaker state change"
+        );
+        // Record transitions to dashboard history so operators can
+        // see the breaker tripping / recovering on the Activity tab.
+        let (result_tag, details) = match new_state {
+            "open" => (
+                "circuit_open",
+                format!(
+                    "circuit breaker TRIPPED — rule blocked for {}s (suspected loop)",
+                    CIRCUIT_OPEN_COOLDOWN.as_secs()
+                ),
+            ),
+            "open_retrip" => (
+                "circuit_open",
+                format!(
+                    "circuit breaker RE-TRIPPED during half-open probe — rule blocked for {}s",
+                    CIRCUIT_OPEN_COOLDOWN.as_secs()
+                ),
+            ),
+            "half_open" => (
+                "circuit_half_open",
+                format!(
+                    "circuit breaker HALF-OPEN — probing with this request; retries within {}s will re-trip",
+                    CIRCUIT_HALF_OPEN_PROBE_WINDOW.as_secs()
+                ),
+            ),
+            _ => (
+                "circuit_closed",
+                "circuit breaker CLOSED — probe succeeded, rule restored".into(),
+            ),
+        };
+        let _ = self
+            .store
+            .append_history(&AutopilotHistoryRow {
+                id: uuid::Uuid::new_v4().to_string(),
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                triggered_at: now.to_rfc3339(),
+                result: result_tag.into(),
+                details: Some(details),
+            })
+            .await;
+
+        // Push a symptom notice + "暫停這條規則" button — ONLY on
+        // a fresh Closed→Open trip ("open"), never on a HalfOpen probe
+        // re-trip of the SAME open episode ("open_retrip" — see
+        // `autopilot_notify` module docs for the dedup rationale). Fully
+        // detached: the breaker's own block (the `!allowed` early return
+        // right below) has already taken effect regardless of whether
+        // this push ever lands, so a slow/unreachable channel can never
+        // weaken the protection itself.
+        if new_state == "open" && allow_notice {
+            let home = self.home_dir.clone();
+            let rule_snapshot = rule.clone();
+            tokio::spawn(async move {
+                crate::autopilot_notify::notify_circuit_open(
+                    &home,
+                    &rule_snapshot,
+                    CIRCUIT_MAX_FIRES,
+                    CIRCUIT_OPEN_COOLDOWN.as_secs(),
+                )
+                .await;
+            });
+        }
+    }
+
     async fn fire_matched_rule_delivery(
         &self, origin: EventOrigin,
         rule: &AutopilotRuleRow,
         event_name: &str,
         fields: &serde_json::Map<String, Value>,
         now: chrono::DateTime<chrono::Utc>,
-        drive_row: Option<i64>,
+        delivery: Option<DurableDelivery<'_>>,
     ) -> Result<(), String> {
-        if let Some(id) = drive_row {
+        if let Some(delivery) = delivery {
             // A retry after durable acceptance must not consume another circuit
             // slot or re-screen/re-fire, even if the rule changed before ACK.
-            if self.store.get_run(&format!("drive-outbox:{id}:{}", rule.id)).await?.is_some() {
+            let run_id = delivery.run_id(&rule.id);
+            if let Some(run) = self.store.get_run(&run_id).await? {
+                if matches!(delivery, DurableDelivery::Approval(_)) {
+                    run.verify_approval_replay(&run_id, &rule.id, event_name,
+                        &crate::autopilot_approval::event_ref(event_name, fields),
+                        &serde_json::to_string(fields).map_err(|e| e.to_string())?)?;
+                }
                 return Ok(());
             }
         }
@@ -1608,83 +1746,25 @@ impl AutopilotEngine {
         // (e.g. `task_created → delegate → agent creates task → ...`).
         // Three-state: Closed (normal) / Open (cooldown) / HalfOpen
         // (probe one request; re-trip on any retry within probe window).
-        let (allowed, transitioned) = self.circuit_check(&rule.id).await;
+        let approval = matches!(delivery, Some(DurableDelivery::Approval(_)));
+        let (allowed, transitioned) = if approval {
+            // Keep cooling rules off the screener. The writer decides and
+            // charges approval admission only after dedupe and capacity.
+            if self.breaker_blocks_execution(&rule.id).await {
+                return Err("approval admission deferred by circuit breaker".into());
+            }
+            (true, None)
+        } else {
+            self.circuit_check(&rule.id).await
+        };
         if let Some(new_state) = transitioned {
-            if matches!(new_state, "open" | "open_retrip") {
-                crate::dashboard_feedback::emit_live(&self.home_dir, "autopilot.breaker_open",
-                    serde_json::json!({ "rule_id": rule.id }));
-            }
-            info!(
-                rule = %rule.name,
-                rule_id = %rule.id,
-                new_state,
-                "autopilot: circuit breaker state change"
-            );
-            // Record transitions to dashboard history so operators can
-            // see the breaker tripping / recovering on the Activity tab.
-            let (result_tag, details) = match new_state {
-                "open" => (
-                    "circuit_open",
-                    format!(
-                        "circuit breaker TRIPPED — rule blocked for {}s (suspected loop)",
-                        CIRCUIT_OPEN_COOLDOWN.as_secs()
-                    ),
-                ),
-                "open_retrip" => (
-                    "circuit_open",
-                    format!(
-                        "circuit breaker RE-TRIPPED during half-open probe — rule blocked for {}s",
-                        CIRCUIT_OPEN_COOLDOWN.as_secs()
-                    ),
-                ),
-                "half_open" => (
-                    "circuit_half_open",
-                    format!(
-                        "circuit breaker HALF-OPEN — probing with this request; retries within {}s will re-trip",
-                        CIRCUIT_HALF_OPEN_PROBE_WINDOW.as_secs()
-                    ),
-                ),
-                _ => (
-                    "circuit_closed",
-                    "circuit breaker CLOSED — probe succeeded, rule restored".into(),
-                ),
-            };
-            let _ = self
-                .store
-                .append_history(&AutopilotHistoryRow {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                    triggered_at: now.to_rfc3339(),
-                    result: result_tag.into(),
-                    details: Some(details),
-                })
-                .await;
-
-            // Push a symptom notice + "暫停這條規則" button — ONLY on
-            // a fresh Closed→Open trip ("open"), never on a HalfOpen probe
-            // re-trip of the SAME open episode ("open_retrip" — see
-            // `autopilot_notify` module docs for the dedup rationale). Fully
-            // detached: the breaker's own block (the `!allowed` early return
-            // right below) has already taken effect regardless of whether
-            // this push ever lands, so a slow/unreachable channel can never
-            // weaken the protection itself.
-            if new_state == "open" {
-                let home = self.home_dir.clone();
-                let rule_snapshot = rule.clone();
-                tokio::spawn(async move {
-                    crate::autopilot_notify::notify_circuit_open(
-                        &home,
-                        &rule_snapshot,
-                        CIRCUIT_MAX_FIRES,
-                        CIRCUIT_OPEN_COOLDOWN.as_secs(),
-                    )
-                    .await;
-                });
-            }
+            self.record_circuit_transition(rule, now, new_state, true).await;
         }
         if !allowed {
-            if drive_row.is_some() { return Err("Drive admission deferred by circuit breaker".into()); }
+            match delivery {
+                Some(DurableDelivery::Drive(_)) => return Err("Drive admission deferred by circuit breaker".into()),
+                _ => {}
+            }
             return Ok(());
         }
 
@@ -1756,10 +1836,10 @@ impl AutopilotEngine {
 
         // Recheck after awaited screening before filing approvals or actions.
         if !self.admit_department_rule(origin, rule, fields, now).await { return Ok(()); }
-        if let Some(row_id) = drive_row {
+        if let Some(delivery) = delivery {
             // Acceptance is durable and deduped by private outbox row + rule.
             // Execution is resumed separately, after the consumer may ACK.
-            return self.accept_drive_run(origin, rule, event_name, fields, now, row_id).await;
+            return self.start_run_delivery(origin, rule, event_name, fields, now, Some(delivery)).await;
         }
         if action.get("type").and_then(Value::as_str) == Some("steps") {
             return self.start_run(origin, rule, event_name, fields, now).await;
@@ -2773,7 +2853,8 @@ impl AutopilotEngine {
     ) -> QueueMessage {
         QueueMessage {
             autopilot_department: rule.and_then(|r| r.owner_department.clone()),
-            autopilot_rule_id: rule.filter(|r| r.owner_department.is_some()).map(|r| r.id.clone()),
+            autopilot_rule_id: rule.filter(|r| r.owner_department.is_some()
+                || crate::approval::lifecycle::is_trigger(&r.trigger_event)).map(|r| r.id.clone()),
             id: queue_id.map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             sender: "autopilot".into(),
             target: target.to_string(),
@@ -2941,6 +3022,18 @@ fn drive_row_to_event(home: &Path, row: &crate::events_store::EventRow) -> Optio
 }
 
 impl AutopilotEngine {
+    async fn process_approval_outbox(&self) -> Result<(), String> {
+        if !duduclaw_core::gateway_instance::held(&self.home_dir) { return Ok(()); }
+        let Some(broker) = &self.approval_broker else { return Ok(()); };
+        for receipt in broker.pending_rule_events().await? {
+            let event_id = receipt.event_id();
+            let event = AutopilotEvent::ApprovalLifecycle(receipt.clone());
+            self.process_ordinary_rules(&event, Some(DurableDelivery::Approval(&event_id))).await?;
+            broker.ack_rule_event(&receipt).await?;
+        }
+        Ok(())
+    }
+
     /// The rules consumer owns delivery and ACK. No broadcast receiver count,
     /// channel capacity or lag can retire a private outbox row. A failed durable
     /// admission leaves the row for restart/retry; already accepted rules dedupe.
@@ -2966,6 +3059,7 @@ impl AutopilotEngine {
 /// Convert a `(event, payload)` row from `events.db` into a typed
 /// `AutopilotEvent`. Returns `None` for events the engine doesn't handle.
 fn row_to_event(event: &str, payload_json: &str) -> Option<AutopilotEvent> {
+    if crate::approval::lifecycle::is_trigger(event) { return None; }
     // Dashboard-only hints have no autopilot representation. Avoid parsing
     // their untrusted payload a second time after the bounded bridge pass.
     if crate::dashboard_feedback::DASHBOARD_EVENTS.contains(&event)

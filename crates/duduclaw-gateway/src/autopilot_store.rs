@@ -11,11 +11,12 @@ use tokio::sync::Mutex;
 use tracing::info;
 
 mod runs;
+pub(crate) mod approval_queue;
 mod department;
 pub use runs::{
     AutopilotRunRow, AutopilotRunStepRow, RunInsertOutcome, RunNext, StepApprovalBindMode,
     is_known_run_state, run_ts, step_idempotency_key,
-    RUN_PENDING, RUN_RUNNING, RUN_WAITING, RUN_AWAITING_APPROVAL, RUN_DEFERRED, RUN_SETTLED,
+    RUN_PENDING, RUN_RUNNING, RUN_WAITING, RUN_AWAITING_APPROVAL, RUN_AWAITING_HANDOFF, RUN_DEFERRED, RUN_SETTLED,
     STEP_PENDING, STEP_RUNNING, STEP_DONE, STEP_FAILED, STEP_SKIPPED,
     MAX_UNSETTLED_RUNS_PER_RULE, MAX_UNSETTLED_RUNS_TOTAL, RUN_LEASE_SECS,
 };
@@ -282,6 +283,11 @@ pub struct RuleFence<'a> {
 }
 
 impl RuleFence<'_> {
+    pub(crate) fn read_rule(&self, id: &str) -> Result<Option<AutopilotRuleRow>, String> {
+        self.conn.query_row(RULE_SELECT, params![id], row_to_rule)
+            .optional().map_err(|e| format!("read rule under fence: {e}"))
+    }
+
     /// End the fence, committing any step start or wait completion.
     pub fn release(mut self) -> Result<(), String> {
         self.open = false;
@@ -402,6 +408,7 @@ impl AutopilotStore {
                 return Err(format!("autopilot origin migration failed: {e}"));
             }
         }
+        approval_queue::install_schema(conn)?;
         Ok(())
     }
 
@@ -437,17 +444,17 @@ impl AutopilotStore {
     /// [`Self::remove_rule`], any other process's write to `autopilot.db`)
     /// waits until the fence is released or dropped.
     pub async fn fence_rule(&self, id: &str) -> Result<(RuleFence<'_>, Option<AutopilotRuleRow>), String> {
+        let fence = self.writer_fence().await?;
+        let rule = fence.read_rule(id)?;
+        Ok((fence, rule))
+    }
+
+    /// A historical handoff needs the writer lock, even when its rule no longer exists.
+    pub(crate) async fn writer_fence(&self) -> Result<RuleFence<'_>, String> {
         let conn = self.conn.lock().await;
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("take rule fence: {e}"))?;
-        let fence = RuleFence { conn, open: true };
-        // On error the fence drops here and rolls back.
-        let rule = fence
-            .conn
-            .query_row(RULE_SELECT, params![id], row_to_rule)
-            .optional()
-            .map_err(|e| format!("read rule under fence: {e}"))?;
-        Ok((fence, rule))
+        Ok(RuleFence { conn, open: true })
     }
 
     pub async fn insert_rule(&self, row: &AutopilotRuleRow) -> Result<(), String> {

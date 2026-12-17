@@ -343,11 +343,22 @@ fn sr5r3_import_accepts_v181_approvals_and_never_reads_incarnation() {
 
 #[test]
 fn sr5r3_import_refuses_approvals_with_an_extra_column() {
-    for schema in [APPROVALS_V180, APPROVALS_V181, APPROVALS_V186] {
+    for schema in [
+        APPROVALS_V180,
+        APPROVALS_V181,
+        APPROVALS_V186,
+        APPROVALS_V189_LIFECYCLE,
+        APPROVALS_V189_STRICT_FROM_PREVIEW,
+    ] {
         let file = store(schema, "ALTER TABLE approvals ADD COLUMN planted_column TEXT;");
         assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
         let message = take_schema_refusal().expect("refusal report").to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.86, v1.87, v1.87 wave-6, v1.87 owner edit replies, v1.87 security fixes)"), "{message}");
+        assert!(message.contains(concat!(
+            "known catalogs (v1.79.3, v1.80.x, v1.81, v1.86, v1.87, v1.87 wave-6, ",
+            "v1.87 owner edit replies, v1.87 security fixes, v1.89 approval preview, ",
+            "v1.89 first lifecycle authority, v1.89 upgraded approval lifecycle, ",
+            "v1.89 approval lifecycle, v1.89 strict lifecycle from preview)"
+        )), "{message}");
         assert!(message.contains("changed table approvals"), "{message}");
     }
     // Half-upgraded: v1.80.x plus the incarnation column with a different type.
@@ -509,6 +520,24 @@ fn v187_import_approvals_discards_owner_decisions() {
             assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
         }
     }
+}
+
+#[test]
+fn v189_import_approvals_discards_lifecycle_outbox() {
+    let catalog = APPROVALS_V189_LIFECYCLE;
+    assert_eq!(detected(catalog, Store::Approvals, None).version, SchemaVersion::V180);
+    let file = store(catalog, "INSERT INTO approvals(id,agent_id,action_kind,summary,created_at)
+        VALUES ('approval-fixture','sales','fixture','fixture','now');
+        INSERT INTO approval_rule_receipts (generation,approval_id,agent_id,phase,status,occurred_at)
+        VALUES ('private-generation','approval-fixture','sales','created','pending','now');");
+    let proposals = extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].category, C::LegacyApproval);
+    let encoded = serde_json::to_string(&proposals).unwrap();
+    assert!(!encoded.contains("approval-fixture") && !encoded.contains("private-generation"));
+    let tampered = store(catalog, "ALTER TABLE approval_rule_receipts ADD COLUMN unexpected TEXT;");
+    assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&tampered), None).err(),
+        Some(Error::Schema));
 }
 
 #[test]

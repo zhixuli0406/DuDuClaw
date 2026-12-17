@@ -707,6 +707,24 @@ mod tests {
         assert!(!target.path().join("protected/approval_step_up.db").exists());
     }
 
+    // Keep source-local lifecycle records recognizable without treating them as authority.
+    const APPROVALS_V189_CATALOG: &str = concat!(
+        include_str!("../../duduclaw-import/src/approvals-v186.sql"),
+        "ALTER TABLE approvals ADD COLUMN execution_result TEXT;\n",
+        include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql"),
+        include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql"),
+        include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql"),
+        include_str!("../../duduclaw-import/src/approvals-owner-edit-replies-v187.sql"),
+        include_str!("../../duduclaw-import/src/approvals-standing-send-b5-v187.sql"),
+        "ALTER TABLE approvals ADD COLUMN lifecycle_generation TEXT;\n",
+        include_str!("../../duduclaw-import/src/approvals-lifecycle-authority-v189.sql"),
+        include_str!("../../duduclaw-import/src/approvals-lifecycle-strict-v189.sql"),
+    );
+    const AUTOPILOT_V189_CATALOG: &str = concat!(
+        include_str!("../../duduclaw-import/src/autopilot-v186.sql"),
+        include_str!("../../duduclaw-import/src/autopilot-approval-queue-v189.sql"),
+        include_str!("../../duduclaw-import/src/autopilot-approval-handoff-v189.sql"),
+    );
     #[test]
     fn migration_import_schema_catalog_matches_approval_channel_and_cron_stores() {
         fn schema(conn:&Connection)->Vec<(String,String,String,Option<String>)> {
@@ -717,15 +735,7 @@ mod tests {
         drop(crate::approval::ApprovalStore::open(home.path()).unwrap());
         let actual=Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
         let expected=Connection::open_in_memory().unwrap();
-        // Fresh v1.87 stores add standing-send authority; recognize but never import it.
-        // Older pins remain accepted; decisions and source execution results are never imported.
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-v186.sql")).unwrap();
-        expected.execute_batch("ALTER TABLE approvals ADD COLUMN execution_result TEXT;").unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-edit-replies-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-b5-v187.sql")).unwrap();
+        expected.execute_batch(APPROVALS_V189_CATALOG).unwrap();
         assert_eq!(schema(&actual),schema(&expected));
 
         let path=home.path().join("sessions.db");
@@ -777,9 +787,8 @@ mod tests {
         drop(crate::autopilot_store::AutopilotStore::open(home.path()).unwrap());
         let actual=Connection::open(duduclaw_core::private_sqlite::private_db_path(home.path(), "autopilot.db")).unwrap();
         let expected=Connection::open_in_memory().unwrap();
-        // Fresh stores use v1.86: v1.82 plus rule extensions and durable runs.
-        // v1793 and v182 remain pinned for older imports.
-        expected.execute_batch(include_str!("../../duduclaw-import/src/autopilot-v186.sql")).unwrap();
+        // Pin the source-local approval handoff receipts and durable runs.
+        expected.execute_batch(AUTOPILOT_V189_CATALOG).unwrap();
         assert!(include_str!("../../duduclaw-import/src/autopilot-v186.sql")
             .replace("\r\n", "\n").contains(crate::autopilot_store::RUNS_SCHEMA_SQL));
         assert!(include_str!("../../duduclaw-import/src/autopilot-v186.sql")
@@ -804,13 +813,7 @@ mod tests {
         drop(crate::approval::ApprovalStore::open(fresh_home.path()).unwrap());
         let fresh = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(fresh_home.path())).unwrap();
         let expected = Connection::open_in_memory().unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-v186.sql")).unwrap();
-        expected.execute_batch("ALTER TABLE approvals ADD COLUMN execution_result TEXT;").unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-edit-replies-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-b5-v187.sql")).unwrap();
+        expected.execute_batch(APPROVALS_V189_CATALOG).unwrap();
         assert_eq!(schema(&fresh), schema(&expected));
         for catalog in [include_str!("../../duduclaw-import/src/approvals-v1793.sql"),
             include_str!("../../duduclaw-import/src/approvals-v180.sql"),
@@ -840,7 +843,7 @@ mod tests {
                 .map(Result::unwrap).collect()
         }
         let expected = Connection::open_in_memory().unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/autopilot-v186.sql")).unwrap();
+        expected.execute_batch(AUTOPILOT_V189_CATALOG).unwrap();
         let fresh_home = tempfile::tempdir().unwrap();
         drop(crate::autopilot_store::AutopilotStore::open(fresh_home.path()).unwrap());
         let fresh = Connection::open(duduclaw_core::private_sqlite::private_db_path(fresh_home.path(), "autopilot.db")).unwrap();

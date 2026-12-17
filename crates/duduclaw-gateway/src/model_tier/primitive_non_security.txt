@@ -639,11 +639,11 @@ duduclaw-gateway/agent_hook_installer.rs::ensure_agent_hook_settings#1|non-secur
 duduclaw-gateway/agent_hook_installer.rs::remove_legacy_data_file_guard_script#1|non-security|State/file publication; no model or process terminal|ecc9160abf9e005e|publication:remove_file=1
 duduclaw-gateway/agent_hook_installer.rs::write_grok_guard_hooks#1|non-security|State/file publication; no model or process terminal|a1615be432276208|publication:remove_file=1,publication:rename=1,publication:write=1
 duduclaw-gateway/approval/action_grant.rs::verify_and_consume#1|non-security|SQLite execute; database mutation only|185e4b3d1adb4b93|transport:execute=2
-duduclaw-gateway/approval/ag_ui.rs::decide_ag_ui_batch#1|non-security|SQLite execute; database mutation only|70ca77415752182c|transport:execute=1
+duduclaw-gateway/approval/ag_ui.rs::decide_ag_ui_batch#1|non-security|SQLite execute; database mutation only|5d5ccb05e54d493a|transport:execute=1
 duduclaw-gateway/approval/autopilot_consume.rs::consume_autopilot_approval#1|non-security|SQLite execute; database mutation only|171348ae48651a4e|transport:execute=2
 duduclaw-gateway/approval/binding.rs::consume_approved#1|non-security|SQLite execute; database mutation only|86c7b3326909c149|transport:execute=2
 duduclaw-gateway/approval/binding.rs::invalidate_request#1|non-security|SQLite execute; database mutation only|69018f60aee50d23|transport:execute=1
-duduclaw-gateway/approval/binding.rs::resolve_bound#1|non-security|SQLite execute; database mutation only|b3ee16870462cd9c|transport:execute=1
+duduclaw-gateway/approval/binding.rs::resolve_bound#1|non-security|SQLite execute; database mutation only|c6eb28e69d54dfcb|transport:execute=1
 duduclaw-gateway/approval/broker.rs::expire_stale#1|non-security|Rust task/thread scheduling; no model or OS process terminal|7e1a10d052ddb557|transport:spawn=1
 duduclaw-gateway/approval/broker.rs::keep_decision_lease#1|non-security|Rust task/thread scheduling; no model or OS process terminal|e597225e958355e6|transport:spawn=1
 duduclaw-gateway/approval/broker.rs::with_live_write#1|non-security|State/file publication; no model or process terminal|51126a7bce0ae6b0|publication:write=1
@@ -666,6 +666,13 @@ duduclaw-gateway/approval/chat_admin/step_up/store.rs::void_totp#1|non-security|
 duduclaw-gateway/approval/chat_admin/sync.rs::spawn_expire#1|non-security|Rust task/thread scheduling; no model or OS process terminal|d8c4badb436046d8|transport:spawn=1
 duduclaw-gateway/approval/chat_admin/sync.rs::spawn_owner_sync#1|non-security|Rust task/thread scheduling; no model or OS process terminal|d855681451ec1439|transport:spawn=1
 duduclaw-gateway/approval/decision_service/files_org.rs::spawn_mirror_recovery#1|non-security|Rust task/thread scheduling; no model or OS process terminal|a8ea4a1fcdf8a1ae|transport:spawn=1
+duduclaw-gateway/approval/lifecycle.rs::ack_rule_event#1|non-security|Acknowledges the exact event in a local parameterized SQLite update|081f242487e3f04b|transport:execute=1,transport:status=1
+duduclaw-gateway/approval/lifecycle.rs::install_schema#1|non-security|Installs fixed local SQLite DDL and rejects an unexpected schema|4cc434d80a6f767c|transport:execute=2
+duduclaw-gateway/approval/lifecycle.rs::live_card_in#1|non-security|Reads the local receipt for the exact approval, agent, lifecycle phase and origin|f084f6c6a3c0e9c3|transport:status=1
+duduclaw-gateway/approval/lifecycle.rs::record_creation#1|non-security|Records a local creation receipt tied to the pending approval, kind and agent|825eddff9aa2f3e1|transport:execute=2
+duduclaw-gateway/approval/lifecycle.rs::record_turn_origin#1|non-security|Records an origin only against an existing local creation receipt|87fa5f88fd1d8947|transport:execute=1
+duduclaw-gateway/approval/lifecycle.rs::resolve#1|non-security|Persists decisions locally and requires the creation receipt for non-legacy requests|70e2b280b50e8f09|transport:execute=1,transport:status=2
+duduclaw-gateway/approval/lifecycle.rs::status#2|non-security|Reads the state of a local approval enum|0d732c12953cd734|transport:status=1
 duduclaw-gateway/approval/live_events.rs::insert_quarantine_creation_event#1|non-security|SQLite execute; database mutation only|e15122274d76cd4f|transport:execute=1
 duduclaw-gateway/approval/operations.rs::attach_tasks#1|non-security|SQLite execute; database mutation only|d99bafe6c01297ae|transport:execute=1
 duduclaw-gateway/approval/operations.rs::begin_execution#1|non-security|SQLite execute; database mutation only|004e6bbd39f53e1f|transport:execute=1
@@ -683,7 +690,7 @@ duduclaw-gateway/approval/standing_send/issuance.rs::in_transaction#1|non-securi
 duduclaw-gateway/approval/standing_send/lifecycle.rs::dispatch#1|non-security|Rust task/thread scheduling; no model or OS process terminal|a8457d34b3dbfacd|transport:spawn=1
 duduclaw-gateway/approval/standing_send/lifecycle.rs::invalidate_hold#1|non-security|SQLite execute; database mutation only|5b5676ea693c6fee|transport:execute=1
 duduclaw-gateway/approval/standing_send/lifecycle.rs::refresh_locked#1|non-security|SQLite execute; database mutation only|98cb45575e45f611|transport:execute=1
-duduclaw-gateway/approval/standing_send/matcher.rs::decide_in_transaction#1|non-security|SQLite execute; database mutation only|dadad57fa8b670ac|transport:execute=2
+duduclaw-gateway/approval/standing_send/matcher.rs::decide_in_transaction#1|non-security|SQLite execute; database mutation only|9b4a8526bb41dfd0|transport:execute=2
 duduclaw-gateway/approval/standing_send/store.rs::create#1|non-security|SQLite execute; database mutation only|52c1d6401eb8d3a4|transport:execute=1
 duduclaw-gateway/approval/standing_send/store.rs::expire#1|non-security|SQLite execute; database mutation only|d51dedcb51c46637|transport:execute=1
 duduclaw-gateway/approval/standing_send/store.rs::insert_use#1|non-security|SQLite execute; database mutation only|078efc76c6a77c2f|transport:execute=1
@@ -691,11 +698,11 @@ duduclaw-gateway/approval/standing_send/store.rs::record_message#1|non-security|
 duduclaw-gateway/approval/standing_send/store.rs::revoke#1|non-security|SQLite execute; database mutation only|b2a92134c14362eb|transport:execute=1
 duduclaw-gateway/approval/standing_send/store.rs::suspend#1|non-security|SQLite execute; database mutation only|2110b8ec9b8722e9|transport:execute=1
 duduclaw-gateway/approval/store.rs::claim_reminder#1|non-security|SQLite execute; database mutation only|7590b4ada4eb5c19|transport:execute=1
-duduclaw-gateway/approval/store.rs::decide_if_pending_inner#1|non-security|SQLite execute; database mutation only|359a348f935a2ce0|transport:execute=1
-duduclaw-gateway/approval/store.rs::decide_leased_inner#1|non-security|SQLite execute; database mutation only|83ad0713d8151c18|transport:execute=1
+duduclaw-gateway/approval/store.rs::decide_if_pending_inner#1|non-security|SQLite execute; database mutation only|46f89cfc1fb0c339|transport:execute=1
+duduclaw-gateway/approval/store.rs::decide_leased_inner#1|non-security|SQLite execute; database mutation only|dd96b1ffa992722b|transport:execute=1
 duduclaw-gateway/approval/store.rs::extend_lease#1|non-security|SQLite execute; database mutation only|1c77d710339efe7c|transport:execute=1
-duduclaw-gateway/approval/store.rs::init_schema#1|non-security|SQLite execute; database mutation only|22f3574fd3979276|transport:execute=1
-duduclaw-gateway/approval/store.rs::insert_row#1|non-security|SQLite execute; database mutation only|1f3b5110a064513c|transport:execute=6
+duduclaw-gateway/approval/store.rs::init_schema#1|non-security|SQLite execute; database mutation only|2f8b2ea199611cad|transport:execute=1
+duduclaw-gateway/approval/store.rs::insert_row#1|non-security|SQLite execute; database mutation only|190feb4d04419d42|transport:execute=6
 duduclaw-gateway/approval/store.rs::invalidate_unbound_cards#1|non-security|SQLite execute; database mutation only|a7f02f567f57ed07|transport:execute=1
 duduclaw-gateway/approval/store.rs::migrate#1|non-security|SQLite execute; database mutation only|6be56c3e2f1064df|transport:execute=2
 duduclaw-gateway/approval/store.rs::open_private_sqlite_at#1|non-security|State/file publication; no model or process terminal|5646efa2c8196910|publication:create_new=1,publication:write=1
@@ -706,7 +713,7 @@ duduclaw-gateway/approval/store.rs::set_execution_result_once#1|non-security|SQL
 duduclaw-gateway/approval/store.rs::set_notify_target#1|non-security|SQLite execute; database mutation only|5ecfbc708e0643f6|transport:execute=1
 duduclaw-gateway/approval/store.rs::take_lease#1|non-security|SQLite execute; database mutation only|fe3b1df2b97ffee7|transport:execute=1
 duduclaw-gateway/approval/turn_origin.rs::sweep_tombstones#1|non-security|SQLite execute; database mutation only|05e4fcedd51ca1ff|transport:execute=2
-duduclaw-gateway/approval/turn_origin.rs::withdraw_turn_for_principal#1|non-security|SQLite execute; database mutation only|80b6849c7f19909d|transport:execute=2
+duduclaw-gateway/approval/turn_origin.rs::withdraw_turn_for_principal#1|non-security|SQLite execute; database mutation only|8f821e2e0941bd7b|transport:execute=1
 duduclaw-gateway/approval/workflow_grants.rs::attach_workflow_reader#1|non-security|SQLite execute; database mutation only|2a62fbbb81ce43a6|transport:execute=1
 duduclaw-gateway/approval/workflow_grants.rs::prepare_granted_operation#1|non-security|SQLite execute; database mutation only|1a000e942651fe10|transport:execute=1
 duduclaw-gateway/approval/workflow_grants/migration.rs::migrate_workflow_authority#1|non-security|SQLite execute; database mutation only|467d1433f6d71a83|transport:execute=2
@@ -734,19 +741,18 @@ duduclaw-gateway/auth_outage.rs::record_outage_for_with_metadata#1|non-security|
 duduclaw-gateway/auth_outage.rs::record_recovery_for#1|non-security|State/file publication; no model or process terminal|8bd61d2e66c967d6|publication:remove_file=1
 duduclaw-gateway/auto_wiki_page.rs::list_auto_pages#1|non-security|State/file publication; no model or process terminal|7c0e32f931e791bb|publication:truncate=1
 duduclaw-gateway/auto_wiki_page.rs::try_consume_quota_detail#1|non-security|State/file publication; no model or process terminal|3a380028c8f978f0|publication:write=2
-duduclaw-gateway/autopilot_engine.rs::fire_matched_rule_delivery#1|non-security|Autopilot task scheduling through existing runtime dispatch gates; start_run is not an OS process primitive|bb02326640822368|transport:spawn=1,transport:start_run=1
-duduclaw-gateway/autopilot_engine.rs::run#1|non-security|Rust task/thread scheduling; no model or OS process terminal|43c45e67821acc56|transport:spawn=1
+duduclaw-gateway/autopilot_engine.rs::run#1|non-security|Rust task/thread scheduling; no model or OS process terminal|8ef6b768cd692794|transport:spawn=1
 duduclaw-gateway/autopilot_engine.rs::spawn_events_db_poll_ready#1|non-security|Rust task scheduling and in-process notifications; no model or OS process terminal|9d79665410e0c0d7|transport:send=2,transport:spawn=1
+duduclaw-gateway/autopilot_engine.rs::to_fields#1|non-security|Projects known local event fields into JSON without transport|35c2a022b442792f|transport:status=1
 duduclaw-gateway/autopilot_engine/approval_gate.rs::approval_notice#1|non-security|Rust task/thread scheduling; no model or OS process terminal|0c97bc54c615190e|transport:spawn=1
 duduclaw-gateway/autopilot_engine/approval_gate.rs::drive_notice_push#1|non-security|Rust task/thread scheduling; no model or OS process terminal|263a7ffd11e43228|transport:spawn=1
-duduclaw-gateway/autopilot_engine/runs.rs::announce_run_notice#1|non-security|Rust task/thread scheduling; no model or OS process terminal|d124630639e40201|transport:spawn=1
 duduclaw-gateway/autopilot_notify.rs::spawn_pause_collapse#1|non-security|Rust task/thread scheduling; no model or OS process terminal|b24d185491721162|transport:spawn=1
 duduclaw-gateway/autopilot_store.rs::append_history#1|non-security|SQLite execute; database mutation only|5a6ff20e5299d874|transport:execute=2
 duduclaw-gateway/autopilot_store.rs::claim_dispatch_notice_push#1|non-security|SQLite execute; database mutation only|e2c8d610c69b2535|transport:execute=1
 duduclaw-gateway/autopilot_store.rs::defer_dispatch_notice_push#1|non-security|SQLite execute; database mutation only|2f7c64f232c74d4f|transport:execute=1
 duduclaw-gateway/autopilot_store.rs::deny_dispatch_notice#1|non-security|SQLite execute; database mutation only|772a7df7615bf39b|transport:execute=1
 duduclaw-gateway/autopilot_store.rs::finish_dispatch_notice_push#1|non-security|SQLite execute; database mutation only|f9e6c3b229fb5cfb|transport:execute=1
-duduclaw-gateway/autopilot_store.rs::init_schema#1|non-security|SQLite execute; database mutation only|5d15c9f83aff251c|transport:execute=4
+duduclaw-gateway/autopilot_store.rs::init_schema#1|non-security|SQLite execute; database mutation only|585d52ce77cfb4a7|transport:execute=4
 duduclaw-gateway/autopilot_store.rs::insert_dispatch#1|non-security|SQLite execute; database mutation only|91076ed82e8b557e|transport:execute=1
 duduclaw-gateway/autopilot_store.rs::insert_rule#1|non-security|SQLite execute; database mutation only|6cfc2c7651488aee|transport:execute=1
 duduclaw-gateway/autopilot_store.rs::mark_dispatch_activity_done#1|non-security|SQLite execute; database mutation only|a3b77e85c96f890c|transport:execute=1
@@ -757,6 +763,11 @@ duduclaw-gateway/autopilot_store.rs::set_rule_extensions#1|non-security|SQLite e
 duduclaw-gateway/autopilot_store.rs::settle_dispatch#1|non-security|SQLite execute; database mutation only|28093e46117ceb4e|transport:execute=3
 duduclaw-gateway/autopilot_store.rs::transition_dispatch#1|non-security|SQLite execute; database mutation only|37d5467f4e538f8f|transport:execute=1
 duduclaw-gateway/autopilot_store.rs::update_rule_inner#1|non-security|SQLite execute; database mutation only|30020bc72d585a8d|transport:execute=1
+duduclaw-gateway/autopilot_store/approval_queue.rs::claim_approval_queue_receipt#1|non-security|Claims the exact receipt by SQLite CAS after checking persistent owner and active claim|7f35f282b97cfc84|transport:execute=2
+duduclaw-gateway/autopilot_store/approval_queue.rs::finish_handoff#1|non-security|Completes only the expected waiting or enqueued local run step by CAS|a883b8257f803641|transport:execute=3
+duduclaw-gateway/autopilot_store/approval_queue.rs::park_approval_handoff#1|non-security|Transitions the exact running step in an immediate SQLite transaction|37bd623d2d6aca4a|transport:execute=2
+duduclaw-gateway/autopilot_store/approval_queue.rs::seal_approval_message#1|non-security|Binds durable receipt material to the current run, step and lease|f861b8d9794b63d1|transport:execute=2
+duduclaw-gateway/autopilot_store/approval_queue.rs::update_approval_handoff#1|non-security|Checks the writer fence, exact message and process owner before updating the local queue|b889eb15b1ec692c|transport:execute=2
 duduclaw-gateway/autopilot_store/department.rs::remove_department_rule#1|non-security|SQLite execute; database mutation only|33570ffcd7370ea5|transport:execute=2
 duduclaw-gateway/autopilot_store/department.rs::write_department_rule#1|non-security|SQLite execute; database mutation only|3eea9e895b2232f2|transport:execute=1
 duduclaw-gateway/autopilot_store/runs.rs::append_step_history#1|non-security|SQLite execute; database mutation only|17a48c632f1c16db|transport:execute=1
@@ -766,15 +777,16 @@ duduclaw-gateway/autopilot_store/runs.rs::clear_run_notice_pending#1|non-securit
 duduclaw-gateway/autopilot_store/runs.rs::complete_step#1|non-security|SQLite execute; database mutation only|e352a72feab7f6b5|transport:execute=2
 duduclaw-gateway/autopilot_store/runs.rs::complete_wait_step#1|non-security|SQLite execute; database mutation only|202fd7af9cd0d5dc|transport:execute=2
 duduclaw-gateway/autopilot_store/runs.rs::deny_run_notice#1|non-security|SQLite execute; database mutation only|6d61f2b56d16f38e|transport:execute=1
-duduclaw-gateway/autopilot_store/runs.rs::insert_run#1|non-security|SQLite execute; database mutation only|e47efee9e95da86e|transport:execute=2
+duduclaw-gateway/autopilot_store/runs.rs::insert_run_with_admission#1|non-security|Admits a durable run under the same SQLite transaction as capacity and deduplication|a3d06bf2aa96e2eb|transport:execute=2
 duduclaw-gateway/autopilot_store/runs.rs::lease_run_notice_push#1|non-security|SQLite execute; database mutation only|a33548813ba28607|transport:execute=2
 duduclaw-gateway/autopilot_store/runs.rs::mark_step_running#2|non-security|SQLite execute; database mutation only|c35e559395f34da7|transport:execute=1
 duduclaw-gateway/autopilot_store/runs.rs::reclaim_expired_run#1|non-security|SQLite execute; database mutation only|9e6db6f658c4296f|transport:execute=1
 duduclaw-gateway/autopilot_store/runs.rs::record_run_notice_push#1|non-security|SQLite execute; database mutation only|083dfafb405c913a|transport:execute=1
 duduclaw-gateway/autopilot_store/runs.rs::reset_running_step#1|non-security|SQLite execute; database mutation only|a1427c278606ee04|transport:execute=1
 duduclaw-gateway/autopilot_store/runs.rs::resume_after_approval#1|non-security|SQLite execute; database mutation only|e931aedad6dcb1bd|transport:execute=2
+duduclaw-gateway/autopilot_store/runs.rs::retire_local_run_notice#1|non-security|Clears notice fields for settled local runs without sending notifications|6b0d1e928b373029|transport:execute=1
 duduclaw-gateway/autopilot_store/runs.rs::settle_claimed_run#1|non-security|SQLite execute; database mutation only|ff01a603b747c432|transport:execute=1
-duduclaw-gateway/autopilot_store/runs.rs::settle_unclaimed_run#1|non-security|SQLite execute; database mutation only|97a43739ad81f8bc|transport:execute=2
+duduclaw-gateway/autopilot_store/runs.rs::settle_unclaimed_run#1|non-security|SQLite execute; database mutation only|d062b587614a5c1d|transport:execute=2
 duduclaw-gateway/backup_restore.rs::clear_marker#1|non-security|State/file publication; no model or process terminal|e7b3842efe525f7d|publication:remove_file=1
 duduclaw-gateway/backup_restore.rs::extract_inner#1|non-security|State/file publication; no model or process terminal|bf174ab35250d2d1|publication:copy=1,publication:create=1
 duduclaw-gateway/backup_restore.rs::perform_pending_restore_swap_locked#1|non-security|State/file publication; no model or process terminal|6893d75ad627ddc8|publication:rename=2,publication:write=3
@@ -1077,7 +1089,7 @@ duduclaw-gateway/dispatcher.rs::poll_and_dispatch#1|non-security|Rust task/threa
 duduclaw-gateway/dispatcher.rs::poll_pending_taskspecs#1|non-security|Rust task/thread scheduling; no model or OS process terminal|7b4a63ffb65d5f16|transport:spawn=1
 duduclaw-gateway/dispatcher.rs::redact_channel_paths#1|non-security|State/file publication; no model or process terminal|170abec53baa5fb8|publication:truncate=1
 duduclaw-gateway/dispatcher.rs::reforward_message#1|non-security|SQLite execute; database mutation only|f33fe7466c273310|transport:execute=1
-duduclaw-gateway/dispatcher.rs::start_agent_dispatcher_with_crypto#1|non-security|Rust task/thread scheduling; no model or OS process terminal|2a3045c2f0ecd053|transport:spawn=1
+duduclaw-gateway/dispatcher.rs::start_agent_dispatcher_with_crypto#1|non-security|Rust task/thread scheduling; no model or OS process terminal|097db41a546ddff4|transport:spawn=1
 duduclaw-gateway/display_bridge.rs::call_raw_at#1|non-security|State/file publication; no model or process terminal|95b027bd164a470e|publication:write_all=1
 duduclaw-gateway/display_bridge.rs::run_stub#1|non-security|Rust task/thread scheduling; no model or OS process terminal|8b8385772b97f23b|publication:bind=1,publication:write_all=1,transport:spawn=1
 duduclaw-gateway/distributor_brand/runtime.rs::atomic_private_write#1|non-security|State/file publication; no model or process terminal|dd8fa8e7067f9c96|publication:persist=1,publication:write_all=1
@@ -1636,6 +1648,7 @@ duduclaw-gateway/memory_privacy.rs::record_all#1|non-security|State/file publica
 duduclaw-gateway/memory_provenance.rs::bump_daily_count#1|non-security|State/file publication; no model or process terminal|b6ab5ded3ef42de6|publication:rename=1,publication:write=1
 duduclaw-gateway/message_queue.rs::ack#1|non-security|SQLite execute; database mutation only|af6072f88eb855c9|transport:execute=1
 duduclaw-gateway/message_queue.rs::cancel_pending_turn#1|non-security|SQLite execute; database mutation only|689428e9234b2ecc|transport:execute=1
+duduclaw-gateway/message_queue.rs::claim_approval_pending#1|non-security|Checks the exact execution material and retry state before a local SQLite CAS|201743aebe40e537|transport:execute=1
 duduclaw-gateway/message_queue.rs::claim_pending#1|non-security|SQLite execute; database mutation only|14b22098eb4d33e2|transport:execute=1
 duduclaw-gateway/message_queue.rs::cleanup_stale_callbacks#1|non-security|SQLite execute; database mutation only|4df8f9d51117ba14|transport:execute=1
 duduclaw-gateway/message_queue.rs::complete#1|non-security|SQLite execute; database mutation only|6b874ccbe0f32f12|transport:execute=1

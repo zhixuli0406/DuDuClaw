@@ -179,7 +179,7 @@ impl MethodHandler {
     }
 
     pub(crate) async fn handle_autopilot_runs_cancel(&self, params: Value, ctx: &UserContext) -> WsFrame {
-        use crate::autopilot_store::{RUN_PENDING, RUN_WAITING, RUN_AWAITING_APPROVAL};
+        use crate::autopilot_store::{RUN_PENDING, RUN_WAITING, RUN_AWAITING_APPROVAL, RUN_AWAITING_HANDOFF};
         let Some(run_id) = params.get("run_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
             return WsFrame::error_response("", "run_id is required and must be a non-empty string");
         };
@@ -192,7 +192,7 @@ impl MethodHandler {
             Ok(None) => return WsFrame::error_response("", &format!("Run not found: {run_id}")),
             Err(error) => return WsFrame::error_response("", &format!("get autopilot run: {error}")),
         };
-        if !matches!(run.state.as_str(), RUN_PENDING | RUN_WAITING | RUN_AWAITING_APPROVAL) {
+        if !matches!(run.state.as_str(), RUN_PENDING | RUN_WAITING | RUN_AWAITING_APPROVAL | RUN_AWAITING_HANDOFF) {
             return autopilot_run_cancel_refused(&run.state);
         }
         let detail = format!("由 {} 取消", ctx.user_id);
@@ -375,7 +375,8 @@ fn wrap_rule_action_if_needed(row: &mut AutopilotRuleRow) -> Result<(), String> 
     let action: Value = serde_json::from_str(&row.action).map_err(|_| "invalid action JSON")?;
     let has_params = action.get("type").and_then(Value::as_str) == Some("run_skill")
         && action.get("params").is_some();
-    if has_params || row.active_window.is_some() || row.run_policy.is_some() || row.owner_department.is_some() {
+    if has_params || row.active_window.is_some() || row.run_policy.is_some() || row.owner_department.is_some()
+        || crate::approval::lifecycle::is_trigger(&row.trigger_event) {
         row.action = wrap_in_steps_envelope(action).to_string();
     }
     Ok(())

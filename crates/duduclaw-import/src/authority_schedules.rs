@@ -23,12 +23,15 @@ pub(super) fn sqlite(input: impl Read, wal: Option<&mut dyn Read>, builder: &mut
     // The reviewed workflow authority trigger has more than 32 comparisons.
     if workflow { conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_EXPR_DEPTH, 128)?; }
     check_sqlite(&conn)?;
-    // Autopilot: v1.79.3, v1.82 (approval ledger), or v1.86 (durable runs).
+    // Autopilot catalogs include the v1.89 approval queue dispatch receipts.
     // Ledgers, runs and steps are never authorized for reading. Exact match only.
     let catalogs: &[&str] = if workflow {
         &[include_str!("workflow-v1793.sql")]
     } else {
-        &[include_str!("autopilot-v1793.sql"), include_str!("autopilot-v182.sql"), include_str!("autopilot-v186.sql")]
+        &[include_str!("autopilot-v1793.sql"), include_str!("autopilot-v182.sql"), include_str!("autopilot-v186.sql"),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql")),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql"),
+                include_str!("autopilot-approval-handoff-v189.sql"))]
     };
     let actual = crate::sqlite::schema(&conn)?;
     let mut matched = false;
@@ -155,6 +158,28 @@ mod tests {
                 'SECRET-DEDUPE','SECRET-FROZEN','SECRET-DIGEST','awaiting','now','now','SECRET-RUN',0);");
         let proposals = extract(&request(SourceKind::AuthorityAutopilotSqlite), std::fs::File::open(file.path()).unwrap(), None).unwrap();
         inert(&proposals, 1);
+    }
+    #[test]
+    fn authority_autopilot_v189_does_not_import_approval_queue_or_handoff_owners() {
+        for schema in [
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql")),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql"),
+                include_str!("autopilot-approval-handoff-v189.sql")),
+        ] {
+            let file = db(schema, "INSERT INTO autopilot_rules(id,name,trigger_event,action,created_at)
+                VALUES ('a','Approval rule','approval_created','SECRET-ACTION','now');
+                INSERT INTO autopilot_approval_queue VALUES ('SECRET-MESSAGE','SECRET-RUN',0,'SECRET-KEY',
+                    'now','SECRET-HASH','SECRET-AGENT','delegate','SECRET-PROJECTION',NULL,NULL,1);");
+            if schema.contains("CREATE TABLE IF NOT EXISTS autopilot_approval_handoff_owners") {
+                rusqlite::Connection::open(file.path()).unwrap().execute_batch(
+                    "INSERT INTO autopilot_approval_handoff_owners VALUES ('SECRET-MESSAGE','SECRET-OWNER');
+                     PRAGMA wal_checkpoint(TRUNCATE);",
+                ).unwrap();
+            }
+            let proposals = extract(&request(SourceKind::AuthorityAutopilotSqlite),
+                std::fs::File::open(file.path()).unwrap(), None).unwrap();
+            inert(&proposals, 1);
+        }
     }
     #[test]
     fn authority_workflow_proposes_latest_revisions_without_old_acceptance_or_grants() {

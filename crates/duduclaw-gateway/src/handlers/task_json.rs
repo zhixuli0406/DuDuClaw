@@ -230,6 +230,8 @@ pub(crate) const AUTOPILOT_CREATE_TRIGGER_EVENTS: &[&str] = &[
     // webhook deliveries accepted by `crate::mcp_events`.
     "mcp_event",
     "drive_file",
+    "approval_created",
+    "approval_resolved",
 ];
 
 /// Trigger events still accepted on stored rules (update / re-validation) but
@@ -581,6 +583,7 @@ pub(crate) fn validate_autopilot_rule_for_save(home: &Path, rule: &AutopilotRule
     validate_drive_file_rule(home, rule)?;
     let action: Value = serde_json::from_str(&rule.action).map_err(|_| "invalid action JSON")?;
     validate_autopilot_action(&action)?;
+    crate::autopilot_scope::validate_approval_rule(rule, &action)?;
     if (rule.active_window.is_some() || rule.run_policy.is_some() || rule.owner_department.is_some())
         && action.get("type").and_then(Value::as_str) != Some("steps") {
         return Err("rule extensions require a steps envelope".into());

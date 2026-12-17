@@ -451,6 +451,12 @@ pub fn rule_revision_hash(rule: &AutopilotRuleRow) -> String {
     if let Some(value) = &rule.active_window { body["active_window"] = parse(value); }
     if let Some(value) = &rule.run_policy { body["run_policy"] = parse(value); }
     if let Some(value) = &rule.owner_department { body["owner_department"] = Value::String(value.clone()); }
+    if crate::approval::lifecycle::is_trigger(&rule.trigger_event) {
+        body["created_at"] = json!(rule.created_at);
+        body["updated_at"] = json!(rule.updated_at);
+        body["created_by_user_id"] = json!(rule.created_by_user_id);
+        body["updated_by_user_id"] = json!(rule.updated_by_user_id);
+    }
     digest_value(&body)
 }
 

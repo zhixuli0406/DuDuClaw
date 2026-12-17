@@ -44,7 +44,8 @@ impl MethodHandler {
         if method == "autopilot.template_fields" {
             if params.get("sequence").is_some()
                 || !params.get("trigger_event").and_then(Value::as_str).is_some_and(|trigger|
-                    matches!(trigger, "task_created" | "task_updated" | "task_status_changed"))
+                    matches!(trigger, "task_created" | "task_updated" | "task_status_changed")
+                        || crate::approval::lifecycle::is_trigger(trigger))
             {
                 return WsFrame::error_response("", DENIED);
             }

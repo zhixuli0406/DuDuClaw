@@ -272,6 +272,7 @@ impl ApprovalStore {
         if !has_proof_id {
             conn.execute("ALTER TABLE chat_admin_cards ADD COLUMN proof_id TEXT", []).map_err(|e| e.to_string())?;
         }
+        super::lifecycle::install_schema(conn)?;
         commit_live_write(tx)
     }
 
@@ -553,6 +554,7 @@ impl ApprovalStore {
                                    SELECT 1 FROM cancelled_approval_turns WHERE session_id=?2 AND turn_id=?3)",
                                 params![rec.id.as_str(), session, turn],
                             ).map_err(|e| e.to_string())?;
+                            super::lifecycle::record_turn_origin(&tx, &rec.id, session, turn)?;
                         } else {
                             // A legitimate unscoped caller also owns this card;
                             // no individual turn may withdraw its shared request.
@@ -620,6 +622,12 @@ impl ApprovalStore {
                     "INSERT OR IGNORE INTO approval_turn_origins(approval_id, session_id, turn_id) VALUES (?1, ?2, ?3)",
                     params![rec.id.as_str(), session, turn],
                 ).map_err(|e| format!("insert approval origin: {e}"))?;
+            }
+            if inserted && self.db_path.is_some() {
+                super::lifecycle::record_creation(&tx, rec)?;
+                if let Some((session, turn)) = &origin {
+                    super::lifecycle::record_turn_origin(&tx, &rec.id, session, turn)?;
+                }
             }
             if inserted && quarantine_bus.is_some() {
                 Self::insert_quarantine_creation_event(&tx, rec)?;
@@ -854,6 +862,7 @@ impl ApprovalStore {
             if n > 0 && let Some(entry) = ledger {
                 chat_admin::ledger::insert_and_consume(&tx, id, status.is_granted(), entry, decided_at)?;
             }
+            if n == 1 { super::lifecycle::record_resolution(&tx, id, status)?; }
             duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
             commit_live_write(tx)?;
             (n, rec)
@@ -989,6 +998,7 @@ impl ApprovalStore {
             if n > 0 && let Some(entry) = ledger {
                 chat_admin::ledger::insert_and_consume(&tx, id, status.is_granted(), entry, decided_at)?;
             }
+            if n == 1 { super::lifecycle::record_resolution(&tx, id, status)?; }
             commit_live_write(tx)?;
             (n, rec)
         };
