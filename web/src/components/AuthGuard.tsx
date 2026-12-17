@@ -11,6 +11,7 @@ import { ErrorState } from '@/components/mds/error-state';
 import { hasMinRole } from '@/lib/roles';
 import { browserWatchReturn } from '@/lib/browser-watch-return';
 import { memberNotificationReturn } from '@/lib/member-notification-link';
+import { PushRevocationNotice } from '@/components/PushRevocationNotice';
 
 /** The account-settings tab that owns self-service password change (the only
  *  RPC a `must_change_password` account may call besides `users.me`). Kept as
@@ -66,6 +67,7 @@ function ConnectingSpinner() {
 export function AuthGuard() {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const initialized = useAuthStore((s) => s.initialized);
+  const pushRevocationPending = useAuthStore((s) => s.pushRevocationPending);
   const loadFromStorage = useAuthStore((s) => s.loadFromStorage);
   const wsState = useConnectionStore((s) => s.state);
   const everAuthenticated = useConnectionStore((s) => s.everAuthenticated);
@@ -85,6 +87,8 @@ export function AuthGuard() {
       loadFromStorage();
     }
   }, [initialized, loadFromStorage]);
+
+  if (pushRevocationPending) return <PushRevocationNotice />;
 
   // 1. Auth store still resolving the stored refresh-token → first-paint spinner.
   if (!initialized) {

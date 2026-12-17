@@ -242,7 +242,7 @@ mod runs_rpc;
 mod runs_live;
 mod chat_sessions_rpc;
 mod chat_threads_rpc;
-mod member_notifications_rpc;
+pub(crate) mod member_notifications_rpc;
 mod owner_asks_rpc;
 mod bound_history_rpc;
 mod bound_runs_rpc;

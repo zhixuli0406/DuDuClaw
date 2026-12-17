@@ -2115,6 +2115,7 @@ dependencies = [
  "duduclaw-spawnd",
  "duduclaw-sysd",
  "duduclaw-updated",
+ "ece",
  "ed25519-dalek",
  "flate2",
  "fs2",
@@ -2122,6 +2123,7 @@ dependencies = [
  "hex",
  "hmac",
  "hostname",
+ "httpdate",
  "image",
  "jieba-rs",
  "jsonwebtoken",
@@ -2130,6 +2132,7 @@ dependencies = [
  "mdns-sd",
  "minisign-verify",
  "nix 0.29.0",
+ "openssl",
  "openssl-sys",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2771,6 +2774,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a8bfa975b1aec2145850fcaa1c6fe269a16578c44705a532ae3edc92b8881c7"
 dependencies = [
  "cipher",
+]
+
+[[package]]
+name = "ece"
+version = "2.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2467bac73e5a36d75e16cab0fa8d40676f075db6afde7d78b35f033e1f66e37"
+dependencies = [
+ "base64 0.22.1",
+ "byteorder",
+ "hex",
+ "hkdf",
+ "lazy_static",
+ "once_cell",
+ "openssl",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

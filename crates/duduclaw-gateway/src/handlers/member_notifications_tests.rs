@@ -363,6 +363,119 @@ async fn member_notifications_rechecks_department_source_tenant_and_live_access(
 }
 
 #[tokio::test]
+async fn web_push_admission_rechecks_inbox_authority_and_first_read() {
+    let f = Fixture::new();
+    let (gateway, sessions) = f.gateway().await;
+    crate::team_edition::record(f.home.path(), duduclaw_core::EditionProfile::Enterprise);
+    let conversation = f.conversation(&sessions, "push").await;
+    let rc = gateway.reply_ctx.read().await.clone().unwrap();
+    let tenant = f.db.isolation_tenant_id().unwrap();
+    let session = uuid::Uuid::new_v4().to_string();
+    let revoked_session = uuid::Uuid::new_v4().to_string();
+    f.db.remember_create(
+        &f.member.user_id, f.member.credential_epoch, &revoked_session, "Test device", None, 1,
+        chrono::Utc::now().timestamp(), false, |_, _, _| Ok(()),
+    ).unwrap();
+    let send = || gateway.handle("member_notifications.send", f.send(), &f.admin);
+    let receipts = [ok(send().await), ok(send().await), ok(send().await)];
+    let scope = |index: usize| PushScope {
+        tenant: &tenant,
+        member: &f.member.user_id,
+        session: &session,
+        epoch: f.member.credential_epoch,
+        department: Some("sales"),
+        id: receipts[index]["id"].as_str().unwrap(),
+        expires: chrono::Utc::now().timestamp() + 60,
+    };
+    let [eligible, processed, canceled] = [0, 1, 2].map(scope);
+
+    assert_eq!(admit_push(&rc, &f.db, &eligible, || Ok(1)).await.unwrap(), Some(1));
+    {
+        struct RestoreProtected(Option<bool>);
+        impl Drop for RestoreProtected {
+            fn drop(&mut self) {
+                crate::isolation_label_stores::TEST_PROTECTED.with(|flag| flag.set(self.0));
+            }
+        }
+
+        let directory = f.home.path().join("migration-authority");
+        std::fs::create_dir_all(&directory).unwrap();
+        let index = directory.join("apply.db");
+        std::fs::write(&index, b"unavailable lifecycle index").unwrap();
+        let _protected = RestoreProtected(
+            crate::isolation_label_stores::TEST_PROTECTED.with(|flag| flag.replace(Some(true))),
+        );
+        assert_eq!(
+            admit_push(&rc, &f.db, &eligible, || panic!("source must be available"))
+                .await
+                .unwrap(),
+            None::<()>,
+        );
+        std::fs::remove_file(index).unwrap();
+    }
+    assert_eq!(admit_push(&rc, &f.db, &eligible, || Ok(1)).await.unwrap(), Some(1));
+    let logged_out = PushScope { session: &revoked_session, ..scope(0) };
+    assert_eq!(admit_push(&rc, &f.db, &logged_out, || Ok(1)).await.unwrap(), Some(1));
+    f.db.remember_revoke(&f.member.user_id, Some(&revoked_session)).unwrap();
+    assert_eq!(admit_push(&rc, &f.db, &logged_out, || panic!("must deny")).await.unwrap(), None::<()>);
+    for read in [true, false] {
+        ok(gateway.handle("member_notifications.set_read", json!({"id":processed.id,"read":read}), &f.member).await);
+    }
+    ok(gateway.handle("member_notifications.cancel", json!({"id":canceled.id}), &f.admin).await);
+    for scope in [&processed, &canceled] {
+        assert_eq!(admit_push(&rc, &f.db, scope, || panic!("must deny")).await.unwrap(), None::<()>);
+    }
+
+    f.db.unbind_agent(&f.member.user_id, "sales").unwrap();
+    assert_eq!(admit_push(&rc, &f.db, &eligible, || panic!("must deny")).await.unwrap(), None::<()>);
+    f.db.bind_agent(&f.member.user_id, "sales", AccessLevel::Operator).unwrap();
+    sessions.acquire().await.execute("UPDATE sessions SET archived_at=last_active WHERE id=?1", [&conversation]).unwrap();
+    assert_eq!(admit_push(&rc, &f.db, &eligible, || panic!("must deny")).await.unwrap(), None::<()>);
+}
+
+#[tokio::test]
+async fn web_push_reloads_credentials_and_department_inside_delivery_fence() {
+    use std::{future::{Future, poll_fn}, task::Poll};
+
+    let f = Fixture::new();
+    let (gateway, sessions) = f.gateway().await;
+    crate::team_edition::record(f.home.path(), duduclaw_core::EditionProfile::Enterprise);
+    f.conversation(&sessions, "push-stale-acl").await;
+    let receipt = ok(gateway.handle("member_notifications.send", f.send(), &f.admin).await);
+    let rc = gateway.reply_ctx.read().await.clone().unwrap();
+    let tenant = f.db.isolation_tenant_id().unwrap();
+    let session = uuid::Uuid::new_v4().to_string();
+    let scope = PushScope {
+        tenant: &tenant, member: &f.member.user_id, session: &session, epoch: f.member.credential_epoch,
+        department: Some("sales"), id: receipt["id"].as_str().unwrap(),
+        expires: chrono::Utc::now().timestamp() + 60,
+    };
+    for change_department in [true, false] {
+        let generation = f.db.live_user_context(scope.member).unwrap().unwrap().acl_generation;
+        // The engaged registry writer parks the admission future after its
+        // initial account reads and before it acquires the DB write fences.
+        let registry = rc.registry.write().await;
+        let mut claim = std::pin::pin!(admit_push(&rc, &f.db, &scope, || panic!("stale authority")));
+        poll_fn(|cx| {
+            assert!(claim.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        if change_department {
+            f.db.set_department(scope.member, Some("engineering")).unwrap();
+        } else {
+            let writer = rusqlite::Connection::open(f.home.path().join("users.db")).unwrap();
+            writer.execute("UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=?1", [scope.member]).unwrap();
+        }
+        assert_eq!(f.db.live_user_context(scope.member).unwrap().unwrap().acl_generation, generation);
+        drop(registry);
+        assert_eq!(claim.await.unwrap(), None::<()>);
+        if change_department {
+            f.db.set_department(scope.member, Some("sales")).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn member_notifications_refuses_untrusted_targets_and_non_dashboard_credentials() {
     let f = Fixture::new();
     let (gateway, sessions) = f.gateway().await;

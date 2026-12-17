@@ -242,8 +242,7 @@ duduclaw-core/process_tree.rs::spawn#2|process|Process launch/wait candidate; re
 duduclaw-core/process_tree.rs::spawn_class#2|process|Process launch/wait candidate; retained for sink review|65449fc0f9678beb|transport:spawn_class_bound=1
 duduclaw-core/process_tree.rs::spawn_guarded_class#1|process|Process launch/wait candidate; retained for sink review|a74f97788505b87f|transport:spawn=3
 duduclaw-core/root_key.rs::intake#1|process|Process launch/wait candidate; retained for sink review|5e54a702b1c92929|transport:spawn=1
-duduclaw-dashboard/lib.rs::index_handler#1|process|Process launch/wait candidate; retained for sink review|4805d8749b832c6e|transport:status=2
-duduclaw-dashboard/lib.rs::static_handler#1|process|Process launch/wait candidate; retained for sink review|2a19beb0df56dcd0|transport:status=2
+duduclaw-dashboard/lib.rs::index_handler#1|process|Process launch/wait candidate; retained for sink review|442107352b408468|transport:status=2
 duduclaw-db/source.rs::mysql_fetch#1|model-transport|Model/HTTP transport candidate; retained for sink review|0f2c8f0bf36a9cc6|transport:execute=2
 duduclaw-db/source.rs::pg_fetch#1|model-transport|Model/HTTP transport candidate; retained for sink review|cdc1663259d7e3a9|transport:execute=2
 duduclaw-desktop/activity_monitor.rs::start#1|process|Process launch/wait candidate; retained for sink review|b492efcd541d6bf0|transport:spawn=1
@@ -877,7 +876,7 @@ duduclaw-gateway/runtime_models.rs::pty_capture_model_menu#1|process|Process lau
 duduclaw-gateway/runtime_models.rs::run_probe_with_env#1|process|Process launch/wait candidate; retained for sink review|dff0f510013941be|transport:spawn=1
 duduclaw-gateway/server.rs::handle_first_run_network_status#1|process|Process launch/wait candidate; retained for sink review|2ab2b746df641ea5|transport:status=1
 duduclaw-gateway/server.rs::handle_socket#1|model-transport|Model/HTTP transport candidate; retained for sink review|8a8d311b40a1bffb|transport:send=31,transport:spawn=4
-duduclaw-gateway/server.rs::start_gateway#1|process|Process launch/wait candidate; retained for sink review|79792dc00ec6cee2|publication:bind=1,publication:remove_file=2,publication:write=1,transport:post=113,transport:send=4,transport:spawn=56
+duduclaw-gateway/server.rs::start_gateway#1|process|Process launch/wait candidate; retained for sink review|0345257a9a4b6a34|publication:bind=1,publication:remove_file=2,publication:write=1,transport:post=114,transport:send=4,transport:spawn=57
 duduclaw-gateway/server/files_snapshot.rs::office_preview#1|process|Process launch/wait candidate; retained for sink review|e526e2b3d7bcd4f2|transport:status=1
 duduclaw-gateway/server_company.rs::upload_route#1|model-transport|Model/HTTP transport candidate; retained for sink review|9b41c39f52f4a2c3|transport:post=1
 duduclaw-gateway/setup_token_wizard.rs::spawn_session#1|process|Process launch/wait candidate; retained for sink review|5c57d3253684b641|transport:spawn=2,transport:status=1
@@ -962,6 +961,12 @@ duduclaw-gateway/updater/macos_bundle.rs::signature_info#1|process|Process launc
 duduclaw-gateway/updater/macos_bundle.rs::verify#1|process|Process launch/wait candidate; retained for sink review|6dcce1baf893b5a5|transport:output=1
 duduclaw-gateway/vendor_budget.rs::gate_runtime#1|model-transport|Credential-aware vendor budget gate for primary dispatch and failover hops|82ffc1858a2b8f4d|transport:status=1
 duduclaw-gateway/web_fetch.rs::fetch_live#1|model-transport|Model/HTTP transport candidate; retained for sink review|00ef72b10b8c82c7|transport:send=1,transport:status=1
+duduclaw-gateway/web_push/mod.rs::process_job#1|model-transport|Web Push delivery after current source, recipient, device and configuration authorization and durable claim|3e1a5b1b64831c94|transport:complete=1,transport:send=1
+duduclaw-gateway/web_push/store.rs::activate#1|model-transport|Publishes proof-bound subscription endpoint and keys to authorize provider delivery|a6614c171568e268|transport:execute=1
+duduclaw-gateway/web_push/store.rs::reserve#1|model-transport|Mints the device cleanup capability used for scoped revocation proof and verification|4b246844321fdb50|transport:execute=2
+duduclaw-gateway/web_push/store.rs::vapid#1|model-transport|Mints and caches ES256 VAPID authorization for the pinned push provider|c51e59956c72897a|transport:execute=2
+duduclaw-gateway/web_push/transport.rs::prepare#1|model-transport|Web Push request construction using allowlisted provider, validated DNS and bounded HTTPS client|1a3fdfdd5698db91|transport:post=1
+duduclaw-gateway/web_push/transport.rs::send#1|model-transport|Web Push provider transfer using the already-prepared, DNS-pinned HTTPS request|9eba9877a963636f|transport:execute=1,transport:status=1
 duduclaw-gateway/webchat.rs::handle_chat_socket#1|model-transport|Model/HTTP transport candidate; retained for sink review|64ac8e3d9eefe2f0|transport:execute=1,transport:send=39,transport:spawn=3
 duduclaw-gateway/webchat/ag_ui.rs::handle#1|model-transport|Model/HTTP transport candidate; retained for sink review|8dea1d8e1ce4e7ed|transport:send=1,transport:spawn=4
 duduclaw-gateway/webchat/ag_ui.rs::router#1|model-transport|Model/HTTP transport candidate; retained for sink review|68f44cdcfc702409|transport:post=1

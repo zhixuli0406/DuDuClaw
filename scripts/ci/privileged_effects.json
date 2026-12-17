@@ -4,6 +4,22 @@
   "identity_semantics": "identity records current execution domain; target_identity is a pending migration destination. test/operator/host_service are inventory-only domains outside the native wire contract",
   "entries": [
     {
+      "symbol": "crates/duduclaw-gateway/src/backup_restore.rs::tests::web_push_backup_excludes_credentials_at_home_and_parent_roots",
+      "apis": { "command_constructor": 1, "terminal_status": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only tar of a temporary synthetic backup verifies Web Push credential exclusion from home and parent roots."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/web_push/tests.rs::web_push_reserve_retries_same_capability_without_using_extra_capacity",
+      "apis": { "terminal_spawn": 2 },
+      "effects": ["side_effect"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Two test-only scoped threads reserve the same synthetic SQLite device attempt to verify a single capability and quota charge."
+    },
+    {
       "symbol": "crates/duduclaw-gateway/src/admin_ai/execute_tests.rs::audit_uses_gateway_turn",
       "apis": { "command_constructor": 1, "terminal_output": 1 },
       "effects": ["process_spawn"],
