@@ -146,7 +146,7 @@ jobs:
           file: ${{ steps.recipe.outputs.file }}
           build-args: |
             CARGO_JOBS=${{ matrix.cargo_jobs }}
-            RELEASE_TEST_TRUST_CHECK=${{ (github.event.inputs.tag || github.ref_name) == 'v1.88.0' && 'v1.88.0' || '' }}
+            RELEASE_TEST_TRUST_CHECK=${{ needs.delivery-gate.outputs.asset_guard_tag == 'v1.88.0' && 'v1.88.0' || (needs.delivery-gate.outputs.asset_guard_tag != '' && 'enabled' || '') }}
           labels: |
             org.opencontainers.image.revision=${{ needs.delivery-gate.outputs.commit }}
             org.duduclaw.build-recipe-revision=${{ steps.recipe.outputs.commit }}
@@ -158,13 +158,13 @@ jobs:
       - name: Export digest
         shell: bash
         env:
-          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          DUDUCLAW_RELEASE_ASSET_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}
           BUILD_ARCH: ${{ matrix.arch }}
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/digests"
-          if [[ "$RELEASE_TAG" == v1.88.0 ]]; then
+          if [[ -n "$DUDUCLAW_RELEASE_ASSET_TAG" ]]; then
             [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
             printf '%s\n' "$IMAGE_DIGEST" > "${RUNNER_TEMP}/digests/$BUILD_ARCH"
           else
@@ -200,7 +200,7 @@ jobs:
           merge-multiple: true
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-        if: steps.meta.outputs.tag == 'v1.88.0'
+        if: needs.delivery-gate.outputs.asset_guard_tag != ''
         with:
           ref: ${{ needs.delivery-gate.outputs.commit }}
 
@@ -215,7 +215,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create multi-arch manifest
-        if: steps.meta.outputs.tag != 'v1.88.0'
+        if: needs.delivery-gate.outputs.asset_guard_tag == ''
         working-directory: ${{ runner.temp }}/digests
         run: |
           set -eu
@@ -225,15 +225,17 @@ jobs:
             -t "${IMAGE}:latest" \
             $(printf "${IMAGE}@sha256:%s " *)
 
-      - name: Tag the two verified v1.88.0 image digests
-        if: steps.meta.outputs.tag == 'v1.88.0'
+      - name: Tag the two verified image digests
+        if: needs.delivery-gate.outputs.asset_guard_tag != ''
         shell: bash
+        env:
+          DUDUCLAW_RELEASE_ASSET_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}
         run: |
           set -euo pipefail
           checked="$(python3 -I -B scripts/release_asset_guards.py image-digests "$RUNNER_TEMP/digests")"
           mapfile -t digests <<< "$checked"
           [[ ${#digests[@]} -eq 2 ]]
-          docker buildx imagetools create -t "${IMAGE}:v1.88.0" -t "${IMAGE}:latest" \
+          docker buildx imagetools create -t "${IMAGE}:$DUDUCLAW_RELEASE_ASSET_TAG" -t "${IMAGE}:latest" \
             "${IMAGE}@${digests[0]}" "${IMAGE}@${digests[1]}"
 
       - name: Inspect

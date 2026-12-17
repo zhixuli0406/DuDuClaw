@@ -163,7 +163,7 @@ RUN mkdir -p \
 RUN --mount=type=bind,source=.,target=/release-source \
     case "$RELEASE_TEST_TRUST_CHECK" in \
         "") ;; \
-        v1.88.0) python3 -I -B /release-source/scripts/refuse-test-license-build.py /usr/local/bin/duduclaw ;; \
+        v1.88.0|enabled) python3 -I -B /release-source/scripts/refuse-test-license-build.py /usr/local/bin/duduclaw ;; \
         *) exit 1 ;; \
     esac
 

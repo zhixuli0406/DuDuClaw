@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Verify the exact v1.88.0 archives and digest handoffs before publication."""
+"""Verify exact release archive bytes and digest handoffs before publication."""
 import argparse
 import base64
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -32,6 +33,13 @@ GUARD = sibling("release_test_guard", "refuse-test-license-build.py")
 VERSION = sibling("release_version_guard", "verify_release_marker.py")
 
 
+def guarded_tag(tag):
+    if not tag.startswith("v") or not VERSION.plain_version(tag[1:]):
+        raise ValueError("invalid release tag")
+    version = tuple(map(int, tag[1:].split(".")))
+    return tag if version >= (1, 88, 0) else ""
+
+
 def regular(path):
     if not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError(f"expected a regular release file: {path}")
@@ -53,7 +61,7 @@ def digest(source):
     return value.hexdigest()
 
 
-def verify_archive(archive):
+def verify_archive(archive, *, tag=TAG):
     if archive.name not in ARCHIVES:
         raise ValueError(f"unexpected release archive: {archive.name}")
     with regular(archive).open("rb") as source:
@@ -63,7 +71,7 @@ def verify_archive(archive):
     if bounded(checksum, 512).replace(b"\r\n", b"\n") != expected:
         raise ValueError(f"checksum does not identify the exact archive: {archive.name}")
     GUARD.reject_paths([archive])
-    VERSION.verify_archive(archive, TAG[1:])
+    VERSION.verify_archive(archive, tag[1:])
 
 
 def official_public_key():
@@ -74,28 +82,30 @@ def official_public_key():
     return keys[0]
 
 
-def verify_minisign(archive):
+def verify_minisign(archive, *, tag=TAG):
     path = archive.with_name(archive.name + ".minisig")
     lines = bounded(path).splitlines()
-    comment = f"trusted comment: duduclaw {TAG} {archive.name}".encode()
-    if len(lines) != 4 or lines[2] != comment:
+    comment = f"trusted comment: duduclaw {tag} {archive.name}".encode()
+    # Minisign 2 produces three lines; legacy signatures have four.
+    # The verifier, below, still authenticates the exact trusted comment.
+    if len(lines) not in (3, 4) or lines[2] != comment:
         raise ValueError(f"wrong signed minisign identity: {archive.name}")
     subprocess.run(["minisign", "-V", "-q", "-m", str(archive), "-x", str(path),
                     "-P", official_public_key()], check=True)
 
 
-def verify_set(directory, *, minisign=False):
+def verify_set(directory, *, minisign=False, tag=TAG):
     sidecars = (".sha256", ".sig", ".pem", ".minisig") if minisign else (".sha256", ".sig", ".pem")
     expected = {name + suffix for name in ARCHIVES for suffix in ("", *sidecars)}
     if {path.name for path in directory.iterdir()} != expected:
-        raise ValueError("incomplete or unexpected v1.88.0 release inventory")
+        raise ValueError(f"incomplete or unexpected {tag} release inventory")
     for name in ARCHIVES:
         archive = directory / name
-        verify_archive(archive)
+        verify_archive(archive, tag=tag)
         for suffix in sidecars:
             bounded(directory / (name + suffix))
         if minisign:
-            verify_minisign(archive)
+            verify_minisign(archive, tag=tag)
 
 
 def verify_npm_pack(archive, directory):
@@ -154,6 +164,7 @@ def image_digests(directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("guarded-tag").add_argument("release_tag")
     commands.add_parser("archives").add_argument("paths", metavar="ARCHIVE", type=Path, nargs="+")
     inventory = commands.add_parser("inventory")
     inventory.add_argument("path", type=Path)
@@ -167,12 +178,19 @@ def main():
     registry.add_argument("status", type=int)
     commands.add_parser("image-digests").add_argument("path", type=Path)
     args = parser.parse_args()
+    tag = TAG
     try:
+        if args.command == "guarded-tag":
+            print(guarded_tag(args.release_tag))
+            return
+        tag = os.environ.get("DUDUCLAW_RELEASE_ASSET_TAG", TAG)
+        if not guarded_tag(tag):
+            raise ValueError("release tag predates exact asset validation")
         if args.command == "archives":
             for path in args.paths:
-                verify_archive(path)
+                verify_archive(path, tag=tag)
         elif args.command == "inventory":
-            verify_set(args.path, minisign=args.minisign)
+            verify_set(args.path, minisign=args.minisign, tag=tag)
         elif args.command == "npm-pack":
             verify_npm_pack(args.archive, args.directory)
         elif args.command == "npm-registry":
@@ -180,7 +198,7 @@ def main():
         else:
             print("\n".join(image_digests(args.path)))
     except (OSError, ValueError, EOFError, tarfile.TarError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"v1.88.0 release refused: {error}\n")
+        parser.exit(1, f"Release asset verification failed: {error}\n")
 
 
 if __name__ == "__main__":

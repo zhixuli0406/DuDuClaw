@@ -24,8 +24,10 @@ ARTIFACTS_DIR="${ARTIFACTS_DIR:-./artifacts}"
 TEST_TRUST_GUARD="$SCRIPT_DIR/../../scripts/refuse-test-license-build.py"
 python3 -I -B "$TEST_TRUST_GUARD" --check-environment
 RELEASE_ASSET_GUARD="$SCRIPT_DIR/../../scripts/release_asset_guards.py"
+DUDUCLAW_RELEASE_ASSET_TAG="$(python3 -I -B "$RELEASE_ASSET_GUARD" guarded-tag "v$VERSION")"
 
-if [[ "$VERSION" == 1.88.0 ]]; then
+if [[ -n "$DUDUCLAW_RELEASE_ASSET_TAG" ]]; then
+  export DUDUCLAW_RELEASE_ASSET_TAG
   [[ -z "$DRY_RUN" || "$DRY_RUN" == --dry-run ]] || exit 1
   umask 077
   stage="$(mktemp -d)"
@@ -81,7 +83,7 @@ for artifact in "${!PLATFORM_MAP[@]}"; do
   tarball="${ARTIFACTS_DIR}/${artifact}.tar.gz"
 
   if [ ! -f "$tarball" ]; then
-    [[ "$VERSION" != 1.88.0 ]] || exit 1
+    [[ -z "$DUDUCLAW_RELEASE_ASSET_TAG" ]] || exit 1
     echo "  SKIP: ${tarball} not found"
     continue
   fi
@@ -113,7 +115,7 @@ if [ -f "$WIN_ZIP" ]; then
   python3 -I -B "$TEST_TRUST_GUARD" "$WIN_ZIP"
   win_bin_dir="${NPM_DIR}/win32-x64/bin"
   mkdir -p "$win_bin_dir"
-  if [[ "$VERSION" == 1.88.0 ]]; then
+  if [[ -n "$DUDUCLAW_RELEASE_ASSET_TAG" ]]; then
     unzip -p "$WIN_ZIP" duduclaw.exe > "$win_bin_dir/duduclaw.exe"
   else
     unzip -o -j "$WIN_ZIP" "duduclaw.exe" -d "$win_bin_dir" 2>/dev/null || \
@@ -124,7 +126,7 @@ if [ -f "$WIN_ZIP" ]; then
     echo "  Extracted duduclaw-windows-x64 → win32-x64/bin/duduclaw.exe"
   fi
 else
-  [[ "$VERSION" != 1.88.0 ]] || exit 1
+  [[ -z "$DUDUCLAW_RELEASE_ASSET_TAG" ]] || exit 1
   echo "  SKIP: ${WIN_ZIP} not found"
 fi
 
@@ -139,19 +141,19 @@ already_published() {  # <name> <version>
   [ "$(npm view "$1@$2" version 2>/dev/null || true)" = "$2" ]
 }
 publish_pkg() {  # <name> <dir>
-  if [[ "$VERSION" != 1.88.0 ]] && already_published "$1" "$VERSION"; then
+  if [[ -z "$DUDUCLAW_RELEASE_ASSET_TAG" ]] && already_published "$1" "$VERSION"; then
     echo "  SKIP: $1@$VERSION already on the registry"
     return 0
   fi
   echo "  Publishing $1..."
-  if [[ "$VERSION" == 1.88.0 ]]; then
+  if [[ -n "$DUDUCLAW_RELEASE_ASSET_TAG" ]]; then
     npm publish "$2" --access public --ignore-scripts ${DRY_RUN}
   else
     npm publish "$2" --access public ${DRY_RUN}
   fi
 }
 
-if [[ "$VERSION" == 1.88.0 ]]; then
+if [[ -n "$DUDUCLAW_RELEASE_ASSET_TAG" ]]; then
   packages=(darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 duduclaw)
   declare -A packed registry
   # Verify all six packages before making any publish call. npm receives the
