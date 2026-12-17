@@ -364,7 +364,7 @@ class LinuxReleaseTests(unittest.TestCase):
                     expected_env = {"PATH": "/fixture/bin"}
                     if target == TARGET:
                         expected_env[rustflags] = (
-                            "-C link-arg=-Wl,--version-script=scripts/linux/duduclaw-exports.map")
+                            "-C link-arg=-Wl,--version-script=scripts/linux/duduclaw-exports.map -C opt-level=z")
                     self.assertEqual(run.call_args.kwargs,
                                      {"cwd": ROOT, "check": True, "env": expected_env})
                     self.assertNotIn(rustflags, os.environ)

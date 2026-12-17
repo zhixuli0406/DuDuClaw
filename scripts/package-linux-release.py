@@ -788,7 +788,8 @@ def main():
             # host build scripts/proc-macros. Cargo runs rustc/linker for workspace
             # members from the workspace root, so the relative map path resolves.
             # Cross.toml forwards this variable into cross's default container.
-            build_env[rustflags] = "-C link-arg=-Wl,--version-script=scripts/linux/duduclaw-exports.map"
+            # Try the size-focused target optimization for the legacy loader budget.
+            build_env[rustflags] = "-C link-arg=-Wl,--version-script=scripts/linux/duduclaw-exports.map -C opt-level=z"
         subprocess.run(build_command(args.target, args.build_tool, bool(args.protected_root_pin)),
                        cwd=ROOT, check=True, env=build_env)
     if args.build_only:
