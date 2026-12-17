@@ -255,6 +255,13 @@ class SpawnInventoryTests(unittest.TestCase):
         self.assertTrue(any("changed process effects" in error
                             for error in check(changed, self.registry(sites))))
 
+    def test_protected_backend_dispatch_remains_inventoried(self):
+        sites = self.scan('async fn execute(backend: Backend) { backend.spawn_protected(policy, lifecycle).await; }')
+        self.assertEqual(sites[0].apis, {"terminal_spawn_protected": 1})
+        changed = self.scan('async fn execute(backend: Backend) { backend.spawn(policy).await; }')
+        self.assertTrue(any("changed process effects" in error
+                            for error in check(changed, self.registry(sites))))
+
     def test_backend_adapters_are_inventoried_without_native_spawn(self):
         sites = self.scan('''async fn start(cmd: &mut Command) {
           execution_gate::spawn(cmd, EmployeeMain).await;

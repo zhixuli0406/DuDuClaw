@@ -263,9 +263,11 @@ impl SpawndBackend {
         Self::receive_io(&entry, run, &mut state).await?;
         state.mcp_fd.take().ok_or(BackendError::Denied)
     }
-    pub(crate) async fn spawn_protected(&self, policy: SpawnPolicy,
-        lifecycle: Arc<dyn crate::command::ProtectedLaunch>) -> Result<RunHandle, BackendError> {
-        self.spawn_inner(policy, None, Some(lifecycle)).await
+    pub(crate) fn spawn_protected(&self, policy: SpawnPolicy,
+        lifecycle: Arc<dyn crate::command::ProtectedLaunch>) -> BackendFuture<'_, RunHandle> {
+        // Match the backend trait's boxed boundary so callers do not hold the
+        // control protocol's state inline in their own futures.
+        Box::pin(self.spawn_inner(policy, None, Some(lifecycle)))
     }
 
     async fn spawn_inner(&self, policy: SpawnPolicy, workspace: Option<Arc<WorkspaceGuard>>,
