@@ -1,5 +1,6 @@
+import { useLayoutEffect } from 'react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { screen, fireEvent, render, waitFor, within } from '@testing-library/react';
+import { act, screen, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { renderWithProviders } from '@/test/render';
 import { IntlProvider } from 'react-intl';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
@@ -27,6 +28,34 @@ import { diffRows } from './AgentFileChangeFacts';
 import { client } from '@/lib/ws-client';
 import type { ApprovalItem } from '@/lib/api';
 import { parseDiscoveryApproval } from './discovery-approval-payload';
+
+it('binds an org approval to the reach digest as soon as the review is rendered', async () => {
+  const approval: ApprovalItem = {
+    id: 'org-reach-on-mount', agent_id: 'employee', kind: 'org_change',
+    summary: 'Move employee', created_at: new Date().toISOString(), ttl_seconds: 86400,
+    payload: {
+      before: { reports_to: '', department: 'Sales' },
+      after: { reports_to: '', department: 'Support' },
+      reach: [],
+      reach_digest: 'rendered-reach-review',
+    },
+  };
+  const onApprove = vi.fn();
+  function ApproveOnCommit() {
+    useLayoutEffect(() => {
+      expect(screen.getByText('No managers will gain or lose management access.')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    }, []);
+    return null;
+  }
+  await act(async () => {
+    renderWithProviders(<>
+      <ApprovalDetailPanel approval={approval} onApprove={onApprove} onReject={vi.fn()} />
+      <ApproveOnCommit />
+    </>);
+  });
+  expect(onApprove).toHaveBeenCalledExactlyOnceWith(undefined, 'rendered-reach-review');
+});
 
 describe('disconnect memory approval', () => {
   it('shows per-employee counts and the completion boundary for a disconnect batch', () => {

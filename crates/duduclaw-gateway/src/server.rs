@@ -577,22 +577,6 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         duduclaw_core::root_key::recovery::initialize(&home_dir);
     }
 
-    // Import legacy installations only after the restore and singleton lock,
-    // before any channel or dispatcher can start third-party tools. Failure
-    // leaves the registry unavailable; built-ins and the Admin recovery UI stay up.
-    if singleton_held {
-        let migration_home = home_dir.clone();
-        match tokio::task::spawn_blocking(move || {
-            crate::company_tools_migrate::initialize_on_boot(&migration_home)
-        }).await {
-            Ok(status) if status.registry_state != crate::company_tools_migrate::RegistryState::Ok => {
-                warn!(state = ?status.registry_state, "Company tools registry unavailable; administrator recovery required");
-            }
-            Err(_) => warn!("Company tools registry initialization task failed"),
-            _ => {}
-        }
-    }
-
     let _identity_listener = if singleton_held {
         Some(crate::run_identity::start_listener(&home_dir).await
             .map_err(duduclaw_core::error::DuDuClawError::Security)?)
@@ -770,14 +754,6 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         });
     }
 
-    // ── MCP Events: keep subscriptions alive (2026-10-08) ─────────
-    // Re-calls `events/subscribe` before each grant runs out; does nothing
-    // on an install with no subscriptions file.
-    crate::mcp_events::service::spawn_refresh_sweep(home_dir.clone());
-    // Poll-mode subscriptions: only the process holding the gateway lock
-    // polls (see `mcp_events::poll`).
-    crate::mcp_events::poll::spawn_poll_loop(home_dir.clone());
-
     let extension = config.extension.clone();
     let edition_override = config.edition;
     // Verify/seed the license before choosing defaults: a fresh licensed team
@@ -822,6 +798,31 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             "Failed to initialize user database: {e}"
         ))
     })?);
+
+    // Publish the company-tools marker after UserDb has migrated the
+    // isolation policy epoch. Keep this before any MCP poller, channel or
+    // dispatcher can use third-party tools. Failure leaves those tools
+    // unavailable and the Admin recovery UI available.
+    if singleton_held {
+        let migration_home = home_dir.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::company_tools_migrate::initialize_on_boot(&migration_home)
+        }).await {
+            Ok(status) if status.registry_state != crate::company_tools_migrate::RegistryState::Ok => {
+                warn!(state = ?status.registry_state, "Company tools registry unavailable; administrator recovery required");
+            }
+            Err(_) => warn!("Company tools registry initialization task failed"),
+            _ => {}
+        }
+    }
+
+    // ── MCP Events: keep subscriptions alive (2026-10-08) ─────────
+    // Re-calls `events/subscribe` before each grant runs out; does nothing
+    // on an install with no subscriptions file.
+    crate::mcp_events::service::spawn_refresh_sweep(home_dir.clone());
+    // Poll-mode subscriptions: only the process holding the gateway lock
+    // polls (see `mcp_events::poll`).
+    crate::mcp_events::poll::spawn_poll_loop(home_dir.clone());
 
     // RM-134 (v1.82) — move dashboard-issued `[mcp_keys]` entries into the
     // hashed key store (`mcp_keys.db`) and out of config.toml. Runs after the
