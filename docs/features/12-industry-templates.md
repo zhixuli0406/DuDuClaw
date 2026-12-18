@@ -237,7 +237,7 @@ on**:
 
 | Transport | Switch | How it works |
 |---|---|---|
-| Polling | `config.toml [odoo] poll_enabled` (default `false`) | Every `poll_interval_seconds` (60–86400, default 60) the gateway asks Odoo for records in `poll_models` whose `write_date` moved since the last cycle. |
+| Polling | `config.toml [odoo] poll_enabled` (default `false`) | Every `poll_interval_seconds` (60–86400, default 60) the gateway asks Odoo for records in `poll_models` using `write_date` and record ID as the cursor. If a page reaches the batch limit, the next cycle resumes after the last returned record. |
 | Webhook | `config.toml [odoo] webhook_enabled` (default `false`) | An Odoo automated action posts to `POST /webhook/odoo` with the shared secret from `[odoo] webhook_secret`. |
 
 ```

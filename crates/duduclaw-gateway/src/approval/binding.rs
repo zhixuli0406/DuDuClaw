@@ -546,6 +546,7 @@ impl ApprovalBroker {
             if n != 1 {
                 return Err("request expired or decided concurrently".into());
             }
+            super::lifecycle::record_resolution(&tx, id, status)?;
             if let BoundAuthority::ChatAdmin(entry) = authority {
                 super::chat_admin::ledger::insert_and_consume(
                     &tx, id, status == ApprovalStatus::Approved, entry, &decided_at,

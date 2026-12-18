@@ -37,4 +37,6 @@ Official references: [Slack message events](https://api.slack.com/events/message
 
 ## Discord employee choices
 
-In the same Admin settings area, select the employees that a server's `/agent` command and employee menu may choose. An empty list disables switching. Discord server-management permission is still required, and the main agent cannot be selected through these controls. Removing an employee from the list or changing their status to Paused, Terminated, Archived or Deleted makes the stored selection ineffective on the next resolution. The settings refuse saving non-operational employees, and the choices menu filters them out. Dedicated employee bots also require an operational employee. `/config mention_only` is unchanged.
+In the same Admin settings area, select the employees that a server's `/agent` command and employee menu may save as a preference. Saving requires Discord server-management permission and an allowed, active employee other than the main employee. An empty list prevents saving a preference. Active conversations follow the grants for their Discord application, conversation and sender. The host administrator can change those grants with [the route-upgrade CLI](../guides/zh-TW/channel-route-upgrade.md).
+
+Dedicated employee bots also require an operational employee. `/config mention_only` is unchanged.

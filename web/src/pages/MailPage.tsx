@@ -278,6 +278,9 @@ export function MailPage() {
                           {t('mail.draft.meta', { to: d.to, agent: d.agent_id, at: d.created_at })}
                         </div>
                         <p className="whitespace-pre-wrap text-sm text-muted-foreground">{d.body}</p>
+                        {d.status === 'draft' && d.draft_mailbox && (
+                          <p className="text-xs text-muted-foreground">{t('mail.draft.savedFrom', { mailbox: d.draft_mailbox })}</p>
+                        )}
                         {d.note && <p className="text-xs text-muted-foreground">{d.note}</p>}
                         {d.status === 'pending' && rejectingId === d.mail_id ? (
                           <div className="space-y-2">
@@ -371,10 +374,9 @@ export function MailPage() {
   );
 }
 
-/** Status pill for an outgoing draft. `pending` is the only state in which
- *  nothing has left the building, so it reads as a waiting state, not a
- *  success one. */
+/** A saved draft has no pending send decision. */
 function DraftStatusBadge({ status, label }: { status: MailDraft['status']; label: string }) {
+  if (status === 'draft') return <Badge variant="outline">{label}</Badge>;
   if (status === 'sent') {
     return (
       <Badge variant="secondary" className="gap-1">

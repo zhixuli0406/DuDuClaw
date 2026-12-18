@@ -279,7 +279,7 @@ class DeliveryTests(unittest.TestCase):
             self.assertIn("uses: ./.github/workflows/release-delivery-gate.yml", body)
             if name == "desktop-release.yml":
                 self.assertIn("  build-source:\n    needs: delivery-gate", body)
-                self.assertIn("  build:\n    needs: [delivery-gate, build-source]", body)
+                self.assertIn("  build:\n    needs: [delivery-gate, build-source, release-draft]", body)
                 self.assertIn("ref: ${{ needs.build-source.outputs.commit }}", body)
                 self.assertIn('run: echo "commit=$SIGNED_SOURCE" >> "$GITHUB_OUTPUT"', body)
                 self.assertNotIn("rebuild_v1750_desktop", body)

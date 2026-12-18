@@ -62,3 +62,58 @@ async fn signed_computer_route_attendance_is_per_runtime_even_with_same_live_age
                 }))).await;
     }).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_browser_start_revalidates_route_before_request_and_after_backend_registration() {
+    const AGENT: &str = "alice";
+    const SENDER: &str = "U-browser";
+    const SOURCE: &str = "line:U-browser";
+    const TURN: &str = "browser-start-route";
+    for timing in ["live", "before-request", "after-register"] {
+        let home = home();
+        let h = home.path();
+        crate::trigger_route::tests::write_agent(
+            &h.join("agents"), AGENT, "Alice", "@alice", "main", "[capabilities]\ncomputer_use=true\n",
+        );
+        let ctx = crate::agent_channels::e2e_tests::reply_ctx(h).await;
+        let route = crate::channel_reply::entry_gate_test_helpers::bind_and_require_fixture_route(
+            &ctx, "line", "proof-browser-app", SOURCE, SENDER, AGENT,
+        ).await;
+        let stored = route.session_id();
+        let session = ctx.session_manager.prepare_inbound_session(h, &stored, &route).await.unwrap();
+        let state = Arc::new(FakeState::default());
+        let sessions = Arc::new(manager(h, &state, IDLE_TIMEOUT));
+        let revoke = |home: &std::path::Path| {
+            let (plan, digest) = crate::channel_routes::fixture_plan(home, "browser-route-revoke", &[]);
+            crate::channel_routes::apply(home, &plan, &digest).unwrap();
+        };
+        if timing == "after-register" {
+            let home_path = h.to_owned();
+            *state.on_register.lock().unwrap() = Some(Box::new(move || revoke(&home_path)));
+        }
+        attended::verified_channel_message(SOURCE, SENDER, false, async {
+            assert!(attended::bind_routed_final_route(SOURCE, &stored, AGENT, TURN, &route, h, &session.created_at));
+            duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(Some(stored.clone()),
+                duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some(TURN.into()),
+                    crate::channel_routes::scope(Some(route.clone()), async {
+                        let _turn = turns::register_current_turn(AGENT).unwrap();
+                        let runtime = crate::on_behalf_of::context::register(h, AGENT).unwrap();
+                        if timing == "before-request" { revoke(h); }
+                        let request = json!({"op":"start", "turn_id":TURN, "principal_context":runtime.reference()});
+                        let bytes = serde_json::to_vec(&request).unwrap();
+                        let (status, reply) = call(http::router(sessions.clone()), loopback(), headers(h, AGENT, &bytes), bytes).await;
+                        if timing == "live" {
+                            assert_eq!(status, 200, "{reply}");
+                            assert_eq!(state.starts.load(Ordering::SeqCst), 1);
+                            sessions.stop(AGENT, None).await.unwrap();
+                        } else {
+                            assert_ne!(status, 200, "{timing}: {reply}");
+                            assert_eq!(reply["message"], attended_call::BROWSER_ROUTE_REVOKED, "{timing}: {reply}");
+                            assert_eq!(state.starts.load(Ordering::SeqCst), 0, "{timing}");
+                        }
+                    })
+                )
+            ).await;
+        }).await;
+    }
+}

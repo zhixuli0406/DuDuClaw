@@ -125,8 +125,8 @@ pub(crate) async fn validate_department_rule(
     if !duduclaw_core::is_valid_department(department)
         || view.is_some_and(|v| v.is_empty()
             || !v.departments_for(GrantGroup::Automation).iter().any(|d| d == department))
-        || !matches!(row.trigger_event.as_str(), "task_created" | "task_updated"
-            | "task_status_changed")
+        || !(matches!(row.trigger_event.as_str(), "task_created" | "task_updated"
+            | "task_status_changed" | crate::odoo_events::assignee::TRIGGER) || crate::approval::lifecycle::is_trigger(&row.trigger_event))
         || row.sequence.is_some() || row.metadata.is_some()
     { return Err(DENIED.into()); }
     let admin_targets;
@@ -157,8 +157,9 @@ pub(crate) async fn validate_department_rule(
     for step in steps {
         if step.get("type").and_then(Value::as_str) == Some("wait") { continue; }
         match step.get("type").and_then(Value::as_str) {
-            Some("delegate" | "run_skill") => {
+            Some("delegate" | "run_skill" | "create_task") => {
                 let target = step.get("target_agent").and_then(Value::as_str).ok_or(DENIED)?;
+                if row.trigger_event==crate::odoo_events::assignee::TRIGGER && target=="$odoo_assignee"{continue;}
                 if !target_in_department(target)? || view.is_some_and(|v|
                     !department_grant_allows(v, target, GrantGroup::Automation, GrantAction::Create))
                 { return Err(DENIED.into()); }
@@ -197,6 +198,8 @@ pub(crate) fn dept_rule_contained(
     let subject = match rule.trigger_event.as_str() {
         "task_created" | "task_updated" | "task_status_changed" =>
             fields.get("task").and_then(|v| v.get("assigned_to")),
+        crate::odoo_events::assignee::TRIGGER=>fields.get("agent_id"),
+        event if crate::approval::lifecycle::is_trigger(event) => fields.get("agent_id"),
         _ => return Err("trigger_unsupported".into()),
     }.and_then(Value::as_str).ok_or("subject_missing")?;
     if !duduclaw_core::is_valid_agent_id(subject) {
@@ -207,8 +210,16 @@ pub(crate) fn dept_rule_contained(
     {
         return Err("subject_outside_department".into());
     }
+    let check=|step:&Value| {
+        let mut bound=step.clone();
+        if rule.trigger_event==crate::odoo_events::assignee::TRIGGER && bound["type"]!="wait" {
+            if bound["target_agent"]=="$odoo_assignee" { crate::odoo_events::assignee::bind(rule,fields,&mut bound)?; }
+            if bound["target_agent"]!=subject {return Err("target_invalid".into());}
+        }
+        contained_step(home,rule,department,&bound)
+    };
     if let Some(step) = step {
-        return contained_step(home, rule, department, step);
+        return check(step);
     }
     let action: Value = serde_json::from_str(&rule.action).map_err(|_| "action_invalid")?;
     if action.get("type").and_then(Value::as_str) != Some("steps") {
@@ -216,7 +227,7 @@ pub(crate) fn dept_rule_contained(
     }
     let steps = action.get("steps").and_then(Value::as_array).ok_or("action_invalid")?;
     if steps.is_empty() || steps.len() > 5 { return Err("action_invalid".into()); }
-    for step in steps { contained_step(home, rule, department, step)?; }
+    for step in steps { check(step)?; }
     Ok(())
 }
 
@@ -225,7 +236,7 @@ pub(crate) fn contained_step(
 ) -> Result<(), String> {
     let kind = step.get("type").and_then(Value::as_str).ok_or("step_unsupported")?;
     if kind == "wait" { return Ok(()); }
-    if !matches!(kind, "delegate" | "run_skill" | "notify" | "proactive_notify") {
+    if !matches!(kind, "delegate" | "run_skill" | "create_task" | "notify" | "proactive_notify") {
         return Err("step_unsupported".into());
     }
     let owners = crate::personal_visibility::personal_owners(home).map_err(|_| "targets_unavailable")?;
@@ -250,7 +261,7 @@ pub(crate) fn contained_step(
         Ok(duduclaw_agent::skill_loader::try_authoritative_department(home, agent)
             .map_err(|_| "targets_unavailable")?.as_deref() == Some(department))
     };
-    if matches!(kind, "delegate" | "run_skill") {
+    if matches!(kind, "delegate" | "run_skill" | "create_task") {
         let target = step.get("target_agent").and_then(Value::as_str).ok_or("target_invalid")?;
         return if target_in_department(target)? { Ok(()) } else { Err("target_outside_department".into()) };
     }

@@ -6,8 +6,12 @@
 use std::{collections::BTreeMap, path::{Path, PathBuf}};
 use super::parity_tests::{functions, production_tokens, sequence, walk};
 
+// Direct network primitives in the managed webhook boundary, including
+// future submodules. Method names like connect elsewhere also describe DBs.
+const WEBHOOK_EGRESS: &[&str] = &["lookup_host", "connect", "send_request"];
 const TRANSPORT: &[&str] = &[
     "spawn", "spawn_guarded", "spawn_class", "spawn_class_bound", "spawn_model_bound",
+    "spawn_protected",
     "execute_prepared", "execute_streaming", "complete", "stream", "send", "post", "request",
     "run_tool_loop", "execute_api_worker", "collect_native_pty",
     "execute", "execute_blocking", "output", "status", "spawn_command", "exec",
@@ -40,13 +44,17 @@ fn fingerprint(body: &[String]) -> u64 {
 
 fn inventory(label: &str, source: &str) -> BTreeMap<String, String> {
     let tokens = production_tokens(source);
+    let egress = if label == "duduclaw-gateway/autopilot_webhook.rs"
+        || label.strip_prefix("duduclaw-gateway/autopilot_webhook/").is_some() {
+        WEBHOOK_EGRESS
+    } else { &[] };
     let mut entries = BTreeMap::new();
     // Renaming an import cannot hide the primitive from this textual scan.
     for (index, token) in tokens.iter().enumerate() {
         if token != "use" { continue; }
         let import = &tokens[index..];
         let end = import.iter().position(|token| token == ";").unwrap_or(import.len());
-        for primitive in TRANSPORT.iter().chain(PUBLICATION).chain(RAW_PROCESS).chain(PROCESS_SYSCALLS).chain(AUTHORITY_MINTS).chain([&"syscall"]) {
+        for primitive in TRANSPORT.iter().chain(egress).chain(PUBLICATION).chain(RAW_PROCESS).chain(PROCESS_SYSCALLS).chain(AUTHORITY_MINTS).chain([&"syscall"]) {
             assert!(!sequence(&import[..end], &[primitive, "as"]),
                 "aliased primitive needs an explicit scanner rule: {label}::{primitive}");
         }
@@ -56,7 +64,7 @@ fn inventory(label: &str, source: &str) -> BTreeMap<String, String> {
         let ordinal = ordinals.entry(name.clone()).or_default();
         *ordinal += 1;
         let mut calls = BTreeMap::<String, usize>::new();
-        for (category, primitives) in [("transport", TRANSPORT), ("publication", PUBLICATION)] {
+        for (category, primitives) in [("transport", TRANSPORT), ("publication", PUBLICATION), ("egress", egress)] {
             for primitive in primitives {
                 let count = body.windows(2).filter(|pair| pair[0] == *primitive && pair[1] == "(").count();
                 if count > 0 { calls.insert(format!("{category}:{primitive}"), count); }
@@ -115,10 +123,13 @@ fn reviewed_inventory(source: &str, non_security: bool) -> BTreeMap<String, Stri
         assert!(!reason.trim().is_empty(), "inventory reason missing: {site}");
         if non_security {
             assert_eq!(category, "non-security", "security site in non-security inventory: {site}");
-            assert!(!fields[4].split(',').any(|call| call.starts_with("process:") || call.starts_with("authority:")),
+            assert!(!fields[4].split(',').any(|call| call.starts_with("process:") || call.starts_with("authority:") || call.starts_with("egress:")),
                 "raw process/authority mint cannot be exempted: {site}");
         } else {
-            assert!(matches!(category, "model-transport" | "process"), "unknown category: {site}");
+            if fields[4].split(',').any(|call| call.starts_with("egress:")) {
+                assert_eq!(category, "non-model-egress", "unclassified network primitive: {site}");
+            }
+            assert!(matches!(category, "model-transport" | "process" | "non-model-egress"), "unknown category: {site}");
         }
         assert!(entries.insert(site.to_owned(), format!("{}|{}", fields[3], fields[4])).is_none(),
             "duplicate inventory site: {site}");
@@ -155,6 +166,7 @@ fn reverse_scan_finds_new_ungated_transports_and_binding_writers() {
     for source in [
         "fn unsafe_transport() { client.post(url).send().await; }",
         "fn unsafe_cli() { Command::new(cli).spawn(); }",
+        "fn protected_handoff() { backend.spawn_protected(policy, lifecycle).await; }",
         "fn unsafe_execute() { client.execute(request).await; }",
         "fn unsafe_ufcs() { reqwest::Client::execute(&client, request).await; }",
         "fn unsafe_output() { Command::new(cli).output().await; }",
@@ -331,4 +343,17 @@ fn sqlite_and_bootstrap_status_are_outside_security_allowlist() {
     // an unreviewed function with the same spelling.
     assert!(!inventory("new.rs", "fn new_sql() { conn.execute(sql, args); }").is_empty());
     assert!(!inventory("new.rs", "fn new_status() { bootstrap::status(); }").is_empty());
+}
+
+
+#[test]
+fn webhook_inventory_tracks_each_network_boundary() {
+    let path = "duduclaw-gateway/autopilot_webhook/transport.rs";
+    let sites = inventory(path, include_str!("../autopilot_webhook/transport.rs"));
+    for (function, primitive) in [("connect_pinned","lookup_host"), ("connect_pinned","connect"),
+        ("handshake","connect"), ("enqueue","send_request")] {
+        let site = format!("{path}::{function}#1");
+        assert!(sites[&site].split('|').nth(1).unwrap().split(',')
+            .any(|call| call == format!("egress:{primitive}=1")), "missing {site} {primitive}");
+    }
 }

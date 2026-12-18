@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 tokio::task_local! { pub(crate) static AUTH: (); }
 
 pub(crate) fn company() -> OdooIdentity {
-    interpret(200, br#"{"ok":true,"identity":"company","permission":"engine"}"#, None).unwrap()
+    interpret(200, br#"{"ok":true,"identity":"company","permission":"engine","protocol":"jsonrpc"}"#, None).unwrap()
 }
 
 pub(crate) struct Gateway {
@@ -26,6 +26,9 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> (String, Value) {
         bytes.extend_from_slice(&buf[..n]);
         let text = String::from_utf8_lossy(&bytes);
         if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            if head.split_whitespace().next() == Some("GET") {
+                return (head.to_owned(), Value::Null);
+            }
             let size: usize = head.lines().find_map(|line| {
                 let (key, value) = line.split_once(':')?;
                 key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
@@ -58,6 +61,10 @@ fn profile(url: &str, user: &str, rev: i64) -> String {
 }
 
 pub(crate) async fn gateway(home: &Path, status: u16, answer: Value) -> Gateway {
+    gateway_with_company_protocol(home, status, answer, true).await
+}
+
+async fn gateway_with_company_protocol(home: &Path, status: u16, answer: Value, fill_protocol: bool) -> Gateway {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     set_port(home, listener.local_addr().unwrap().port());
     let answer = Arc::new(Mutex::new((status, answer)));
@@ -65,6 +72,8 @@ pub(crate) async fn gateway(home: &Path, status: u16, answer: Value) -> Gateway 
     // Freeze the stub's verified server at decision setup, just like the gateway.
     let config: toml::Value = std::fs::read_to_string(home.join("config.toml")).unwrap().parse().unwrap();
     let url = config.get("odoo").and_then(|v| v.get("url")).and_then(toml::Value::as_str).unwrap_or("https://erp.example.com").to_owned();
+    let company_protocol = config.get("odoo").and_then(|odoo| odoo.get("protocol"))
+        .and_then(toml::Value::as_str).unwrap_or("jsonrpc").to_owned();
     let db = config.get("odoo").and_then(|v| v.get("db")).and_then(toml::Value::as_str).unwrap_or("test").to_owned();
     let response = answer.clone();
     let seen = requests.clone();
@@ -78,6 +87,9 @@ pub(crate) async fn gateway(home: &Path, status: u16, answer: Value) -> Gateway 
             assert!(request.get("agent").is_none() && request.get("user_id").is_none());
             seen.lock().unwrap().push(request.clone());
             let (status, mut body) = response.lock().unwrap().clone();
+            if fill_protocol && body["identity"] == "company" && body.get("protocol").is_none() {
+                body["protocol"] = json!(company_protocol);
+            }
             if body["identity"] == "personal" && body.get("url").is_none() {
                 body = snapshot(body, &url, &db);
             }
@@ -154,6 +166,10 @@ struct OdooStub {
 }
 impl Drop for OdooStub { fn drop(&mut self) { self.task.abort(); } }
 async fn odoo_stub() -> OdooStub {
+    odoo_stub_with_version("19.0").await
+}
+
+async fn odoo_stub_with_version(version: &'static str) -> OdooStub {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -161,12 +177,13 @@ async fn odoo_stub() -> OdooStub {
     let task = tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let (_, request) = read_request(&mut socket).await;
+            let (head, request) = read_request(&mut socket).await;
+            assert_eq!(head.split_whitespace().nth(1), Some("/jsonrpc"));
             let result = match request["params"]["method"].as_str().unwrap_or("") {
                 "authenticate" => match request["params"]["args"][1].as_str() {
                     Some("alice") => json!(11), Some("bob") => json!(22), _ => json!(7),
                 },
-                "version" => json!({"server_version":"19.0"}),
+                "version" => json!({"server_version":version}),
                 _ => match request["params"]["args"][4].as_str() {
                     Some("fields_get") => json!({"id":{"type":"integer"}, "name":{"type":"char"}, "key":{"type":"char"}, "value":{"type":"char"}}),
                     Some("search_read") if request["params"]["args"][3] == "ir.config_parameter" =>
@@ -736,4 +753,218 @@ fn follow_audit_keeps_counts_and_lengths_without_content_or_digest_even_on_error
         assert_eq!(row["odoo_result"]["record_count"], 1);
         assert_eq!(row["odoo_result"]["byte_length"], raw.len());
     }
+}
+
+#[tokio::test]
+async fn odoo_json2_invoice_tools_keep_legacy_and_enforce_credential_and_acl() {
+    let legacy = odoo_stub_with_version("18.0").await;
+    let fixture_grants = |home: &Path| {
+        let agent = home.join("agents/bot");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(agent.join("agent.toml"),
+            "[odoo]\nallowed_models=['account.move','ir.config_parameter','crm.lead']\nallowed_actions=['search','write']\n").unwrap();
+    };
+    let legacy_home = home(&legacy.url);
+    fixture_grants(legacy_home.path());
+    let config = legacy_home.path().join("config.toml");
+    let raw = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, format!("{raw}protocol='JSONRPC'\n")).unwrap();
+    let old_result = with_company(legacy_home.path(), crate::mcp::odoo::handle_odoo_tool(
+        "odoo_invoice_list", &json!({}), legacy_home.path(), &pool(), "bot",
+    )).await;
+    assert_ne!(old_result["isError"], true);
+    assert!(old_result.to_string().contains("Record"));
+    assert!(legacy.calls.lock().unwrap().iter().any(|call|
+        call["params"]["args"][3] == "account.move" && call["params"]["args"][4] == "search_read"));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = calls.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (head, body) = read_request(&mut socket).await;
+            let path = head.split_whitespace().nth(1).unwrap();
+            let key_is = |expected: &str| head.lines().any(|line| line.split_once(':')
+                .is_some_and(|(name, value)| name.eq_ignore_ascii_case("authorization")
+                    && value.trim().strip_prefix("Bearer ") == Some(expected)));
+            let (status, result) = if path == "/web/version" {
+                assert!(!head.to_ascii_lowercase().contains("authorization:"));
+                (200, json!({"version":"19.0"}))
+            } else {
+                assert!(head.lines().any(|line| line.split_once(':').is_some_and(
+                    |(name, value)| name.eq_ignore_ascii_case("x-odoo-database") && value.trim() == "test")));
+                assert!(path.starts_with("/json/2/"));
+                assert!(!body.to_string().contains("alice-key-1"));
+                assert!(!body.to_string().contains("company-secret"));
+                let (uid, login) = if key_is("alice-key-1") { (11, "alice") }
+                    else if key_is("bob-key-1") { (22, "bob") }
+                    else if key_is("company-secret") { (7, "company-user") }
+                    else { (0, "") };
+                match path {
+                    _ if uid == 0 => (401, json!({"debug":"must-not-surface"})),
+                    "/json/2/res.users/context_get" => {
+                        assert_eq!(body, json!({}));
+                        (200, json!({"uid":uid}))
+                    }
+                    "/json/2/res.users/read" => {
+                        assert_eq!(body, json!({"ids":[uid],"fields":["login","name"]}));
+                        (200, json!([{"id":uid,"login":login,"name":"Fixture user"}]))
+                    }
+                    "/json/2/ir.module.module/fields_get" => (403, json!({})),
+                    "/json/2/account.move/fields_get" => (200, json!({"id":{},"name":{}})),
+                    "/json/2/account.move/search_read" if uid == 22 => (403, json!({"debug":"must-not-surface"})),
+                    "/json/2/account.move/search_read" => {
+                        assert!(body["domain"].is_array());
+                        assert_eq!(body["fields"], json!(["id","name"]));
+                        (200, json!([{"id":42,"name":"Synthetic invoice"}]))
+                    }
+                    _ => panic!("unexpected request to Odoo"),
+                }
+            };
+            observed.lock().unwrap().push(path.to_owned());
+            let body = result.to_string();
+            let response = format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let company_home = home(&url);
+    fixture_grants(company_home.path());
+    let config = company_home.path().join("config.toml");
+    let raw = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, format!("{raw}protocol='json2'\n")).unwrap();
+    let company_pool = pool();
+    let result = with_company(company_home.path(), crate::mcp::odoo::handle_odoo_tool(
+        "odoo_invoice_list", &json!({}), company_home.path(), &company_pool, "bot",
+    )).await;
+    assert_ne!(result["isError"], true);
+    assert!(result.to_string().contains("Synthetic invoice"));
+    let before = calls.lock().unwrap().len();
+    for (tool, args) in [("odoo_search", json!({"model":"ir.config_parameter"})),
+        ("odoo_execute", json!({"model":"crm.lead","method":"write","ids":"[1]"}))] {
+        let result = with_company(company_home.path(), crate::mcp::odoo::handle_odoo_tool(
+            tool, &args, company_home.path(), &company_pool, "bot",
+        )).await;
+        assert_eq!(result["isError"], true);
+        assert_eq!(calls.lock().unwrap().len(), before);
+    }
+
+    // The Dashboard member selected for an ordinary employee turn also
+    // uses the identity route and pool. The protected executor is absent.
+    crate::mcp::odoo_access_tests::personal_db(company_home.path(), "bot", true);
+    let mut dashboard = snapshot(personal("alice", 11, 1), &url, "test");
+    dashboard["protocol"] = json!("json2");
+    dashboard["server_fp"] = json!(json2::server_fingerprint(&url, "test", true));
+    let result = with_decision(company_home.path(), dashboard, crate::mcp::odoo::handle_odoo_tool(
+        "odoo_invoice_list", &json!({}), company_home.path(), &company_pool, "bot",
+    )).await;
+    assert_ne!(result["isError"], true);
+    assert!(result.to_string().contains("Synthetic invoice"));
+    assert!(company_pool.slots().await.iter().any(|(_, profile, connected)|
+        *connected && profile.starts_with("person:alice:1:json2-")));
+
+    let member_home = person_home(&url);
+    let config = member_home.path().join("config.toml");
+    let raw = std::fs::read_to_string(&config).unwrap().replace("[odoo]", "[odoo]\nprotocol='json2'");
+    std::fs::write(config, raw).unwrap();
+    let personal_response = |user, uid| {
+        let mut answer = snapshot(personal(user, uid, 1), &url, "test");
+        answer["protocol"] = json!("json2");
+        answer["server_fp"] = json!(json2::server_fingerprint(&url, "test", true));
+        answer
+    };
+    let member_pool = pool();
+    let gateway = gateway(member_home.path(), 200, personal_response("alice", 11)).await;
+    for (user, member_key, answer, expected) in [
+        ("alice", ALICE_KEY, personal_response("alice", 11), "Synthetic invoice"),
+        ("bob", BOB_KEY, personal_response("bob", 22), "403"),
+        ("alice", ALICE_KEY, personal_response("alice", 99), "驗證結果已變更"),
+        ("alice", ALICE_KEY, personal_response("alice", 11), "401"),
+    ] {
+        let mut answer = answer;
+        if expected == "401" {
+            answer["secret"] = json!("revoked-fixture-key");
+        }
+        *gateway.answer.lock().unwrap() = (200, answer);
+        let result = person_call(member_home.path(), &member_pool, user, member_key,
+            "odoo_invoice_list", json!({})).await;
+        assert_eq!(result["isError"] == true, expected != "Synthetic invoice");
+        let rendered = result.to_string();
+        assert!(rendered.to_lowercase().contains(&expected.to_lowercase()));
+        for secret in ["must-not-surface", "revoked-fixture-key", "alice-key-1", "bob-key-1", "company-secret"] {
+            assert!(!rendered.contains(secret));
+        }
+    }
+    server.abort();
+}
+
+#[test]
+fn identity_protocol_is_authoritative_and_personal_fingerprint_binds_it() {
+    let url = "https://fixture.example/odoo";
+    let mut response = snapshot(personal("alice", 11, 1), url, "test");
+    let read = |value: &Value| interpret(200, &serde_json::to_vec(value).unwrap(), None);
+    response["protocol"] = json!("JSON2");
+    assert!(read(&response).is_err());
+    response["server_fp"] = json!(json2::server_fingerprint(url, "test", true));
+    assert_eq!(read(&response).unwrap().protocol, Some(Protocol::Json2));
+    response["protocol"] = json!("JSONRPC");
+    assert!(read(&response).is_err());
+    for protocol in [json!("JSON2"), json!("unknown"), Value::Null] {
+        assert!(read(&json!({"ok":true,"identity":"agent","permission":"engine","protocol":protocol})).is_err());
+    }
+    assert_eq!(read(&json!({"ok":true,"identity":"agent","permission":"engine","protocol":"JSONRPC"}))
+        .unwrap().protocol, Some(Protocol::JsonRpc));
+    assert_eq!(read(&json!({"ok":true,"identity":"company","permission":"engine","protocol":"JSON2"}))
+        .unwrap().protocol, Some(Protocol::Json2));
+}
+
+#[tokio::test]
+async fn ordinary_mcp_admits_legacy_agent_in_json2_home_and_rechecks_selected_identity() {
+    let legacy = odoo_stub_with_version("18.0").await;
+    let home = home(&legacy.url);
+    let config = home.path().join("config.toml");
+    let raw = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, format!("{raw}protocol='json2'\n[odoo_access]\ncompany_key_agents=['bot']\n")).unwrap();
+    let agent = home.path().join("agents/bot");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("agent.toml"), "[odoo]\nusername='agent-user'\nauth_method='password'\napi_key_enc='unselected-key'\npassword_enc='agent-password'\nallowed_models=['crm.lead']\nallowed_actions=['read','create']\n").unwrap();
+    let pool = pool();
+    let gateway = gateway_with_company_protocol(home.path(), 200,
+        json!({"ok":true,"identity":"agent","permission":"engine"}), false).await;
+    let args = json!({"model":"crm.lead","method":"name_get","ids":"[1]"});
+    let principal = crate::mcp_auth::Principal {
+        client_id: "bot".into(), scopes: crate::mcp_auth::parse_scopes("admin").unwrap(),
+        is_external: false, created_at: chrono::Utc::now(),
+    };
+    let listed = crate::mcp::tools_list::handle_tools_list_for_agent(&json!(1), &principal, home.path(), "bot").await;
+    assert!(listed["result"]["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "odoo_crm_create_lead"));
+    let policy = crate::mcp::odoo_access::ToolPolicy::load(home.path(), "bot").unwrap();
+    assert!(policy.listed("odoo_crm_create_lead", None));
+    assert!(policy.listed("odoo_execute", Some(&args)));
+    let result = AUTH.scope((), crate::mcp::odoo::handle_odoo_tool("odoo_execute", &args, home.path(), &pool, "bot")).await;
+    assert_ne!(result["isError"], true);
+    let before = {
+        let calls = legacy.calls.lock().unwrap();
+        let auth = calls.iter().find(|call| call["params"]["method"] == "authenticate").unwrap();
+        assert!(auth["params"]["args"][1] == "agent-user");
+        assert!(auth["params"]["args"][2] == "agent-password");
+        assert!(calls.iter().any(|call| call["params"]["args"][4] == "name_get"));
+        calls.len()
+    };
+
+    for answer in [
+        json!({"ok":true,"identity":"company","permission":"engine","protocol":"json2"}),
+        json!({"ok":true,"identity":"company","permission":"engine"}),
+    ] {
+        *gateway.answer.lock().unwrap() = (200, answer);
+        let requests_before = gateway.requests.lock().unwrap().len();
+        let result = AUTH.scope((), crate::mcp::odoo::handle_odoo_tool("odoo_execute", &args, home.path(), &pool, "bot")).await;
+        assert_eq!(result["isError"], true);
+        assert!(gateway.requests.lock().unwrap().len() > requests_before);
+        assert_eq!(legacy.calls.lock().unwrap().len(), before);
+    }
+    let result = AUTH.scope((), crate::mcp::odoo::handle_odoo_tool("odoo_crm_leads", &json!({}), home.path(), &pool, "bot")).await;
+    assert_eq!(result["isError"], true);
+    assert_eq!(legacy.calls.lock().unwrap().len(), before);
 }

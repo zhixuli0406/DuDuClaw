@@ -88,3 +88,102 @@ fn gate_precedes_every_dispatch() {
         assert!(gate_at < dispatch_at, "{handler} dispatches before the access gate");
     }
 }
+
+#[tokio::test]
+async fn rm246_discord_interaction_controls_never_use_a_legacy_session_target() {
+    use crate::channel_routes;
+    use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+
+    let (home, ctx, _runtime, _calls) =
+        crate::channel_reply::entry_gate_test_helpers::owned_channel(
+            duduclaw_core::types::RuntimeType::Codex,
+        ).await;
+    let ctx = Arc::new(ctx);
+    let db = UserDb::new(&home.path().join("users.db")).unwrap();
+    let user = db.create_user(
+        "interaction-controls@example.test", "Controls test", "Synthetic-234567", UserRole::Employee,
+    ).unwrap();
+    db.bind_channel_identity(&user.id, "discord", "42", true).unwrap();
+    db.bind_agent(&user.id, "worker", AccessLevel::Operator).unwrap();
+    let admin = db.create_user(
+        "control-admin@example.test", "Controls admin", "Synthetic-234567", UserRole::Admin,
+    ).unwrap();
+    db.bind_channel_identity(&admin.id, "discord", "43", true).unwrap();
+    db.bind_agent(&admin.id, "worker", AccessLevel::Operator).unwrap();
+    let rows = [
+        ("discord", "321", "discord:123", "42", user.id.as_str(), "worker"),
+        ("discord", "321", "discord:124", "42", user.id.as_str(), "worker"),
+        ("discord", "321", "discord:225", "42", user.id.as_str(), "worker"),
+        ("discord", "321", "discord:225", "43", admin.id.as_str(), "worker"),
+    ];
+    let (path, digest) = channel_routes::fixture_plan(home.path(), "interaction-controls", &rows);
+    channel_routes::apply(home.path(), &path, &digest).unwrap();
+    let first = channel_routes::admit(&ctx, "discord", "321", "discord:123", "42").await.unwrap();
+    let second = channel_routes::admit(&ctx, "discord", "321", "discord:124", "42").await.unwrap();
+    let first_session = first.open_turn_session(&ctx, "discord:123").await.unwrap();
+    let second_session = second.open_turn_session(&ctx, "discord:124").await.unwrap();
+    let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+    let http = reqwest::Client::new();
+    let component = |payload: &str| json!({
+        "type": 3, "channel_id": "123", "channel": {"id":"123","type":1},
+        "user":{"id":"42"}, "data":{"custom_id":format!("duduclaw:new_session:{payload}")}
+    });
+    handle_component_interaction(
+        &component(&second.session_id()), "500", &provider.token, "321", &http, &ctx, None,
+    ).await;
+    assert_eq!(provider.requests()[0].body["type"], 6);
+    assert!(first.session_current(&ctx, "discord:123", &first_session.created_at).await);
+    assert!(second.session_current(&ctx, "discord:124", &second_session.created_at).await);
+
+    handle_component_interaction(
+        &component("discord:123"), "501", &provider.token, "321", &http, &ctx, None,
+    ).await;
+    let receipt = &provider.requests()[1].body;
+    assert_eq!(receipt["type"], 4);
+    assert_eq!(receipt["data"]["flags"], 64);
+    assert!(!first.session_current(&ctx, "discord:123", &first_session.created_at).await);
+    assert!(second.session_current(&ctx, "discord:124", &second_session.created_at).await);
+
+    let command = |channel: &str| json!({
+        "type":2, "channel_id":channel, "user":{"id":"42"}, "data":{"name":"status"}
+    });
+    handle_slash_command(
+        &command("123"), "502", &provider.token, "99", "321", &http, &provider.token, &ctx, None,
+    ).await;
+    let receipt = &provider.requests()[2].body["data"];
+    assert_eq!(receipt["flags"], 64);
+    let description = receipt["embeds"][0]["description"].as_str().unwrap();
+    assert!(description.contains("(worker)"));
+    assert!(!description.contains("Wrong Main"));
+
+    handle_slash_command(
+        &command("999"), "503", &provider.token, "99", "321", &http, &provider.token, &ctx, None,
+    ).await;
+    let requests = provider.requests();
+    let refused = &requests[3].body["data"];
+    assert_eq!(refused["content"], channel_routes::SETUP_NOTICE);
+    assert!(refused.get("embeds").is_none());
+
+    let employee = channel_routes::admit(&ctx, "discord", "321", "discord:225", "42").await.unwrap();
+    let employee_session = employee.open_turn_session(&ctx, "discord:225").await.unwrap();
+    let manager = channel_routes::admit(&ctx, "discord", "321", "discord:225", "43").await.unwrap();
+    let manager_session = manager.open_turn_session(&ctx, "discord:225").await.unwrap();
+    let group_component = |sender: &str| json!({
+        "type":3, "channel_id":"225", "guild_id":"700",
+        "channel":{"id":"225","guild_id":"700","type":0},
+        "member":{"user":{"id":sender}},
+        "data":{"custom_id":"duduclaw:new_session:discord:225"}
+    });
+    handle_component_interaction(
+        &group_component("42"), "504", &provider.token, "321", &http, &ctx, None,
+    ).await;
+    assert_eq!(provider.requests()[4].body["data"]["content"], crate::chat_commands::GROUP_RESET_REFUSED);
+    assert!(employee.session_current(&ctx, "discord:225", &employee_session.created_at).await);
+    handle_component_interaction(
+        &group_component("43"), "505", &provider.token, "321", &http, &ctx, None,
+    ).await;
+    assert_eq!(provider.requests()[5].body["type"], 4);
+    assert!(!manager.session_current(&ctx, "discord:225", &manager_session.created_at).await);
+    assert!(employee.session_current(&ctx, "discord:225", &employee_session.created_at).await);
+
+}

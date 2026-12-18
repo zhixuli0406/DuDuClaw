@@ -235,7 +235,7 @@ pub(crate) async fn source_for_task(home: &Path, task: &crate::task_store::TaskR
         crate::isolation_background::material::task(task)).await
 }
 
-fn queue_material(msg: &crate::message_queue::QueueMessage) -> Value {
+pub(crate) fn queue_material(msg: &crate::message_queue::QueueMessage) -> Value {
     // Include all enqueue-time identity/content fields; delivery counters are mutable.
     json!({"sender":msg.sender, "target":msg.target, "payload":msg.payload,
         "turn":msg.turn_id, "session":msg.session_id, "lane":msg.lane,

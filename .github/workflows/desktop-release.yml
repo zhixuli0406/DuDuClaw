@@ -20,6 +20,10 @@ on:
         required: true
         type: string
 
+concurrency:
+  group: desktop-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   delivery-gate:
     uses: ./.github/workflows/release-delivery-gate.yml
@@ -41,12 +45,50 @@ jobs:
           SIGNED_SOURCE: ${{ needs.delivery-gate.outputs.commit }}
         run: echo "commit=$SIGNED_SOURCE" >> "$GITHUB_OUTPUT"
 
+  release-draft:
+    needs: build-source
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      id: ${{ steps.draft.outputs.id }}
+    steps:
+      - name: Create or read the gated desktop release draft
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          RELEASE_COMMIT: ${{ needs.build-source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          marker="Desktop release candidate $RELEASE_COMMIT (workflow run $GITHUB_RUN_ID)."
+          matches=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -c --arg tag "$RELEASE_TAG" 'add // [] | map(select(.tag_name == $tag))')
+          case "$(jq 'length' <<<"$matches")" in
+            0)
+              draft=$(gh api "repos/$GITHUB_REPOSITORY/releases" --method POST \
+                -f tag_name="$RELEASE_TAG" -f target_commitish="$RELEASE_COMMIT" \
+                -f name="DuDuClaw Desktop $RELEASE_TAG" -f body="$marker" -F draft=true)
+              ;;
+            1) draft=$(jq -c '.[0]' <<<"$matches") ;;
+            *) exit 1 ;;
+          esac
+          id=$(jq -er --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" --arg marker "$marker" '
+            select(.draft == true and .tag_name == $tag and .target_commitish == $commit and .body == $marker) | .id
+          ' <<<"$draft")
+          [[ "$id" =~ ^[0-9]+$ ]]
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
   build:
-    needs: [delivery-gate, build-source]
+    needs: [delivery-gate, build-source, release-draft]
     permissions:
       contents: write
     strategy:
       fail-fast: false
+      # tauri-action reads, merges and replaces the shared latest.json asset.
+      max-parallel: 1
       matrix:
         include:
           - os: macos-latest
@@ -142,7 +184,7 @@ jobs:
           if [[ "${{ runner.os }}" == Linux ]]; then
             # Never reuse native desktop host build scripts inside the older cross image.
             SIDECAR_TARGET_DIR=target/linux-sidecar
-            CARGO_TARGET_DIR="$SIDECAR_TARGET_DIR" PKG_CONFIG_ALLOW_CROSS=1 cross build --release -p duduclaw-cli --bin duduclaw --target ${{ matrix.target }} --no-default-features --features duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl
+            CARGO_TARGET_DIR="$SIDECAR_TARGET_DIR" PKG_CONFIG_ALLOW_CROSS=1 cross build --release -p duduclaw-cli --bin duduclaw --target ${{ matrix.target }} --no-default-features --features duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl,duduclaw-gateway/managed-webhook-keychain
             python3 scripts/check_glibc.py "$SIDECAR_TARGET_DIR/${{ matrix.target }}/release/duduclaw"
           else
             # Ship a self-contained sidecar: vendor OpenSSL (webauthn-rs) instead of
@@ -152,13 +194,17 @@ jobs:
             if [[ "${{ matrix.target }}" == *windows* ]]; then
               export OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe
             fi
-            cargo build --release -p duduclaw-cli --bin duduclaw --target ${{ matrix.target }} --features duduclaw-gateway/vendored-openssl
+            cargo build --release -p duduclaw-cli --bin duduclaw --target ${{ matrix.target }} --features duduclaw-gateway/vendored-openssl,duduclaw-gateway/managed-webhook-keychain
           fi
           mkdir -p src-tauri/binaries
           EXT=""; [[ "${{ matrix.target }}" == *windows* ]] && EXT=".exe"
           cp "$SIDECAR_TARGET_DIR/${{ matrix.target }}/release/duduclaw${EXT}" \
              "src-tauri/binaries/duduclaw-${{ matrix.target }}${EXT}"
           "$python_cmd" -I -B scripts/refuse-test-license-build.py "src-tauri/binaries/duduclaw-${{ matrix.target }}${EXT}"
+
+      - name: Verify Linux desktop vendor notice inputs
+        if: runner.os == 'Linux'
+        run: python3 -I -B scripts/linux_vendor_notices.py --desktop-config src-tauri/tauri.linux.conf.json
 
       - name: Import Apple certificate
         if: matrix.os == 'macos-latest'
@@ -167,7 +213,7 @@ jobs:
           p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
           p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
 
-      - name: Build, sign & release (tauri-action)
+      - name: Build, sign and upload to the desktop draft (tauri-action)
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5  # v0
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -181,10 +227,8 @@ jobs:
         with:
           projectPath: src-tauri
           args: --target ${{ matrix.target }}
+          releaseId: ${{ needs.release-draft.outputs.id }}
           tagName: ${{ github.event.inputs.tag || github.ref_name }}
-          releaseName: "DuDuClaw Desktop ${{ github.event.inputs.tag || github.ref_name }}"
-          releaseDraft: false
-          prerelease: false
           # tauri-action emits latest.json (updater manifest) when the updater
           # is configured — published alongside the installers (§D4.4).
           includeUpdaterJson: true
@@ -224,13 +268,85 @@ jobs:
           Get-ChildItem -Recurse -Filter *.msi src-tauri/target |
             ForEach-Object { ./scripts/desktop/sign-windows.ps1 -Artifact $_.FullName }
 
+  publish:
+    needs: [build, build-source, release-draft]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.build-source.outputs.commit }}
+          persist-credentials: false
+      - name: Prepare Linux installer readers
+        run: |
+          set -euo pipefail
+          if ! command -v unsquashfs >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends squashfs-tools
+          fi
+          command -v unsquashfs
+          command -v dpkg-deb
+
+      - name: Verify the draft Linux installers and publish the desktop release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          RELEASE_COMMIT: ${{ needs.build-source.outputs.commit }}
+          RELEASE_ID: ${{ needs.release-draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
+          [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]]
+          marker="Desktop release candidate $RELEASE_COMMIT (workflow run $GITHUB_RUN_ID)."
+          endpoint="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+          verify_draft() {
+            gh api "$endpoint" | jq -e --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" --arg marker "$marker" '
+              .draft and .tag_name == $tag and .target_commitish == $commit and .body == $marker
+            ' > /dev/null
+          }
+          inventory() {
+            gh api --paginate --slurp "$endpoint/assets?per_page=100" |
+              jq -c 'add // [] | map({id, name, digest, size, state}) | sort_by(.id)'
+          }
+          verify_draft
+          before=$(inventory)
+          tmp=$(mktemp -d)
+          jq -e 'all(.[]; .state == "uploaded") and ([.[] | select(.name == "latest.json")] | length == 1)' \
+            <<<"$before" >/dev/null
+          for suffix in deb AppImage; do
+            asset=$(jq -ce --arg suffix ".$suffix" '
+              [.[] | select(.name | endswith($suffix))] | select(length == 1) | .[0]
+            ' <<<"$before")
+            id=$(jq -er '.id' <<<"$asset")
+            digest=$(jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$"))' <<<"$asset")
+            [[ "$id" =~ ^[0-9]+$ ]]
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" \
+              > "$tmp/desktop.$suffix"
+            printf '%s  %s\n' "${digest#sha256:}" "$tmp/desktop.$suffix" | sha256sum -c -
+          done
+          python3 -I -B scripts/verify-linux-desktop-notices.py --deb "$tmp/desktop.deb" --appimage "$tmp/desktop.AppImage"
+          [[ "$(inventory)" == "$before" ]]
+          verify_draft
+          # The release delivery gate already validated the signed tag. Recheck
+          # that the current tag still resolves to the checkout before publishing.
+          refs=$(git ls-remote origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")
+          resolved=$(awk -v ref="refs/tags/$RELEASE_TAG" '
+            $2 == ref { tag=$1 } $2 == ref "^{}" { peeled=$1 }
+            END { print (peeled ? peeled : tag) }
+          ' <<<"$refs")
+          [[ "$resolved" == "$RELEASE_COMMIT" ]]
+          gh api "$endpoint" --method PATCH -F draft=false -f make_latest=false |
+            jq -e --arg tag "$RELEASE_TAG" '.draft == false and .tag_name == $tag' >/dev/null
+
   # The updater endpoint is the FIXED tag `desktop-updater` (§D4.4). It cannot
   # be `releases/latest/...` — core releases (v*) ship far more often than
   # desktop ones, so "latest" almost always points at a release with no
   # latest.json and the updater check would 404 forever. After all platform
   # builds land, republish the merged latest.json under the fixed tag.
   updater-manifest:
-    needs: [build, build-source]
+    needs: [publish, build-source]
     runs-on: ubuntu-latest
     permissions:
       contents: write

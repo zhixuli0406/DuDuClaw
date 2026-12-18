@@ -239,6 +239,19 @@ pub async fn start_dingtalk_webhook(home_dir: &Path, ctx: Arc<ReplyContext>) -> 
 // ── Webhook handler ─────────────────────────────────────────────
 
 async fn handle_webhook(
+    state: State<Arc<DingTalkState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, String) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        handle_webhook_inner(state, headers, body),
+    )
+    .await
+    .unwrap_or_else(|_| (StatusCode::SERVICE_UNAVAILABLE, "{}".into()))
+}
+
+async fn handle_webhook_inner(
     State(state): State<Arc<DingTalkState>>,
     headers: HeaderMap,
     body: Bytes,
@@ -278,15 +291,95 @@ async fn handle_webhook(
         }
     };
 
-    // ACK immediately; the LLM reply rides the sessionWebhook asynchronously.
-    let st = state.clone();
-    tokio::spawn(async move {
-        handle_message(&payload, &st).await;
-    });
+    if let Some((context, event, webhook, text, shared)) = dingtalk_control(&state.ctx, &payload).await {
+        let st = state.clone();
+        let reply = context.clone();
+        let preflight_home = state.ctx.home_dir.clone();
+        let preflight_account = context.account_id.clone();
+        if crate::channel_routes::run_verified_callback(&state.ctx.home_dir, "dingtalk", &context.account_id,
+            &context.conversation_id, &context.principal_id, &event, crate::channel_routes::callback_control_kind(&text), async move {
+                crate::channel_routes::CallbackAuthority::compare(
+                    read_dingtalk_config(&preflight_home, "dingtalk_app_key").await, &preflight_account,
+                )
+            }, async move {
+                use crate::channel_routes::ControlOutcome;
+                if crate::product_policy::require_channel(&st.ctx.home_dir, "dingtalk").is_err() {
+                    return ControlOutcome::NotApplied;
+                }
+                if read_dingtalk_config(&st.ctx.home_dir, "dingtalk_app_key").await.as_deref() != Some(reply.account_id.as_str()) { return ControlOutcome::NotApplied; }
+
+                let session = format!("dingtalk:{}", reply.conversation_id);
+                let scope = crate::decision_notify::DecisionAccessScope {
+                    channel_id: shared.then_some(reply.conversation_id.as_str()), guild_id: None, session_id: Some(&session),
+                };
+                if let Some(answer) = crate::channel_routes::run_verified_text_control(&st.ctx, &reply, &session, scope, &text).await
+                    && !answer.is_empty()
+                    && (read_dingtalk_config(&st.ctx.home_dir, "dingtalk_app_key")
+                        .await
+                        .as_deref()
+                        != Some(reply.account_id.as_str())
+                        || !send_via_webhook(&st.http, &webhook, &answer, false).await)
+                {
+                    return ControlOutcome::NotificationUnconfirmed;
+                }
+                ControlOutcome::Finished
+            }).await.is_err()
+        { return (StatusCode::SERVICE_UNAVAILABLE, "{}".into()); }
+    } else if dingtalk_control_text(&payload).is_none() {
+        let route = dingtalk_admission(&state.ctx, &payload).await;
+        if let Some(route) = route {
+            let Some(event) = payload["msgId"].as_str().map(str::to_owned)
+                else { return (StatusCode::BAD_REQUEST, "{}".into()); };
+            let Some(conversation) = payload["conversationId"].as_str().map(str::to_owned)
+                else { return (StatusCode::BAD_REQUEST, "{}".into()); };
+            let sender = payload["senderStaffId"].as_str().or_else(|| payload["senderId"].as_str()).unwrap_or("").to_owned();
+            let account = route.account().to_owned();
+            let st = state.clone();
+            if crate::channel_routes::run_verified_callback(
+                &state.ctx.home_dir, "dingtalk", &account, &conversation, &sender, &event, "message",
+                async { crate::channel_routes::CallbackAuthority::Current },
+                async move {
+                    handle_message(&payload, &st, Some(route)).await;
+                    crate::channel_routes::ControlOutcome::Finished
+                },
+            ).await.is_err() { return (StatusCode::SERVICE_UNAVAILABLE, "{}".into()); }
+        } else {
+            handle_message(&payload, &state, None).await;
+        }
+    }
     (StatusCode::OK, "{}".into())
 }
 
-async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>) {
+fn dingtalk_control_text(payload: &serde_json::Value) -> Option<&str> {
+    (payload["msgtype"] == "text").then_some(())?;
+    payload.pointer("/text/content")?.as_str().filter(|text| crate::channel_routes::control(text))
+}
+
+async fn dingtalk_control(
+    ctx: &ReplyContext, payload: &serde_json::Value,
+) -> Option<(crate::approval::DecisionContext, String, String, String, bool)> {
+    let text = dingtalk_control_text(payload)?.to_owned();
+    let account = read_dingtalk_config(&ctx.home_dir, "dingtalk_app_key").await?;
+    if account.is_empty() || payload["robotCode"].as_str() != Some(account.as_str()) { return None; }
+    let context = crate::approval::DecisionContext { channel: "dingtalk".into(), account_id: account,
+        conversation_id: payload["conversationId"].as_str()?.into(),
+        principal_id: payload["senderStaffId"].as_str().or_else(|| payload["senderId"].as_str())?.into() };
+    context.validate().ok()?;
+    Some((context, payload["msgId"].as_str()?.into(), payload["sessionWebhook"].as_str()?.into(),
+        text, payload["conversationType"] == "2"))
+}
+
+async fn dingtalk_admission(ctx: &ReplyContext, payload: &serde_json::Value) -> Option<crate::channel_routes::InboundRoute> {
+    let session = format!("dingtalk:{}", payload.get("conversationId")?.as_str()?);
+    let sender = payload.get("senderStaffId").and_then(|value| value.as_str())
+        .or_else(|| payload.get("senderId").and_then(|value| value.as_str()))?;
+    let app = read_dingtalk_config(&ctx.home_dir, "dingtalk_app_key").await?;
+    if payload.get("robotCode")?.as_str()? != app { return None; }
+    crate::channel_routes::admit(ctx, "dingtalk", &app, &session, sender).await
+        .map(|route| route.with_provider_event(payload["msgId"].as_str().map(str::to_owned)))
+}
+
+async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>, admission: Option<crate::channel_routes::InboundRoute>) {
     if crate::product_policy::require_channel(&state.ctx.home_dir, "dingtalk").is_err() { return; }
     let msg_type = payload
         .get("msgtype")
@@ -310,12 +403,15 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let sender = payload
+    let Some(sender) = payload
         .get("senderStaffId")
-        .and_then(|v| v.as_str())
-        .or_else(|| payload.get("senderId").and_then(|v| v.as_str()))
-        .unwrap_or("unknown")
-        .to_string();
+        .and_then(|value| value.as_str())
+        .or_else(|| payload.get("senderId").and_then(|value| value.as_str()))
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
     let session_webhook = payload
         .get("sessionWebhook")
         .and_then(|v| v.as_str())
@@ -336,7 +432,6 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
     // (group robots are normally only called when mentioned, so absent ⇒
     // mentioned).
     let is_group = payload.get("conversationType").and_then(|v| v.as_str()) == Some("2");
-    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, is_group, "dingtalk", "global", &conversation_id, None, payload.get("msgId").and_then(|v| v.as_str()).unwrap_or(""), &sender, payload.get("senderNick").and_then(|v| v.as_str()).unwrap_or(&sender), &text).await;
     let mentioned = payload
         .get("isInAtList")
         .and_then(|v| v.as_bool())
@@ -350,8 +445,24 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
         return;
     }
 
-    // Persist the session webhook for later delegation forwarding.
-    if !conversation_id.is_empty() {
+    let session_id = format!("dingtalk:{conversation_id}");
+    let app = read_dingtalk_config(&state.ctx.home_dir, "dingtalk_app_key").await.unwrap_or_default();
+    if conversation_id.is_empty() || app.is_empty()
+        || payload.get("robotCode").and_then(|v| v.as_str()) != Some(app.as_str())
+    { return; }
+    let admission = admission.filter(|route| route.matches("dingtalk", &app, &session_id, &sender));
+    let admission = if crate::channel_routes::current(&state.ctx, admission.as_ref()).await { admission } else { None };
+    if admission.is_none() && !crate::channel_routes::control(&text) {
+        if (!is_group || mentioned) && crate::channel_routes::setup_notice(&state.ctx, &session_id, &sender).await {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2),
+                send_via_webhook(&state.http, &session_webhook, crate::channel_routes::SETUP_NOTICE, false)).await;
+        }
+        return;
+    }
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, is_group && crate::channel_routes::allows_adapter_effect(&state.ctx, admission.as_ref(), &session_id, &sender, None).await, "dingtalk", "global", &conversation_id, None, payload.get("msgId").and_then(|v| v.as_str()).unwrap_or(""), &sender, payload.get("senderNick").and_then(|v| v.as_str()).unwrap_or(&sender), &text).await;
+
+    // Persist forwarding authority for an admitted conversation only.
+    if crate::channel_routes::allows_adapter_effect(&state.ctx, admission.as_ref(), &session_id, &sender, None).await {
         save_session_ref(
             &state.ctx.home_dir,
             &conversation_id,
@@ -368,24 +479,13 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
 
     info!("📩 DingTalk [{sender}]: {}", truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 80));
 
-    let session_id = format!(
-        "dingtalk:{}",
-        if conversation_id.is_empty() {
-            &sender
-        } else {
-            &conversation_id
-        }
-    );
-
     // Chat commands
     if crate::chat_commands::is_command(&text) {
         if let Some(cmd) = crate::chat_commands::parse_command(&text, None) {
-            let agent_id = {
-                let reg = state.ctx.registry.read().await;
-                reg.main_agent()
-                    .map(|a| a.config.agent.name.clone())
-                    .unwrap_or_default()
-            };
+            let agent_id = admission.as_ref().map(|route| route.agent()).unwrap_or_default();
+            if let Some(route) = admission.as_ref() {
+                if !route.current(&state.ctx).await || !route.allows_session(&state.ctx, &session_id).await { return; }
+            }
             // Same access gate as the reply path (same session, same
             // laundered sender); a group's history is cleared only by a
             // verified Admin/Manager. An empty conversation id falls back to
@@ -402,7 +502,7 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
                     != Some("1")),
             };
             let reply =
-                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, &agent_id)
+                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, agent_id)
                     .await;
             if !reply.trim().is_empty() {
                 send_via_webhook(&state.http, &session_webhook, &reply, false).await;
@@ -421,6 +521,8 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
             .checked_sub(std::time::Duration::from_secs(120))
             .unwrap_or_else(std::time::Instant::now),
     ));
+    let progress_route = admission.clone();
+    let progress_context = state.ctx.clone();
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
         // Allowlist: dashboard-only events (Step / ModelInfo / Thinking) never
         // reach the channel — and never consume the progress throttle.
@@ -443,19 +545,15 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
         let msg_text = event.to_display();
         let http = progress_http.clone();
         let wh = progress_webhook.clone();
+        let route = progress_route.clone();
+        let context = progress_context.clone();
         tokio::spawn(async move {
+            if !crate::channel_routes::current(&context, route.as_ref()).await { return; }
             send_via_webhook(&http, &wh, &msg_text, false).await;
         });
     });
 
-    // `sender` falls back to a literal placeholder when the payload carries
-    // neither `senderStaffId` nor `senderId`; that placeholder stays in the
-    // log line, the chat-command identity and the audit trail, but it must
-    // never become the CCR principal — every unidentified sender would hash to
-    // one shared retrieval scope. `reply_principal_for_sender` yields "" there,
-    // which turns CCR off for the turn (fail-closed).
-    // Thinking display: this platform cannot edit messages, so the answer
-    // ends with one "💭 思考了 N 秒" line (+ summary for allowed senders).
+    // Use the same verified sender for routing and reply provenance.
     let thinking = crate::thinking::channel_presenter::ChannelThinking::new(
         "dingtalk",
         crate::thinking::channel_policy::dingtalk_is_group(payload),
@@ -464,13 +562,13 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>)
     );
     let on_progress = thinking.wrap(on_progress);
     let guarded = group_turn.scope(thinking
-        .scope(build_guarded_reply_with_session(
+        .scope(crate::channel_routes::guarded(&state.ctx, admission.as_ref(), &app, build_guarded_reply_with_session(
             &text,
             &state.ctx,
             &session_id,
             crate::ccr_runtime::reply_principal_for_sender(&sender),
             Some(on_progress),
-        )))
+        ))))
         .await;
     let thinking_footer = thinking.finish().await;
     if guarded.text.trim().is_empty() {
@@ -546,7 +644,12 @@ async fn send_via_webhook_guarded(
 
 /// POST to a sessionWebhook. `try_markdown = true` sends msgtype `markdown`
 /// first and falls back to `text` per chunk on rejection.
-async fn send_via_webhook(http: &reqwest::Client, webhook: &str, text: &str, try_markdown: bool) {
+async fn send_via_webhook(
+    http: &reqwest::Client,
+    webhook: &str,
+    text: &str,
+    try_markdown: bool,
+) -> bool {
     for chunk in crate::channel_format::split_text(text, DINGTALK_TEXT_CHUNK) {
         let mut delivered = false;
         if try_markdown {
@@ -563,10 +666,11 @@ async fn send_via_webhook(http: &reqwest::Client, webhook: &str, text: &str, try
             });
             if !post_webhook(http, webhook, &body).await {
                 warn!("DingTalk webhook send failed — dropping remaining chunks");
-                return;
+                return false;
             }
         }
     }
+    true
 }
 
 /// DingTalk markdown requires a `title` (shown in the conversation list);
@@ -705,6 +809,21 @@ pub(crate) fn forwards_progress(event: &crate::channel_reply::ProgressEvent) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rm246_dingtalk_control_checks_robot_account_before_background_work() {
+        let (home, ctx, _runtime, _calls) = crate::channel_reply::entry_gate_test_helpers::owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+        std::fs::write(home.path().join("config.toml"), "[channels]\ndingtalk_app_key='robot-a'\n").unwrap();
+        let mut event = serde_json::json!({"msgtype":"text","text":{"content":"/pair synthetic"},
+            "robotCode":"robot-a","conversationId":"conversation","senderStaffId":"human","msgId":"event",
+            "sessionWebhook":"https://example.invalid/fixture"});
+        assert!(dingtalk_control(&ctx, &event).await.is_some());
+        event["robotCode"] = "robot-b".into();
+        assert!(dingtalk_control(&ctx, &event).await.is_none());
+        event["robotCode"] = "robot-a".into();
+        event["text"]["content"] = "synthetic ordinary".into();
+        assert!(dingtalk_control(&ctx, &event).await.is_none());
+    }
 
     /// Known-answer test: sign computed independently with Python
     /// hmac/hashlib/base64 over the same `timestamp + "\n" + secret` input.

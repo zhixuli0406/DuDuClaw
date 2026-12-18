@@ -397,6 +397,16 @@ describe('UsersPage — primary AI', () => {
     expect(mockWsClient.call.mock.calls.some(([method]) => method === 'users.update')).toBe(false);
   });
 
+  it('clears a primary AI without changing avatar ownership', async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<EditUserDialog user={{ ...member, primary_agent_id: 'first-ai' }} users={[member]} onClose={vi.fn()} onUpdated={vi.fn()} />);
+    await user.click(screen.getByRole('combobox', { name: 'Primary AI' }));
+    await user.click(await screen.findByRole('option', { name: 'None' }));
+    await user.click(screen.getByRole('button', { name: 'Set primary AI' }));
+    expect(mockWsClient.call).toHaveBeenCalledWith('users.set_primary_agent', { user_id: 'member', agent_id: null });
+    expect(mockWsClient.call.mock.calls.some(([method]) => method === 'users.set_avatar')).toBe(false);
+  });
+
   it('previews the named members and repairs only after confirmation', async () => {
     const user = userEvent.setup();
     mockWsClient.call.mockImplementation(async (method: string) => {

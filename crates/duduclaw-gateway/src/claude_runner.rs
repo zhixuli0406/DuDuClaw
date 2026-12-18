@@ -127,7 +127,9 @@ fn build_system_prompt(
         });
     }
 
-    if let Some(memory) = &agent.memory {
+    // The employee-wide memory and wiki have no route/session filter.
+    let allow_shared_knowledge = crate::cron_scheduler::routed::current_execution().is_none();
+    if allow_shared_knowledge && let Some(memory) = &agent.memory {
         let s = format!("# Memory\n{}", memory.trim_end());
         audit.push(crate::prompt_audit::PromptSection::new("memory", &s));
         parts.push(s);
@@ -135,7 +137,7 @@ fn build_system_prompt(
 
     // Wiki knowledge injection — L0 (Identity) + L1 (Core) pages
     let wiki_dir = agent.dir.join("wiki");
-    if wiki_dir.exists() {
+    if allow_shared_knowledge && wiki_dir.exists() {
         let store = duduclaw_memory::WikiStore::new(wiki_dir);
         let result = match citation_ctx {
             Some((agent_id, turn_id, session_id)) => {
@@ -507,6 +509,20 @@ where
         crate::autonomous_runtime::request_scope(home_dir, agent_id, request_type != RT::Chat, fut);
     if !matches!(request_type, RT::Cron | RT::Dispatch) {
         return fut.await;
+    }
+    if request_type == RT::Cron
+        && let Some(identity) = crate::cron_scheduler::routed::current_execution()
+    {
+        // Empty model history and one-shot CLI remain unchanged. Stamp host
+        // audit/egress with the occurrence, and bypass employee-wide previews
+        // and automatic knowledge distillation for this call.
+        return crate::memory_provenance::DISPATCH_RUN.scope(
+            Some((identity.session.clone(), identity.run.clone())),
+            duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(
+                Some(identity.session),
+                duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some(identity.run), fut),
+            ),
+        ).await;
     }
     // The implementation resolves the provider from registry/preloaded
     // configuration. Default false: a preflight failure publishes no steps.
@@ -947,53 +963,58 @@ async fn call_claude_for_agent_resolved(
     // Direct API path passes this as an uncached secondary system block;
     // CLI / local inference paths concatenate when composing their prompt
     // (those paths manage cache opaquely through the upstream SDK).
-    let tasks_suffix = build_pending_tasks_section(home_dir, agent_id).await;
-    // U4 co-edited plan: append the agent's shared-plan checklist (steps
-    // assigned to it) so the agent opens each turn aware of the plan. Kept
-    // in the same uncached dynamic block as the task queue; rendering is
-    // byte-stable so unchanged plans don't churn prompt bytes. Independent
-    // of the task queue — a plan can exist with zero board tasks.
-    let tasks_suffix = match plan_section_for_agent(home_dir, agent_id).await {
-        Some(plan) => Some(match tasks_suffix {
-            Some(t) => format!("{t}\n\n{plan}"),
-            None => plan,
-        }),
-        None => tasks_suffix,
-    };
-    // WP-6F (agent presets P1): the agent-visible preset line — placed
-    // BEFORE working_state (design §3.2: "preset 行接在它前面即可"). A preset
-    // switch can silently change model/tools/evolution posture; without this
-    // the agent keeps reasoning from its old self-image and misattributes
-    // capability-driven failures to itself.
-    let tasks_suffix = match crate::preset_prompt::build_preset_section(home_dir, agent_id) {
-        Some(ps) => Some(match tasks_suffix {
-            Some(t) => format!("{t}\n\n{ps}"),
-            None => ps,
-        }),
-        None => tasks_suffix,
-    };
-    // Cross-wake working state: the agent's authoritative key-value posture
-    // + handoff note (working_state.rs, D3 ghost-memory fix). Placed BEFORE
-    // the recent-actions feed — standing authority first, action evidence
-    // second. Same uncached dynamic block as the task queue.
-    let tasks_suffix = match crate::working_state::build_working_state_section(home_dir, agent_id) {
-        Some(ws) => Some(match tasks_suffix {
-            Some(t) => format!("{t}\n\n{ws}"),
-            None => ws,
-        }),
-        None => tasks_suffix,
-    };
-    // Cross-invocation continuity: recent self-action feed from the audit
-    // log, so a dispatch/cron/heartbeat run opens aware of what this agent
-    // already did in other invocations (channel replies included). Same
-    // uncached dynamic block as the task queue.
-    let tasks_suffix = match crate::recent_actions::build_recent_actions_section(home_dir, agent_id)
-    {
-        Some(actions) => Some(match tasks_suffix {
-            Some(t) => format!("{t}\n\n{actions}"),
-            None => actions,
-        }),
-        None => tasks_suffix,
+    let tasks_suffix = if crate::cron_scheduler::routed::current_execution().is_some() {
+        None
+    } else {
+        let tasks_suffix = build_pending_tasks_section(home_dir, agent_id).await;
+        // U4 co-edited plan: append the agent's shared-plan checklist (steps
+        // assigned to it) so the agent opens each turn aware of the plan. Kept
+        // in the same uncached dynamic block as the task queue; rendering is
+        // byte-stable so unchanged plans don't churn prompt bytes. Independent
+        // of the task queue — a plan can exist with zero board tasks.
+        let tasks_suffix = match plan_section_for_agent(home_dir, agent_id).await {
+            Some(plan) => Some(match tasks_suffix {
+                Some(t) => format!("{t}\n\n{plan}"),
+                None => plan,
+            }),
+            None => tasks_suffix,
+        };
+        // WP-6F (agent presets P1): the agent-visible preset line — placed
+        // BEFORE working_state (design §3.2: "preset 行接在它前面即可"). A preset
+        // switch can silently change model/tools/evolution posture; without this
+        // the agent keeps reasoning from its old self-image and misattributes
+        // capability-driven failures to itself.
+        let tasks_suffix = match crate::preset_prompt::build_preset_section(home_dir, agent_id) {
+            Some(ps) => Some(match tasks_suffix {
+                Some(t) => format!("{t}\n\n{ps}"),
+                None => ps,
+            }),
+            None => tasks_suffix,
+        };
+        // Cross-wake working state: the agent's authoritative key-value posture
+        // + handoff note (working_state.rs, D3 ghost-memory fix). Placed BEFORE
+        // the recent-actions feed — standing authority first, action evidence
+        // second. Same uncached dynamic block as the task queue.
+        let tasks_suffix = match crate::working_state::build_working_state_section(home_dir, agent_id) {
+            Some(ws) => Some(match tasks_suffix {
+                Some(t) => format!("{t}\n\n{ws}"),
+                None => ws,
+            }),
+            None => tasks_suffix,
+        };
+        // Cross-invocation continuity: recent self-action feed from the audit
+        // log, so a dispatch/cron/heartbeat run opens aware of what this agent
+        // already did in other invocations (channel replies included). Same
+        // uncached dynamic block as the task queue.
+        let tasks_suffix = match crate::recent_actions::build_recent_actions_section(home_dir, agent_id)
+        {
+            Some(actions) => Some(match tasks_suffix {
+                Some(t) => format!("{t}\n\n{actions}"),
+                None => actions,
+            }),
+            None => tasks_suffix,
+        };
+        tasks_suffix
     };
 
     // Install agent-file-guard PreToolUse hook before any spawn.
@@ -1059,9 +1080,13 @@ async fn call_claude_for_agent_resolved(
         std::sync::atomic::Ordering::Relaxed,
     ));
     // This scope includes Claude, Codex, Grok and API runtime branches.
-    let _live_turn = crate::dashboard_feedback::LiveTurn::dispatch(
-        home_dir, agent_id, request_type, delegation_settings.provider.as_str(),
-    ).await;
+    let _live_turn = if crate::cron_scheduler::routed::current_execution().is_none() {
+        Some(crate::dashboard_feedback::LiveTurn::dispatch(
+            home_dir, agent_id, request_type, delegation_settings.provider.as_str(),
+        ).await)
+    } else {
+        None
+    };
 
     // The read-only explore lane (`crate::explore_lane`) is carried by the
     // Claude CLI spawn and the OpenAI-compatible runtime only. Any other
@@ -5011,6 +5036,9 @@ fn prepare_claude_cmd(
         "--max-turns",
         &max_turns.to_string(),
     ]);
+    if crate::cron_scheduler::routed::current_execution().is_some() {
+        cmd.arg("--no-session-persistence");
+    }
     // An unset model (`[model] utility = ""`, a failover with no model) must
     // leave the choice to the CLI. `--model ""` was sent verbatim before
     // 2026-10-22; in that day's logs only those calls failed with

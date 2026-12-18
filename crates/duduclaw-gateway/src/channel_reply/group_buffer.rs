@@ -9,6 +9,8 @@ pub(crate) struct GroupTurn {
     thread: Option<String>,
     message_id: String,
     enabled: bool,
+    source_at_seconds: Option<i64>,
+    reset_at_ms: Option<i64>,
 }
 
 tokio::task_local! {
@@ -22,12 +24,37 @@ impl GroupTurn {
         sender: &str, name: &str, text: &str,
     ) -> Self {
         let turn = Self { channel: channel.into(), scope: scope.into(), group: group.into(),
-            thread: thread.map(str::to_owned), message_id: message_id.into(), enabled: is_group };
-        if is_group {
-            crate::group_context::capture(ctx, channel, scope, group, thread, message_id,
-                sender, name, text, "inbound").await;
-        }
+            thread: thread.map(str::to_owned), message_id: message_id.into(), enabled: is_group,
+            source_at_seconds: None, reset_at_ms: None };
+        turn.record(ctx, message_id, sender, name, text, "inbound").await;
         turn
+    }
+
+    /// Keep an older inbound turn and its reply on the older side of a reset,
+    /// even if either reaches the buffer after the command has finished.
+    pub(crate) async fn capture_googlechat(
+        ctx: &ReplyContext, group: &str, thread: Option<&str>, message_id: &str,
+        sender: &str, name: &str, text: &str, window: Option<(i64, Option<i64>)>,
+    ) -> Self {
+        let turn = Self {
+            channel: "googlechat".into(), scope: "global".into(), group: group.into(),
+            thread: thread.map(str::to_owned), message_id: message_id.into(),
+            enabled: window.is_some(),
+            source_at_seconds: window.map(|(started, _)| started),
+            reset_at_ms: window.and_then(|(_, reset)| reset),
+        };
+        turn.record(ctx, message_id, sender, name, text, "inbound").await;
+        turn
+    }
+
+    async fn record(
+        &self, ctx: &ReplyContext, message_id: &str, sender: &str, name: &str,
+        text: &str, direction: &str,
+    ) {
+        if !self.enabled { return; }
+        crate::group_context::capture_at(ctx, &self.channel, &self.scope, &self.group,
+            self.thread.as_deref(), message_id, sender, name, text, direction,
+            self.source_at_seconds.unwrap_or_else(|| chrono::Utc::now().timestamp())).await;
     }
 
     pub(crate) async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
@@ -74,9 +101,8 @@ pub(crate) async fn delivered(text: &str, platform_id: Option<&str>) {
         Some(id) => id,
         None => { local_id = format!("local:{}", uuid::Uuid::new_v4()); &local_id }
     };
-    let turn = &delivery.turn;
-    crate::group_context::capture(&delivery.ctx, &turn.channel, &turn.scope, &turn.group,
-        turn.thread.as_deref(), id, &delivery.sender_id, &delivery.sender_name, text, "bot_reply").await;
+    delivery.turn.record(&delivery.ctx, id, &delivery.sender_id, &delivery.sender_name,
+        text, "bot_reply").await;
 }
 
 /// Visible text only; never serialize action URLs, attachment sources, or
@@ -109,7 +135,10 @@ pub(crate) fn with_context(user_text: &str, block: &str) -> String {
 pub(super) async fn prompt(ctx: &ReplyContext) -> crate::session_notice::PreparedPrompt {
     let Ok(turn) = CURRENT.try_with(Clone::clone) else { return crate::session_notice::PreparedPrompt::default(); };
     if !turn.enabled { return crate::session_notice::PreparedPrompt::default(); }
-    crate::group_context::prompt_context_before(ctx, &turn.channel, &turn.group, turn.thread.as_deref(), &turn.message_id).await
+    crate::group_context::prompt_context_after_reset(
+        ctx, &turn.channel, &turn.group, turn.thread.as_deref(), &turn.message_id,
+        turn.reset_at_ms,
+    ).await
 }
 
 #[cfg(test)]

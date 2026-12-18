@@ -23,7 +23,7 @@ impl MethodHandler {
         let admin = acl::require_role(ctx, UserRole::Admin).is_ok();
         if admin {
             match method {
-                "autopilot.list" => return self.handle_autopilot_list().await,
+                "autopilot.list" => return self.list_autopilot_for(Some(ctx)).await,
                 "autopilot.remove" => return self.handle_autopilot_remove(params).await,
                 "autopilot.history" => return self.handle_autopilot_history(params).await,
                 "autopilot.template_fields" => return self.handle_autopilot_template_fields(params).await,
@@ -44,7 +44,8 @@ impl MethodHandler {
         if method == "autopilot.template_fields" {
             if params.get("sequence").is_some()
                 || !params.get("trigger_event").and_then(Value::as_str).is_some_and(|trigger|
-                    matches!(trigger, "task_created" | "task_updated" | "task_status_changed"))
+                    matches!(trigger, "task_created" | "task_updated" | "task_status_changed" | crate::odoo_events::assignee::TRIGGER)
+                        || crate::approval::lifecycle::is_trigger(trigger))
             {
                 return WsFrame::error_response("", DENIED);
             }

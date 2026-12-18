@@ -196,7 +196,11 @@ pub(crate) fn validate(home: &Path, ask: &Ask, target: &Target) -> Result<(), St
             params![session, ask.agent_id], |r| r.get(0)).map_err(|_| REFUSED)?;
         if target.generation.as_deref() != Some(generation.as_str()) { return Err(REFUSED.into()); }
     }
-    if crate::takeover::is_target_paused(home, &target.channel, &target.chat) { return Err(REFUSED.into()); }
+    if crate::session::routed_takeover::hold_unverified_background(
+        home, "owner-question", &target.channel, &target.chat, &ask.id,
+    ) || crate::takeover::is_target_paused(home, &target.channel, &target.chat) {
+        return Err(REFUSED.into());
+    }
     let recipient = duduclaw_core::recipient_policy::channel_recipient(&target.channel, &target.chat).ok_or(REFUSED)?;
     let source = if let Some(proof) = &target.proof {
         crate::recipient_guard::origin::verify(home, &ask.agent_id, &recipient, Some(proof)).map_err(|_| REFUSED)?;

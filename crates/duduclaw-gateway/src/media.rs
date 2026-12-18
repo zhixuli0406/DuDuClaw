@@ -186,6 +186,93 @@ pub async fn save_attachment_in_base(
     Ok(path)
 }
 
+/// Stage in a private gateway directory. The final rename and provenance
+/// run under the exact inbound route's local publication fence.
+pub(crate) async fn save_routed_attachment(
+    ctx: &crate::channel_reply::ReplyContext, route: Option<&crate::channel_routes::InboundRoute>,
+    data: &[u8], filename: &str,
+) -> Result<std::path::PathBuf, String> {
+    save_routed_attachment_for_turn(ctx, route, data, filename, None).await
+}
+
+pub(crate) async fn save_routed_attachment_for_turn(
+    ctx: &crate::channel_reply::ReplyContext,
+    route: Option<&crate::channel_routes::InboundRoute>,
+    data: &[u8],
+    filename: &str,
+    turn: Option<(&str, &str)>,
+) -> Result<std::path::PathBuf, String> {
+    let route = route.ok_or("attachment route unavailable")?;
+    let base = if let Some((session, generation)) = turn {
+        if !route.session_current(ctx, session, generation).await {
+            return Err("attachment session changed".into());
+        }
+        ctx.registry
+            .read()
+            .await
+            .get(route.agent())
+            .map(|agent| agent.dir.clone())
+    } else {
+        crate::channel_routes::media_base(ctx, Some(route)).await
+    }.ok_or("attachment route unavailable")?;
+    if data.len() as u64 > MAX_FILE_SIZE { return Err("Attachment size limit exceeded".into()); }
+    let home = ctx.home_dir.clone();
+    let route = route.clone();
+    let data = data.to_owned();
+    let filename = filename.to_owned();
+    let turn = turn.map(|(_, generation)| (route.session_id(), generation.to_owned()));
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let directory = crate::fs_safe::SafeDir::open_nofollow(&home.join(".route-attachment-staging"), true)
+            .map_err(|_| "attachment staging unavailable")?;
+        let staged = StagedAttachment { directory, name: uuid::Uuid::new_v4().to_string() };
+        let mut file = staged.directory.open_create_new(&staged.name).map_err(|_| "attachment staging unavailable")?;
+        file.write_all(&data).and_then(|_| file.sync_all()).map_err(|_| "attachment staging failed")?;
+        drop(file);
+        crate::channel_routes::commit_local(&home, &route, || {
+            if !crate::session::routed_takeover::ordinary_delivery_allowed(&home, &route) {
+                return Err("attachment route is paused".into());
+            }
+            let publish = || {
+            let dir = base.join("attachments");
+            let target = crate::fs_safe::SafeDir::open_nofollow(&dir, true).map_err(|_| "attachment destination unavailable")?;
+            let name = unique_attachment_name(&filename);
+            staged.directory.rename_noreplace(&staged.name, &target, &name).map_err(|_| "attachment publication failed")?;
+            let path = dir.join(&name);
+            if let Err(error) = crate::artifacts::record_saved_bytes(&base, &path, &filename, &data, &crate::artifacts::SaveContext::uploaded(None)) {
+                let _ = target.remove_file(&name);
+                return Err(error);
+            }
+            crate::knowledge::chat_attachments::note_saved_bytes(&path, &filename, &data);
+            record_ext_gap_signal(&base, &filename);
+            Ok(path)
+            };
+            match &turn {
+                Some((session, generation)) => {
+                    crate::session_origin::store::commit_inbound_generation(
+                        &home,
+                        session,
+                        route.agent(),
+                        &route.owner_digest(),
+                        generation,
+                        publish,
+                    )
+                }
+                None => publish(),
+            }
+        })
+    }).await.map_err(|_| "attachment publication unavailable")?
+}
+
+struct StagedAttachment {
+    directory: crate::fs_safe::SafeDir,
+    name: String,
+}
+
+impl Drop for StagedAttachment {
+    fn drop(&mut self) { let _ = self.directory.remove_file(&self.name); }
+}
+
 /// Authenticated WebChat's inbound-only save. The principal task-local is
 /// installed by the socket host, never by a model or attachment filename.
 pub(crate) async fn save_webchat_attachment_in_base(base_dir:&std::path::Path,data:&[u8],filename:&str)->Result<std::path::PathBuf,String> {
@@ -218,19 +305,7 @@ async fn save_attachment_pinned(
     let directory = crate::fs_safe::SafeDir::open_nofollow(&dir, true)
         .map_err(|e| format!("Failed to open attachments dir: {e}"))?;
 
-    // Sanitize filename: keep only safe characters
-    let safe_name: String = filename
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let safe_name = duduclaw_core::truncate_bytes(&safe_name, 180);
-    let unique_name = format!("{}_{}", uuid::Uuid::new_v4(), safe_name);
+    let unique_name = unique_attachment_name(filename);
     let path = dir.join(&unique_name);
     create_attachment_new(&directory, &unique_name, data).await?;
 
@@ -241,6 +316,12 @@ async fn save_attachment_pinned(
     record_ext_gap_signal(base_dir, filename);
 
     Ok((path, directory))
+}
+
+fn unique_attachment_name(filename: &str) -> String {
+    let safe: String = filename.chars().map(|c|
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    format!("{}_{}", uuid::Uuid::new_v4(), duduclaw_core::truncate_bytes(&safe, 180))
 }
 
 async fn create_attachment_new(directory: &crate::fs_safe::SafeDir, name: &str, data: &[u8]) -> Result<(), String> {

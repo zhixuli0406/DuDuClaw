@@ -85,9 +85,10 @@ pub const TABLE: &str = "schedule_origin_proofs";
 /// isolation label columns (`agent_id`, `session_id`, …): the record is not
 /// employee data and carries no writer-gate trigger. The import catalog pins
 /// the same text (`duduclaw-import/src/session-origin-proofs-v182.sql`).
-pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS schedule_origin_proofs (id TEXT PRIMARY KEY NOT NULL, employee TEXT NOT NULL, recipient TEXT NOT NULL, creator_user_id TEXT NOT NULL, identity_channel TEXT NOT NULL, identity_user_id TEXT NOT NULL, conversation TEXT NOT NULL, generation TEXT NOT NULL, minted_at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_schedule_origin_proofs_employee ON schedule_origin_proofs(employee, minted_at);
-";
+pub(crate) const SCHEMA: &str = concat!(
+    include_str!("../../../duduclaw-import/src/session-origin-proofs-v182.sql"),
+    include_str!("../../../duduclaw-import/src/session-routed-origin-proofs-v189.sql"),
+);
 
 /// Random bytes per proof id (256 bit); the id is their lowercase hex.
 pub const ID_BYTES: usize = 32;
@@ -326,14 +327,96 @@ fn conversation_row(conn: &Connection, session: &str) -> Result<Option<Conversat
 pub fn verify(
     home: &Path, agent: &str, recipient: &str, proof_id: Option<&str>,
 ) -> Result<OriginProof, OriginDenial> {
+    verify_with_identity(home, agent, recipient, proof_id, crate::decision_notify::open_user_db)
+}
+
+/// Queue publication may already reserve the account writer. Revalidate the
+/// same origin without migrations, seat admission or another write reservation.
+pub(crate) fn verify_read_only(
+    home: &Path, agent: &str, recipient: &str, proof_id: Option<&str>,
+) -> Result<OriginProof, OriginDenial> {
+    verify_with_identity(home, agent, recipient, proof_id, crate::decision_notify::open_user_db_read_only)
+}
+
+type OpenIdentity = fn(&Path) -> Result<Option<duduclaw_auth::UserDb>, String>;
+
+fn verify_with_identity(
+    home: &Path, agent: &str, recipient: &str, proof_id: Option<&str>, open_identity: OpenIdentity,
+) -> Result<OriginProof, OriginDenial> {
     let id = proof_id.filter(|id| !id.is_empty()).ok_or(OriginDenial::NoProof)?;
     if !valid_id(id) {
         return Err(OriginDenial::ProofInvalid);
     }
     let conn = open_read(home)?;
     let proof = load(&conn, id)?;
-    check(home, &conn, agent, recipient, &proof)?;
+    check_with_identity(home, &conn, agent, recipient, &proof, open_identity)?;
     Ok(proof)
+}
+
+/// A scheduler may release an external effect only using this opaque proof.
+pub(crate) fn verify_scheduled_route(
+    home: &Path, agent: &str, recipient: &str, proof_id: Option<&str>,
+) -> Result<(OriginProof, crate::channel_routes::InboundRoute), OriginDenial> {
+    let proof = verify(home, agent, recipient, proof_id)?;
+    let conn = open_read(home)?;
+    let route = stored_route(home, &conn, &proof)?.ok_or(OriginDenial::NoProof)?;
+    Ok((proof, route))
+}
+
+/// Discord goal delivery needs the original route and exact application.
+pub(crate) fn discord_delivery_route(
+    home: &Path, agent: &str, chat: &str, proof_id: &str,
+) -> Result<crate::channel_routes::InboundRoute, OriginDenial> {
+    let recipient = duduclaw_core::recipient_policy::channel_recipient("discord", chat)
+        .ok_or(OriginDenial::ProofInvalid)?;
+    verify_scheduled_route(home, agent, &recipient, Some(proof_id)).map(|(_, route)| route)
+}
+
+fn stored_route(home: &Path, conn: &Connection, proof: &OriginProof)
+    -> Result<Option<crate::channel_routes::InboundRoute>, OriginDenial>
+{
+    let fields = conn.query_row(
+        "SELECT account, address, stamp, binding_hash FROM scheduled_route_proofs_v1 WHERE proof=?1",
+        [&proof.id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
+    ).optional().map_err(|_| OriginDenial::Unreadable)?;
+    let Some((account, address, stamp, owner)) = fields else { return Ok(None); };
+    let route = crate::channel_routes::restore_scheduled_route(
+        home, &proof.channel, &account, &address, &proof.channel_user_id, &stamp, &owner,
+    ).ok_or(OriginDenial::AccessRevoked)?;
+    check_route_subject(&route, proof)?;
+    verify_route_session(conn, &route, proof)?;
+    Ok(Some(route))
+}
+
+fn check_route_subject(route: &crate::channel_routes::InboundRoute, proof: &OriginProof) -> Result<(), OriginDenial> {
+    let (channel, _, address, sender) = route.transport_subject();
+    if channel != proof.channel || sender != proof.channel_user_id
+        || route.scoped_takeover_person() != proof.user_id || route.agent() != proof.agent
+        || route.session_id() != proof.session
+        || duduclaw_core::recipient_policy::normalize_recipient(address).as_deref() != Some(proof.recipient.as_str())
+    {
+        return Err(OriginDenial::ProofInvalid);
+    }
+    Ok(())
+}
+
+fn verify_route_session(conn: &Connection, route: &crate::channel_routes::InboundRoute, proof: &OriginProof)
+    -> Result<(), OriginDenial>
+{
+    let row = conversation_row(conn, &proof.session)?.ok_or(OriginDenial::ConversationChanged)?;
+    let identity = crate::session_origin::store::inbound_identity(conn, &proof.session)
+        .map_err(|_| OriginDenial::Unreadable)?;
+    if row.stuck_clear || row.kind.as_deref().map(crate::session_origin::OriginKind::parse)
+        != Some(crate::session_origin::OriginKind::Channel)
+        || !identity.is_some_and(|(agent, generation, owner)| {
+            agent == proof.agent && generation == proof.generation
+                && owner.as_deref() == Some(route.owner_digest().as_str())
+        })
+    {
+        return Err(OriginDenial::ConversationChanged);
+    }
+    Ok(())
 }
 
 /// A goal may write only to its original session and the account it was
@@ -378,6 +461,12 @@ pub(crate) fn mint_webchat_assignment(
 fn check(
     home: &Path, conn: &Connection, agent: &str, recipient: &str, proof: &OriginProof,
 ) -> Result<(), OriginDenial> {
+    check_with_identity(home, conn, agent, recipient, proof, crate::decision_notify::open_user_db)
+}
+
+fn check_with_identity(
+    home: &Path, conn: &Connection, agent: &str, recipient: &str, proof: &OriginProof, open_identity: OpenIdentity,
+) -> Result<(), OriginDenial> {
     if !proof.well_formed() {
         return Err(OriginDenial::ProofInvalid);
     }
@@ -399,8 +488,12 @@ fn check(
     if row.agent != agent {
         return Err(OriginDenial::ProofInvalid);
     }
-    if proof.is_webchat() { check_webchat_row(agent, proof, &row)? } else { check_channel_row(proof, &row)? }
-    let db = crate::decision_notify::open_user_db(home)
+    if proof.is_webchat() {
+        check_webchat_row(agent, proof, &row)?;
+    } else if stored_route(home, conn, proof)?.is_none() {
+        check_channel_row(proof, &row)?;
+    }
+    let db = open_identity(home)
         .map_err(|_| OriginDenial::Unreadable)?
         .ok_or(OriginDenial::Unreadable)?;
     check_account(home, &db, &proof.user_id, agent)?;
@@ -483,13 +576,14 @@ fn check_account(
 /// opaque id of the persisted record.
 pub(crate) fn mint(home: &Path, agent: &str, turn: &str, recipient: &str) -> Option<String> {
     use duduclaw_knowledge::requester::RequesterIdentity;
-    let RequesterIdentity::ChannelUser { channel, sender, user_id: Some(user_id), .. } =
+    let (requester, session, route) = crate::turn_context::scheduled_channel_turn(agent, turn)?;
+    let requester = if route.is_some() { requester } else {
         crate::knowledge::turn_requesters::lookup(agent, turn)?
-    else {
+    };
+    let RequesterIdentity::ChannelUser { channel, sender, user_id: Some(user_id), .. } = requester else {
         return None;
     };
-    let session = crate::turn_context::session_for(agent, turn)?;
-    mint_checked(home, OriginProof {
+    let draft = OriginProof {
         id: String::new(),
         agent: agent.to_owned(),
         recipient: recipient.to_owned(),
@@ -499,7 +593,68 @@ pub(crate) fn mint(home: &Path, agent: &str, turn: &str, recipient: &str) -> Opt
         session,
         generation: String::new(),
         minted_at: 0,
-    })
+    };
+    match route {
+        Some(route) => mint_with_route(home, draft, &route).ok(),
+        None => mint_checked(home, draft),
+    }
+}
+
+/// Persist this acknowledged goal's exact conversation incarnation in the
+/// same origin store used by the quiet-hours and goal delivery gates.
+pub(crate) fn mint_discord_goal(
+    home: &Path, route: &crate::channel_routes::InboundRoute, generation: &str,
+) -> Result<String, String> {
+    let (channel, _, address, sender) = route.transport_subject();
+    if channel != "discord" || generation.is_empty() {
+        return Err("Discord goal route or generation unavailable".into());
+    }
+    let recipient = duduclaw_core::recipient_policy::normalize_recipient(address)
+        .ok_or("Discord goal recipient unavailable")?;
+    mint_with_route(home, OriginProof {
+        id: String::new(),
+        agent: route.agent().into(),
+        recipient,
+        user_id: route.scoped_takeover_person().into(),
+        channel: channel.into(),
+        channel_user_id: sender.into(),
+        session: route.session_id(),
+        generation: generation.into(),
+        minted_at: 0,
+    }, route)
+}
+
+fn mint_with_route(
+    home: &Path, mut proof: OriginProof, route: &crate::channel_routes::InboundRoute,
+) -> Result<String, String> {
+    check_route_subject(route, &proof).map_err(|error| error.to_string())?;
+    proof.id = new_id().ok_or("origin proof entropy unavailable")?;
+    proof.minted_at = chrono::Utc::now().timestamp();
+    let mut conn = open_write(home)?;
+    crate::channel_routes::commit_local(home, route, || {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+        let generation = conversation_row(&tx, &proof.session).map_err(|error| error.to_string())?
+            .ok_or("origin session missing")?.created_at;
+        if !proof.generation.is_empty() && proof.generation != generation {
+            return Err("origin session changed before proof creation".into());
+        }
+        proof.generation = generation;
+        verify_route_session(&tx, route, &proof).map_err(|error| error.to_string())?;
+        if !proof.well_formed() {
+            return Err("malformed scheduled route proof".into());
+        }
+        insert_proof(&tx, &proof).map_err(|error| match error {
+            PersistError::Full => "origin proof capacity reached".into(),
+            PersistError::Failed(message) => message,
+        })?;
+        let (_, account, address, _) = route.transport_subject();
+        tx.execute(
+            "INSERT INTO scheduled_route_proofs_v1(proof, account, address, stamp, binding_hash) VALUES (?1,?2,?3,?4,?5)",
+            params![proof.id, account, address, route.stamp(), route.owner_digest()],
+        ).map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
+    })?;
+    Ok(proof.id)
 }
 
 /// Creation-time proof for the signed-in WebChat conversation `target` (the
@@ -642,6 +797,11 @@ fn persist_inner(home: &Path, proof: &OriginProof) -> Result<(), PersistError> {
     }
     let mut conn = open_write(home)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    insert_proof(&tx, proof)?;
+    tx.commit().map_err(|e| PersistError::Failed(e.to_string()))
+}
+
+fn insert_proof(tx: &rusqlite::Transaction<'_>, proof: &OriginProof) -> Result<(), PersistError> {
     let (total, mine): (i64, i64) = tx
         .query_row(
             "SELECT COUNT(*), COALESCE(SUM(employee = ?1), 0) FROM schedule_origin_proofs",
@@ -660,7 +820,7 @@ fn persist_inner(home: &Path, proof: &OriginProof) -> Result<(), PersistError> {
             proof.channel_user_id, proof.session, proof.generation, proof.minted_at],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| PersistError::Failed(e.to_string()))
+    Ok(())
 }
 
 /// Delete the records `ids` (gateway side: their job was deleted or its
@@ -1035,6 +1195,105 @@ pub(crate) mod tests {
             attested_private: false,
         }).unwrap();
         assert!(mint(h, "mint-sales", turn, RECIPIENT).is_none(), "unbound sender");
+    }
+
+    #[tokio::test]
+    async fn scheduled_route_proof_reopens_and_denies_revocation_without_claiming_legacy() {
+        use crate::channel_reply::entry_gate_test_helpers::{
+            bind_fixture_channel_route, owned_channel,
+        };
+        use duduclaw_knowledge::requester::RequesterIdentity;
+        let (home, ctx, _registry, _calls) = owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+        let h = home.path();
+        let address = "googlechat:spaces/ORIGIN:thread:spaces/ORIGIN/threads/T1";
+        bind_fixture_channel_route(h, "googlechat", "bot-a", address, SENDER, "worker");
+        let route = crate::channel_routes::admit(&ctx, "googlechat", "bot-a", address, SENDER).await.unwrap();
+        let session = route.open_turn_session(&ctx, address).await.unwrap();
+        let requester = RequesterIdentity::ChannelUser {
+            channel: "googlechat".into(), chat: "spaces/ORIGIN".into(),
+            sender: SENDER.into(), user_id: Some(route.scoped_takeover_person().into()), attested_private: false,
+        };
+        let legacy = try_mint_checked(h, draft(h, "worker", RECIPIENT, address, route.scoped_takeover_person()));
+        assert!(legacy.is_err(), "opening the route never claims the prior provider key");
+        let guard = crate::channel_routes::scope(Some(route.clone()),
+            crate::knowledge::turn_requesters::CURRENT_REQUESTER.scope(requester,
+                duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(Some(session.id.clone()), async {
+                    crate::turn_context::register("worker", "proof-test-turn", address).unwrap()
+                })
+            )).await;
+        let id = mint(h, "worker", "proof-test-turn", RECIPIENT).unwrap();
+        drop(guard);
+        assert!(mint(h, "worker", "proof-test-turn", RECIPIENT).is_none());
+        let (proof, live) = verify_scheduled_route(h, "worker", RECIPIENT, Some(&id)).unwrap();
+        assert_eq!(live.transport_subject(), ("googlechat", "bot-a", address, SENDER));
+        assert_eq!(proof.session, session.id);
+        assert_eq!(proof.generation, session.created_at);
+        assert!(verify_scheduled_route(h, "worker", "googlechat:spaces/OTHER", Some(&id)).is_err());
+        UserDb::new(&h.join("users.db")).unwrap().unbind_channel_identity("googlechat", SENDER).unwrap();
+        assert!(verify_scheduled_route(h, "worker", RECIPIENT, Some(&id)).is_err());
+        assert!(stored(h, &id));
+    }
+
+    #[tokio::test]
+    async fn rm246_discord_goal_proof_and_transport_reject_reset_or_wrong_app() {
+        use crate::channel_reply::entry_gate_test_helpers::{bind_fixture_channel_route, owned_channel};
+        use crate::isolation_http::LiveRequest;
+
+        let (home, ctx, _registry, _calls) = owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+        let h = home.path();
+        let address = "discord:123";
+        bind_fixture_channel_route(h, "discord", "321", address, "42", "worker");
+        let route = crate::channel_routes::admit(&ctx, "discord", "321", address, "42").await.unwrap();
+        let session = route.open_turn_session(&ctx, address).await.unwrap();
+        let proof = mint_discord_goal(h, &route, &session.created_at).unwrap();
+        assert_eq!(verify_scheduled_route(h, "worker", address, Some(&proof)).unwrap().0.generation,
+            session.created_at);
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        let http = reqwest::Client::new();
+        let dest = crate::test_channel_provider::url(&provider.token, "https://discord.com/api/v10/channels/123/messages");
+        let send = || async { http.post(&dest).send_authorized().await.is_ok() };
+
+        assert!(!crate::goal_notify::with_goal_transport(
+            h, &http, "worker", "discord", &provider.token, "123", None, send(),
+        ).await);
+        let legacy = mint_discord_goal(h, &route, &session.created_at).unwrap();
+        open_write(h).unwrap().execute(
+            "DELETE FROM scheduled_route_proofs_v1 WHERE proof=?1", [&legacy],
+        ).unwrap();
+        assert!(!crate::goal_notify::with_goal_transport(
+            h, &http, "worker", "discord", &provider.token, "123", Some(&legacy), send(),
+        ).await);
+        assert!(provider.requests().is_empty(), "legacy paths make no application lookup or POST");
+
+        let sibling = mint_discord_goal(h, &route, &session.created_at).unwrap();
+        let deleted_task_proof = mint_discord_goal(h, &route, &session.created_at).unwrap();
+        assert_ne!(deleted_task_proof, sibling);
+        forget(h, &[deleted_task_proof.clone()]);
+        assert!(discord_delivery_route(h, "worker", "123", &deleted_task_proof).is_err());
+        assert!(discord_delivery_route(h, "worker", "123", &sibling).is_ok());
+
+        provider.enqueue_response("/applications/@me", serde_json::json!({"id":"654"}));
+        assert!(!crate::goal_notify::with_goal_transport(
+            h, &http, "worker", "discord", &provider.token, "123", Some(&proof), send(),
+        ).await);
+        assert!(provider.requests().iter().all(|request| request.method == "GET"));
+
+        provider.enqueue_response("/applications/@me", serde_json::json!({"id":"321"}));
+        assert!(crate::goal_notify::with_goal_transport(
+            h, &http, "worker", "discord", &provider.token, "123", Some(&proof), send(),
+        ).await);
+        let present = provider.requests().len();
+        provider.enqueue_response("/applications/@me", serde_json::json!({"id":"321"}));
+        assert!(!crate::goal_notify::with_goal_transport(
+            h, &http, "worker", "discord", &provider.token, "123", Some(&proof), async {
+                ctx.session_manager.clear_routed_history(h, &route, address, false, false, || Ok(()))
+                    .await.unwrap().unwrap();
+                send().await
+            },
+        ).await);
+        assert_eq!(provider.requests().len(), present + 1, "no POST after the reset");
+        assert!(discord_delivery_route(h, "worker", "123", &proof).is_err());
+        assert!(mint_discord_goal(h, &route, &session.created_at).is_err());
     }
 
     #[tokio::test]

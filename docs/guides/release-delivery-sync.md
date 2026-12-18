@@ -102,8 +102,9 @@ digests from the verified build jobs.
 ## Main platform CI preflight
 
 PR Rust CI runs only on Ubuntu. Main pushes, the daily 18:00 UTC schedule and
-manual CI runs cover Ubuntu, macOS and Windows. Ubuntu runs without partitioning;
-two macOS build jobs compile the workspace and gateway nextest archives once, then
+manual CI runs cover Ubuntu, macOS and Windows. Ubuntu runs without partitioning
+and limits Cargo to two concurrent build jobs from setup through tests.
+Two macOS build jobs compile the workspace and gateway nextest archives once, then
 six parallel hash partitions run both suites from those archives. macOS doctests,
 OpenTelemetry, app-compat and edition-ceiling verification run in the corresponding
 build job. Windows runs both suites in three parallel hash partitions. Ubuntu and

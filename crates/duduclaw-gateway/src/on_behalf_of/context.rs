@@ -17,6 +17,7 @@ struct Entry {
     requester: crate::delegation_roles::Requester,
     created: Instant,
     attendance: Option<crate::computer_use_sessions::attended_call::AttendedCall>,
+    requires_routed_attendance: bool,
     task: Option<String>,
     run: Option<String>,
     turn: Option<String>,
@@ -51,11 +52,14 @@ pub(crate) fn register(home: &Path, agent: &str) -> Option<ContextGuard> {
     register_value(home, agent, super::current())
 }
 fn register_value(home: &Path, agent: &str, principal: Option<String>) -> Option<ContextGuard> {
-    register_details(home, agent, principal,
-        crate::computer_use_sessions::attended_call::capture(agent),
+    let attendance = crate::computer_use_sessions::attended_call::capture(agent);
+    let requires_routed = crate::channel_routes::scoped_route().flatten().is_some()
+        || attendance.as_ref().is_some_and(|call| call.routed());
+    register_details_with_requester(home, agent, principal, attendance, requires_routed,
         crate::runtime::round_task_env().map(|(_, task)| task),
         crate::memory_provenance::DISPATCH_RUN.try_with(Clone::clone).ok().flatten()
-            .map(|(_, run)| run))
+            .map(|(_, run)| run),
+        crate::delegation_roles::Requester::current(home, agent))
 }
 
 /// Connection-bound MCP calls must not capture an unrelated gateway task's
@@ -68,21 +72,14 @@ pub(crate) fn register_isolated(home: &Path, agent: &str,
             Some(duduclaw_core::HumanPrincipal::user(user_id.as_str())?.to_string()),
         duduclaw_isolation::capability::Principal::Background { .. } => None,
     };
-    register_details_with_requester(home, agent, principal, None,
+    register_details_with_requester(home, agent, principal, None, false,
         context.record().task.as_ref().map(|task| task.as_str().to_string()), None,
         crate::delegation_roles::Requester::isolated(context, metadata))
 }
 
-fn register_details(home: &Path, agent: &str, principal: Option<String>,
-    attendance: Option<crate::computer_use_sessions::attended_call::AttendedCall>,
-    task: Option<String>, run: Option<String>) -> Option<ContextGuard> {
-    register_details_with_requester(home, agent, principal, attendance, task, run,
-        crate::delegation_roles::Requester::current(home, agent))
-}
-
 fn register_details_with_requester(home: &Path, agent: &str, principal: Option<String>,
     attendance: Option<crate::computer_use_sessions::attended_call::AttendedCall>,
-    task: Option<String>, run: Option<String>, requester: crate::delegation_roles::Requester) -> Option<ContextGuard> {
+    requires_routed_attendance: bool, task: Option<String>, run: Option<String>, requester: crate::delegation_roles::Requester) -> Option<ContextGuard> {
     if !duduclaw_core::is_valid_agent_id(agent) {
         return None;
     }
@@ -117,6 +114,7 @@ fn register_details_with_requester(home: &Path, agent: &str, principal: Option<S
             session: duduclaw_memory::feedback::CURRENT_SESSION_ID.try_with(Clone::clone).ok().flatten(),
             created: now,
             attendance,
+            requires_routed_attendance,
             task,
             run,
         },
@@ -129,8 +127,31 @@ pub(crate) fn attended_call(home: &Path, agent: &str, reference: &str)
     -> Option<crate::computer_use_sessions::attended_call::AttendedCall>
 {
     lookup(home,agent,reference)?;
-    entries().lock().unwrap_or_else(|p| p.into_inner()).get(reference)?
-        .attendance.clone().filter(|call| call.valid_for(agent))
+    let attendance = entries().lock().unwrap_or_else(|p| p.into_inner()).get(reference)?.attendance.clone();
+    attendance.filter(|call| call.valid_for(agent))
+}
+
+/// An expired or missing proof for a routed start must never become the
+/// ordinary no-attendance case. Clone under the registry lock, validate outside.
+pub(crate) fn browser_start_attendance(home: &Path, agent: &str, reference: Option<&str>, turn: Option<&str>)
+    -> Result<Option<crate::computer_use_sessions::attended_call::AttendedCall>, ()>
+{
+    let routed_turn = turn.and_then(|turn| crate::turn_context::scheduled_channel_turn(agent, turn))
+        .is_some_and(|(_, _, route)| route.is_some());
+    let Some(reference) = reference else {
+        return if routed_turn { Err(()) } else { Ok(None) };
+    };
+    lookup(home, agent, reference).ok_or(())?;
+    let (required, attendance) = {
+        let contexts = entries().lock().unwrap_or_else(|p| p.into_inner());
+        let entry = contexts.get(reference).ok_or(())?;
+        (entry.requires_routed_attendance || routed_turn, entry.attendance.clone())
+    };
+    let live = attendance.filter(|call| turn.is_some_and(|turn| call.matches_turn(agent, turn)));
+    if required && !live.as_ref().is_some_and(|call| call.routed()) {
+        return Err(());
+    }
+    Ok(live)
 }
 
 /// The task comes only from the gateway round scope at runtime registration.

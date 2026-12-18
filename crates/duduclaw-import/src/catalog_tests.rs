@@ -320,7 +320,7 @@ fn import_refuses_tasks_store_with_extra_unknown_table() {
         let file = store(schema, "CREATE TABLE planted_markers(name TEXT);");
         assert_eq!(extract(&request(SourceKind::AuthorityTasksSqlite, "tasks.db"), source(&file), None).err(), Some(Error::Schema));
         let message = take_schema_refusal().expect("refusal report").to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.86, v1.87, v1.87 upgraded)"), "{message}");
+        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.82, v1.86, v1.87, v1.87 upgraded, v1.89, v1.89 upgraded)"), "{message}");
         assert!(message.contains("unexpected table planted_markers"), "{message}");
     }
 }
@@ -343,11 +343,22 @@ fn sr5r3_import_accepts_v181_approvals_and_never_reads_incarnation() {
 
 #[test]
 fn sr5r3_import_refuses_approvals_with_an_extra_column() {
-    for schema in [APPROVALS_V180, APPROVALS_V181, APPROVALS_V186] {
+    for schema in [
+        APPROVALS_V180,
+        APPROVALS_V181,
+        APPROVALS_V186,
+        APPROVALS_V189_LIFECYCLE,
+        APPROVALS_V189_STRICT_FROM_PREVIEW,
+    ] {
         let file = store(schema, "ALTER TABLE approvals ADD COLUMN planted_column TEXT;");
         assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
         let message = take_schema_refusal().expect("refusal report").to_string();
-        assert!(message.contains("known catalogs (v1.79.3, v1.80.x, v1.81, v1.86, v1.87, v1.87 wave-6, v1.87 owner edit replies, v1.87 security fixes)"), "{message}");
+        assert!(message.contains(concat!(
+            "known catalogs (v1.79.3, v1.80.x, v1.81, v1.86, v1.87, v1.87 wave-6, ",
+            "v1.87 owner edit replies, v1.87 security fixes, v1.89 approval preview, ",
+            "v1.89 first lifecycle authority, v1.89 upgraded approval lifecycle, ",
+            "v1.89 approval lifecycle, v1.89 strict lifecycle from preview)"
+        )), "{message}");
         assert!(message.contains("changed table approvals"), "{message}");
     }
     // Half-upgraded: v1.80.x plus the incarnation column with a different type.
@@ -416,6 +427,28 @@ fn import_accepts_v182_and_v186_tasks_without_importing_origin_proofs() {
     let encoded = serde_json::to_string(&p).unwrap();
     assert!(encoded.contains("Quarterly goal") && !encoded.contains("SECRET-PROOF"));
     assert!(!encoded.contains("SECRET-CHAT") && !encoded.contains("SECRET-TURN"));
+    }
+}
+
+#[test]
+fn rm138_task_catalog_recognizes_receipts_without_importing_them() {
+    for schema in [TASKS_V189, TASKS_V189_UPGRADED] {
+        let file = store(
+            schema,
+            "INSERT INTO tasks(id,title,description,assigned_to,created_at,updated_at,kind,goal_mode)
+             VALUES ('goal','Follow up','Fixture','sales','now','now','goal',1);
+             INSERT INTO autopilot_task_receipts(run_id,step_index,task_id,intent_sha256)
+             VALUES ('PRIVATE-RUN',0,'previous-ordinary-task',printf('%064d',0));",
+        );
+        let proposals = extract(
+            &request(SourceKind::AuthorityTasksSqlite, "tasks.db"),
+            source(&file),
+            None,
+        ).unwrap();
+        let encoded = serde_json::to_string(&proposals).unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert!(encoded.contains("Follow up"));
+        assert!(!encoded.contains("PRIVATE-RUN"));
     }
 }
 
@@ -509,6 +542,24 @@ fn v187_import_approvals_discards_owner_decisions() {
             assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).err(), Some(Error::Schema));
         }
     }
+}
+
+#[test]
+fn v189_import_approvals_discards_lifecycle_outbox() {
+    let catalog = APPROVALS_V189_LIFECYCLE;
+    assert_eq!(detected(catalog, Store::Approvals, None).version, SchemaVersion::V180);
+    let file = store(catalog, "INSERT INTO approvals(id,agent_id,action_kind,summary,created_at)
+        VALUES ('approval-fixture','sales','fixture','fixture','now');
+        INSERT INTO approval_rule_receipts (generation,approval_id,agent_id,phase,status,occurred_at)
+        VALUES ('private-generation','approval-fixture','sales','created','pending','now');");
+    let proposals = extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&file), None).unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].category, C::LegacyApproval);
+    let encoded = serde_json::to_string(&proposals).unwrap();
+    assert!(!encoded.contains("approval-fixture") && !encoded.contains("private-generation"));
+    let tampered = store(catalog, "ALTER TABLE approval_rule_receipts ADD COLUMN unexpected TEXT;");
+    assert_eq!(extract(&request(SourceKind::AuthorityApprovalsSqlite, "approvals.db"), source(&tampered), None).err(),
+        Some(Error::Schema));
 }
 
 #[test]
@@ -699,5 +750,31 @@ fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
     let conn=Connection::open(file.path()).unwrap();
     conn.execute_batch("CREATE TABLE unknown_grants(value TEXT);").unwrap();
     assert!(extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).is_err());
+    }
+}
+
+#[test]
+fn rm246_route_witness_accepts_only_the_pinned_schema_extension() {
+    for catalog in catalogs(Store::Sessions).iter().filter(|catalog| matches!(catalog.label, "v1.88" | "v1.89")) {
+        for extension in [None, Some(CHANNEL_SETTINGS_SCHEMA)] {
+            let source = catalog_connection(catalog.sql, extension).unwrap();
+            assert!(detect(&source, Store::Sessions, extension).is_ok());
+            source.execute_batch("ALTER TABLE sessions ADD COLUMN inbound_route_owner TEXT").unwrap();
+            assert_eq!(detect(&source, Store::Sessions, extension).unwrap().version, catalog.version);
+            if catalog.label == "v1.89" {
+                source.execute_batch(ROUTED_SESSION_SCHEMA_V189).unwrap();
+                assert_eq!(detect(&source, Store::Sessions, extension).unwrap().version, catalog.version);
+                source.execute_batch("SAVEPOINT partial; DROP TABLE routed_takeover_events_v1").unwrap();
+                assert!(detect(&source, Store::Sessions, extension).is_err());
+                source.execute_batch("ROLLBACK TO partial; RELEASE partial").unwrap();
+                source.execute_batch(ROUTED_REMINDER_CALLBACK_SCHEMA_V189).unwrap();
+                assert_eq!(detect(&source, Store::Sessions, extension).unwrap().version, catalog.version);
+                source.execute_batch("SAVEPOINT callback_partial; ALTER TABLE routed_reminder_callbacks_v1 ADD COLUMN extra TEXT").unwrap();
+                assert!(detect(&source, Store::Sessions, extension).is_err());
+                source.execute_batch("ROLLBACK TO callback_partial; RELEASE callback_partial").unwrap();
+            }
+            source.execute_batch("ALTER TABLE sessions ADD COLUMN unrelated TEXT").unwrap();
+            assert!(detect(&source, Store::Sessions, extension).is_err());
+        }
     }
 }

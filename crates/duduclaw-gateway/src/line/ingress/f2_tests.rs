@@ -77,7 +77,25 @@ pub(super) async fn fixture_in(home: &Path, token: &str, extra: &str) -> LineSta
             toml::Value::Array(vec![toml::Value::String("line".into())]),
         );
     });
+    bind_ingress_fixture(home, "bot-account", "Utest", "Utest", "line-agent");
     state_for(home).await
+}
+
+pub(super) fn bind_ingress_fixture(
+    home: &Path, account: &str, sender: &str, conversation: &str, agent: &str,
+) {
+    use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+    let users = UserDb::new(&home.join("users.db")).unwrap();
+    let user = users.create_user(
+        "fixture-line@example.test", "LINE fixture", "Synthetic-234567", UserRole::Employee,
+    ).unwrap();
+    users.bind_channel_identity(&user.id, "line", sender, true).unwrap();
+    users.bind_agent(&user.id, agent, AccessLevel::Operator).unwrap();
+    let conversation = format!("line:{conversation}");
+    let (plan, digest) = crate::channel_routes::fixture_plan(home, "line-ingress-fixture", &[
+        ("line", account, &conversation, sender, &user.id, agent),
+    ]);
+    crate::channel_routes::apply(home, &plan, &digest).unwrap();
 }
 
 pub(super) fn envelope(id: &str, kind: &str) -> serde_json::Value {

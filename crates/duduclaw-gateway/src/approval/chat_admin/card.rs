@@ -167,6 +167,9 @@ pub(crate) fn build(home: &Path, rec: &ApprovalRecord, valid_until: DateTime<Utc
             let action = &dispatch["action"];
             let (label, target) = match action["type"].as_str() {
                 Some("delegate") => (words(lang, "交辦工作", "Delegate work", "業務の依頼"), "target_agent"),
+                // Only the Dashboard presents the full frozen message.
+                Some("draft_mail") => return None,
+                Some("create_task") => (words(lang, "建立任務", "Create task", "タスクの作成"), "target_agent"),
                 Some("run_skill") => (words(lang, "執行技能", "Run skill", "スキルの実行"), "target_agent"),
                 Some("notify") => (words(lang, "傳送通知", "Send notification", "通知の送信"), "chat_id"),
                 Some("proactive_notify") => (words(lang, "主動通知", "Proactive notification", "自発的な通知"), "chat_id"),

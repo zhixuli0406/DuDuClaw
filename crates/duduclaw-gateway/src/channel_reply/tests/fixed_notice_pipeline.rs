@@ -87,6 +87,26 @@ async fn turn(ctx: &ReplyContext, sid: &str, text: &str, for_agent: bool) -> Tur
 }
 
 /// Every stored row of `sid`, hidden or not.
+async fn bind_line_notice_routes(ctx: &ReplyContext, sessions: &[String]) {
+    let users = duduclaw_auth::UserDb::new(&ctx.home_dir.join("users.db")).unwrap();
+    let user = users.create_user("notice-line@example.test", "Notice fixture", "Synthetic-234567",
+        duduclaw_auth::UserRole::Employee).unwrap();
+    users.bind_channel_identity(&user.id, "line", "rm191-user", true).unwrap();
+    users.bind_agent(&user.id, "worker", duduclaw_auth::AccessLevel::Operator).unwrap();
+    let bindings: Vec<_> = sessions.iter().map(|sid| {
+        ("line", "notice-line-app", sid.as_str(), "rm191-user", user.id.as_str(), "worker")
+    }).collect();
+    let (plan, digest) = crate::channel_routes::fixture_plan(&ctx.home_dir, "notice-line", &bindings);
+    crate::channel_routes::apply(&ctx.home_dir, &plan, &digest).unwrap();
+}
+
+async fn line_notice_turn(ctx: &ReplyContext, sid: &str, for_agent: bool) -> Turn {
+    let route = crate::channel_reply::entry_gate_test_helpers::require_fixture_route(
+        ctx, "line", "notice-line-app", sid, "rm191-user", "worker",
+    ).await;
+    crate::channel_routes::scope(Some(route), turn(ctx, sid, "hello", for_agent)).await
+}
+
 fn raw_contents(home: &std::path::Path, sid: &str) -> Vec<String> {
     let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
     let mut stmt = conn.prepare("SELECT content FROM session_messages WHERE session_id = ?1").unwrap();
@@ -123,6 +143,12 @@ fn assert_contract_block(sid: &str, t: &Turn, forbidden: &str) {
 async fn contract_blocks_a_forbidden_failsafe_notice_on_new_and_existing_conversations() {
     let (home, ctx) = gate_home(HALTED, RESTRICTED, &[FORBIDDEN]).await;
     let spy = NoImplicitCloud::at(home.path());
+    let sessions: Vec<_> = [false, true].into_iter().flat_map(|for_agent| {
+        [FailsafeLevel::L4Halted, FailsafeLevel::L2Restricted].map(move |level| {
+            format!("line:rm191-contract-{for_agent}-{level:?}")
+        })
+    }).collect();
+    bind_line_notice_routes(&ctx, &sessions).await;
     for for_agent in [false, true] {
         for level in [FailsafeLevel::L4Halted, FailsafeLevel::L2Restricted] {
             // (a) brand-new conversation: live-only path.
@@ -143,7 +169,7 @@ async fn contract_blocks_a_forbidden_failsafe_notice_on_new_and_existing_convers
             // Messaging channel (no WebChat persistence): same replacement.
             let sid = format!("line:rm191-contract-{for_agent}-{level:?}");
             set_level(&ctx, &sid, level).await;
-            let t = turn(&ctx, &sid, "hello", for_agent).await;
+            let t = line_notice_turn(&ctx, &sid, for_agent).await;
             assert_contract_block(&sid, &t, FORBIDDEN);
         }
     }
@@ -189,6 +215,8 @@ async fn sanitising_and_language_normalisation_apply_to_a_marked_notice() {
     let raw = "⚠️ 服务暂停，说明见 /Users/ops/rm191-runbook.md";
     let (home, ctx) = gate_home(raw, raw, &[]).await;
     let spy = NoImplicitCloud::at(home.path());
+    let sessions = [false, true].map(|for_agent| format!("line:rm191-sanitise-{for_agent}"));
+    bind_line_notice_routes(&ctx, &sessions).await;
     let check = |sid: &str, t: &Turn| {
         assert_eq!(t.delivered, Ok(()), "{sid}");
         assert!(!t.text.contains("/Users/"), "{sid}: path not sanitised: {}", t.text);
@@ -211,7 +239,7 @@ async fn sanitising_and_language_normalisation_apply_to_a_marked_notice() {
         assert!(raw_contents(home.path(), &sid).iter().all(|c| !c.contains("/Users/")), "{sid}");
         let sid = format!("line:rm191-sanitise-{for_agent}");
         set_level(&ctx, &sid, FailsafeLevel::L4Halted).await;
-        check(&sid, &turn(&ctx, &sid, "hello", for_agent).await);
+        check(&sid, &line_notice_turn(&ctx, &sid, for_agent).await);
     }
     assert_eq!(spy.counts(), [0, 0], "no model call");
 }

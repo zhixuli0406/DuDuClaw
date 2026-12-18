@@ -342,7 +342,20 @@ impl MethodHandler {
         let saved = original.clone();
         let deleting = status == "deleted";
         let status = status.to_string();
+        let home = admission.home().to_path_buf();
+        let checked_id = agent_id.to_owned();
         self.update_agent_toml(agent_id, move |table| {
+            if status == "archived" {
+                if table
+                    .get("agent")
+                    .and_then(|agent| agent.get("role"))
+                    .and_then(toml::Value::as_str)
+                    == Some("main")
+                {
+                    return Err("Cannot archive the main agent".into());
+                }
+                super::channel_route_upgrade::check_archive_references(&home, &checked_id)?;
+            }
             *saved.lock().unwrap() = Some(table.clone());
             offboard_freeze_table(table, &status)
         }).await?;
@@ -590,6 +603,19 @@ impl MethodHandler {
             .get("auto_archive")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        if auto_archive {
+            let home = self.home_dir.clone();
+            let source = from_agent.clone();
+            match tokio::task::spawn_blocking(move || {
+                super::channel_route_upgrade::check_archive_references(&home, &source)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => return WsFrame::error_response("", &reason),
+                Err(_) => return WsFrame::error_response("", "無法確認封存前的路由設定。"),
+            }
+        }
 
         let mut result = json!({
             "success": true,

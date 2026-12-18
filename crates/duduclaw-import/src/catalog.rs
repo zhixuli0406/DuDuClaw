@@ -99,6 +99,29 @@ pub(crate) const APPROVALS_V187_SECURITY: &str = concat!(include_str!("approvals
     include_str!("approvals-turn-origins-v187.sql"),
     include_str!("approvals-owner-edit-replies-v187.sql"),
     include_str!("approvals-standing-send-b5-v187.sql"));
+macro_rules! approval_v189_catalog {
+    ($($sql:literal),+ $(,)?) => {
+        concat!(
+            include_str!("approvals-v186.sql"),
+            "ALTER TABLE approvals ADD COLUMN execution_result TEXT;\n",
+            include_str!("approvals-standing-send-v187.sql"),
+            include_str!("approvals-owner-decisions-v187.sql"),
+            include_str!("approvals-turn-origins-v187.sql"),
+            include_str!("approvals-owner-edit-replies-v187.sql"),
+            include_str!("approvals-standing-send-b5-v187.sql"),
+            "ALTER TABLE approvals ADD COLUMN lifecycle_generation TEXT;\n",
+            $(include_str!($sql),)+
+        )
+    };
+}
+const APPROVALS_V189_PREVIEW: &str = approval_v189_catalog!("approvals-lifecycle-v189.sql");
+const APPROVALS_V189_FIRST_AUTHORITY: &str = approval_v189_catalog!("approvals-lifecycle-authority-v189.sql");
+const APPROVALS_V189_FROM_PREVIEW: &str = approval_v189_catalog!(
+    "approvals-lifecycle-v189.sql", "approvals-lifecycle-authority-v189.sql");
+pub(crate) const APPROVALS_V189_LIFECYCLE: &str = approval_v189_catalog!(
+    "approvals-lifecycle-authority-v189.sql", "approvals-lifecycle-strict-v189.sql");
+const APPROVALS_V189_STRICT_FROM_PREVIEW: &str = approval_v189_catalog!(
+    "approvals-lifecycle-v189.sql", "approvals-lifecycle-authority-v189.sql", "approvals-lifecycle-strict-v189.sql");
 // M87-S1: receipt columns are routing state, not transferable conversation data.
 // Keep all four column-order histories pinned; notice_kind already exists in
 // every older pin and is carried only as quoted message metadata (never trust).
@@ -124,6 +147,14 @@ pub(crate) const TASKS_V187_UPGRADED: &str = concat!(include_str!("tasks-v181.sq
     include_str!("tasks-employee-created-v186.sql"),
     "ALTER TABLE tasks ADD COLUMN source_turn_id TEXT;\n",
     "ALTER TABLE tasks ADD COLUMN pending_question_json TEXT;\n");
+pub(crate) const TASKS_V189: &str = concat!(include_str!("tasks-v187.sql"),
+    include_str!("tasks-autopilot-receipts-v189.sql"));
+pub(crate) const TASKS_V189_UPGRADED: &str = concat!(include_str!("tasks-v181.sql"),
+    "ALTER TABLE tasks ADD COLUMN source_origin_proof TEXT;\n",
+    include_str!("tasks-employee-created-v186.sql"),
+    "ALTER TABLE tasks ADD COLUMN source_turn_id TEXT;\n",
+    "ALTER TABLE tasks ADD COLUMN pending_question_json TEXT;\n",
+    include_str!("tasks-autopilot-receipts-v189.sql"));
 pub(crate) const USERS_V187_SECURITY: &str = concat!(include_str!("users-v187.sql"),
     include_str!("users-incarnation-v187.sql"),
     "ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;\n");
@@ -197,6 +228,14 @@ pub(crate) const USERS_V188: &str = concat!(include_str!("users-v187.sql"),
     "ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;\n",
     include_str!("users-model-tiers-v188.sql"),
     include_str!("users-password-only-step-up-v188.sql"));
+pub(crate) const ROUTED_REMINDER_CALLBACK_SCHEMA_V189: &str =
+    include_str!("session-routed-reminder-callback-v189.sql");
+pub(crate) const ROUTED_SESSION_SCHEMA_V189: &str = concat!(
+    include_str!("session-routed-takeover-v189.sql"),
+    include_str!("session-routed-delivery-v189.sql"),
+    include_str!("session-routed-cron-v189.sql"),
+    include_str!("session-routed-origin-proofs-v189.sql"),
+);
 const MAX_REPORTED: usize = 16;
 
 /// A legacy store with more than one accepted schema version.
@@ -282,12 +321,14 @@ static SESSIONS: [Catalog; 34] = [Catalog::new(SchemaVersion::V1793, SESSION_V17
 // importer (the authorizer denies that table), so it maps as V180.
 // Tasks v1.82 adds `tasks.source_origin_proof`, routing provenance the reader
 // never selects or imports, so it also maps as V180.
-static TASKS: [Catalog; 7] = [Catalog::new(SchemaVersion::V1793, TASKS_V1793), Catalog::new(SchemaVersion::V180, TASKS_V180),
+static TASKS: [Catalog; 9] = [Catalog::new(SchemaVersion::V1793, TASKS_V1793), Catalog::new(SchemaVersion::V180, TASKS_V180),
     Catalog { version: SchemaVersion::V180, sql: TASKS_V181, label: "v1.81" },
     Catalog { version: SchemaVersion::V180, sql: TASKS_V182, label: "v1.82" },
     Catalog { version: SchemaVersion::V180, sql: TASKS_V186, label: "v1.86" },
     Catalog { version: SchemaVersion::V180, sql: TASKS_V187, label: "v1.87" },
-    Catalog { version: SchemaVersion::V180, sql: TASKS_V187_UPGRADED, label: "v1.87 upgraded" }];
+    Catalog { version: SchemaVersion::V180, sql: TASKS_V187_UPGRADED, label: "v1.87 upgraded" },
+    Catalog { version: SchemaVersion::V180, sql: TASKS_V189, label: "v1.89" },
+    Catalog { version: SchemaVersion::V180, sql: TASKS_V189_UPGRADED, label: "v1.89 upgraded" }];
 // v1.82 adds routing provenance and delivery state, never imported as authority.
 static CRON: [Catalog; 3] = [Catalog::new(SchemaVersion::V1793, CRON_V1793), Catalog::new(SchemaVersion::V180, CRON_V180),
     Catalog { version: SchemaVersion::V180, sql: CRON_V182, label: "v1.82" }];
@@ -299,14 +340,19 @@ static MEMORY: [Catalog; 3] = [Catalog::new(SchemaVersion::V1793, MEMORY_V1793),
 // column; the reader never authorizes it, so it maps as V180.
 // v1.86 adds installation-local receipts and decisions, never authorized for reading.
 // Execution results also stay on the source; both exact v1.86 shapes map as V180.
-static APPROVALS: [Catalog; 9] = [Catalog::new(SchemaVersion::V1793, APPROVALS_V1793), Catalog::new(SchemaVersion::V180, APPROVALS_V180),
+static APPROVALS: [Catalog; 14] = [Catalog::new(SchemaVersion::V1793, APPROVALS_V1793), Catalog::new(SchemaVersion::V180, APPROVALS_V180),
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V181, label: "v1.81" },
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V186, label: "v1.86" },
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V186_EXECUTION_RESULT, label: "v1.86" },
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187, label: "v1.87" },
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187_W6, label: "v1.87 wave-6" },
     Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187_OWNER_EDIT, label: "v1.87 owner edit replies" },
-    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187_SECURITY, label: "v1.87 security fixes" }];
+    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V187_SECURITY, label: "v1.87 security fixes" },
+    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V189_PREVIEW, label: "v1.89 approval preview" },
+    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V189_FIRST_AUTHORITY, label: "v1.89 first lifecycle authority" },
+    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V189_FROM_PREVIEW, label: "v1.89 upgraded approval lifecycle" },
+    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V189_LIFECYCLE, label: "v1.89 approval lifecycle" },
+    Catalog { version: SchemaVersion::V180, sql: APPROVALS_V189_STRICT_FROM_PREVIEW, label: "v1.89 strict lifecycle from preview" }];
 // Recovery state is fingerprinted for schema inventory, never imported or replayed.
 const GOOGLECHAT_INBOX_V182: &str = include_str!("googlechat-inbox-v182.sql");
 const GOOGLECHAT_INBOX_V183_V1: &str = concat!(include_str!("googlechat-inbox-v182.sql"), include_str!("googlechat-placeholders-v183.sql"));
@@ -423,6 +469,26 @@ pub(crate) fn detect(conn: &Connection, store: Store, extension: Option<&str>) -
             let expected_conn = catalog_connection(catalog.sql, ext)?;
             let expected = schema(&expected_conn)?;
             if actual == expected { return Ok(Detected { version: catalog.version, extension: with_extension }); }
+            // This column is a gateway-local ownership witness. Recognize
+            // precisely the current migration of each pinned release shape,
+            // without projecting the witness into imported authority.
+            if store == Store::Sessions && matches!(catalog.label, "v1.88" | "v1.89") {
+                expected_conn.execute_batch("SAVEPOINT route_owner; ALTER TABLE sessions ADD COLUMN inbound_route_owner TEXT")?;
+                if actual == schema(&expected_conn)? {
+                    return Ok(Detected { version: catalog.version, extension: with_extension });
+                }
+                if catalog.label == "v1.89" {
+                    expected_conn.execute_batch(ROUTED_SESSION_SCHEMA_V189)?;
+                    if actual == schema(&expected_conn)? {
+                        return Ok(Detected { version: catalog.version, extension: with_extension });
+                    }
+                    expected_conn.execute_batch(ROUTED_REMINDER_CALLBACK_SCHEMA_V189)?;
+                    if actual == schema(&expected_conn)? {
+                        return Ok(Detected { version: catalog.version, extension: with_extension });
+                    }
+                }
+                expected_conn.execute_batch("ROLLBACK TO route_owner; RELEASE route_owner")?;
+            }
             let found = differences(&actual, &expected, &expected_conn)?;
             // Fewest differences wins; ties keep the earlier (older) catalog.
             if closest.as_ref().is_none_or(|(_, _, best)| found.len() < best.len()) {

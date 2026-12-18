@@ -202,3 +202,51 @@ pub(crate) fn assert_no_saved_attachments(home: &std::path::Path) {
         assert_eq!(count, 0, "no media provenance row");
     }
 }
+
+/// Give a test event the same explicit route as the authenticated adapter.
+pub(crate) fn bind_fixture_channel_route(
+    home: &std::path::Path, channel: &str, account: &str,
+    conversation: &str, sender: &str, agent: &str,
+) {
+    use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+    let users = UserDb::new(&home.join("users.db")).unwrap();
+    let user = users.create_user(
+        "channel-fixture@example.test", "Channel fixture", "Synthetic-234567", UserRole::Employee,
+    ).unwrap();
+    users.bind_channel_identity(&user.id, channel, sender, true).unwrap();
+    users.bind_agent(&user.id, agent, AccessLevel::Operator).unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(home, "entry-gate-fixture", &[
+        (channel, account, conversation, sender, &user.id, agent),
+    ]);
+    crate::channel_routes::apply(home, &plan, &digest).unwrap();
+}
+
+/// Verify the grant through admission rather than injecting an effective agent.
+pub(crate) async fn require_fixture_route(
+    ctx: &ReplyContext,
+    channel: &str,
+    account: &str,
+    session: &str,
+    sender: &str,
+    employee: &str,
+) -> crate::channel_routes::InboundRoute {
+    let route = crate::channel_routes::admit(ctx, channel, account, session, sender)
+        .await
+        .unwrap_or_else(|| panic!("fixture route missing: {channel}/{account}/{session}/{sender}"));
+    assert!(route.matches(channel, account, session, sender));
+    assert!(route.current(ctx).await);
+    assert_eq!(route.agent(), employee);
+    route
+}
+
+pub(crate) async fn bind_and_require_fixture_route(
+    ctx: &ReplyContext,
+    channel: &str,
+    account: &str,
+    session: &str,
+    sender: &str,
+    employee: &str,
+) -> crate::channel_routes::InboundRoute {
+    bind_fixture_channel_route(&ctx.home_dir, channel, account, session, sender, employee);
+    require_fixture_route(ctx, channel, account, session, sender, employee).await
+}

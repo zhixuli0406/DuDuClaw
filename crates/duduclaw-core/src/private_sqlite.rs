@@ -37,6 +37,14 @@ use rusqlite::{Connection, OpenFlags};
 /// Shared approval ledger basename.
 pub const APPROVALS_DB: &str = "approvals.db";
 
+/// Machine-local Web Push keys, subscriptions, and provider authorization
+/// belong outside portable exports and unencrypted backup archives.
+pub fn is_web_push_private_name(name: &str) -> bool {
+    let name = name.split(':').next().unwrap_or(name).trim_end_matches(['.', ' ']);
+    ["web-push", "web-push.db", "web-push.db-journal", "web-push.db-wal", "web-push.db-shm"]
+        .iter().any(|private| name.eq_ignore_ascii_case(private))
+}
+
 /// Shared layout for the gateway approval store and lifecycle fences.
 /// Resolving this path does not replace the caller's secure open checks.
 pub fn approvals_db_path(home: &Path) -> PathBuf {

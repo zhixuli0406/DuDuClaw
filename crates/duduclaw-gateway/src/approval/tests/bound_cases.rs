@@ -666,9 +666,11 @@ async fn bound_decide_requires_complete_origin_and_live_detail() {
                     conn.execute("DELETE FROM approval_turn_origins WHERE approval_id=?1", [id.as_str()]).unwrap();
                 }
                 _ => {
-                    conn.execute("INSERT INTO cancelled_approval_turns(session_id,turn_id,cancelled_at) VALUES ('session','turn',datetime('now'))", []).unwrap();
+                    conn.execute("INSERT INTO cancelled_approval_turns(session_id,turn_id,cancelled_at) VALUES ('session','turn',?1)",
+                        [Utc::now().to_rfc3339()]).unwrap();
                     if case == "live" {
                         conn.execute("INSERT INTO approval_turn_origins VALUES (?1,'session','live')", [id.as_str()]).unwrap();
+                        crate::approval::lifecycle::record_turn_origin(&conn, &id, "session", "live").unwrap();
                     }
                 }
             }

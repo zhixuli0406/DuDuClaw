@@ -629,6 +629,7 @@ pub(crate) fn generic_write_local_gate(
     params: &Value,
     home_dir: &Path,
     caller_agent: &str,
+    protocol: duduclaw_odoo::rpc::Protocol,
 ) -> std::result::Result<(), Value> {
     let Some(verb) = generic_write_verb(tool) else {
         return Err(super::egress_gate::pre_dispatch_error(&format!("Odoo: '{tool}' is not offered. {UNAVAILABLE_SUFFIX}")));
@@ -644,7 +645,7 @@ pub(crate) fn generic_write_local_gate(
     let model = model.as_str();
     let policy = super::odoo_access::ToolPolicy::load(home_dir, caller_agent)
         .map_err(|error| super::egress_gate::pre_dispatch_error(&error))?;
-    policy.check_call(tool, params, None)
+    policy.check_call_for(tool, params, None, Some(protocol))
         .map_err(|error| super::egress_gate::pre_dispatch_error(&error))?;
     if never_generically_writable(model) {
         deny(home_dir, caller_agent, tool, model, verb, "never generically writable");
@@ -766,7 +767,7 @@ pub(super) async fn handle_actor(
     };
 
     let follow = super::odoo_access::follows(decision.as_ref());
-    if let Err(error) = policy.check_call(tool, params, decision.as_ref()) {
+    if let Err(error) = policy.check_connected_call(tool, params, decision.as_ref(), &conn) {
         deny(home_dir, caller_agent, tool, model, verb, &error);
         return super::egress_gate::pre_dispatch_error(&error);
     }

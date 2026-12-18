@@ -4,12 +4,12 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { renderWithProviders } from '@/test/render';
 import { useAuthStore, type AuthUser } from '@/stores/auth-store';
 import { useCompanyTimeStore } from '@/lib/company-time';
-import { buildCreatePayload, buildUpdatePayload, driveConditionRows, driveFolderId, emptyRuleForm, formStateFromRule, type AutopilotRule, type DriveWatchSummary } from '@/lib/autopilot-rules';
+import { buildCreatePayload, buildUpdatePayload, driveConditionRows, driveFolderId, emptyRuleForm, emptyStep, formStateFromRule, type AutopilotRule, type DriveWatchSummary } from '@/lib/autopilot-rules';
 
-const mocks = vi.hoisted(() => ({ list: vi.fn(), add: vi.fn(), remove: vi.fn(), resume: vi.fn(), create: vi.fn(), update: vi.fn() }));
+const mocks = vi.hoisted(() => ({ list: vi.fn(), add: vi.fn(), remove: vi.fn(), resume: vi.fn(), create: vi.fn(), update: vi.fn(), agentsList: vi.fn() }));
 vi.mock('@/lib/api', () => ({ api: {
   driveWatch: mocks,
-  agents: { list: vi.fn().mockResolvedValue({ agents: [] }) },
+  agents: { list: mocks.agentsList },
   autopilot: { templateFields: vi.fn().mockResolvedValue({ fields: ['watch_id', 'kind', 'mime_type', 'name'] }), create: mocks.create, update: mocks.update },
 } }));
 import { AutopilotRuleDialog } from './AutopilotRuleDialog';
@@ -31,12 +31,41 @@ beforeEach(() => {
   vi.clearAllMocks();
   useCompanyTimeStore.setState({ zone: 'Asia/Taipei', status: 'set' });
   useAuthStore.setState({ user: user('admin') });
+  mocks.agentsList.mockResolvedValue({ agents: [] });
   mocks.list.mockResolvedValue({ watches: [watch], limit: 20, connection_error: null });
   mocks.add.mockResolvedValue({ id: watch.id, watch });
   mocks.remove.mockResolvedValue({ id: watch.id, removed: true });
   mocks.resume.mockResolvedValue({ id: watch.id, watch: { ...watch, state: 'active' } });
   mocks.create.mockResolvedValue({ rule });
   mocks.update.mockResolvedValue({ rule });
+});
+
+describe('AutopilotRuleDialog managed delivery failure', () => {
+  it('creates a protected company rule through the Admin dialog', async () => {
+    mocks.agentsList.mockResolvedValue({ agents: [{ name: 'support', display_name: 'Support', icon: '' }] });
+    renderWithProviders(<AutopilotRuleDialog onClose={vi.fn()} onSaved={vi.fn()} />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('combobox', { name: 'Trigger event' }));
+    await user.click(await screen.findByRole('option', { name: 'Delivery failed' }));
+    fireEvent.change(screen.getByLabelText('Rule name'), { target: { value: 'Review a failed delivery' } });
+    fireEvent.change(screen.getByLabelText('What the AI employee should do'), { target: { value: 'Review the event' } });
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Action agent' })).toHaveTextContent('Support'));
+    await user.click(screen.getByRole('button', { name: 'New Rule' }));
+    await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({
+      trigger_event: 'delivery_failed',
+      action: { type: 'steps', steps: [{ type: 'delegate', target_agent: 'support', prompt: 'Review the event' }] },
+    })));
+    expect(mocks.create.mock.calls[0][0]).not.toHaveProperty('owner_department');
+  });
+
+  it.each(['manager', 'department'] as const)('does not offer the company trigger in %s context', async context => {
+    if (context === 'manager') useAuthStore.setState({ user: user('manager') });
+    const departmentMode = context === 'department' ? { department: 'sales', agents: [], notifyDestinations: [] } : undefined;
+    renderWithProviders(<AutopilotRuleDialog departmentMode={departmentMode} onClose={vi.fn()} onSaved={vi.fn()} />);
+    await userEvent.click(screen.getByRole('combobox', { name: 'Trigger event' }));
+    expect(await screen.findByRole('option', { name: 'Task created' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Delivery failed' })).not.toBeInTheDocument();
+  });
 });
 
 describe('AutopilotRuleDialog Drive file trigger', () => {
@@ -169,5 +198,83 @@ describe('AutopilotRuleDialog watch management', () => {
     expect(mocks.remove).not.toHaveBeenCalled();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(mocks.remove).toHaveBeenCalledWith(watch.id));
+  });
+});
+
+it('keeps per-draft approval mandatory and clears the mailbox on provider change', async () => {
+  const draftRule = { ...rule, trigger_event: 'task_created', conditions: null,
+    action: { type: 'steps', steps: [{ type: 'draft_mail', target_agent: 'sales', provider: 'codrive',
+      mailbox: 'sales@example.test', to: 'other@example.test', subject: 'Subject', body: 'Body', require_approval: true }] } };
+  renderWithProviders(<AutopilotRuleDialog rule={draftRule} onClose={vi.fn()} onSaved={vi.fn()} />);
+  const user = userEvent.setup();
+  const mailbox = screen.getByRole('textbox', { name: 'From mailbox' });
+  expect(mailbox).toHaveValue('sales@example.test');
+  const mandatory = screen.getAllByRole('checkbox').find(box => box.hasAttribute('disabled'));
+  expect(mandatory).toBeChecked();
+  await user.click(screen.getByRole('combobox', { name: 'Mail provider' }));
+  await user.click(await screen.findByRole('option', { name: 'Gmail' }));
+  expect(mailbox).toHaveValue('');
+  expect(mandatory).toBeDisabled();
+});
+
+
+describe('managed webhook authoring', () => {
+  const destination = { destination: 'inventory', event: 'task_created', fields: ['status', 'title'], revision: 'a'.repeat(64), private: true };
+  it('keeps draft approval and webhook projection separate in either order', () => {
+    const draft = { ...emptyStep('draft_mail', 'sales'), mailbox: 'sales@example.test',
+      to: 'other@example.test', subject: 'Subject', body: 'Body' };
+    const hook = { ...emptyStep('webhook'), destination: destination.destination,
+      revision: destination.revision, fields: ['title'] };
+    const context = { webhooks: [destination] };
+    for (const steps of [[draft, hook], [hook, draft]]) {
+      const form = { ...emptyRuleForm(), name: 'Mixed', steps };
+      const result = buildCreatePayload(form, context);
+      expect(result.payload?.action).toEqual({ type: 'steps', steps: steps.map(step =>
+        step === hook
+          ? { type: 'webhook', destination: 'inventory', revision: destination.revision, fields: ['title'] }
+          : { type: 'draft_mail', target_agent: 'sales', provider: 'codrive', mailbox: draft.mailbox,
+              to: draft.to, subject: draft.subject, body: draft.body, require_approval: true }) });
+      expect(buildCreatePayload(form, { webhooks: [] }).payload).toBeNull();
+      expect(buildCreatePayload({ ...form, triggerEvent: 'delivery_failed' }, context).payload).toBeNull();
+    }
+  });
+
+  it('creates a projected step from the administrator menu without editable transport settings', async () => {
+    renderWithProviders(<AutopilotRuleDialog webhooks={[destination]} onClose={vi.fn()} onSaved={vi.fn()} />);
+    const actor = userEvent.setup();
+    fireEvent.change(screen.getByLabelText('Rule name'), { target: { value: 'Inventory' } });
+    await actor.click(screen.getByRole('button', { name: 'Remove step 1' }));
+    await actor.click(screen.getByRole('button', { name: /Add step/ }));
+    await actor.click(await screen.findByRole('menuitem', { name: 'Managed webhook' }));
+    await actor.click(screen.getByRole('combobox', { name: 'Approved destination' }));
+    await actor.click(await screen.findByRole('option', { name: /inventory/ }));
+    expect(screen.getByText(destination.revision)).toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: /url|header|bearer|revision/i })).not.toBeInTheDocument();
+    await actor.click(screen.getByRole('checkbox', { name: 'status' }));
+    await actor.click(screen.getByRole('button', { name: 'New Rule' }));
+    await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({
+      action: { type: 'steps', steps: [{ type: 'webhook', destination: 'inventory', revision: destination.revision, fields: ['status'] }] },
+    })));
+  });
+
+  it('never offers the managed action to employees even with stale catalog data', async () => {
+    useAuthStore.setState({ user: user('employee') });
+    renderWithProviders(<AutopilotRuleDialog webhooks={[destination]} onClose={vi.fn()} onSaved={vi.fn()} />);
+    await userEvent.setup().click(screen.getByRole('button', { name: /Add step/ }));
+    expect(await screen.findAllByRole('menuitem')).not.toHaveLength(0);
+    expect(screen.queryByText('Managed webhook')).not.toBeInTheDocument();
+  });
+
+  it('rejects stale revision, empty selection, additional fields and missing authority', () => {
+    const step = { type: 'webhook', destination: destination.destination, revision: destination.revision, fields: ['title'] };
+    const stored = { ...rule, trigger_event: 'task_created', conditions: {}, action: { type: 'steps', steps: [step] } };
+    const form = formStateFromRule(stored);
+    expect(form.actionLocked).toBe(false);
+    expect(buildUpdatePayload(form, stored, { webhooks: [destination] }).fields).toEqual({});
+    for (const webhooks of [[], [{ ...destination, revision: 'b'.repeat(64) }], [{ ...destination, fields: ['status'] }]]) {
+      expect(buildUpdatePayload(form, stored, { webhooks }).fields).toBeNull();
+    }
+    form.steps[0].fields = [];
+    expect(buildUpdatePayload(form, stored, { webhooks: [destination] }).fields).toBeNull();
   });
 });

@@ -47,6 +47,8 @@ mod a2a;
 mod activity;
 mod access;
 mod assign_schedules;
+mod autopilot_tasks;
+pub(crate) use autopilot_tasks::{AutopilotTaskReceipt, TaskIntent};
 pub(crate) use assign_schedules::AssignScheduleSlot;
 mod authority;
 mod claim;

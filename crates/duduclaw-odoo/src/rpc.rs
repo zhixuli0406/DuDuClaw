@@ -1,6 +1,6 @@
-//! XML-RPC and JSON-RPC dual-protocol client for Odoo.
-//!
-//! [O-1a] Supports both protocols; JSON-RPC is preferred for performance.
+//! Odoo legacy JSON-RPC client and opt-in JSON-2 transport.
+
+pub mod json2;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
-/// Monotonically increasing JSON-RPC request ID for correct response pairing (MW-M7).
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Monotonically increasing JSON-RPC request ID for correct response pairing (MW-M7).
 static RPC_ID: AtomicU64 = AtomicU64::new(1);
 
 // Only a caller holding a personal Follow decision may request the screened
@@ -22,21 +22,53 @@ pub async fn with_personal_access_errors<F: std::future::Future>(enabled: bool, 
 }
 
 
-/// RPC protocol to use for communicating with Odoo.
-#[derive(Debug, Clone, PartialEq)]
+/// The only two supported Odoo transports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
     JsonRpc,
-    XmlRpc,
+    Json2,
 }
 
 impl Protocol {
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "xmlrpc" | "xml-rpc" | "xml_rpc" => Self::XmlRpc,
-            _ => Self::JsonRpc,
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::JsonRpc => "jsonrpc",
+            Self::Json2 => json2::PROTOCOL,
         }
     }
+}
+
+impl std::str::FromStr for Protocol {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        [Self::JsonRpc, Self::Json2].into_iter()
+            .find(|protocol| value.eq_ignore_ascii_case(protocol.as_str()))
+            .ok_or("Invalid Odoo protocol. Select jsonrpc or json2")
+    }
+}
+
+/// Retry only authentication reads classified as transient by the selected transport.
+pub async fn retry_authentication<T, Fut>(
+    mut authenticate: impl FnMut() -> Fut,
+) -> Result<T, RpcFailure>
+where
+    Fut: std::future::Future<Output = Result<T, RpcFailure>>,
+{
+    for delay in [100, 500] {
+        match authenticate().await {
+            Err(error) if error.retryable => {
+                warn!("Odoo authentication transport failure. Retrying");
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            result => return result,
+        }
+    }
+    authenticate().await
+}
+
+fn retryable_http_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT
 }
 
 /// Low-level JSON-RPC call to Odoo.
@@ -73,7 +105,7 @@ async fn jsonrpc_call_classified(
 
     debug!(url, service, method, "Odoo JSON-RPC call");
 
-    let mut resp = http
+    let resp = http
         .post(format!("{url}/jsonrpc"))
         .json(&payload)
         .send()
@@ -82,9 +114,21 @@ async fn jsonrpc_call_classified(
             retryable: error.is_timeout() || error.is_connect() || (error.is_request() && !error.is_builder()) })?;
 
     if !resp.status().is_success() {
-        return Err(RpcFailure { message: render_http_error(resp.status()), retryable: resp.status().is_server_error() || resp.status() == reqwest::StatusCode::REQUEST_TIMEOUT });
+        return Err(RpcFailure { message: render_http_error(resp.status()), retryable: retryable_http_status(resp.status()) });
     }
 
+    let status = resp.status().as_u16();
+    let body = read_json(resp).await?;
+
+    if let Some(error) = body.get("error") {
+        warn!(summary = %rpc_error_log_summary(error, status), "Odoo server RPC error");
+        return Err(RpcFailure { message: render_rpc_error(error), retryable: false });
+    }
+
+    Ok(body.get("result").cloned().unwrap_or(Value::Null))
+}
+
+async fn read_json(mut resp: reqwest::Response) -> Result<Value, RpcFailure> {
     // Read incrementally, including unknown-length/chunked responses. Do not
     // trust Content-Length, and reject excess bytes before serde allocation.
     let mut bytes = Vec::new();
@@ -94,14 +138,8 @@ async fn jsonrpc_call_classified(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let body: Value = serde_json::from_slice(&bytes).map_err(|_| RpcFailure { message: "Odoo JSON parse error".into(), retryable: false })?;
+    serde_json::from_slice(&bytes).map_err(|_| RpcFailure { message: "Odoo JSON parse error".into(), retryable: false })
 
-    if let Some(error) = body.get("error") {
-        warn!(summary = %rpc_error_log_summary(error, resp.status().as_u16()), "Odoo server RPC error");
-        return Err(RpcFailure { message: render_rpc_error(error), retryable: false });
-    }
-
-    Ok(body.get("result").cloned().unwrap_or(Value::Null))
 }
 
 fn render_http_error(status: reqwest::StatusCode) -> String {
@@ -486,4 +524,24 @@ pub async fn execute_kw(
         ],
     )
     .await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn authentication_retry_does_not_exceed_three_attempts() {
+    for (status, attempts, succeeds) in [(408, 3, true), (503, 3, false), (401, 1, false),
+        (403, 1, false), (404, 1, false), (422, 1, false)] {
+        let mut calls = 0;
+        let result = retry_authentication(|| {
+            calls += 1;
+            std::future::ready(if succeeds && calls == 3 {
+                Ok(7)
+            } else {
+                Err(RpcFailure { message: format!("Odoo HTTP {status}"),
+                    retryable: retryable_http_status(reqwest::StatusCode::from_u16(status).unwrap()) })
+            })
+        }).await;
+        assert_eq!(calls, attempts);
+        assert_eq!(result.is_ok(), succeeds);
+    }
 }

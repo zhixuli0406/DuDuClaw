@@ -35,7 +35,72 @@ pub(crate) struct Failure {
     pub description: String,
     pub content: bool,
     pub delivered_chunks: usize,
+    evidence: DeliveryEvidence,
 }
+impl Failure {
+    pub(crate) fn confirmed_rejection(&self) -> bool {
+        self.evidence == DeliveryEvidence::Rejected
+    }
+}
+
+/// Delivery evidence is monotone across fallback attempts. A provider denial
+/// of access or a nonterminal response cannot authorize a failure event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryEvidence {
+    NotAttempted,
+    Rejected,
+    Suppressed,
+    Unknown,
+    Accepted,
+}
+
+impl DeliveryEvidence {
+    fn combine(self, next: Self) -> Self {
+        use DeliveryEvidence::*;
+        match (self, next) {
+            (Accepted, _) | (_, Accepted) => Accepted,
+            (Unknown, _) | (_, Unknown) => Unknown,
+            (Suppressed, _) | (_, Suppressed) => Suppressed,
+            (Rejected, _) | (_, Rejected) => Rejected,
+            (NotAttempted, NotAttempted) => NotAttempted,
+        }
+    }
+
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::NotAttempted => "not_attempted",
+            Self::Rejected => "confirmed_rejection",
+            Self::Suppressed => "ineligible_rejection",
+            Self::Unknown => "unknown",
+            Self::Accepted => "accepted",
+        }
+    }
+}
+
+/// Only closed Bot API responses can prove no acceptance. Use exact provider
+/// reason labels, never reflected message text, to identify payload rejection.
+pub(crate) fn response_evidence(status: u16, data: &Value) -> DeliveryEvidence {
+    use DeliveryEvidence::*;
+    if (200..300).contains(&status) && data["ok"] == true {
+        return Accepted;
+    }
+    if !(400..500).contains(&status) || status == 408
+        || data["ok"] != false || data["error_code"].as_u64() != Some(u64::from(status))
+    {
+        return Unknown;
+    }
+    let description = data["description"].as_str().unwrap_or("").to_ascii_lowercase();
+    let reason = description.strip_prefix("bad request: ").unwrap_or(&description);
+    if status == 413 || (status == 400 && (matches!(reason,
+        "message is too long" | "message text is empty" | "can't parse entities")
+        || reason.starts_with("can't parse entities: ")))
+    {
+        Rejected
+    } else {
+        Suppressed
+    }
+}
+
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Telegram send failed (status {:?}, kind {}): {}", self.http_status,
@@ -202,7 +267,7 @@ fn safe_description(description: &str) -> String {
 }
 
 fn failure(description: &str) -> Failure {
-    Failure { http_status: None, description: description.into(), content: false, delivered_chunks: 0 }
+    Failure { http_status: None, description: description.into(), content: false, delivered_chunks: 0, evidence: DeliveryEvidence::Unknown }
 }
 fn retry_seconds(data: &Value, attempt: usize) -> u64 {
     data["parameters"]["retry_after"].as_u64().unwrap_or(if attempt == 1 { 1 } else { 3 }).clamp(1, 30)
@@ -255,19 +320,28 @@ async fn post(client: &reqwest::Client, api_base: &str, chat_id: &str, text: &st
     if let Some(thread) = options.thread { body["message_thread_id"] = json!(thread); }
     if let Some(reply) = reply { body["reply_parameters"] = reply; }
     if let Some(markup) = markup { body["reply_markup"] = markup; }
+    let mut evidence = DeliveryEvidence::NotAttempted;
     for attempt in 1..=3 {
         if Instant::now() >= deadline { return Err(failure("Telegram delivery budget exhausted")); }
         if crate::channel_reply::guard_lost(options.guarded).await { return Err(failure("Reply guard lost")); }
         let attempt_deadline = deadline.min(Instant::now() + Duration::from_secs(45));
-        let (status, data) = tokio::time::timeout_at(attempt_deadline, async {
-            let resp = client.post(format!("{api_base}/sendMessage")).json(&body).send_authorized().await
-                .map_err(|_| failure("Telegram transport error"))?;
-            let status = resp.status().as_u16();
-            Ok::<_, Failure>((status, resp.json::<Value>().await.unwrap_or(Value::Null)))
-        }).await.map_err(|_| failure(if Instant::now() >= deadline {
+        let timed_out = || failure(if Instant::now() >= deadline {
             "Telegram delivery budget exhausted"
-        } else { "Telegram request timeout" }))??;
-        if (200..300).contains(&status) && data["ok"] == true {
+        } else { "Telegram request timeout" });
+        let response = tokio::time::timeout_at(attempt_deadline,
+            client.post(format!("{api_base}/sendMessage")).json(&body).send_authorized())
+            .await.map_err(|_| timed_out())?.map_err(|_| failure("Telegram transport error"))?;
+        let status = response.status().as_u16();
+        let data = match tokio::time::timeout_at(attempt_deadline, response.json::<Value>()).await {
+            Ok(body) => body.unwrap_or(Value::Null),
+            // A known 413 still requires the small notice. Its missing
+            // response body leaves the outcome sensitive to uncertainty.
+            Err(_) if status == 413 => Value::Null,
+            Err(_) => return Err(timed_out()),
+        };
+        let attempt_evidence = response_evidence(status, &data);
+        evidence = evidence.combine(attempt_evidence);
+        if attempt_evidence == DeliveryEvidence::Accepted {
             if let Some(count) = accepted_chunks { *count += 1; }
             if let Some(text) = accepted_text { record_accepted(text, options); }
             let id = data["result"]["message_id"].as_i64().map(|v| v.to_string());
@@ -278,10 +352,11 @@ async fn post(client: &reqwest::Client, api_base: &str, chat_id: &str, text: &st
         let code = data["error_code"].as_u64().unwrap_or(0);
         let description = if data.is_null() { "Invalid Telegram response".into() }
             else { safe_description(data["description"].as_str().unwrap_or("")) };
-        let content = status == 400 && matches!(description.as_str(), "can't parse entities" | "message is too long" | "message text is empty");
+        let content = status == 400
+            && matches!(description.as_str(), "can't parse entities" | "message is too long" | "message text is empty");
         let retryable = status == 429 || (500..600).contains(&status) || code == 429 || (500..600).contains(&code);
         if attempt == 3 || !retryable {
-            return Err(Failure { http_status: Some(status), description, content, delivered_chunks: 0 });
+            return Err(Failure { http_status: Some(status), description, content, delivered_chunks: 0, evidence });
         }
         tokio::time::timeout_at(deadline, tokio::time::sleep(Duration::from_secs(retry_seconds(&data, attempt))))
             .await.map_err(|_| failure("Telegram delivery budget exhausted"))?;
@@ -307,6 +382,7 @@ async fn send_until(client: &reqwest::Client, api_base: &str, chat_id: &str,
     let truncated = prefix_truncated || bounded.len() < text.len();
     let mut delivered = 0;
     let mut total = 0;
+    let mut evidence = DeliveryEvidence::NotAttempted;
     let mut language = None;
     let delivery = async {
         language = crate::prompt_identity::read_default_language(options.home).await;
@@ -316,9 +392,12 @@ async fn send_until(client: &reqwest::Client, api_base: &str, chat_id: &str,
         // Rich limits apply to the whole source, before ordinary HTML byte/chunk caps.
         if matches!(format, Format::MarkdownHtml) && style == crate::markdown_render::TableStyle::Rich
             && !prefix_truncated
-            && crate::telegram_rich::try_send(client, api_base, chat_id, text, &options, deadline).await {
-            delivered = 1;
-            return Ok(());
+        {
+            evidence = crate::telegram_rich::try_send(client, api_base, chat_id, text, &options, deadline).await;
+            if evidence == DeliveryEvidence::Accepted {
+                delivered = 1;
+                return Ok(());
+            }
         }
         let mut chunks = chunks_with_style(bounded, format, bounded_prefix.as_deref(), style);
         if truncated || chunks.len() > crate::channel_format::limits::DELIVERY_CHUNKS {
@@ -335,6 +414,9 @@ async fn send_until(client: &reqwest::Client, api_base: &str, chat_id: &str,
             loop {
                 let result = post(client, api_base, chat_id, if plain { &chunk.plain } else { &chunk.text },
                     if plain { None } else { chunk.mode }, &options, reply.clone(), markup.clone(), deadline, Some(&mut delivered), Some(&chunk.plain)).await;
+                if let Err(error) = &result {
+                    evidence = evidence.combine(error.evidence);
+                }
                 match &result {
                     Err(error) if reply.is_some() && error.http_status == Some(400)
                         && matches!(error.description.as_str(), "message to be replied not found" | "replied message not found" | "message not found") => { reply = None; }
@@ -350,12 +432,15 @@ async fn send_until(client: &reqwest::Client, api_base: &str, chat_id: &str,
         .unwrap_or_else(|_| Err(failure("Telegram delivery budget exhausted")));
     if let Err(mut error) = result {
         error.delivered_chunks = delivered;
+        error.evidence = if delivered > 0 { DeliveryEvidence::Accepted }
+            else { error.evidence.combine(evidence) };
         tracing::warn!(kind = options.kind, ref_id = options.ref_id, delivered_chunks = error.delivered_chunks,
             http_status = ?error.http_status, description = %error.description, "Telegram delivery failed");
         let record = json!({"event":"telegram_send_failed", "channel":"telegram", "chat_id":chat_id,
             "kind":options.kind, "ref_id":options.ref_id, "chunk":delivered+1, "total_chunks":total,
             "delivered_chunks":error.delivered_chunks, "http_status":error.http_status, "description":error.description,
-            "failure_kind":if error.content {"content"} else {"transport_or_access"}, "timestamp":chrono::Utc::now().to_rfc3339()});
+            "failure_kind":if error.content {"content"} else {"transport_or_access"},
+            "delivery_evidence":error.evidence.code(), "timestamp":chrono::Utc::now().to_rfc3339()});
         if let Err(e) = crate::trajectory_guard::append_anomaly(options.home, &record) {
             tracing::warn!(error = %e, "telegram: failure record could not be written");
         }
@@ -398,15 +483,26 @@ pub(crate) async fn send_cron_in_thread(client: &reqwest::Client, api_base: &str
     let mut options = Options::new(home, "cron", id);
     options.literal_prefix = Some(&prefix);
     options.thread = thread;
-    let result = send_until(client, api_base, chat_id, text, Format::MarkdownHtml, options, deadline).await;
-    if result.as_ref().err().is_some_and(|e| e.content) && !is_public_visitor(chat_id) {
-        let name = duduclaw_core::plain_line(name, 120);
-        let language = tokio::time::timeout_at(deadline, crate::prompt_identity::read_default_language(home))
-            .await.unwrap_or(None);
-        let notice = cron_notice(&name, language.as_deref());
-        let mut options = Options::new(home, "cron_notice", id);
-        options.thread = thread;
-        let _ = send_until(client, api_base, chat_id, &notice, Format::Plain, options, deadline).await;
+    let mut result = send_until(client, api_base, chat_id, text, Format::MarkdownHtml, options, deadline).await;
+    if let Err(error) = &mut result
+        && (error.content || error.http_status == Some(413))
+    {
+        let fallback_evidence = if is_public_visitor(chat_id) {
+            // The required notice could not be attempted on this route.
+            DeliveryEvidence::Suppressed
+        } else {
+            let name = duduclaw_core::plain_line(name, 120);
+            let language = tokio::time::timeout_at(deadline, crate::prompt_identity::read_default_language(home))
+                .await.unwrap_or(None);
+            let notice = cron_notice(&name, language.as_deref());
+            let mut options = Options::new(home, "cron_notice", id);
+            options.thread = thread;
+            match send_until(client, api_base, chat_id, &notice, Format::Plain, options, deadline).await {
+                Ok(()) => DeliveryEvidence::Accepted,
+                Err(fallback) => fallback.evidence,
+            }
+        };
+        error.evidence = error.evidence.combine(fallback_evidence);
     }
     result
 }

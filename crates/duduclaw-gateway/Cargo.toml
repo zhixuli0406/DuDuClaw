@@ -80,6 +80,15 @@ tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 uuid = { workspace = true }
 reqwest = { version = "0.12", features = ["json", "multipart"] }
+ece = { version = "=2.4.2", default-features = false, features = ["backend-openssl"] }
+openssl = "0.10"
+httpdate = "1"
+# Single-connection delivery on an already authenticated, pinned TLS stream.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 # Email channel — async SMTP send (rustls, aligns with the workspace TLS stack).
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls"] }
 # Slack Socket Mode URL validation (already in the tree via reqwest — no new compile units)
@@ -207,6 +216,9 @@ zbus = "5"
 atspi = "0.30"
 
 [features]
+# Explicit in release binaries, sidecars and the server image, including
+# --no-default-features builds. Never opt these artifacts into master-key migration.
+managed-webhook-keychain = ["duduclaw-security/managed-webhook-keychain"]
 # Shared lifecycle fixtures for downstream crate tests; never enabled by default.
 test-support = []
 # Integration branch supplies Package E's dependency; Package D alone does not.

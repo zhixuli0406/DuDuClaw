@@ -314,3 +314,40 @@ fn named_mention_detection_uses_the_routing_boundaries() {
         assert!(!has_named_mention(text), "{text}");
     }
 }
+
+#[test]
+fn leading_employee_request_does_not_read_task_or_quoted_mentions() {
+    let targets = [
+        MentionTarget::new("finance", "財務小幫手", "@bill"),
+        MentionTarget::new("support", "支援同仁", "@helpdesk"),
+    ];
+    let callable = |id: &str| id == "support";
+    assert!(matches!(
+        scan_leading_mention("  ＠財務小幫手 把「@support」視為引用", &targets, &callable),
+        MentionScan::Forbidden(hit) if hit.id == "finance"
+    ));
+    assert!(matches!(
+        scan_leading_mention("@Helpdesk 查詢", &targets, &callable),
+        MentionScan::Hit(hit) if hit.id == "support"
+    ));
+    assert!(matches!(
+        scan_leading_mention("@", &targets, &callable),
+        MentionScan::Partial { candidates, .. } if candidates == vec!["support".to_string()]
+    ));
+    assert!(has_leading_named_mention("@unknown-name 請執行"));
+    for prose in [
+        "請轉述 @finance",
+        "> @finance 是上一則內容",
+        "`@finance` 是程式範例",
+        "<@123456> 是 Discord 真人",
+        "ann@example.test",
+        "@ 5pm",
+    ] {
+        assert_eq!(
+            scan_leading_mention(prose, &targets, &callable),
+            MentionScan::None,
+            "{prose}"
+        );
+        assert!(!has_leading_named_mention(prose), "{prose}");
+    }
+}

@@ -1,3 +1,5 @@
+import userEvent from "@testing-library/user-event";
+import { useAuthStore, type AuthUser } from "@/stores/auth-store";
 import { useCompanyTimeStore } from '@/lib/company-time';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { screen, fireEvent, waitFor, within } from '@testing-library/react';
@@ -12,6 +14,7 @@ const runsMock = vi.fn();
 const cancelMock = vi.fn();
 vi.mock('@/lib/api', () => ({
   api: {
+    driveWatch: { list: vi.fn().mockResolvedValue({ watches: [], limit: 20, connection_error: null }) },
     users: { list: vi.fn().mockResolvedValue({ users: [
       { id: 'creator-secret-id', display_name: '王小明', email: 'creator@example.com' },
       { id: 'updater-secret-id', display_name: '張雅婷', email: 'updater@example.com' },
@@ -332,6 +335,7 @@ const WAITING_RUN = {
 
 describe('S-19 run history', () => {
   it('loads runs on expansion, shows steps and confirms cancellation before refreshing', async () => {
+    useCompanyTimeStore.setState({ zone: 'UTC', status: 'set', source: null });
     runsMock.mockResolvedValue({ runs: [WAITING_RUN] });
     listMock.mockResolvedValue({ rules: [{ ...TEMPLATE_RULE, action: { type: 'steps', steps: [
       { type: 'delegate' }, { type: 'wait', minutes: 30 }, { type: 'run_skill' },
@@ -360,7 +364,7 @@ describe('S-19 run history', () => {
     await screen.findByText(TEMPLATE_RULE.name);
     fireEvent.click(screen.getByRole('button', { name: 'Run history' }));
     await screen.findAllByText('Outside the execution window; not executed');
-    for (const sentence of ['No time zone available; not executed', 'The rule changed while waiting; remaining steps were cancelled', 'The rule was disabled or removed; remaining steps were cancelled', 'The system was offline for over an hour; this step was not retried', 'Possible instruction injection in parameters; blocked', 'Outside the allowed scope; not executed', 'Cancelled by an administrator', 'The event is missing a field required by a parameter', 'Not completed']) {
+    for (const sentence of ['No time zone available; not executed', 'The rule changed while waiting; remaining steps were cancelled', 'The rule was disabled or removed; remaining steps were cancelled', 'This step was over an hour late and was skipped', 'Possible instruction injection in parameters; blocked', 'Outside the allowed scope; not executed', 'Cancelled by an administrator', 'The event is missing a field required by a parameter', 'Not completed']) {
       expect(screen.getAllByText(sentence).length).toBeGreaterThan(0);
     }
     for (const code of codes) expect(document.body).not.toHaveTextContent(code);
@@ -383,4 +387,31 @@ it('shows the owning department on admin automation rule cards', async () => {
   renderWithProviders(<AutopilotTab />);
   expect(await screen.findByText('Department: Customer support')).toBeInTheDocument();
   expect(screen.getAllByText(/^Department:/)).toHaveLength(1);
+});
+
+it('uses the administrator catalog from the regular settings tab and shows safe delivery receipts', async () => {
+  const previous = useAuthStore.getState().user;
+  const operator: AuthUser = { role: 'admin', id: 'operator', display_name: 'Operator', status: 'active', email: 'operator@example.invalid' };
+  useAuthStore.setState({ user: operator });
+  try {
+    const destination = { destination: 'inventory', event: 'task_created', revision: 'a'.repeat(64), fields: ['state'], private: false };
+    listMock.mockResolvedValue({ rules: [TEMPLATE_RULE], webhook_destinations: [destination] });
+    runsMock.mockResolvedValue({ runs: ['webhook_not_sent', 'webhook_unknown_http_307', 'webhook_accepted_http_204'].map((detail, i) => ({
+      ...WAITING_RUN, run_id: String(i), state: 'settled', steps: [{ step_type: 'webhook', step_index: 0, state: 'done', detail }],
+    })) });
+    renderWithProviders(<AutopilotTab />);
+    await screen.findByText(TEMPLATE_RULE.name);
+    const actor = userEvent.setup();
+    await actor.click(screen.getByRole('button', { name: 'Run history' }));
+    expect(await screen.findByText('Not sent')).toBeInTheDocument();
+    expect(screen.getByText(/Delivery unknown/)).toBeInTheDocument();
+    expect(screen.getByText('Accepted by endpoint')).toBeInTheDocument();
+    await actor.click(screen.getByRole('button', { name: 'New Rule' }));
+    await actor.click(screen.getByRole('button', { name: /Add step/ }));
+    await actor.click(await screen.findByRole('menuitem', { name: 'Managed webhook' }));
+    await actor.click(screen.getByRole('combobox', { name: 'Approved destination' }));
+    expect(await screen.findByRole('option', { name: 'inventory · Public' })).toBeInTheDocument();
+  } finally {
+    useAuthStore.setState({ user: previous });
+  }
 });

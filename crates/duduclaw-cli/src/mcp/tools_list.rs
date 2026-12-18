@@ -565,7 +565,10 @@ pub(crate) async fn handle_tools_list_for_transport(
         _ => visible_tools(principal, home_dir, default_agent, remote_bearer).await,
     };
     let native_rest = google_native_rest_available(home_dir, principal);
-    let tools: Vec<Value> = tools.into_iter().map(|t| backend_tool_schema(t, native_rest)).collect();
+    let tools: Vec<Value> = tools.into_iter()
+        .filter(|t| !crate::mcp_isolation_identity::routed_cron_context_tool(t.name))
+        .map(|t| backend_tool_schema(t, native_rest))
+        .collect();
     jsonrpc_response(id, serde_json::json!({ "tools": tools }))
 }
 

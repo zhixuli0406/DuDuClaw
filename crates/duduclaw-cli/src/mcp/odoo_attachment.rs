@@ -715,7 +715,12 @@ pub(super) async fn handle(
     let policy = match ToolPolicy::load(home, agent) {
         Ok(policy) => Box::new(policy), Err(error) => return mcp_error(&error),
     };
-    if let Err(error) = policy.data_preconnect(TOOL, params, None) { return mcp_error(&error); }
+    let admission = if let Some(connector) = &bound {
+        policy.data_preconnect_bound(TOOL, params, None, connector.transport())
+    } else {
+        policy.data_preconnect(TOOL, params, None)
+    };
+    if let Err(error) = admission { return mcp_error(&error); }
     let validated = match validated {
         Some(validated) => Box::new(validated),
         None if bound.is_some() => return mcp_error("缺少連線前已驗證的附件。"),
@@ -747,7 +752,7 @@ pub(super) async fn handle(
         },
     };
     let result = async {
-        policy.check_call(TOOL, params, decision.as_ref())?;
+        policy.check_connected_call(TOOL, params, decision.as_ref(), &conn)?;
         let records = conn.search_read(&call.model, vec![json!(["id", "=", call.res_id])], &["id"], 1).await?;
         if !records.as_array().is_some_and(|rows| rows.len() == 1 && rows[0]["id"].as_i64() == Some(call.res_id)) {
             return Err("找不到目標記錄，或連線帳號無法讀取這筆資料。".into());

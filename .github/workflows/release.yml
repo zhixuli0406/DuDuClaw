@@ -118,7 +118,7 @@ jobs:
         # usable system copy. openssl-src needs perl + make (macOS) or perl + nmake +
         # NASM (Windows MSVC); all are preinstalled on GitHub-hosted runners, and the
         # Windows build already vendored OpenSSL via duduclaw-auth, so no extra env.
-        run: cargo build --release --target ${{ matrix.target }} -p duduclaw-cli -p duduclaw-gateway --features duduclaw-gateway/dashboard,duduclaw-gateway/desktop,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl
+        run: cargo build --release --target ${{ matrix.target }} -p duduclaw-cli -p duduclaw-gateway --features duduclaw-gateway/dashboard,duduclaw-gateway/desktop,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl,duduclaw-gateway/managed-webhook-keychain
 
       - name: Check binary is portable (macOS)
         if: runner.os == 'macOS'

@@ -231,33 +231,11 @@ impl MethodHandler {
             Err(e) => return WsFrame::error_response("", &e),
         };
 
-        // Start from the global config, overlay agent overrides.
-        let global_path = self.home_dir.join("config.toml");
-        let global_table = self.read_config_table(&global_path).await;
-        let mut cfg = duduclaw_odoo::OdooConfig::from_toml(&global_table);
-
-        // Same merge function the runtime connector pool uses, so this test
-        // can never pass for a config the runtime would not dial. An override
-        // that fails url/db validation is reported, never silently ignored.
-        match duduclaw_odoo::AgentOdooConfig::from_table(&agent_table) {
-            Ok(Some(over)) => {
-                if let Err(msg) = over.apply_to(&mut cfg) {
-                    return WsFrame::ok_response("", json!({ "success": false, "message": msg }));
-                }
-            }
-            Ok(None) => {}
-            Err(msg) => {
-                return WsFrame::ok_response("", json!({ "success": false, "message": msg }));
-            }
-        }
-        // v1.68.0: JSON-RPC only, same rule as `odoo.configure` — whether
-        // `xmlrpc` came from the agent override or the global config.
-        if cfg.protocol == "xmlrpc" {
-            return WsFrame::error_response(
-                "",
-                "XML-RPC is not supported: DuDuClaw connects to Odoo over JSON-RPC only",
-            );
-        }
+        let global_table = self.read_config_table(&self.home_dir.join("config.toml")).await;
+        let (cfg, agent, source) = match super::odoo_config::agent_connection_source(&global_table, &agent_table, None) {
+            Ok(connection) => connection,
+            Err(message) => return WsFrame::ok_response("", json!({"success": false, "message": message})),
+        };
 
         if !cfg.is_configured() {
             return WsFrame::ok_response(
@@ -275,12 +253,8 @@ impl MethodHandler {
             return WsFrame::ok_response("", json!({ "success": false, "message": msg }));
         }
 
-        // Credential: prefer the agent's, else the global one.
-        let credential = self
-            .resolve_odoo_credential(&agent_table)
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.resolve_odoo_credential(&global_table))
-            .filter(|s| !s.is_empty());
+        let credential = cfg.credential_fields().ok()
+            .and_then(|fields| self.resolve_odoo_credential_fields(source.table(), fields));
         let credential = match credential {
             Some(c) => c,
             None => {
@@ -296,8 +270,7 @@ impl MethodHandler {
 
         match duduclaw_odoo::OdooConnector::connect(&cfg, &credential).await {
             Ok(mut conn) => {
-                let over = duduclaw_odoo::AgentOdooConfig::from_table(&agent_table).ok().flatten();
-                if let Some(over) = over.as_ref() {
+                if let Some(over) = agent.as_ref() {
                     conn = conn.with_company_ids(over.company_ids.iter().map(|&id| id as i64).collect());
                 }
                 let st = conn.status();

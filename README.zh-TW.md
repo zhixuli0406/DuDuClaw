@@ -20,7 +20,7 @@ DuDuClaw 把 Claude Code、Codex 這類 AI 指令列工具，變成公司裡交�
 </p>
 
 [![CI](https://github.com/zhixuli0406/DuDuClaw/actions/workflows/ci.yml/badge.svg)](https://github.com/zhixuli0406/DuDuClaw/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-1.88.0-blue)](https://github.com/zhixuli0406/DuDuClaw/releases)
+[![Version](https://img.shields.io/badge/version-1.89.0-blue)](https://github.com/zhixuli0406/DuDuClaw/releases)
 [![npm](https://img.shields.io/npm/v/duduclaw?logo=npm)](https://www.npmjs.com/package/duduclaw)
 [![Glama MCP server score](https://glama.ai/mcp/servers/zhixuli0406/DuDuClaw/badges/score.svg)](https://glama.ai/mcp/servers/zhixuli0406/DuDuClaw)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
@@ -205,8 +205,9 @@ duduclaw service install   # 開機自動啟動(launchd / systemd)
 | 微調與後訓練 | 從本機對話、任務結果與審批決定建構 SFT / DPO 資料集(ShareGPT / Alpaca),送到自有 GPU 主機(SSH + LLaMA-Factory)或 Together 雲端訓練,GGUF / LoRA 匯回本地模型目錄;本機不做訓練(內顯跑不動),資料離機需明確確認 | [docs/features/54](docs/features/54-finetune.md) |
 | Live Forking | RFC-26:把進行中的任務分叉成 N 個競爭分支,各自 copy-on-write 隔離、AI judge 選勝者合併(預設關閉;v1.67.0 請勿在 Windows 開啟,見 CHANGELOG) | [docs/rfc](docs/rfc) |
 | 自動更新 | Dashboard 一鍵更新或背景自動更新(`auto_update = true`),SHA-256 + Ed25519 雙重驗證後原地重啟,前台分頁自動重載 | [deployment-guide.md](docs/guides/deployment-guide.md) |
+| 自動化暫停 | 符合條件的內部委派與建立任務步驟會跨重啟保留，可在執行歷史取消。解除暫停後會重查權限，逾時超過一小時就略過。含對外動作、模型篩選或核准的流程不會自動補做。 | [功能說明](docs/features/README.md) |
 | Web Dashboard | React 19 + TypeScript SPA,嵌入 binary 零額外部署;zh-TW / en / ja 三語 | [docs/features](docs/features/README.md) |
-| ERP 整合 | Odoo 中間層 18 個 MCP 工具(CRM / 銷售 / 庫存 / 會計 / 結構總覽),CE/EE 自動偵測、per-agent 認證隔離 | [docs/rfc](docs/rfc/RFC-21-operator-guide.md) |
+| ERP 整合 | Odoo 中間層 18 個 MCP 工具(CRM / 銷售 / 庫存 / 會計 / 結構總覽),CE/EE 自動偵測、per-agent 認證隔離 | [docs/rfc](docs/rfc/RFC-21-operator-guide.md) · [Odoo 18／19 業務員指派](docs/features/zh-TW/23-autopilot-engine.md) |
 | DuDuClaw OS | Yocto 值班機映像(現行 v0.4.0,內嵌平台 v1.73.4):自家 compositor / 殼與快捷鍵、人機共駕(agent 專屬 seat、影子工作區、人輸入即凍結、Super+Esc 急停,已編譯進映像但預設關閉)、A/B 原子更新與回滾(不能回滾到 v0.4.0 以前)、唯讀 root、非 root gateway 與 rootless Podman 容器、SSH 預設關閉、首次開機自動 provision + 區網後台、app 相容層(Flatpak / Bottles / Waydroid);Secure Boot 簽章 / dm-verity / TPM2 為建置 overlay 選項,截至 v0.4.0 仍未啟用;獨立 repo 與版號,pre-GA | [docs/features/50](docs/features/50-duduclaw-os-appliance.md) · [52](docs/features/52-desktop-edition.md) |
 
 完整功能清單見 [docs/features/feature-inventory.md](docs/features/feature-inventory.md),版本演進見 [CHANGELOG.md](CHANGELOG.md)。
@@ -285,6 +286,8 @@ minisign -Vm duduclaw-darwin-arm64.tar.gz \
 <a id="docs"></a>
 
 ## 文件
+
+企業版收件匣可在每部裝置開啟推播。自架 HTTPS、iPhone 主畫面安裝及 Android 設定見 [裝置推播指南](docs/guides/zh-TW/inbox-web-push.md)。
 
 企業版個人 Google 連線（v1.76.0）：自行連結帳號，逐位允許或關閉 AI 員工使用，見[我的連線](docs/guides/zh-TW/google-personal-connections.md)。
 

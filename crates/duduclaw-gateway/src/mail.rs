@@ -363,6 +363,8 @@ impl MailRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutboxStatus {
+    /// A stored draft without send authority. Never polled by settle_outbox.
+    Draft,
     /// Waiting on a human decision. **Nothing has been sent.**
     Pending,
     Sent,
@@ -375,6 +377,7 @@ pub enum OutboxStatus {
 impl OutboxStatus {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Draft => "draft",
             Self::Pending => "pending",
             Self::Sent => "sent",
             Self::Rejected => "rejected",
@@ -413,6 +416,8 @@ pub struct OutboxItem {
     pub created_at: String,
     pub approval_id: String,
     pub status: OutboxStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_mailbox: Option<String>,
     pub in_reply_to: Option<String>,
     pub note: Option<String>,
     pub settled_at: Option<String>,
@@ -500,7 +505,9 @@ fn append_row_checked(home_dir: &Path, row: &MailRow) -> std::io::Result<()> {
             }
         }
         verify_io()?;
-        f.write_all(line.as_bytes())
+        f.write_all(line.as_bytes())?;
+        if row.kind == "saved_draft" { f.sync_data()?; }
+        Ok(())
     })
 }
 
@@ -607,7 +614,7 @@ pub fn read_mailbox(home_dir: &Path) -> Mailbox {
                     it.triggered = true;
                 }
             }
-            "outbox" => {
+            "outbox" | "saved_draft" => {
                 if outbox.contains_key(&row.mail_id) {
                     continue;
                 }
@@ -622,8 +629,9 @@ pub fn read_mailbox(home_dir: &Path) -> Mailbox {
                         body: row.body.clone().unwrap_or_default(),
                         created_at: row.at.clone(),
                         approval_id: row.approval_id.clone().unwrap_or_default(),
-                        status: OutboxStatus::Pending,
+                        status: if row.kind == "saved_draft" { OutboxStatus::Draft } else { OutboxStatus::Pending },
                         in_reply_to: row.in_reply_to.clone(),
+                        draft_mailbox: if row.kind == "saved_draft" { row.from.clone() } else { None },
                         note: None,
                         settled_at: None,
                         decision_note: None,
@@ -932,6 +940,27 @@ pub fn record_outbox_draft_checked(
     approval_id: &str,
     in_reply_to: Option<&str>,
 ) -> Result<String, String> {
+    write_checked_draft(home_dir, cfg, agent_id, to, subject, body, approval_id, in_reply_to, None)
+}
+
+pub(crate) fn save_automation_draft(
+    home: &Path, cfg: &MailConfig, draft: &crate::autopilot_approval::FrozenDraft, approval: &str,
+) -> Result<String, String> {
+    validate_outbound(cfg, &draft.to, &draft.subject, &draft.body)?;
+    if !cfg.enabled || draft.provider != "codrive" || approval.is_empty()
+        || draft.body.chars().count() > cfg.max_body_chars || draft.subject.chars().count() > 300
+        || draft.to.len() > FIELD_MAX_BYTES || draft.target_agent.len() > FIELD_MAX_BYTES
+        || approval.len() > FIELD_MAX_BYTES {
+        return Err("automation draft would be incomplete".into());
+    }
+    write_checked_draft(home, cfg, &draft.target_agent, &draft.to, &draft.subject,
+        &draft.body, approval, None, Some(&draft.mailbox))
+}
+
+fn write_checked_draft(
+    home_dir: &Path, cfg: &MailConfig, agent_id: &str, to: &str, subject: &str, body: &str,
+    approval_id: &str, in_reply_to: Option<&str>, saved_from: Option<&str>,
+) -> Result<String, String> {
     let mail_id = format!("out-{}", uuid::Uuid::new_v4());
     let mut row = MailRow::new("outbox", &mail_id);
     row.agent_id = truncate_bytes(agent_id, FIELD_MAX_BYTES).to_string();
@@ -942,6 +971,10 @@ pub fn record_outbox_draft_checked(
     row.in_reply_to = in_reply_to
         .filter(|s| !s.is_empty())
         .map(|s| truncate_bytes(s, FIELD_MAX_BYTES).to_string());
+    if let Some(mailbox) = saved_from {
+        row.kind = "saved_draft".into();
+        row.from = Some(mailbox.to_owned());
+    }
     append_row_checked(home_dir, &row).map_err(|e| e.to_string())?;
     Ok(mail_id)
 }
@@ -972,7 +1005,7 @@ pub fn record_outbox_settled(
         // Pending is not a terminal state; recording it would corrupt the
         // fold. Callers never pass it, and if one ever did, a rejected row is
         // the fail-closed reading.
-        OutboxStatus::Pending => "rejected",
+        OutboxStatus::Draft | OutboxStatus::Pending => "rejected",
     };
     let mut row = MailRow::new(kind, mail_id);
     row.agent_id = truncate_bytes(agent_id, FIELD_MAX_BYTES).to_string();

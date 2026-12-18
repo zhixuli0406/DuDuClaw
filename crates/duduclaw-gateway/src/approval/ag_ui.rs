@@ -41,7 +41,7 @@ impl ApprovalBroker {
                     return Err("approval changed before resume".into());
                 }
                 let live: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM approvals a JOIN approval_turn_origins o ON o.approval_id=a.id
+                    "SELECT EXISTS(SELECT 1 FROM approvals a JOIN approval_authorized_turn_origins o ON o.approval_id=a.id
                      WHERE a.id=?1 AND a.origin_session_id IS NOT NULL AND a.origin_turn_id IS NOT NULL
                      AND o.session_id=?2 AND o.turn_id=?3
                      AND NOT EXISTS (SELECT 1 FROM cancelled_approval_turns c
@@ -66,6 +66,7 @@ impl ApprovalBroker {
                         params![status.as_str(), decided_by, now.to_rfc3339(), current.id.as_str()],
                     ).map_err(|e| format!("write AG-UI decision: {e}"))?;
                     if n != 1 { return Err("approval decision conflict".into()); }
+                    super::lifecycle::record_resolution(&tx, &current.id, status)?;
                     changed.push((current, status));
                 } else {
                     let decided = current.decided_at.as_deref()
@@ -83,7 +84,7 @@ impl ApprovalBroker {
             // An approval raised just before suspension must not escape coverage.
             let pending = {
                 let mut stmt = tx.prepare(
-                    "SELECT a.id FROM approvals a JOIN approval_turn_origins o ON o.approval_id=a.id
+                    "SELECT a.id FROM approvals a JOIN approval_authorized_turn_origins o ON o.approval_id=a.id
                      WHERE o.session_id=?1 AND o.turn_id=?2 AND a.status='pending' LIMIT 257",
                 ).map_err(|e| format!("prepare AG-UI coverage: {e}"))?;
                 stmt.query_map(params![session, turn], |r| r.get::<_, String>(0))

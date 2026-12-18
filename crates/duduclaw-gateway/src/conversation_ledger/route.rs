@@ -178,7 +178,11 @@ async fn execute(state: &RouteState, agent: &str, request: &Request) -> Result<(
         Box::pin(super::resolve_landing(&state.home, &message.channel, &message.chat_id, None,
             owner.as_deref(), agent, Some(&registry))).await.ok()
     };
-    if crate::takeover::is_target_paused(&state.home, &message.channel, &message.chat_id) { return Err(()); }
+    if crate::session::routed_takeover::hold_unverified_background(
+        &state.home, "ledger.route", &message.channel, &message.chat_id, "ledger",
+    ) {
+        return Err(());
+    }
     lease.dispatched();
     let (result, not_dispatched) = crate::egress_client::observe_builtin_dispatch(
         Box::pin(super::delivery::record_delivery(&state.home, landing.as_ref(), &message.channel,

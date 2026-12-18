@@ -3,6 +3,8 @@
 use std::{collections::HashSet, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, Weak}};
 use rusqlite::{Connection, OptionalExtension, params};
 
+pub(crate) mod thread_history;
+
 pub(crate) const MAX_MESSAGE_AGE_SECS: i64 = 7 * 24 * 60 * 60;
 pub(crate) const CLOCK_SKEW_SECS: i64 = 300;
 // A future-dated resource can remain admissible beyond its local received_at
@@ -190,6 +192,9 @@ impl Inbox {
         }
         // v1 databases already have the table. Never rebuild/drop recovery rows.
         migrate_placeholder_state(&mut conn)?;
+        if thread_history::initialize(&conn).is_err() {
+            tracing::warn!("Google Chat public thread receipts unavailable");
+        }
         let store = Self { conn: Mutex::new(conn), home: home.canonicalize().map_err(|_| "placeholder home unavailable")? };
         store.prune(chrono::Utc::now().timestamp())?;
         Ok(store)
@@ -504,8 +509,16 @@ mod googlechat_inbox_tests {
             session_id: "googlechat:spaces/A:sales".into(), thread_name: Some("spaces/A/threads/T".into()),
             created_at: chrono::Utc::now().timestamp() - 10, state: "pending".into(),
         };
-        let store = Inbox::open(home.path()).unwrap();
-        store.insert_placeholder(&row).unwrap();
+        let store = Inbox::shared(home.path()).unwrap();
+        let registration = PlaceholderRegistration::new(store.clone(), &row).unwrap();
+        let cutoff = chrono::Utc::now().timestamp() - 5;
+        assert!(store.placeholder_active(&row.message_name));
+        assert!(store.inactive_placeholders_before(cutoff).unwrap().is_empty());
+        drop(registration);
+        assert!(!store.placeholder_active(&row.message_name));
+        let eligible = store.inactive_placeholders_before(cutoff).unwrap();
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[0].1.as_ref(), Some(&row));
         store.persist("app", "MESSAGE:spaces/A/messages/inbound", "reference").unwrap();
         store.transition("app", "MESSAGE:spaces/A/messages/inbound", "pending", "running").unwrap();
         drop(store);
@@ -560,18 +573,20 @@ mod googlechat_inbox_tests {
         let home = tempfile::tempdir().unwrap();
         let s = Inbox::open(home.path()).unwrap();
         let now = chrono::Utc::now().timestamp();
-        for id in ["old", "current", "running"] { s.persist("app", id, "reference").unwrap(); }
+        for id in ["old", "current", "queued", "running"] { s.persist("app", id, "reference").unwrap(); }
         s.transition("app", "old", "pending", "done").unwrap();
-        s.transition("app", "running", "pending", "running").unwrap();
-        s.conn.lock().unwrap().execute("UPDATE notifications SET received_at=?1 WHERE event_key IN ('old','running')", [now - RETENTION_SECS - 1]).unwrap();
+        assert!(s.transition("app", "queued", "pending", "queued").unwrap());
+        assert!(s.transition("app", "running", "pending", "running").unwrap());
+        s.conn.lock().unwrap().execute("UPDATE notifications SET received_at=?1 WHERE event_key IN ('old','queued','running')", [now - RETENTION_SECS - 1]).unwrap();
         s.prune(now).unwrap();
         assert!(!s.contains("app", "old").unwrap());
         assert!(s.contains("app", "current").unwrap());
+        assert!(s.contains("app", "queued").unwrap());
         assert!(s.contains("app", "running").unwrap());
         {
             let mut conn = s.conn.lock().unwrap();
             let tx = conn.transaction().unwrap();
-            for n in 0..MAX_STREAM_ROWS - 2 {
+            for n in 0..MAX_STREAM_ROWS - 3 {
                 tx.execute("INSERT INTO notifications(stream,event_key,status,received_at) VALUES ('app',?1,'done',?2)",
                     params![format!("id-{n}"),now]).unwrap();
             }
@@ -579,9 +594,19 @@ mod googlechat_inbox_tests {
         }
         assert_eq!(s.persist("app", "over-cap", "reference").unwrap(), Admission::Full);
         assert_eq!(s.persist("app", "current", "reference").unwrap(), Admission::Duplicate);
+        let conn = s.conn.lock().unwrap();
+        for status in ["queued", "running"] {
+            let row: (String, Option<String>) = conn.query_row(
+                "SELECT status,payload FROM notifications WHERE stream='app' AND event_key=?1",
+                [status],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(row, (status.into(), Some("reference".into())));
+        }
     }
     #[test]
     fn row_capacity_isolated_per_stream_preserves_dedupe() {
+        assert_eq!((MAX_STREAM_ROWS, MAX_STREAM_PENDING), (1_000, 10));
         let home = tempfile::tempdir().unwrap();
         let s = Inbox::open(home.path()).unwrap();
         for n in 0..MAX_STREAM_ROWS {
@@ -616,6 +641,7 @@ mod googlechat_inbox_tests {
     }
     #[test]
     fn global_row_and_pending_caps_still_apply_across_streams() {
+        assert_eq!((MAX_ROWS, MAX_PENDING), (10_000, 100));
         for (limit, status) in [(MAX_ROWS, "done"), (MAX_PENDING, "pending")] {
             let home = tempfile::tempdir().unwrap();
             let s = Inbox::open(home.path()).unwrap();
@@ -623,16 +649,105 @@ mod googlechat_inbox_tests {
                 let mut conn = s.conn.lock().unwrap();
                 let tx = conn.transaction().unwrap();
                 let per_stream = if status == "done" { MAX_STREAM_ROWS } else { MAX_STREAM_PENDING };
-                for n in 0..limit {
+                for n in 0..limit - 1 {
                     tx.execute("INSERT INTO notifications(stream,event_key,status,received_at) VALUES (?1,?2,?3,?4)",
                         params![format!("app-{}", n / per_stream),format!("id-{n}"),status,chrono::Utc::now().timestamp()]).unwrap();
                 }
                 tx.commit().unwrap();
             }
+            assert_eq!(s.persist("last-app", "last", "reference").unwrap(), Admission::Inserted);
+            if status == "done" {
+                assert!(s.transition("last-app", "last", "pending", "done").unwrap());
+            }
             assert_eq!(s.persist("fresh-app", "new", "reference").unwrap(), Admission::Full);
+            assert!(!s.contains("fresh-app", "new").unwrap());
+            assert!(s.contains("last-app", "last").unwrap());
             assert_eq!(s.persist("app-0", "id-0", "reference").unwrap(), Admission::Duplicate);
         }
     }
+    #[test]
+    fn reopening_full_stream_releases_only_interrupted_running_capacity() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Inbox::shared(home.path()).unwrap();
+        let reference = r#"{"type":"MESSAGE"}"#;
+        for n in 0..MAX_STREAM_PENDING {
+            let key = format!("admitted-{n}");
+            assert_eq!(
+                store.persist("app", &key, reference).unwrap(),
+                Admission::Inserted
+            );
+            assert!(store.transition("app", &key, "pending", "queued").unwrap());
+        }
+        assert!(
+            store
+                .transition("app", "admitted-0", "queued", "running")
+                .unwrap()
+        );
+        assert_eq!(
+            store.persist("app", "next", reference).unwrap(),
+            Admission::Full
+        );
+        assert!(store.pending("app").unwrap().is_empty());
+
+        let old = Arc::downgrade(&store);
+        drop(store);
+        assert!(old.upgrade().is_none());
+        let reopened = Inbox::shared(home.path()).unwrap();
+        let pending = reopened.pending("app").unwrap();
+        assert_eq!(pending.len() as i64, MAX_STREAM_PENDING - 1);
+        assert!(
+            pending
+                .iter()
+                .all(|row| row.id != "admitted-0" && row.payload == reference)
+        );
+        assert!(reopened.diagnostic("app").unwrap().is_some());
+        assert_eq!(
+            reopened.persist("app", "admitted-0", reference).unwrap(),
+            Admission::Duplicate
+        );
+        assert_eq!(
+            reopened.persist("app", "next", reference).unwrap(),
+            Admission::Inserted
+        );
+        assert_eq!(
+            reopened.persist("app", "another", reference).unwrap(),
+            Admission::Full
+        );
+        let state: (String, Option<String>) = reopened.conn.lock().unwrap().query_row(
+            "SELECT status,payload FROM notifications WHERE stream='app' AND event_key='admitted-0'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(state, ("uncertain".into(), None));
+    }
+
+    #[test]
+    fn local_reference_byte_budget_and_database_page_budget_are_distinct() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Inbox::open(home.path()).unwrap();
+        let reference = r#"{"type":"MESSAGE","message":{"name":"spaces/AAA/messages/BBB"}}"#;
+        let exact = format!("{reference:2048}");
+        assert_eq!(exact.len(), 2 * 1024);
+        assert_eq!(
+            store.persist("app", "at-boundary", &exact).unwrap(),
+            Admission::Inserted
+        );
+        let too_long = format!("{exact} ");
+        assert!(store.persist("app", "over-boundary", &too_long).is_err());
+        assert!(!store.contains("app", "over-boundary").unwrap());
+        assert_eq!(store.pending("app").unwrap()[0].payload, exact);
+
+        let conn = store.conn.lock().unwrap();
+        let page_size: i64 = conn
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .unwrap();
+        let max_pages: i64 = conn
+            .pragma_query_value(None, "max_page_count", |row| row.get(0))
+            .unwrap();
+        assert_eq!(page_size, 4096);
+        assert_eq!(page_size * max_pages, 64 * 1024 * 1024);
+    }
+
     #[test]
     fn private_database_rejects_links_and_hardens_existing_files() {
         use std::os::unix::fs::{symlink, PermissionsExt};

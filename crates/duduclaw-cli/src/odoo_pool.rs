@@ -246,37 +246,18 @@ impl OdooConnectorPool {
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<String, String>>,
     {
-        let mut config = global.clone();
-        match kind {
-            IdentityKind::Company => {},
-            IdentityKind::Agent => {
-                config.username.clear();
-                config.api_key_enc.clear();
-                config.password_enc.clear();
-                let over = override_cfg.ok_or("Odoo agent credentials are missing")?;
-                over.apply_to(&mut config)?;
-                if config.username.trim().is_empty() {
-                    return Err("Odoo agent username is missing".into());
-                }
-            }
+        let config = match kind {
+            IdentityKind::Company => global.clone(),
+            IdentityKind::Agent => override_cfg.ok_or("Odoo agent credentials are missing")?.own_connection(global)?,
             IdentityKind::Personal => return Err("Personal credentials require a gateway handoff".into()),
+        };
+        let enc = config.encrypted_credential()?;
+        if enc.trim().is_empty() {
+            return Err("no Odoo credential configured for the selected authentication method".into());
         }
 
-        // Pick which credential source to resolve. Prefer api_key over
-        // password. The `*_enc` field normally holds AES ciphertext but may
-        // hold a `secret://...` Vault reference — resolution is delegated to
-        // the (async) `resolve` closure, which handles both shapes.
-        let enc = if !config.api_key_enc.is_empty() {
-            config.api_key_enc.clone()
-        } else if !config.password_enc.is_empty() {
-            config.password_enc.clone()
-        } else {
-            return Err(
-                "no Odoo credential configured (api_key_enc / password_enc both empty)".into(),
-            );
-        };
-
-        let credential = resolve(enc).await?;
+        let credential = resolve(enc.to_owned()).await?;
+        if credential.is_empty() { return Err("no Odoo credential resolved".into()); }
         Ok(ResolvedCredentials { config, credential: Zeroizing::new(credential) })
     }
 
@@ -319,6 +300,7 @@ impl OdooConnectorPool {
             // Never decrypt a config secret or apply agent url/db to a person.
             let (url, db, _) = identity.personal_endpoint()?;
             let mut config = global;
+            config.protocol = identity.protocol.ok_or("Missing personal Odoo protocol")?.as_str().into();
             config.url = url.to_owned();
             config.db = db.to_owned();
             config.auth_method = "api_key".into();
@@ -328,6 +310,11 @@ impl OdooConnectorPool {
             let credential = identity.secret.clone().ok_or("Missing personal credential")?;
             ResolvedCredentials { config, credential }
         } else {
+            use duduclaw_odoo::rpc::Protocol;
+            let expected = if identity.kind == IdentityKind::Company { global.transport()? } else { Protocol::JsonRpc };
+            if identity.protocol != Some(expected) {
+                return Err("Selected Odoo protocol does not match the connection configuration".into());
+            }
             Self::merge_credentials(&global, agent_override.as_ref(), identity.kind, resolve).await?
         };
         let companies: Vec<i64> = agent_override.as_ref().map(|cfg| cfg.company_ids.iter().map(|&id| id as i64).collect()).unwrap_or_default();
@@ -345,6 +332,7 @@ impl OdooConnectorPool {
         }
         let user = identity.user_id.as_deref().ok_or("Missing personal user")?;
         let (url, db, _) = identity.personal_endpoint()?;
+        config.protocol = identity.protocol.ok_or("Missing personal Odoo protocol")?.as_str().into();
         config.url = url.to_owned();
         config.db = db.to_owned();
         let uid = identity.odoo_uid.filter(|uid| *uid > 0).ok_or("Missing personal uid")?;
@@ -421,7 +409,8 @@ impl OdooConnectorPool {
         let pool = self.pool.read().await;
         let slot = pool.get(&key).ok_or("Odoo connector not cached")?;
         let connector = slot.lock().await.connector_for(&endpoint);
-        connector.ok_or_else(|| "Odoo connector not cached".into())
+        connector.filter(|connector| Some(connector.transport()) == identity.protocol)
+            .ok_or_else(|| "Odoo connector not cached for the selected protocol".into())
     }
 
     /// Probe whether an `agent_id`'s slot already holds a live connector.
@@ -538,7 +527,7 @@ mod tests {
     fn company_identity() -> OdooIdentity {
         OdooIdentity { kind: IdentityKind::Company,
             permission: crate::mcp::odoo_identity_client::IdentityPermission::Engine,
-            user_id: None, url: None, db: None, server_fp: None, odoo_uid: None, login: None, rev: None, secret: None }
+            user_id: None, url: None, db: None, server_fp: None, protocol: Some(duduclaw_odoo::rpc::Protocol::JsonRpc), odoo_uid: None, login: None, rev: None, secret: None }
     }
     fn agent_identity() -> OdooIdentity {
         OdooIdentity { kind: IdentityKind::Agent, ..company_identity() }

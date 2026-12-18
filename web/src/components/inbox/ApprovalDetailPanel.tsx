@@ -1,7 +1,7 @@
 import { orgErrorCode, orgErrorField } from '@/lib/org-change';
 import type { ReachReview } from '@/lib/api';
 import { formatDateTime, useCompanyTimeZone } from '@/lib/company-time';
-import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { useIntl } from 'react-intl';
 import { useNavigate } from 'react-router';
 import { useAuthStore } from '@/stores/auth-store';
@@ -626,7 +626,10 @@ function GenericApprovalView({
   // org_change: a request made against an org position that has since moved
   // can only be rejected.
   const [orgStale, setOrgStale] = useState(false);
-  const [orgReachDigest, setOrgReachDigest] = useState<string>();
+  const orgReachDigest = useRef<string | undefined>(undefined);
+  const setOrgReachDigest = useCallback((digest: string | undefined) => {
+    orgReachDigest.current = digest;
+  }, []);
   const [reachOverride, setReachOverride] = useState<ReachReview>();
   useEffect(() => {
     if (approval.kind === 'org_change' && orgErrorCode(decideError) === 'reach_changed') {
@@ -634,7 +637,7 @@ function GenericApprovalView({
       if (current) setReachOverride(current);
     }
   }, [approval.kind, decideError]);
-  const approveReviewed = () => approval.kind === 'org_change' ? onApprove(undefined, orgReachDigest) : onApprove();
+  const approveReviewed = () => approval.kind === 'org_change' ? onApprove(undefined, orgReachDigest.current) : onApprove();
 
   const risk = approvalRisk(approval.kind, approval.payload);
   const facts = extractPlanFacts(approval.payload);

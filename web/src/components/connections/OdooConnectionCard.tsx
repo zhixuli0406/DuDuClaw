@@ -47,6 +47,7 @@ export function OdooConnectionCard() {
     lock.current = true;
     setBusy(true);
     setError('');
+    setConsents(undefined);
     const key = apiKey;
     setApiKey('');
     try {
@@ -75,7 +76,32 @@ export function OdooConnectionCard() {
       setBusy(false);
     }
   };
+  type Consents = Awaited<ReturnType<typeof api.myOdoo.assignmentList>>;
+  const [consents, setConsents] = useState<Consents>();
+  const manage = async (row?: Consents[number]) => {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError('');
+    setConsents(undefined);
+    try {
+      if (row) {
+        const { rule_id, generation, digest, allowed } = row;
+        await api.myOdoo.assignmentSet({ rule_id, generation, digest, allow: !allowed });
+      }
+      setConsents(await api.myOdoo.assignmentList());
+    } catch (err) {
+      setError(settingsRefusal(err, errorText(err)));
+    } finally {
+      lock.current = false;
+      setBusy(false);
+    }
+  };
   const enabled = status?.member_credentials_enabled === true;
+  const json2Label = intl.formatMessage({ id: 'odoo.protocolJson2' });
+  const destination = status?.protocol === 'json2' && status.server
+    ? `${status.server} · ${status.database ?? '—'} · ${json2Label}`
+    : status?.server;
   const showForm = enabled && (!status.connected || reconnect);
   const badge = status && (!enabled ? 'admin' : status.connected && !reconnect ? status.state : null);
   return <Card>
@@ -84,6 +110,17 @@ export function OdooConnectionCard() {
       {badge && <Badge variant="secondary">{t(`badge.${badge}`)}</Badge>}
     </CardHeader>
     <CardContent className="space-y-3">
+      <Button variant="outline" disabled={busy} onClick={() => void manage()}>{t('assignments')}</Button>
+      {consents && <section className="space-y-2 text-sm">
+        <p>{t('consentNote')}</p>
+        {!consents.length && <p>{t('noRequests')}</p>}
+        {consents.map(row => <div key={row.generation} className="rounded-md border p-3">
+          <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all">{row.preview
+            ? JSON.stringify(row.preview, null, 2) : t('inactiveRequest')}</pre>
+          {(row.allowed || row.preview) && <Button variant="outline" disabled={busy}
+            onClick={() => void manage(row)}>{t(row.allowed ? 'revokeAssignment' : 'allowAssignment')}</Button>}
+        </div>)}
+      </section>}
       {!status && !error && <Skeleton className="h-20 w-full" />}
       {!status && <Button disabled>{t('connect')}</Button>}
       {status && !enabled && <p className="text-sm text-muted-foreground">{t('adminNote')}</p>}
@@ -95,19 +132,19 @@ export function OdooConnectionCard() {
           <Input id={`${id}-key`} type="password" autoComplete="off" value={apiKey} disabled={busy || !ready} onChange={event => setApiKey(event.target.value)} /></div>
         <Button type="submit" disabled={busy || !ready || !login.trim() || !apiKey}>{t('connect')}</Button>
       </form>}
-      {enabled && status.server && (showForm || error) && <p className="break-all text-xs text-muted-foreground">{t('serverNote', { server: status.server })}</p>}
+      {enabled && destination && (showForm || error) && <p className="break-all text-xs text-muted-foreground">{t('serverNote', { server: destination })}</p>}
       {enabled && status.connected && !reconnect && <>
         {status.state === 'ok' && <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-2 text-sm">
           {([
-            ['login', status.login], ['odooName', status.odoo_name], ['server', status.server],
+            ['login', status.login], ['odooName', status.odoo_name], ['server', destination],
             ['verifiedAt', formatDateTime(status.verified_at, { locale: intl.locale })],
             ['lastUsedAt', formatDateTime(status.last_used_at, { locale: intl.locale })],
           ] as const).map(([label, value]) => <div key={label} className="contents"><dt className="text-muted-foreground">{t(label)}</dt><dd className="break-all">{value ?? '—'}</dd></div>)}
         </dl>}
-        {status.state === 'needs_reverify' && <p className="text-sm text-warning">{t('needsReverify', { server: status.server ?? '—' })}</p>}
+        {status.state === 'needs_reverify' && <p className="text-sm text-warning">{t('needsReverify', { server: destination ?? '—' })}</p>}
         {status.state === 'invalid' && <p className="text-sm text-destructive">{t('invalid')}</p>}
         <div className="flex flex-wrap gap-2">
-          {status.state === 'invalid' ? <Button disabled={busy || !ready} onClick={() => { setLogin(status.login ?? ''); setReconnect(true); setError(''); }}>{t('reconnect')}</Button>
+          {status.state === 'invalid' || status.requires_new_key ? <Button disabled={busy || !ready} onClick={() => { setLogin(status.login ?? ''); setReconnect(true); setError(''); }}>{t('reconnect')}</Button>
             : <Button variant="outline" disabled={busy || !ready} onClick={() => void run('test')}>{t('test')}</Button>}
           <Button variant="outline" disabled={busy || !ready} onClick={() => setConfirm(true)}>{t('disconnect')}</Button>
         </div>

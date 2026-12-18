@@ -216,3 +216,33 @@ fn odoo_credential_count_active_avatars_is_read_only_and_reports_errors() {
     assert!(db.odoo_credential_count_active_avatars().is_err());
     assert!(read_only.odoo_credential_count_active_avatars().is_err());
 }
+
+#[test]
+fn assignee_requires_a_unique_live_member_before_resolving_the_target() {
+    let (db, _home) = test_db();
+    let a = db.create_user("a@test.invalid", "Alex", "password", UserRole::Employee).unwrap();
+    let b = db.create_user("b@test.invalid", "Alex", "password", UserRole::Employee).unwrap();
+    db.conn().execute("UPDATE users SET primary_agent_id='sales', avatar_agent_id='avatar',
+        must_change_password=0 WHERE id=?1", [&a.id]).unwrap();
+    db.conn().execute("UPDATE users SET must_change_password=0 WHERE id=?1", [&b.id]).unwrap();
+    for name in ["sales", "avatar"] {
+        db.conn().execute("INSERT INTO user_agent_bindings(user_id, agent_name, access_level, bound_at)
+            VALUES(?1, ?2, 'operator', 'now')", params![a.id, name]).unwrap();
+    }
+    put(&db, &a.id);
+    let first = db.odoo_assignee("server-a", 7).unwrap().unwrap();
+    assert_eq!(first.target, "sales");
+    assert!(db.odoo_assignee("server-b", 7).unwrap().is_none());
+    put(&db, &b.id);
+    assert!(db.odoo_assignee("server-a", 7).unwrap().is_none());
+    assert!(db.odoo_assignee_secret("server-a", 7, &first, &BoundSealer).is_err());
+    db.odoo_credential_delete(&b.id).unwrap();
+    db.conn().execute("DELETE FROM user_agent_bindings WHERE user_id=?1 AND agent_name='sales'", [&a.id]).unwrap();
+    assert!(db.odoo_assignee("server-a", 7).unwrap().is_none());
+    db.conn().execute("UPDATE users SET primary_agent_id=NULL WHERE id=?1", [&a.id]).unwrap();
+    let fallback = db.odoo_assignee("server-a", 7).unwrap().unwrap();
+    assert!(fallback.fallback && fallback.target == "avatar");
+    assert!(db.odoo_assignee_secret("server-a", 7, &fallback, &BoundSealer).is_ok());
+    put(&db, &a.id);
+    assert!(db.odoo_assignee_secret("server-a", 7, &fallback, &BoundSealer).is_err());
+}

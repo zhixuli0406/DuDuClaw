@@ -26,12 +26,18 @@ pub(crate) struct CapturedRequest {
     pub raw_body: Vec<u8>,
 }
 
+struct ResponseHold {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Clone)]
 struct FixtureState {
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
     status: Arc<AtomicU16>,
     responses: Arc<Mutex<HashMap<String, VecDeque<Value>>>>,
     queued: Arc<tokio::sync::Notify>,
+    response_holds: Arc<Mutex<HashMap<String, ResponseHold>>>,
 }
 
 fn routes() -> &'static Mutex<HashMap<String, String>> {
@@ -93,6 +99,7 @@ impl TestChannelProvider {
             status: Arc::new(AtomicU16::new(200)),
             responses: Default::default(),
             queued: Default::default(),
+            response_holds: Default::default(),
         };
         let router = Router::new().fallback(capture).with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -116,6 +123,20 @@ impl TestChannelProvider {
     pub fn refuse(&self) {
         self.state.status.store(503, Ordering::SeqCst);
     }
+    /// Hold one exact HTTP response after the request is recorded.
+    pub fn hold_response(
+        &self,
+        path: &str,
+    ) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (arrived, observed) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let previous = self.state.response_holds.lock().unwrap().insert(
+            path.into(), ResponseHold { arrived, release: resume },
+        );
+        assert!(previous.is_none(), "response already held for {path}");
+        (observed, release)
+    }
+
     pub fn enqueue_response(&self, path_suffix: &str, response: Value) {
         self.state
             .responses
@@ -151,6 +172,11 @@ async fn capture(
         content_type: headers.get("content-type").and_then(|v| v.to_str().ok()).map(str::to_owned),
         raw_body: bytes.to_vec(),
     });
+    let hold = state.response_holds.lock().unwrap().remove(uri.path());
+    if let Some(hold) = hold {
+        let _ = hold.arrived.send(());
+        let _ = hold.release.await;
+    }
     let value = loop {
         let queued = {
             let mut responses = state.responses.lock().unwrap();

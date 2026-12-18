@@ -66,15 +66,43 @@ pub fn telegram_typing(
     chat_id: i64,
     message_thread_id: Option<i64>,
 ) -> TypingGuard {
+    telegram_typing_with_status(client, api_base, chat_id, message_thread_id, None)
+}
+
+pub(crate) fn routed_telegram_typing(
+    client: reqwest::Client,
+    api_base: String,
+    chat_id: i64,
+    message_thread_id: Option<i64>,
+    status: Arc<crate::channel_routes::TurnStatus>,
+) -> TypingGuard {
+    telegram_typing_with_status(client, api_base, chat_id, message_thread_id, Some(status))
+}
+
+fn telegram_typing_with_status(
+    client: reqwest::Client,
+    api_base: String,
+    chat_id: i64,
+    message_thread_id: Option<i64>,
+    status: Option<Arc<crate::channel_routes::TurnStatus>>,
+) -> TypingGuard {
     TypingGuard::start(Duration::from_secs(4), move || {
         let client = client.clone();
+        let status = status.clone();
         let url = format!("{api_base}/sendChatAction");
         async move {
             let mut body = serde_json::json!({ "chat_id": chat_id, "action": "typing" });
             if let Some(tid) = message_thread_id {
                 body["message_thread_id"] = serde_json::json!(tid);
             }
-            let _ = client.post(&url).json(&body).send_authorized().await;
+            let request = client.post(&url).json(&body);
+            if let Some(status) = status {
+                if status.wait_until_bound().await {
+                    let _ = status.transport(async { request.send_authorized().await }).await;
+                }
+            } else {
+                let _ = request.send_authorized().await;
+            }
         }
     })
 }

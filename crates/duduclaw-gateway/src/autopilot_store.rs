@@ -11,11 +11,15 @@ use tokio::sync::Mutex;
 use tracing::info;
 
 mod runs;
+pub(crate) mod approval_queue;
+pub(crate) mod odoo;
+pub(crate) mod budget_events;
+pub(crate) mod delivery_failures;
 mod department;
 pub use runs::{
     AutopilotRunRow, AutopilotRunStepRow, RunInsertOutcome, RunNext, StepApprovalBindMode,
     is_known_run_state, run_ts, step_idempotency_key,
-    RUN_PENDING, RUN_RUNNING, RUN_WAITING, RUN_AWAITING_APPROVAL, RUN_DEFERRED, RUN_SETTLED,
+    RUN_PENDING, RUN_RUNNING, RUN_WAITING, RUN_AWAITING_APPROVAL, RUN_AWAITING_HANDOFF, RUN_DEFERRED, RUN_SETTLED,
     STEP_PENDING, STEP_RUNNING, STEP_DONE, STEP_FAILED, STEP_SKIPPED,
     MAX_UNSETTLED_RUNS_PER_RULE, MAX_UNSETTLED_RUNS_TOTAL, RUN_LEASE_SECS,
 };
@@ -279,9 +283,15 @@ pub struct AutopilotStore {
 pub struct RuleFence<'a> {
     conn: tokio::sync::MutexGuard<'a, crate::approval::PrivateConnection>,
     open: bool,
+    restore_busy_timeout: bool,
 }
 
 impl RuleFence<'_> {
+    pub(crate) fn read_rule(&self, id: &str) -> Result<Option<AutopilotRuleRow>, String> {
+        self.conn.query_row(RULE_SELECT, params![id], row_to_rule)
+            .optional().map_err(|e| format!("read rule under fence: {e}"))
+    }
+
     /// End the fence, committing any step start or wait completion.
     pub fn release(mut self) -> Result<(), String> {
         self.open = false;
@@ -301,6 +311,11 @@ impl Drop for RuleFence<'_> {
         if self.open {
             let _ = self.conn.execute_batch("ROLLBACK");
         }
+        if self.restore_busy_timeout {
+            // Restore the store default even on BEGIN failure or unwind.
+            // A restore failure only leaves this connection at zero wait.
+            let _ = self.conn.busy_timeout(std::time::Duration::from_secs(5));
+        }
     }
 }
 
@@ -315,6 +330,10 @@ impl AutopilotStore {
         let (conn, db_path) =
             crate::approval::open_private_sqlite(home_dir, "autopilot.db", "autopilot")?;
         Self::init_schema(&conn)?;
+        // A private migration failure must not unmount the ordinary event bus.
+        if let Err(error) = odoo::initialize(&conn, home_dir) {
+            tracing::warn!(%error, "Odoo assignment storage unavailable; private delivery deferred");
+        }
         crate::approval::secure_private_sidecars(&db_path, "autopilot")?;
         info!(?db_path, "AutopilotStore initialized");
         Ok(Self {
@@ -324,11 +343,18 @@ impl AutopilotStore {
     }
 
     fn init_schema(conn: &Connection) -> Result<(), String> {
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=5000;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
+            .map_err(|e| format!("configure autopilot store: {e}"))?;
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin autopilot migration: {e}"))?;
+        Self::migrate_schema(&tx)?;
+        tx.commit().map_err(|e| format!("commit autopilot migration: {e}"))?;
+        Ok(())
+    }
 
-             CREATE TABLE IF NOT EXISTS autopilot_rules (
+    fn migrate_schema(conn: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS autopilot_rules (
                  id               TEXT PRIMARY KEY,
                  name             TEXT NOT NULL,
                  enabled          INTEGER NOT NULL DEFAULT 1,
@@ -402,6 +428,9 @@ impl AutopilotStore {
                 return Err(format!("autopilot origin migration failed: {e}"));
             }
         }
+        approval_queue::install_schema(conn)?;
+        budget_events::install_schema(conn)?;
+        delivery_failures::install_schema(conn)?;
         Ok(())
     }
 
@@ -437,17 +466,29 @@ impl AutopilotStore {
     /// [`Self::remove_rule`], any other process's write to `autopilot.db`)
     /// waits until the fence is released or dropped.
     pub async fn fence_rule(&self, id: &str) -> Result<(RuleFence<'_>, Option<AutopilotRuleRow>), String> {
+        let fence = self.writer_fence().await?;
+        let rule = fence.read_rule(id)?;
+        Ok((fence, rule))
+    }
+
+    /// A historical handoff needs the writer lock, even when its rule no longer exists.
+    pub(crate) async fn writer_fence(&self) -> Result<RuleFence<'_>, String> {
         let conn = self.conn.lock().await;
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("take rule fence: {e}"))?;
-        let fence = RuleFence { conn, open: true };
-        // On error the fence drops here and rolls back.
-        let rule = fence
-            .conn
-            .query_row(RULE_SELECT, params![id], row_to_rule)
-            .optional()
-            .map_err(|e| format!("read rule under fence: {e}"))?;
-        Ok((fence, rule))
+        Ok(RuleFence { conn, open: true, restore_busy_timeout: false })
+    }
+
+    /// Terminal reservation for TaskAuthority::with_rule only. Never queue
+    /// behind a legacy writer (including one that needs an ACL check).
+    /// Keep zero wait through COMMIT and ROLLBACK, not just BEGIN.
+    pub(crate) fn try_authorized_rule(&self) -> Result<RuleFence<'_>, String> {
+        let conn = self.conn.try_lock().map_err(|_| "rule connection busy")?;
+        conn.busy_timeout(std::time::Duration::ZERO).map_err(|e| e.to_string())?;
+        let mut fence = RuleFence { conn, open: false, restore_busy_timeout: true };
+        fence.conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("reserve rule: {e}"))?;
+        fence.open = true;
+        Ok(fence)
     }
 
     pub async fn insert_rule(&self, row: &AutopilotRuleRow) -> Result<(), String> {
@@ -987,6 +1028,21 @@ impl AutopilotStore {
             )
             .map_err(|e| format!("mark dispatch awaiting: {e}"))?;
         Ok(n == 1)
+    }
+
+    /// Persist a confirmed provider id before final settlement. An absent or
+    /// ambiguous receipt after consumption never authorizes another write.
+    pub(crate) async fn record_draft_receipt(&self, row: &AutopilotDispatchRow, receipt: &str) -> Result<(), String> {
+        let conn = self.conn.lock().await;
+        let n = conn.execute(
+            "UPDATE autopilot_approval_dispatch SET detail=?1 WHERE dispatch_id=?2 AND state='executing'
+             AND approval_id=?3 AND frozen_digest=?4 AND run_id=?5 AND step_index=?6
+             AND rule_id=?7 AND rule_hash=?8 AND frozen_json=?9 AND detail IS NULL",
+            params![receipt, row.dispatch_id, row.approval_id, row.frozen_digest, row.run_id,
+                row.step_index, row.rule_id, row.rule_hash, row.frozen_json])
+            .map_err(|_| "draft receipt unavailable")?;
+        if n != 1 { return Err("draft receipt conflict".into()); }
+        Ok(())
     }
 
     /// Compare-and-set the ledger state (`from` → `to`). `true` only for the

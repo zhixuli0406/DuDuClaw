@@ -4,6 +4,22 @@
   "identity_semantics": "identity records current execution domain; target_identity is a pending migration destination. test/operator/host_service are inventory-only domains outside the native wire contract",
   "entries": [
     {
+      "symbol": "crates/duduclaw-gateway/src/backup_restore.rs::tests::web_push_backup_excludes_credentials_at_home_and_parent_roots",
+      "apis": { "command_constructor": 1, "terminal_status": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only tar of a temporary synthetic backup verifies Web Push credential exclusion from home and parent roots."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/web_push/tests.rs::web_push_reserve_retries_same_capability_without_using_extra_capacity",
+      "apis": { "terminal_spawn": 2 },
+      "effects": ["side_effect"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Two test-only scoped threads reserve the same synthetic SQLite device attempt to verify a single capability and quota charge."
+    },
+    {
       "symbol": "crates/duduclaw-gateway/src/admin_ai/execute_tests.rs::audit_uses_gateway_turn",
       "apis": { "command_constructor": 1, "terminal_output": 1 },
       "effects": ["process_spawn"],
@@ -1979,14 +1995,14 @@
     {
       "symbol": "crates/duduclaw-execution/src/command.rs::protected",
       "apis": {
-        "terminal_spawn": 1
+        "terminal_spawn_protected": 1
       },
       "identity": "gateway",
       "migration": "backend",
       "effects": [
         "process_spawn"
       ],
-      "rationale": "Shared backend implementation/control adapter. Native process/PTY creation is confined to LocalBackend for non-protected execution; protected employee calls require Spawnd and trusted policy/capability lifecycle. Thread/task spawns are control actors, not employee subprocess bypasses."
+      "rationale": "Protected process dispatch through Spawnd retains the launch lifecycle and revalidates it at the control socket handoff. The adapter never starts a native child directly."
     },
     {
       "symbol": "crates/duduclaw-execution/src/command.rs::spawn_bound",
@@ -2036,6 +2052,18 @@
         "process_spawn"
       ],
       "rationale": "Regression fixture: legacy command/PTY construction, native byte equivalence, backend lifecycle or protocol behavior; not a production execution entry."
+    },
+    {
+      "symbol": "crates/duduclaw-execution/src/command.rs::tests::native_spawn_checks_preserve_outer_denial_through_a_nested_scope",
+      "apis": {
+        "command_constructor": 1
+      },
+      "identity": "test",
+      "migration": "test_only",
+      "effects": [
+        "process_spawn"
+      ],
+      "rationale": "The test constructs a synthetic command under nested checks and asserts that the outer denial reaches the caller before native spawn."
     },
     {
       "symbol": "crates/duduclaw-execution/src/command.rs::tests::protected_same_employee_is_refused_before_connecting_or_waiting_for_io",
@@ -8343,6 +8371,19 @@
       "identity": "employee",
       "migration": "backend",
       "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. Streams via output_for_model_bound_lines (RM-234 P8)."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/googlechat_inbox/thread_history.rs::tests::thread_turn_lease_fences_a_second_process_until_drop",
+      "apis": {
+        "command_constructor": 1,
+        "terminal_output": 1
+      },
+      "effects": [
+        "process_spawn"
+      ],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "The regression test re-executes its own test binary with an exact test selector and synthetic thread parameters to verify cross-process lease contention and release."
     }
   ]
 }

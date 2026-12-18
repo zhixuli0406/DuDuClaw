@@ -2,6 +2,10 @@
 
 Open **Settings → Advanced → Autopilot** for up to five steps (delegate, notify, run skill or wait), an execution window, skill parameters with **Insert event field**, per-step run history and cancellation. Older rules carry **Created before upgrade**. On **Automation** (`/routines`), granted Managers use **Department automation rules**; members use the read-only **Rules affecting my AI employees** tab. Schedules show **Creator no longer has access** when applicable.
 
+Company administrators can add **Create email draft**. Choose an employee, CoDrive or Gmail, one exact sender mailbox and one recipient. Only the subject and body accept event fields. Review each rendered message in the Dashboard Inbox. Approval saves one draft and never grants permission to send.
+
+CoDrive uses the configured email sender, recipient policy and employee mail permission. Saved drafts have status `draft` and stay outside the send queue. Gmail requires a direct, verifiable account with permission to read its profile and create drafts. A changed identity, missing permission or unverifiable mailbox blocks creation. If the result is uncertain, check the mailbox before starting a new operation. The rule will not retry the write.
+
 > Event-driven automation — when *this* happens, do *that*, with a breaker panel that trips when a rule runs away.
 
 ---
@@ -39,7 +43,7 @@ The bus has a capacity of 8,192 — enough to absorb a burst of events without a
 
 ## The Event Types
 
-A rule can subscribe to fourteen kinds of `AutopilotEvent`. Each carries a payload that is flattened into a field map the conditions can match against:
+A rule can subscribe to these kinds of `AutopilotEvent`. Each carries a payload that is flattened into a field map the conditions can match against:
 
 | Event | `event_name` | Fired when | Key fields |
 |-------|--------------|------------|------------|
@@ -56,9 +60,39 @@ A rule can subscribe to fourteen kinds of `AutopilotEvent`. Each carries a paylo
 | **Tick** | `tick` | A resident-sensing source (`[[tick.sources]]`, editable since v1.68.0 under Settings → Advanced → Automation → Live data feeds) produces an observation | `source`, `ts`, the extracted fields and their `prev_` / `delta_` / `pct_` companions |
 | **SecurityEvent** | `security_event` | A warning- or critical-level audit event, or a security posture change (emitted inside the gateway only; see "Gateway-only events") | `severity`, `event_type`, `agent_id`, `source` |
 | **OdooEvent** | `odoo_event` | The Odoo poller or `POST /webhook/odoo` reports an ERP change | `event_type`, `model`, `record_id`, `record` (its top-level scalar keys are also flattened) |
+| **Odoo 18/19 salesperson assignment** | `odoo_assignee` | Enterprise requires personal Odoo connections and polling or a webhook. Create a company rule or use a department Automation grant. Target `$odoo_assignee` with up to five wait, delegate and skill steps, optional screening and step approvals. Both accounts must be allowed to read the CRM lead, opportunity or sales order in the actual company. Filter draft, sent, sale or cancel using `kind`. Only one active member may match. An empty primary permits the member’s own avatar. A denied primary stops delivery. After a match, review the rule in Assignment permissions under your Odoo connection and allow future events or revoke access. Personal employees require owner consent and company scope. Access and skills are checked again before dispatch. | `model`, `record_id`, `kind`, `company_id`, `write_date` |
 | **DriveFileEvent** | `drive_file` | A watched company Google Drive folder gains, changes or loses a file (v1.88.0; see "Google Drive folder watch" below) | `watch_id`, `file_id`, `name`, `mime_type`, `kind` (created / modified / removed), `modified_time`, `web_link` |
+| **ApprovalLifecycle** | `approval_created` | The broker commits a new pending approval | `event_id`, `approval_id`, `agent_id`, `status` |
+| **ApprovalLifecycle** | `approval_resolved` | The broker records an approval decision | `event_id`, `approval_id`, `agent_id`, `status` |
+| **Vendor budget** | `vendor_budget_reached` | Confirmed crossing of a metered vendor’s monthly cap | `event_id`, `vendor`, `month_key` |
 
-A rule declares which `trigger_event` it cares about, so a `channel_message` rule never sees a `task_created`. `autopilot.create` accepts the thirteen names other than `cron_tick`; `autopilot.update` accepts `cron_tick` only when the stored rule already has it, so such a rule can still be saved; changing another rule to `cron_tick` is refused with the same message as on create. Work that should run on a schedule belongs to the cron scheduler (the 例行工作 / Routines page, or `tasks_create` with `schedule`). Every name except `drive_file` is still a legal `first` / `then` event of a `sequence` rule. The engine also carries an internal `cep_trigger` event that the sequence matcher emits to fire a matched rule; it is not a valid `trigger_event`.
+A rule declares which `trigger_event` it cares about, so a `channel_message` rule never sees a `task_created`. `autopilot.create` accepts the listed triggers other than `cron_tick`; `autopilot.update` accepts `cron_tick` only when the stored rule already has it, so such a rule can still be saved; changing another rule to `cron_tick` is refused with the same message as on create. Work that should run on a schedule belongs to the cron scheduler (the 例行工作 / Routines page, or `tasks_create` with `schedule`). Every name except `odoo_assignee`, `drive_file`, `approval_created`, `approval_resolved`, and `vendor_budget_reached` is a legal `first` / `then` event of a `sequence` rule. The engine also carries an internal `cep_trigger` event that the sequence matcher emits to fire a matched rule; it is not a valid `trigger_event`.
+
+### Odoo assignment delivery and retries
+
+Keep sending ordinary events to POST `/webhook/odoo`. Its 200 and `delivered` describe ordinary handling and broadcast only. Enable `member_credentials` and the rule, then enable polling or configure a separate HTTPS POST to `/webhook/odoo/assignee`. An existing ordinary webhook alone cannot trigger assignments. For webhooks enable `webhook_enabled` and supply the shared secret securely at the sender. Use the UTC `write_date` of the `crm.lead` or `sale.order` record.
+
+```json
+{"event":"odoo_assignee","model":"sale.order","record_id":42,"data":{"write_date":"2026-12-17 10:00:00"},"secret":"<shared-secret>"}
+```
+
+Keep a separate durable copy of the assignment request at the sender. On 503 or an unknown outcome, back off and retry only that exact request. Never resend the ordinary event as part of this retry. Check the format on 400 and enabled rules on 409. A 202 acknowledges receipt. Before dispatch, both company and member accounts must pass the record, version and access checks. Polling maintains its own cursor with an initial five-minute lookback. When owner consent is required, the first match only creates a request. It never runs. Consent applies only to new events and revocation stops work awaiting dispatch.
+
+Assignment polling and webhooks share one receipt per database, model, record and version. After seven days, a later intake can remove completed receipt details. A one-way digest and the original consent serial ceiling remain to prevent repeat dispatch, even after a lost 202 or renewed consent. New versions use the rules and permissions in force when they arrive.
+
+When upgrading an earlier assignment installation, even an empty inbox may have lost history. The first version the company account reads from Odoo for each record after upgrade establishes a baseline only. It triggers neither dispatch nor a consent request, including for newly created records. Only a strictly later `write_date` for that database, model and record can proceed through reread and access checks. Polling and webhooks share the baseline without manual confirmation. A record digest and baseline time persist across key rotations, company changes and rule edits. Fresh installations retain the original behavior.
+
+### Approval lifecycle (v1.89.0)
+
+Use **Approval created** or **Approval resolved** with delegate, run-skill, and wait steps. Filter `status` to `pending` on creation or `approved`, `denied`, `expired`, or `cancelled` on resolution. `cancelled` covers WebChat cancellation that withdraws a pending approval after its last active turn ends. A generic withdrawal is recorded as `denied`.
+
+The gateway processes receipts for approvals filed after the upgrade. It checks the rule author's current approval visibility and target access. Department rules also require the source and targets to be in scope. Rules start with events observed after the rule revision, and each event can start at most one run per rule. When the last active turn withdraws an approval, any unclaimed creation work loses authority and the cancellation event stays eligible. Circuit and run-capacity refusals defer admission. An enqueued step waits for a dispatcher result before advancing. A confirmed failure is recorded as `delivery_failed`. A claim without a confirmed result after restart is recorded as `handoff_unknown` and is never replayed.
+
+### Metered vendor budget (unreleased)
+
+Company administrators can trigger a rule when the gateway first observes metered spend below a positive vendor cap and later verifies that the ledger reached it in the same configured month. The existing spending checks still apply. The rule event carries the vendor, month, and a receipt ID. It is kept once for that vendor and period across restarts. Subscription use, an unreadable ledger or budget configuration, and usage visible only in memory cannot produce a receipt.
+
+A first observation already at the cap, a zero cap, and a cap or calendar change during an observed period do not establish a crossing. The gateway checks the current budget and the rule editor’s administrator and target access before dispatch. Use delegate, run-skill, or wait steps. A delivery-failure trigger requires a managed flow that can prove a definite terminal delivery result.
 
 ### Google Drive folder watch (v1.88.0)
 
@@ -113,17 +147,36 @@ In the dashboard, opening such a rule with the edit button shows "No conditions:
 
 ---
 
-## The Three Action Types
+## Actions and workflow steps
 
-When a rule's event matches, its conditions pass, and its breaker is closed, the engine dispatches one of three actions:
+When a rule's event matches, its conditions pass, and its breaker is closed, the engine runs the selected action or workflow:
 
 | Action | What it does | Required fields |
 |--------|--------------|-----------------|
 | **delegate** | Enqueue a bus task for a target agent | `target_agent`, `prompt` |
 | **notify** | Send a message to a channel | `channel`, `chat_id`, `text` |
 | **run_skill** | Invoke a skill as a target agent | `target_agent`, `skill_name` |
+| **create_task** | Create and assign a task from a saved workflow step | `target_agent`, `title`; optional `description` |
+| **draft_mail** | Save one email draft after individual approval | `target_agent`, `provider`, `mailbox`, `to`, `subject`, `body`, `require_approval=true` |
+| **webhook** | POST selected JSON fields to a registered HTTPS endpoint | `destination`, `revision`, `fields` |
 
-`run_skill` is the most sensitive, because both the agent and the skill name come from rule config. The engine validates both:
+### Managed webhook steps (unreleased)
+
+A gateway operator registers one exact destination for one administrator and one event. As that signed-in administrator, open **Settings → Advanced → Autopilot**, choose the matching company trigger, then **Add step → Managed webhook**. Select a destination, check its read-only revision, and select the fields. The option appears only with a matching registration. Re-select a changed destination and its fields before saving. This requires a gateway-originated `task_created`, `task_updated`, `task_status_changed`, `drive_file` or `security_event`. Department rules, sequences, induced rules and per-send approval flags are excluded.
+
+1. Use the fixed `managed-webhooks/` directory directly under the gateway home. On Unix the gateway user must own the directory (0700) and file (0600). macOS also rejects extended ACLs. Windows requires protected private DACLs. Symlinks, reparse points and extra hard links fail closed. Each `<destination>.json` file is a regular file of at most 64 KiB. Use a lowercase ASCII identifier of up to 64 letters, digits or underscores.
+2. Specify `destination`, a fresh random 32-byte `nonce` encoded in lowercase hex, the editor's account ID in `admin`, the `event`, a canonical `url`, `network`, and an array of `fields`. Each field contains a unique output `name`, an event `path` such as `task.status`, and a `kind` of `Text`, `Number` or `Boolean`. Inline secrets are refused. For Bearer authentication set `use_bearer` to true and store the token under OS keychain service `duduclaw.managed-webhook`, account equal to the file digest in step 4. Release binaries and desktop sidecars enable `managed-webhook-keychain` for Windows Credential Manager, macOS Keychain and Linux Secret Service. A build without the backend hides these registrations. A missing or locked credential stops delivery. The webhook feature leaves the existing `.keyfile` and encrypted data in place. Only the separate legacy `keychain` feature gives the OS master key priority. Use HTTPS with a DNS hostname and a simple absolute path. Omit user information, query strings and fragments.
+3. For public HTTPS, set `network.scope` to `public` and list the full approved DNS answer set in `network.addresses`. Private access requires explicit `private` scope, a single `network.address` in RFC 1918 or fd00::/8, and the lowercase SHA-256 digest of the DER leaf certificate in `network.leaf_sha256`. Optional `network.ca_der_hex` replaces public roots for that registration only. Certificate chain and hostname checks still apply.
+4. Pin the SHA-256 of the exact file bytes as `DUDUCLAW_WEBHOOK_SHA256_<UPPERCASE_ID>` in the gateway service environment and restart the gateway. Use the same lowercase digest as the step's `revision`. A step contains only `type` set to `webhook`, the destination ID in `destination`, `revision` and an array of 1–32 approved output names in `fields`. The JSON body is capped at 16 KiB.
+5. Remove the file to stop new sends. Rotating the endpoint, field permissions, DNS addresses or credentials requires a fresh registration, pin and rule revision. Revoke the old pin as well. Disabling, editing or removing the rule before HTTP enqueue blocks that send, including a running step preparing to send. Once enqueued the request cannot be recalled.
+
+Linux services and the server image can use a private mount without a desktop session. Set `use_bearer=true` and `bearer_source="service_file"` in the registration before hashing it. Mount the token as `/run/secrets/duduclaw.managed-webhook.<revision>`, owned by the gateway UID with mode 0400 or 0600. Both directories must belong to root or that UID and deny group and other writes. Use a single regular file without links. The default source is `keychain`. Neither source falls back to the other or to anonymous delivery. Never put a token in the rule, registration or environment.
+
+Run details record `webhook_accepted_http_<status>` for HTTP 2xx, `webhook_not_sent` for a confirmed pre-send failure, and `webhook_unknown` with an optional HTTP status for an uncertain outcome. Acceptance does not establish downstream processing. Redirects are never followed. Check the receiver before taking manual action after an uncertain result. The gateway never automatically repeats a dispatched webhook.
+
+### Skill validation
+
+The engine validates both the agent and skill name from rule configuration.
 
 ```
 run_skill action:
@@ -150,9 +203,17 @@ Text fields (`prompt`, `text`) are templates: `{task.title}` is replaced with th
 
 ---
 
+### Create a task from a rule (unreleased)
+
+In Settings → Advanced → Autopilot, create a rule with a trigger and a condition that match the intended source tasks. Add a **Create task** step, select an action agent, and enter a title and an optional description. Remove the default delegate step if the rule only needs to create a task. Select **Require approval before running** to send the frozen task details to the Inbox for review.
+
+Approval and vendor budget triggers allow only delegation, running skills and waiting. They disallow creating tasks, notifications and additional approval requests.
+
+The rule runs under the last editor’s account, or the creator’s account if it was never edited. A new editor cannot take over a pending task or approval. Recovery checks the original receipt before attempting a new write. The design prevents recreating a removed task. Cross-process recovery and permission changes still need verification.
+
 ## Waiting for Human Approval (`require_approval`)
 
-Any action can carry `"require_approval": true`. Such a rule never runs its action when it fires. **Behaviour change in v1.82:** up to v1.81 the flag had no effect in a running gateway — the action ran at once and history said `success`. After upgrading, rules that already have `require_approval: true` start waiting for approval.
+Eligible actions on ordinary rules can carry `"require_approval": true`. Such a rule never runs its action when it fires. **Behaviour change in v1.82:** up to v1.81 the flag had no effect in a running gateway — the action ran at once and history said `success`. After upgrading, rules that already have `require_approval: true` start waiting for approval.
 
 ```
 rule fires ─> render the action exactly as it would run
@@ -303,10 +364,11 @@ Every `create` / `update` validates the `trigger_event`, the `conditions` tree a
 
 Settings → Advanced → Autopilot creates and edits rules. Before v1.67.1 its form sent an action with `agent_id` and `prompt_template` where the server requires `target_agent` and `prompt`, offered a `schedule` trigger that does not exist, and wrote conditions such as `from_status` / `idle_minutes` / `cron` that are not field/op/value leaves. The server refused every save, so no rule could be created from the dashboard. Since v1.67.1:
 
-- The trigger list is the thirteen events `autopilot.create` accepts, including `tick` ("A monitoring source reports new data"), `odoo_event` ("An Odoo record changes") and `drive_file` (v1.88.0; choose a watched folder, event kinds and an optional file type prefix). A stored rule whose trigger the form does not offer (for example `cron_tick`) keeps it and shows it.
+- The trigger list includes the events `autopilot.create` accepts, including `tick` ("A monitoring source reports new data"), `odoo_event` ("An Odoo record changes") and `drive_file` (v1.88.0; choose a watched folder, event kinds and an optional file type prefix). A stored rule whose trigger the form does not offer (for example `cron_tick`) keeps it and shows it.
 - Conditions are a list of field / operator / value rows joined by "all" or "any" matching. Field names are suggested per trigger; any name can be typed. For `tick` and `odoo_event` the field names come from your source or Odoo records, and the form says so. Values for `gt` / `gte` / `lt` / `lte` must be numbers; `in` / `not_in` take a comma-separated list. With no rows the form saves `{ "all": [] }`, which fires on every event.
-- Steps (at most five) are `delegate`, `notify`, `run_skill` and `wait`, with the required fields from the table above. `notify` offers telegram, line, discord, slack, whatsapp, feishu, googlechat, teams, wecom and dingtalk.
-- Each rule has an edit button. Editing sends only the fields that changed. Conditions the form cannot show as a flat list, event-sequence rules and actions other than these four step types are shown as locked and kept exactly as stored. Action keys the form does not own (`screen`, `context_ticks`, `require_approval`, …) are kept as stored; the form cannot add them to a new rule, so set those through `autopilot.create` / `autopilot.update`.
+- Steps (at most five) are `delegate`, `notify`, `run_skill`, `create_task`, `draft_mail`, `webhook` and `wait`, with the required fields from the table above. `notify` offers telegram, line, discord, slack, whatsapp, feishu, googlechat, teams, wecom and dingtalk.
+- A workflow containing a webhook cannot resume automatically after a pause. Approving an email draft grants no webhook access.
+- Each rule has an edit button. Editing sends only the fields that changed. Conditions the form cannot show as a flat list, event-sequence rules and actions other than these step types are shown as locked and kept exactly as stored. The approval checkbox sets `require_approval` for an action step. Other keys the form does not own (`screen`, `context_ticks`, …) are kept as stored; the form cannot add them to a new rule, so set those through `autopilot.create` / `autopilot.update`.
 - A refused save shows the server's message inside the dialog.
 
 ---
@@ -360,4 +422,4 @@ The `events.db` bridge gives a separate MCP process a way to feed the engine wit
 
 ## The Takeaway
 
-A smart home reacts to events automatically, and a breaker panel keeps a runaway circuit from burning the place down. DuDuClaw's Autopilot Rule Engine brings both to your agent fleet: a broadcast event bus, declarative rules with `all`/`any` conditions, three validated action types, and a three-state circuit breaker per rule. Producers in-process publish directly; producers out-of-process feed through a WAL-backed `events.db` bridge. Automation you can trust to run unsupervised — because the breaker trips before a loop ever does damage.
+A smart home reacts to events automatically, and a breaker panel keeps a runaway circuit from burning the place down. DuDuClaw's Autopilot Rule Engine brings both to your agent fleet: a broadcast event bus, declarative rules with `all`/`any` conditions, validated actions and workflow steps, and a three-state circuit breaker per rule. Producers in-process publish directly; producers out-of-process feed through a WAL-backed `events.db` bridge. Automation you can trust to run unsupervised — because the breaker trips before a loop ever does damage.

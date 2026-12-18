@@ -206,7 +206,7 @@ def scan_text(source: str, path: str) -> list[Site]:
             elif token in raw_aliases and tokens[i + 1:i + 2] == ["("] and tokens[i - 1:i] != ["fn"]:
                 effects["raw_" + raw_aliases[token]] += 1
             elif i > 0 and tokens[i - 1] == "." and tokens[i + 1:i + 2] == ["("]:
-                if token in {"spawn", "spawn_authorized", "spawn_command", "exec"}:
+                if token in {"spawn", "spawn_authorized", "spawn_protected", "spawn_command", "exec"}:
                     effects["terminal_" + token] += 1
                 elif token == "openpty":
                     effects["pty_openpty"] += 1

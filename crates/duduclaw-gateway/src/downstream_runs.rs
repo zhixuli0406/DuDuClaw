@@ -88,6 +88,11 @@ impl Guard {
             }),
         ).await
     }
+    #[cfg(test)]
+    pub(crate) async fn wait_for_cancellation(&self) {
+        self.token.cancelled().await;
+    }
+
     pub(crate) fn uncertain(&self) {
         self.completion.uncertain.store(true, Ordering::Release);
     }

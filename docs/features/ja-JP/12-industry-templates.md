@@ -209,7 +209,7 @@ Odooは2つのエディション：Community Edition（CE、オープンソー�
 
 | 経路 | スイッチ | 動作 |
 |---|---|---|
-| ポーリング | `config.toml [odoo] poll_enabled`（既定 `false`） | `poll_interval_seconds`（60〜86400、既定 60）ごとに、`poll_models` のうち前回以降に `write_date` が動いたレコードを Odoo に問い合わせます。 |
+| ポーリング | `config.toml [odoo] poll_enabled`（既定 `false`） | `poll_interval_seconds`（60〜86400、既定 60）ごとに、`poll_models` の変更レコードを、`write_date` とレコード ID を使って取得します。取得件数が上限に達した場合、次回は最後に取得したレコードの続きから読み取ります。 |
 | Webhook | `config.toml [odoo] webhook_enabled`（既定 `false`） | Odoo の automated action が `[odoo] webhook_secret` の共有シークレットを添えて `POST /webhook/odoo` に送信します。 |
 
 ```

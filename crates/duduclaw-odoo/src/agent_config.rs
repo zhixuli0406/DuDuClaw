@@ -64,6 +64,9 @@ pub struct AgentOdooConfig {
     pub db: Option<String>,
     /// Service-account username. When set, replaces `OdooConfig::username`.
     pub username: Option<String>,
+    /// Explicit legacy credential slot. Absent selects the sole configured
+    /// slot or inherits the company auth method when both slots are present.
+    pub auth_method: Option<String>,
     /// Encrypted API key. When set, replaces `OdooConfig::api_key_enc`.
     #[serde(skip_serializing)]
     pub api_key_enc: Option<String>,
@@ -138,6 +141,7 @@ impl AgentOdooConfig {
             && self.url.is_none()
             && self.db.is_none()
             && self.username.is_none()
+            && self.auth_method.is_none()
             && self.api_key_enc.is_none()
             && self.password_enc.is_none()
             && self.allowed_models.is_empty()
@@ -194,6 +198,12 @@ impl AgentOdooConfig {
         let Some(section) = table.get("odoo") else {
             return Ok(None);
         };
+        if let Some(protocol) = section.get("protocol")
+            && protocol.as_str().and_then(|value| value.parse::<crate::rpc::Protocol>().ok())
+                != Some(crate::rpc::Protocol::JsonRpc)
+        {
+            return Err("Odoo agent credentials require legacy JSON-RPC".into());
+        }
         let cfg: Self = section.clone().try_into().map_err(|_| ODOO_UNREADABLE.to_string())?;
         Ok(if cfg.is_empty() { None } else { Some(cfg) })
     }
@@ -208,16 +218,44 @@ impl AgentOdooConfig {
 
     /// The single merge of this override over the global `[odoo]` block.
     ///
-    /// Every place that dials Odoo on behalf of an agent (connector pool,
-    /// decision export, `odoo.agent_test`) goes through this function, so a
-    /// connectivity test can never pass for a config the runtime would not
-    /// use. Empty `url` / `db` count as unset. `url` / `db` are validated here and
-    /// a failure is an `Err` (fail closed): a malformed agent override must
-    /// not silently connect to the global server.
+    /// Every Agent connection uses the same endpoint and selected auth method.
+    /// Empty `url` / `db` count as unset. Invalid overrides refuse the connection.
     pub fn apply_to(&self, config: &mut OdooConfig) -> Result<(), String> {
+        self.apply_to_with_legacy_plaintext(config, None)
+    }
+
+    /// Older gateway-managed integrations may read their explicit plaintext
+    /// slots. Normal and protected MCP registrations still require own stored refs.
+    pub fn apply_to_with_legacy_plaintext(&self, config: &mut OdooConfig, section: Option<&toml::Value>)
+        -> Result<(), String>
+    {
         fn set(v: &Option<String>) -> Option<&str> {
             v.as_deref().map(str::trim).filter(|s| !s.is_empty())
         }
+        let plain = |field: &str| section.and_then(|section| section.get(field)).and_then(toml::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
+        let has_api_key = set(&self.api_key_enc).is_some() || plain("api_key");
+        let has_password = set(&self.password_enc).is_some() || plain("password");
+        if config.uses_json2() {
+            if set(&self.username).is_some() && (has_api_key || has_password) {
+                // Existing per-agent accounts remain on legacy. Never carry the
+                // company JSON-2 key into an agent's endpoint or legacy call.
+                config.protocol = "jsonrpc".into();
+                config.api_key_enc.clear();
+                config.password_enc.clear();
+            } else if set(&self.url).is_some() || set(&self.db).is_some() || self.username.is_some()
+                || self.api_key_enc.is_some() || self.password_enc.is_some() || has_api_key || has_password
+                || self.auth_method.as_ref().is_some_and(|method| method != &config.auth_method)
+            {
+                return Err("Odoo JSON-2 company credentials cannot be used with a partial agent connection override".into());
+            }
+        }
+        config.auth_method = self.auth_method.as_deref().unwrap_or(match (has_api_key, has_password) {
+            (true, false) => "api_key",
+            (false, true) => "password",
+            _ => &config.auth_method,
+        }).to_owned();
+        config.credential_fields()?;
         if let Some(url) = set(&self.url) {
             // Per-agent urls follow the single global admin switch
             // (`config.allow_private_network`); an agent cannot opt itself in.
@@ -244,6 +282,21 @@ impl AgentOdooConfig {
             config.unblock_models = models.clone();
         }
         Ok(())
+    }
+
+    pub fn own_connection(&self, global: &OdooConfig) -> Result<OdooConfig, String> {
+        let mut config = global.clone();
+        config.username.clear();
+        config.api_key_enc.clear();
+        config.password_enc.clear();
+        self.apply_to(&mut config)?;
+        if config.transport()? != crate::rpc::Protocol::JsonRpc || config.username.trim().is_empty() {
+            return Err("Odoo agent credentials require a legacy JSON-RPC login".into());
+        }
+        if config.encrypted_credential()?.trim().is_empty() {
+            return Err("no Odoo credential configured for the selected authentication method".into());
+        }
+        Ok(config)
     }
 
     /// Verb part of an action token (`"write:crm.lead"` → `"write"`).

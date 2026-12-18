@@ -72,6 +72,8 @@ def verify_archive(archive, *, tag=TAG):
         raise ValueError(f"checksum does not identify the exact archive: {archive.name}")
     GUARD.reject_paths([archive])
     VERSION.verify_archive(archive, tag[1:])
+    if archive.name.startswith("duduclaw-linux-") and tuple(map(int, tag[1:].split("."))) >= (1, 89, 0):
+        sibling("linux_vendor_notices", "linux_vendor_notices.py").verify_archive(archive)
 
 
 def official_public_key():

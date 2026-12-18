@@ -34,6 +34,45 @@ impl SourceSnapshot {
         };
         Ok((global, agent))
     }
+
+    fn connection_for_account(
+        &self,
+        account: &ProductConnectorAccount,
+    ) -> Result<(OdooConfig, Option<AgentOdooConfig>, OdooConfig), VerificationError> {
+        let (global, agent) = self.configs()?;
+        let mut config = global.clone();
+        if matches!(account, ProductConnectorAccount::Personal { .. }) {
+            config = agent
+                .as_ref()
+                .ok_or(VerificationError::BindingMismatch)?
+                .own_connection(&global)
+                .map_err(|_| VerificationError::BindingMismatch)?;
+        } else if let Some(agent) = &agent {
+            agent.apply_to(&mut config).map_err(|_| VerificationError::Invalid)?;
+            let (_, field) = config.credential_fields().map_err(|_| VerificationError::Invalid)?;
+            let explicit = match field {
+                "api_key_enc" => agent.api_key_enc.as_deref(),
+                "password_enc" => agent.password_enc.as_deref(),
+                _ => return Err(VerificationError::Invalid),
+            };
+            let effective = config.encrypted_credential().map_err(|_| VerificationError::Invalid)?;
+            match explicit {
+                Some(value) if !value.trim().is_empty() && value == effective => {}
+                Some(_) => return Err(VerificationError::BindingMismatch),
+                None if config.same_credential_scope(&global) => {}
+                None => return Err(VerificationError::BindingMismatch),
+            }
+        }
+        if config
+            .encrypted_credential()
+            .map_err(|_| VerificationError::Invalid)?
+            .trim()
+            .is_empty()
+        {
+            return Err(VerificationError::Unavailable);
+        }
+        Ok((global, agent, config))
+    }
 }
 
 pub struct OdooConnectorProvider {
@@ -66,11 +105,11 @@ impl OdooConnectorProvider {
         if matches!(account, ProductConnectorAccount::Personal { .. }) {
             let table = source.agent.as_ref().and_then(toml::Value::as_table).ok_or(VerificationError::Invalid)?;
             let present = |name: &str| table.get(name).and_then(toml::Value::as_str).is_some_and(|s| !s.is_empty());
-            if !present("username") || (!present("api_key_enc") && !present("password_enc")) {
+            let (_, selected_field) = config.credential_fields().map_err(|_| VerificationError::Invalid)?;
+            if !present("username") || !present(selected_field) {
                 return Err(VerificationError::BindingMismatch);
             }
-            // api_key wins in the existing merger; a private password-only
-            // override may not accidentally pick up a shared api key.
+            // Preserve the existing private registration check against shared-key inheritance.
             if !present("api_key_enc") && !config.api_key_enc.is_empty() { return Err(VerificationError::BindingMismatch); }
         }
         Ok(Self { home, agent, employee, account, source })
@@ -89,20 +128,27 @@ impl OdooConnectorProvider {
     pub fn agent(&self) -> &str { &self.agent }
     pub fn home(&self) -> &Path { &self.home }
     fn live(&self) -> bool { SourceSnapshot::load(&self.home, &self.agent).is_ok_and(|snapshot| snapshot == self.source) }
-    pub async fn prepare(&self, selected: SelectedConnector, call: &AuthorizedToolCall)
-        -> Result<PreparedOdooConnector, VerificationError> {
+    fn selected_config(&self, selected: &SelectedConnector, call: &AuthorizedToolCall)
+        -> Result<(OdooConfig, Option<AgentOdooConfig>, OdooConfig), VerificationError> {
         selected.verify_call(call)?;
         if selected.account() != self.account.account() || !self.live() { return Err(VerificationError::BindingMismatch); }
-        let (global, agent) = self.source.configs()?;
-        let mut config = global.clone();
-        if let Some(agent) = &agent { agent.apply_to(&mut config).map_err(|_| VerificationError::Invalid)?; }
+        self.source.connection_for_account(&self.account)
+    }
+
+    pub fn selected_protocol(&self, selected: &SelectedConnector, call: &AuthorizedToolCall)
+        -> Result<duduclaw_odoo::rpc::Protocol, VerificationError> {
+        self.selected_config(selected, call)?.2.transport().map_err(|_| VerificationError::Invalid)
+    }
+
+    pub async fn prepare(&self, selected: SelectedConnector, call: &AuthorizedToolCall)
+        -> Result<PreparedOdooConnector, VerificationError> {
+        let (global, agent, config) = self.selected_config(&selected, call)?;
         let selected = Arc::new(selected);
         let home = self.home.clone(); let employee = self.agent.clone(); let source = self.source.clone();
         let io: duduclaw_odoo::connector::IoAuthority = Arc::new(move ||
             SourceSnapshot::load(&home, &employee).is_ok_and(|current| current == source) && selected.recheck().is_ok());
         if !io() { return Err(VerificationError::Unavailable); }
-        let reference = if !config.api_key_enc.is_empty() { &config.api_key_enc } else { &config.password_enc };
-        if reference.is_empty() { return Err(VerificationError::Unavailable); }
+        let reference = config.encrypted_credential().map_err(|_| VerificationError::Invalid)?;
         let manager = duduclaw_security::secret_manager::SecretManagerConfig::load_from_home(&self.home).await;
         if !io() { return Err(VerificationError::Unavailable); }
         let credential = SecretRef::from_single(reference).resolve(&manager, &self.home).await
@@ -145,6 +191,81 @@ mod tests {
             assert!(OdooConnectorProvider::new(home.path().into(), "employee-a".into(), EmployeeId([2;16]), account()).is_err());
         }
     }
+    #[test]
+    fn protected_shared_odoo_requires_actual_selected_reference_and_complete_scope() {
+        let account = ProductConnectorAccount::SharedHome {
+            account: "shared-odoo".into(),
+            tenant: "office".into(),
+        };
+        for (method, other, company) in [
+            ("api_key", "password", "company-api-fixture"),
+            ("password", "api_key", "company-password-fixture"),
+        ] {
+            for (scope, base_method, overlay) in [
+                ("same scope", method, ""),
+                ("endpoint", method, "url='https://other.example.com'\n"),
+                ("database", method, "db='other'\n"),
+                ("login", method, "username='other'\n"),
+                ("auth method", other, ""),
+            ] {
+                let global = format!(
+                    "url='https://odoo.example.com'\ndb='demo'\nusername='shared'\n\
+                     auth_method='{base_method}'\napi_key_enc='company-api-fixture'\n\
+                     password_enc='company-password-fixture'\n"
+                );
+                for (case, slots, expected) in [
+                    ("selected slot empty", format!("{method}_enc=''"), None),
+                    ("selected slot blank", format!("{method}_enc='  '"), None),
+                    ("selected slot wrong type", format!("{method}_enc=7"), None),
+                    ("own selected slot", format!("{method}_enc='agent-fixture'"), Some("agent-fixture")),
+                    ("selected slot absent", String::new(), (scope == "same scope").then_some(company)),
+                    ("only unselected slot", format!("{other}_enc='unused-fixture'"),
+                        (scope == "same scope").then_some(company)),
+                ] {
+                    let agent = format!("auth_method='{method}'\n{overlay}{slots}");
+                    let snapshot = SourceSnapshot {
+                        global: toml::from_str(&global).unwrap(),
+                        agent: Some(toml::from_str(&agent).unwrap()),
+                    };
+                    let chosen = snapshot.connection_for_account(&account);
+                    match expected {
+                        Some(expected) => assert!(
+                            chosen.is_ok_and(|(_, _, config)| config.encrypted_credential() == Ok(expected)),
+                            "{method} {scope}: {case}"
+                        ),
+                        None => assert!(chosen.is_err(), "{method} {scope}: {case}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn protected_private_odoo_still_uses_only_own_legacy_reference() {
+        let global = "url='https://odoo.example.com'\ndb='demo'\nusername='shared'\n\
+            protocol='json2'\napi_key_enc='company-api-fixture'\n";
+        for (case, agent, valid) in [
+            ("private key", "username='agent'\napi_key_enc='agent-fixture'\n", true),
+            ("private password", "username='agent'\npassword_enc='agent-fixture'\n", true),
+            ("plaintext alone", "username='agent'\napi_key='unused-fixture'\n", false),
+            ("no private slot", "username='agent'\n", false),
+            ("blank private slot", "username='agent'\napi_key_enc='  '\n", false),
+        ] {
+            let snapshot = SourceSnapshot {
+                global: toml::from_str(global).unwrap(),
+                agent: Some(toml::from_str(agent).unwrap()),
+            };
+            let chosen = snapshot.connection_for_account(&account());
+            if valid {
+                assert!(chosen.is_ok_and(|(_, _, config)| !config.uses_json2()
+                    && config.username == "agent"
+                    && config.encrypted_credential() == Ok("agent-fixture")), "{case}");
+            } else {
+                assert!(chosen.is_err(), "{case}");
+            }
+        }
+    }
+
     #[test]
     fn odoo_live_policy_preserves_action_model_and_configuration_fences() {
         let home = home("[odoo]\nusername='alice'\napi_key_enc='private-reference'\nallowed_models=['crm.lead']\nallowed_actions=['read','search']\n");

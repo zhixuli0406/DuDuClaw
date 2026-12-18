@@ -19,9 +19,18 @@ fn may_write(ctx: &UserContext, view: &DeptGrantView, row: &CronTaskRow, action:
             || department_grant_allows(view, &row.agent_id, GrantGroup::Schedules, action))
 }
 
-fn prompt_only(row: &CronTaskRow) -> bool {
+fn time_prompt(row: &CronTaskRow) -> bool {
     row.trigger_kind == "time" && row.condition_script.is_none() && row.watch_command.is_none()
-        && row.notify_channel.is_none() && row.notify_chat_id.is_none() && row.notify_thread_id.is_none()
+}
+
+fn prompt_only(row: &CronTaskRow) -> bool {
+    time_prompt(row) && row.notify_channel.is_none() && row.notify_chat_id.is_none() && row.notify_thread_id.is_none()
+}
+
+fn routed_dashboard_actor(ctx: &UserContext, row: &CronTaskRow) -> bool {
+    row.notify_channel.as_deref() == Some("googlechat")
+        && ctx.member_key_id.is_none() && ctx.user_id != "system" && !ctx.must_change_password
+        && row.on_behalf_of.as_deref() == Some(format!("user:{}", ctx.user_id).as_str())
 }
 
 fn member_cron_row(row: &CronTaskRow, writable: bool, can_edit: bool, can_resume: bool, can_run: bool) -> Value {
@@ -206,7 +215,9 @@ impl MethodHandler {
                 "cron.resume" => self.handle_cron_set_enabled(params, true).await,
                 "cron.remove" => self.handle_cron_remove(params).await,
                 "cron.run_now" if trial => self.handle_cron_mail_trial(params, ctx).await,
-                "cron.run_now" => self.handle_cron_run_now(params).await,
+                "cron.run_now" => {
+                    self.handle_cron_run_now_as(params, Some(ctx)).await
+                },
                 "cron.templates" => self.handle_cron_templates().await,
                 _ => WsFrame::error_response("", PERMISSION_DENIED),
             };
@@ -241,7 +252,11 @@ impl MethodHandler {
                 let can_activate = structural && crate::cron_store::validate_scoped_schedule(&row).is_ok();
                 let can_resume = can_activate && (operator
                     || department_grant_allows(&view, &row.agent_id, GrantGroup::Schedules, GrantAction::Toggle));
-                let can_run = can_activate && (operator
+                let routed_run = !bound && time_prompt(&row) && routed_dashboard_actor(ctx, &row)
+                    && row.enabled && store.routed_source_generation(&row).await.ok().flatten().is_some()
+                    && crate::cron_store::validate_scoped_schedule(&row).is_ok()
+                    && crate::cron_scheduler::scoped_cron_target_allowed(&*self.registry.read().await, &row.agent_id);
+                let can_run = (can_activate || routed_run) && (operator
                     || department_grant_allows(&view, &row.agent_id, GrantGroup::Schedules, GrantAction::RunNow));
                 // Script bodies and notification destinations remain operator-only configuration.
                 let mut value = member_cron_row(&row, writable, can_edit, can_resume, can_run);
@@ -320,8 +335,11 @@ impl MethodHandler {
         // another time still requires an Operator binding or the action grant.
         let grant_backed = !operator
             && (activating || row.created_by_user_id.as_deref() != Some(ctx.user_id.as_str()));
+        let routed_run = method == "cron.run_now" && !trial && time_prompt(&row)
+            && routed_dashboard_actor(ctx, &row) && row.enabled
+            && store.routed_source_generation(&row).await.ok().flatten().is_some();
         if activating {
-            if !prompt_only(&row) || !(operator
+            if !(prompt_only(&row) || routed_run) || !(operator
                 || department_grant_allows(&view, &row.agent_id, GrantGroup::Schedules, action))
                 || !crate::cron_scheduler::scoped_cron_target_allowed(&*self.registry.read().await, &row.agent_id) {
                 return WsFrame::error_response("", PERMISSION_DENIED);
@@ -375,6 +393,11 @@ impl MethodHandler {
                 let agent = row.agent_id.clone();
                 let result = if trial {
                     scheduler.run_now_scoped_mode(row, &principal, true).await
+                } else if routed_run {
+                    let Some(request_id) = params.get("request_id").and_then(Value::as_str) else {
+                        return WsFrame::error_response("", "routed Cron requires a stable request_id");
+                    };
+                    scheduler.run_now_routed_member(row, request_id, ctx).await
                 } else {
                     scheduler.run_now_scoped(row, &principal).await
                 };

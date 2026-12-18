@@ -798,6 +798,10 @@ async fn webchat_downstream_memory_socket_rejects_invalid_and_concurrent_stop_fr
     assert_eq!(busy, json!({"type":"error","code":"downstream_stop_busy","retryable":true,"request_id":"second"}));
     send(&mut socket, json!({"type":"cancel_downstream","downstream_ref":"invalid","request_id":"invalid-again"})).await;
     assert_eq!(frame(&mut socket).await["code"], "downstream_ref_unknown");
+    // The busy response can arrive before the first request selects its runs.
+    tokio::time::timeout(DEADLINE, guard.wait_for_cancellation())
+        .await
+        .expect("the first stop request must cancel the registered run");
     drop(guard);
     let stopped = frame(&mut socket).await;
     assert_eq!(stopped["type"], "downstream_stopped");

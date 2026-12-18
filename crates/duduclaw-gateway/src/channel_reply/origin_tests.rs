@@ -3,6 +3,24 @@ use super::reply_origin::*;
 use super::*;
 use super::entry_gate_test_helpers::{owned_channel, misaligned_worker, assert_refused_before_any_side_effect};
 use duduclaw_core::types::RuntimeType;
+use super::entry_gate_test_helpers::{bind_and_require_fixture_route, require_fixture_route};
+
+async fn worker_route(ctx: &ReplyContext, sid: &str) -> crate::channel_routes::InboundRoute {
+    bind_and_require_fixture_route(ctx, "discord", "origin-app", sid, "owned-user", "worker").await
+}
+
+async fn routed_worker_reply(
+    ctx: &ReplyContext,
+    sid: &str,
+    route: crate::channel_routes::InboundRoute,
+    text: &str,
+    on_progress: Option<ProgressCallback>,
+) -> GuardedReply {
+    crate::channel_routes::scope(Some(route),
+        build_guarded_reply_for_agent(text, ctx, "worker", sid, "owned-user", on_progress),
+    ).await
+}
+
 #[test]
 fn nonclaude_auth_does_not_emit_claude_advice_or_signal_claude_outage() {
     let failure = ReplyFailure::simple(
@@ -53,15 +71,12 @@ async fn actual_shared_channel_pipeline_uses_effective_agent_and_never_implicit_
         for text in ["普通訊息", "直接開始開發"] {
             let (home, context, _registry, calls) = owned_channel(provider).await;
             let spy = super::reply_origin::testing::NoImplicitCloud::at(home.path());
-            let reply = build_reply_for_agent(
-                text,
-                &context,
-                "worker",
-                "discord:owned",
-                "owned-user",
-                None,
-            )
-            .await;
+            let sid = "discord:1001";
+            let route = worker_route(&context, sid).await;
+            let stored_session = route.session_id();
+            let guarded = routed_worker_reply(&context, sid, route, text, None).await;
+            assert!(guarded.still_valid().await);
+            let reply = &guarded.text;
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert_eq!(spy.counts(), [0, 0]);
             assert!(reply.contains("Actual Worker"), "{reply}");
@@ -80,15 +95,15 @@ async fn actual_shared_channel_pipeline_uses_effective_agent_and_never_implicit_
                 provider.as_str()
             );
             assert_eq!(row["runtime_failure"]["steps"][0]["reason"], "AuthFailed");
-            let history = context.session_manager.webchat_history("discord:owned").await.unwrap();
+            let history = context.session_manager.webchat_history(&stored_session).await.unwrap();
             let notice = history.iter().find(|m| m.notice_kind.as_deref() == Some("turn_failure")).unwrap();
             let turn = notice.client_msg_id.as_deref().unwrap().strip_prefix("turn_failure:").unwrap();
-            context.session_manager.record_turn_failure("discord:owned", turn, TurnFailureReason::Internal, None, None).await.unwrap();
-            let history = context.session_manager.webchat_history("discord:owned").await.unwrap();
+            context.session_manager.record_turn_failure(&stored_session, turn, TurnFailureReason::Internal, None, None).await.unwrap();
+            let history = context.session_manager.webchat_history(&stored_session).await.unwrap();
             assert_eq!(history.iter().filter(|m| m.notice_kind.as_deref() == Some("turn_failure")).count(), 1);
             assert!(notice.message.content.starts_with(TurnFailureReason::Unavailable.text(None)));
             assert!(!notice.message.content.contains("/login"));
-            assert!(context.session_manager.get_messages("discord:owned").await.unwrap().iter().all(|m| m.role != "assistant"));
+            assert!(context.session_manager.get_messages(&stored_session).await.unwrap().iter().all(|m| m.role != "assistant"));
         }
     }
 }
@@ -144,21 +159,18 @@ fn explicit_fallback_auth_attribution_is_per_leg_and_audit_contains_no_raw_body(
 async fn shared_pipeline_old_known_mismatch_is_call_zero_and_public_visitor_never_sees_configuration()
  {
     let (home, context, _registry, calls) = owned_channel(RuntimeType::Codex).await;
+    let sid = "discord:1001";
+    let route = worker_route(&context, sid).await;
     let path = home.path().join("agents/worker/agent.toml");
     let before = std::fs::read_to_string(&path)
         .unwrap()
         .replace("provider='codex'", "provider='claude'\nfallback='codex'");
     std::fs::write(&path, &before).unwrap();
     let spy = super::reply_origin::testing::NoImplicitCloud::at(home.path());
-    let reply = build_reply_for_agent(
-        "hello",
-        &context,
-        "worker",
-        "discord:owned",
-        "owned-user",
-        None,
-    )
-    .await;
+    assert!(route.current(&context).await, "profile remains active");
+    let guarded = routed_worker_reply(&context, sid, route, "hello", None).await;
+    assert!(guarded.still_valid().await);
+    let reply = &guarded.text;
     assert!(reply.contains("model_provider_mismatch"), "{reply}");
     assert!(reply.contains("已設定備援引擎，但模型設定本身有誤，因此沒有切換。"), "{reply}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -221,7 +233,11 @@ async fn disk_provider_and_model_edits_take_effect_without_registry_rescan() {
         let live = cached.replace(&format!("provider='{before}'"), &format!("provider='{}'", after.as_str()))
             .replace(&format!("preferred='{before_model}'"), &format!("preferred='{after_model}'"));
         std::fs::write(&path, live).unwrap();
-        let reply = build_reply_for_agent("普通訊息", &ctx, "worker", "discord:disk-edit", "owned-user", None).await;
+        let sid = "discord:1002";
+        let route = worker_route(&ctx, sid).await;
+        let guarded = routed_worker_reply(&ctx, sid, route, "普通訊息", None).await;
+        assert!(guarded.still_valid().await);
+        let reply = &guarded.text;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{reply}");
         assert!(!reply.contains("model_provider_mismatch"), "{reply}");
         assert_eq!(ctx.registry.read().await.get("worker").unwrap().config.model.preferred, before_model,
@@ -255,38 +271,49 @@ async fn misaligned_employee_is_refused_before_os_intent_goal_confirmation_and_k
     let (home, ctx, _registry, calls) = misaligned_worker("[capabilities]\nsystem_operator=true\n").await;
     assert!(ctx.registry.read().await.get("worker").unwrap().config.capabilities.system_operator);
     let spy = super::reply_origin::testing::NoImplicitCloud::at(home.path());
-    let sid = "discord:gate-os";
+    let sid = "discord:1003";
     crate::team_edition::record(home.path(), duduclaw_core::EditionProfile::Personal);
-    let reply = crate::on_behalf_of::scope_first(Some("unmapped:discord:owned-user".into()), async {
+    let route = worker_route(&ctx, sid).await;
+    let stored_session = route.session_id();
+    let guarded = crate::on_behalf_of::scope_first(Some("unmapped:discord:owned-user".into()), async {
         assert!(operator_machine_access_allowed(home.path(), sid), "fixture must reach OS routing without the alignment gate");
-        build_reply_for_agent("幫我看一下裝置狀態，然後建立備份", &ctx, "worker", sid, "owned-user",
+        routed_worker_reply(&ctx, sid, route, "幫我看一下裝置狀態，然後建立備份",
             Some(Box::new(|_| panic!("refused turn emitted progress")))).await
     }).await;
+    assert!(guarded.still_valid().await);
+    let reply = &guarded.text;
     assert!(reply.contains("model_provider_mismatch"), "{reply}");
     // Not the operator-access refusal or an OS-intent short circuit either.
     assert!(!reply.contains(operator_access_refusal(None)), "{reply}");
     assert_eq!(spy.counts(), [0, 0]);
     assert_refused_before_any_side_effect(&ctx, sid, &calls, model_calls_before).await;
+    assert!(ctx.session_manager.session_agent(&stored_session).await.unwrap().is_none());
 
     // Pending goal confirmation: "1" creates a task; "2" generates a plan first.
     for choice in ["1", "2"] {
         let (home, ctx, _registry, calls) = misaligned_worker("").await;
         let spy = super::reply_origin::testing::NoImplicitCloud::at(home.path());
-        let sid = format!("discord:gate-goal-{choice}");
+        let sid = format!("discord:200{choice}");
         let called = crate::trigger_route::called_session(&sid, "worker");
-        for bucket in [sid.as_str(), called.as_str()] {
+        let route = worker_route(&ctx, &sid).await;
+        let stored_session = route.session_id();
+        let buckets = [sid.as_str(), called.as_str(), stored_session.as_str()];
+        for bucket in buckets {
             crate::goal_intent::store_pending_for_test(bucket, "worker", "整理本週報表");
         }
-        let reply = build_reply_for_agent(choice, &ctx, "worker", &sid, "owned-user",
+        let guarded = routed_worker_reply(&ctx, &sid, route, choice,
             Some(Box::new(|_| panic!("refused turn emitted progress")))).await;
+        assert!(guarded.still_valid().await);
+        let reply = &guarded.text;
         assert!(reply.contains("model_provider_mismatch"), "{choice}: {reply}");
         // The confirmation interceptor consumes the slot first thing; it is
         // still there, so it never ran (no plan call, no task).
-        for bucket in [sid.as_str(), called.as_str()] {
+        for bucket in buckets {
             assert!(crate::goal_intent::pending_button_nonce(bucket).is_some(), "{choice}: {bucket}");
         }
         assert_eq!(spy.counts(), [0, 0]);
         assert_refused_before_any_side_effect(&ctx, &sid, &calls, model_calls_before).await;
+        assert!(ctx.session_manager.session_agent(&stored_session).await.unwrap().is_none());
     }
 
     // An authenticated account, readable collection and adapter-owned file:
@@ -328,11 +355,29 @@ async fn broken_employee_can_stop_resume_and_query_failsafe_before_config_gate()
     let (home, ctx, _registry, calls) = misaligned_worker("").await;
     ctx.channel_settings.set("discord", "global", crate::channel_settings::keys::ADMIN_USERS,
         r#"["owned-user"]"#).await.unwrap();
+    let sid = "discord:1004";
+    let users = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+    let admin = users.create_user("safety-admin@example.test", "Safety Admin", "Synthetic-123456",
+        duduclaw_auth::UserRole::Admin).unwrap();
+    let member = users.create_user("safety-member@example.test", "Safety Member", "Synthetic-123456",
+        duduclaw_auth::UserRole::Employee).unwrap();
+    for (sender, user) in [("owned-user", &admin), ("non-admin", &member)] {
+        users.bind_channel_identity(&user.id, "discord", sender, true).unwrap();
+        users.bind_agent(&user.id, "worker", duduclaw_auth::AccessLevel::Operator).unwrap();
+    }
+    let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "discord-safety", &[
+        ("discord", "origin-app", sid, "owned-user", &admin.id, "worker"),
+        ("discord", "origin-app", sid, "non-admin", &member.id, "worker"),
+    ]);
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+    let admin_route = require_fixture_route(&ctx, "discord", "origin-app", sid, "owned-user", "worker").await;
+    let member_route = require_fixture_route(&ctx, "discord", "origin-app", sid, "non-admin", "worker").await;
     let path = home.path().join("agents/worker/agent.toml");
     // Cover both a readable mismatch and a file that cannot be parsed.
     for broken in [false, true] {
         if broken { std::fs::write(&path, "[runtime").unwrap(); }
-        let sid = "discord:gate-safety";
+        assert_eq!(admin_route.current(&ctx).await, !broken);
+        assert_eq!(member_route.current(&ctx).await, !broken);
         let failsafe = ctx.failsafe.as_ref().unwrap();
         for (text, expected) in [
             ("!STOP", FailsafeLevel::L4Halted),
@@ -341,13 +386,17 @@ async fn broken_employee_can_stop_resume_and_query_failsafe_before_config_gate()
             ("!STOP ALL", FailsafeLevel::L4Halted),
             ("!RESUME", FailsafeLevel::L0Normal),
         ] {
-            let reply = build_reply_for_agent(text, &ctx, "worker", sid, "owned-user", None).await;
+            let guarded = routed_worker_reply(&ctx, sid, admin_route.clone(), text, None).await;
+            let reply = &guarded.text;
             assert!(!reply.is_empty(), "{text}");
             assert!(!reply.contains("model_provider_mismatch"), "{reply}");
             assert!(!reply.contains("agent_config_unreadable"), "{reply}");
             assert_eq!(failsafe.get_level(sid).await, expected, "{text}");
             for denied in ["!STOP", "!STOP ALL", "!RESUME"] {
-                let reply = build_reply_for_agent(denied, &ctx, "worker", sid, "non-admin", None).await;
+                let guarded = crate::channel_routes::scope(Some(member_route.clone()),
+                    build_guarded_reply_for_agent(denied, &ctx, "worker", sid, "non-admin", None),
+                ).await;
+                let reply = &guarded.text;
                 assert!(reply.contains("只有管理員"), "{denied}: {reply}");
                 assert_eq!(failsafe.get_level(sid).await, expected, "{denied}: no state change");
             }
@@ -366,12 +415,16 @@ async fn malformed_agent_toml_is_refused_with_a_specific_code_and_no_model_call(
     let model_calls_before = crate::model_call_probe::calls();
     let (home, ctx, _registry, calls) = owned_channel(RuntimeType::Codex).await;
     // The registry keeps its cached (valid) snapshot; the file on disk breaks.
+    let sid = "discord:1005";
+    let route = worker_route(&ctx, sid).await;
+    let stored_session = route.session_id();
     let path = home.path().join("agents/worker/agent.toml");
     let broken = std::fs::read_to_string(&path).unwrap().replace("[runtime]", "[runtime");
     std::fs::write(&path, &broken).unwrap();
     let spy = super::reply_origin::testing::NoImplicitCloud::at(home.path());
-    let sid = "discord:broken-config";
-    let reply = build_reply_for_agent("普通訊息", &ctx, "worker", sid, "owned-user", None).await;
+    assert_eq!(route.current(&ctx).await, false);
+    let guarded = routed_worker_reply(&ctx, sid, route, "普通訊息", None).await;
+    let reply = &guarded.text;
     assert!(reply.contains("agent_config_unreadable"), "{reply}");
     assert!(reply.contains("無法讀取這位員工的設定"), "{reply}");
     assert!(!reply.contains("agent.toml"), "no path in the user text: {reply}");
@@ -380,6 +433,7 @@ async fn malformed_agent_toml_is_refused_with_a_specific_code_and_no_model_call(
     assert!(!reply.contains("model_provider_mismatch"), "{reply}");
     assert_eq!(spy.counts(), [0, 0]);
     assert_refused_before_any_side_effect(&ctx, sid, &calls, model_calls_before).await;
+    assert!(ctx.session_manager.session_agent(&stored_session).await.unwrap().is_none());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), broken, "reading never repairs the file");
     // A public visitor never sees configuration.
     let visitor = crate::odoo_livechat::session_key("owned", 43);
@@ -393,6 +447,9 @@ async fn missing_openai_compat_model_is_refused_with_a_specific_code_and_no_mode
     let model_calls_before = crate::model_call_probe::calls();
     let (home, ctx, _registry, calls) = owned_channel(RuntimeType::OpenAiCompat).await;
     // The loaded employee remains in the registry after its preferred model is lost.
+    let sid = "discord:1006";
+    let route = worker_route(&ctx, sid).await;
+    let stored_session = route.session_id();
     let path = home.path().join("agents/worker/agent.toml");
     let original = std::fs::read_to_string(&path).unwrap();
     let broken = original.replace("preferred='gpt-5.4'\n", "");
@@ -407,8 +464,9 @@ async fn missing_openai_compat_model_is_refused_with_a_specific_code_and_no_mode
         crate::entry_gate::EntryRefusal::Config(crate::runtime_config::RuntimeSettingsError::MissingModel),
     );
     let spy = super::reply_origin::testing::NoImplicitCloud::at(home.path());
-    let sid = "discord:missing-model";
-    let reply = build_reply_for_agent("普通訊息", &ctx, "worker", sid, "owned-user", None).await;
+    assert_eq!(route.current(&ctx).await, true);
+    let guarded = routed_worker_reply(&ctx, sid, route, "普通訊息", None).await;
+    let reply = &guarded.text;
     assert!(reply.contains("agent_config_unreadable"), "{reply}");
     assert!(reply.contains("無法讀取這位員工的設定"), "{reply}");
     assert!(!reply.contains("agent.toml"), "no path in the user text: {reply}");
@@ -419,6 +477,7 @@ async fn missing_openai_compat_model_is_refused_with_a_specific_code_and_no_mode
     assert!(!reply.contains("model_provider_mismatch"), "{reply}");
     assert_eq!(spy.counts(), [0, 0]);
     assert_refused_before_any_side_effect(&ctx, sid, &calls, model_calls_before).await;
+    assert!(ctx.session_manager.session_agent(&stored_session).await.unwrap().is_none());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), broken, "reading never repairs the file");
     // A public visitor never sees configuration.
     let visitor = crate::odoo_livechat::session_key("owned", 43);
@@ -507,12 +566,17 @@ fn claude_chat_runtime_fallback_preserves_history_and_empty_fallback_stops() {
                 std::fs::write(cli_home.join("stream.jsonl"), format!("{stream}\n")).unwrap();
                 for fallback in ["codex", ""] {
                     let (home, ctx, _registry, calls) = owned_claude_fallback(fallback).await;
-                    let sid = "discord:claude-fallback";
-                    ctx.session_manager.get_or_create(sid, "worker").await.unwrap();
-                    ctx.session_manager.append_message(sid, "user", "EARLIER_USER", 0).await.unwrap();
-                    ctx.session_manager.append_message(sid, "assistant", "EARLIER_ASSISTANT", 0).await.unwrap();
+                    let sid = "discord:1007";
+                    let route = worker_route(&ctx, sid).await;
+                    let stored_session = route.session_id();
+                    assert!(route.prepare_session(&ctx, &stored_session).await);
+                    assert!(route.allows_session(&ctx, &stored_session).await);
+                    ctx.session_manager.append_message(&stored_session, "user", "EARLIER_USER", 0).await.unwrap();
+                    ctx.session_manager.append_message(&stored_session, "assistant", "EARLIER_ASSISTANT", 0).await.unwrap();
                     let spy = super::reply_origin::testing::NoImplicitCloud::allowing_claude_at(home.path());
-                    let reply = build_reply_for_agent("NEXT_USER", &ctx, "worker", sid, "owned-user", None).await;
+                    let guarded = routed_worker_reply(&ctx, sid, route, "NEXT_USER", None).await;
+                    assert!(guarded.still_valid().await);
+                    let reply = &guarded.text;
                     let recorded = calls.lock().unwrap();
                     assert_eq!(recorded.len(), usize::from(!fallback.is_empty()), "{reply}");
                     assert_eq!(spy.counts()[1], 0, "no Direct API call: fallback={fallback:?}");

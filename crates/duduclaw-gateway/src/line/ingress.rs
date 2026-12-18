@@ -4,6 +4,23 @@
 //! - [`worker`]: the bounded workers.
 //! - [`upkeep`]: the snapshot lane and the maintenance task.
 //! - [`delivery`]: reply / late-reply Push / progress / document notices.
+
+pub(super) async fn stamped_route(
+    state: &super::LineState,
+    event: &super::LineEvent,
+    payload: &serde_json::Value,
+) -> Result<Option<crate::channel_routes::InboundRoute>, ()> {
+    if super::line_decision_fastlane(event) || matches!(event.event_type.as_str(), "follow" | "unfollow") {
+        return Ok(None);
+    }
+    let revision = payload.get("route_revision").and_then(serde_json::Value::as_str).ok_or(())?;
+    let destination = payload.get("destination").and_then(serde_json::Value::as_str).ok_or(())?;
+    let session = format!("line:{}", line_conversation(event));
+    crate::channel_routes::admit(&state.ctx, "line", destination, &session, super::trigger::sender_of(event))
+        .await.filter(|route| route.stamp() == revision)
+        .map(|route| Some(route.with_provider_event(event.webhook_event_id.clone())))
+        .ok_or(())
+}
 use super::*;
 
 mod delivery;

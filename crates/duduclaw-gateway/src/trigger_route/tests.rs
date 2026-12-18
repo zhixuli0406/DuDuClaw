@@ -789,33 +789,78 @@ async fn the_shared_channel_pipeline_refuses_a_forbidden_call_without_a_model_ca
         .unwrap();
     db.bind_channel_identity(&user.id, "discord", "discord-user-1", true)
         .unwrap();
+    let session = format!("discord:{}", uuid::Uuid::new_v4().as_u128() as u64);
+    let list_session = format!("discord:{}", uuid::Uuid::new_v4().as_u128() as u64);
+    let account = "discord-trigger-app";
+    let list_user = db.create_user("list-user@test.local", "List fixture", "DiscordPass-123",
+        UserRole::Employee).unwrap();
+    db.bind_channel_identity(&list_user.id, "discord", "u2", true).unwrap();
+    for member in [&user, &list_user] {
+        db.bind_agent(&member.id, "dudu", duduclaw_auth::AccessLevel::Operator).unwrap();
+        assert!(db.check_agent_access(&member.id, "finance").unwrap().is_none());
+    }
+    let (plan, digest) = crate::channel_routes::fixture_plan(t.path(), "discord-trigger", &[
+        ("discord", account, &session, "discord-user-1", &user.id, "dudu"),
+        ("discord", account, &list_session, "u2", &list_user.id, "dudu"),
+    ]);
+    crate::channel_routes::apply(t.path(), &plan, &digest).unwrap();
     drop(db);
-    let session = format!("discord:{}", uuid::Uuid::new_v4().simple());
-    let reply = crate::channel_reply::build_guarded_reply_with_session(
-        "@財務小幫手 幫我算帳",
-        &ctx,
-        &session,
-        "discord-user-1",
-        None,
-    )
-    .await;
+    let route = crate::channel_reply::entry_gate_test_helpers::require_fixture_route(
+        &ctx, "discord", account, &session, "discord-user-1", "dudu",
+    ).await;
+    let list_route = crate::channel_reply::entry_gate_test_helpers::require_fixture_route(
+        &ctx, "discord", account, &list_session, "u2", "dudu",
+    ).await;
+    crate::agent_channels::e2e_seam::arm(t.path());
+    let reply = crate::channel_routes::guarded(&ctx, Some(&route), account,
+        crate::channel_reply::build_guarded_reply_with_session(
+            "@財務小幫手 幫我算帳", &ctx, &session, "discord-user-1", None,
+        ),
+    ).await;
+    assert!(crate::agent_channels::e2e_seam::take_attendance(t.path()).is_empty(), "blocked mention must not reach the model seam");
     assert!(reply.text.starts_with(FORBIDDEN_TEXT), "{}", reply.text);
     assert!(reply.answered_by.is_none(), "no employee answered");
+    assert!(reply.still_valid().await);
+    assert!(!reply.text.contains("財務小幫手"));
+    assert!(ctx.session_manager.session_agent(&session).await.unwrap().is_none());
+    assert!(ctx.session_manager.session_agent(&route.session_id()).await.unwrap().is_none());
     // The list comes back the same way, and a repeat within the window is
     // silence (quota throttle).
-    let session = format!("discord:{}", uuid::Uuid::new_v4().simple());
-    let list =
-        crate::channel_reply::build_guarded_reply_with_session("@", &ctx, &session, "u2", None)
-            .await;
+    let list = crate::channel_routes::guarded(&ctx, Some(&list_route), account,
+        crate::channel_reply::build_guarded_reply_with_session("@", &ctx, &list_session, "u2", None),
+    ).await;
     assert!(list.text.contains("@嘟嘟總機"), "{}", list.text);
-    let again =
-        crate::channel_reply::build_guarded_reply_with_session("@", &ctx, &session, "u2", None)
-            .await;
+    let again = crate::channel_routes::guarded(&ctx, Some(&list_route), account,
+        crate::channel_reply::build_guarded_reply_with_session("@", &ctx, &list_session, "u2", None),
+    ).await;
     assert!(
         again.text.trim().is_empty() || !again.text.contains("@嘟嘟總機"),
         "{}",
         again.text
     );
+    assert!(!list.text.contains("財務小幫手"));
+    assert!(list.answered_by.is_none());
+    assert!(ctx.session_manager.session_agent(&list_session).await.unwrap().is_none());
+    assert!(ctx.session_manager.session_agent(&list_route.session_id()).await.unwrap().is_none());
+    assert!(crate::agent_channels::e2e_seam::take_attendance(t.path()).is_empty());
+
+    // Creating the actual routed generation invalidates the notice minted for
+    // the previously empty conversation. The new turn only uses the grant.
+    let row = route.open_turn_session(&ctx, &session).await.unwrap();
+    assert_eq!(row.agent_id, "dudu");
+    assert!(!reply.still_valid().await);
+    for text in ["@嘟嘟總機 請整理", "引用「@財務小幫手」的郵件 ann@example.test"] {
+        let reply = crate::channel_routes::guarded(&ctx, Some(&route), account,
+            crate::channel_reply::build_guarded_reply_for_agent(
+                text, &ctx, "dudu", &session, "discord-user-1", None,
+            ),
+        ).await;
+        assert!(reply.still_valid().await);
+        let hits = crate::agent_channels::e2e_seam::take_attendance(t.path());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].agent, "dudu");
+        assert_eq!(hits[0].session, session);
+    }
 }
 
 #[test]

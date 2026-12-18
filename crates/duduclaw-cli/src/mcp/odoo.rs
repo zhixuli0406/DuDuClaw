@@ -90,7 +90,7 @@ async fn handle_odoo_tool_with_connector(
     if let Some(connector) = &bound {
         if connector.verify_io().is_err() { return mcp_error("Odoo authority revoked"); }
         if matches!(tool, "odoo_connect" | "odoo_status") {
-            if let Err(error) = policy.check_call(tool, params, None) { return mcp_error(&error); }
+            if let Err(error) = policy.check_connected_call(tool, params, None, connector) { return mcp_error(&error); }
             let key = odoo.pool_key(caller_agent).await;
             if connector.verify_io().is_err() { return mcp_error("Odoo authority revoked"); }
             return tool_text(&odoo_connect_text(&connector.status(), &key.0, &key.1));
@@ -172,7 +172,13 @@ async fn handle_odoo_tool_with_connector(
     }
 
     if let Err(error) = config_result { return mcp_error(&error); }
-    if let Err(error) = policy.data_preconnect(tool, params, odoo.agent_override(caller_agent).await) {
+    let registered = odoo.agent_override(caller_agent).await;
+    let admission = if let Some(connector) = &bound {
+        policy.data_preconnect_bound(tool, params, registered, connector.transport())
+    } else {
+        policy.data_preconnect(tool, params, registered)
+    };
+    if let Err(error) = admission {
         return super::egress_gate::pre_dispatch_error(&format!(
             "{error} This is a policy decision; retrying the same call will not succeed. 這是政策限制，重試相同呼叫不會成功。"));
     }
@@ -187,7 +193,7 @@ async fn handle_odoo_tool_with_connector(
     };
     let follow = super::odoo_access::follows(decision.as_ref());
     let engine = decision.as_ref().is_none_or(|d| d.permission == identity_client::IdentityPermission::Engine);
-    if let Err(error) = policy.check_call(tool, params, decision.as_ref()) {
+    if let Err(error) = policy.check_connected_call(tool, params, decision.as_ref(), &conn_arc) {
         identity_client::audit_call(home_dir, caller_agent, tool, &error, false, None);
         return super::egress_gate::pre_dispatch_error(&error);
     }

@@ -36,6 +36,39 @@ async fn stub() -> Stub {
             axum::Json(reply)
         }
     }));
+    let response_mode = mode.clone();
+    let count = calls.clone();
+    let json2 = axum::routing::post(move |uri: axum::http::Uri, headers: axum::http::HeaderMap,
+        axum::Json(request): axum::Json<Value>| {
+        let response_mode = response_mode.clone();
+        let count = count.clone();
+        async move {
+            use axum::http::StatusCode;
+            count.fetch_add(1, Ordering::SeqCst);
+            assert!(!request.to_string().contains(KEY));
+            assert_eq!(headers["x-odoo-database"], "test");
+            let expected = format!("Bearer {KEY}");
+            let mode = response_mode.load(Ordering::SeqCst);
+            let (status, body) = if matches!(mode, 6 | 7) {
+                response_mode.store(0, Ordering::SeqCst);
+                let status = if mode == 6 { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::REQUEST_TIMEOUT };
+                (status, json!({"debug": KEY}))
+            } else if headers.get("authorization").and_then(|header| header.to_str().ok()) != Some(expected.as_str()) || mode == 2 {
+                (StatusCode::UNAUTHORIZED, json!({"debug": KEY}))
+            } else if mode == 5 {
+                (StatusCode::FORBIDDEN, json!({"message": KEY}))
+            } else if uri.path() == "/json/2/res.users/context_get" {
+                assert_eq!(request, json!({}));
+                (StatusCode::OK, json!({"uid":7}))
+            } else {
+                assert_eq!(request, json!({"ids":[7],"fields":["login","name"]}));
+                (StatusCode::OK, json!([{"id":7,"login":if mode == 1 {"different@example.test"} else {"member@example.test"},
+                    "name":if mode == 3 {KEY} else {"Member"}}]))
+            };
+            (status, axum::Json(body))
+        }
+    });
+    let app = app.route("/json/2/res.users/context_get", json2.clone()).route("/json/2/res.users/read", json2);
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
     Stub { url, calls, mode, task }
 }
@@ -431,4 +464,56 @@ async fn odoo_member_epoch_requires_new_key_after_fresh_browser_login() {
     assert_eq!(s.calls.load(Ordering::SeqCst), 0);
     payload(rpc(&f, &live, "me.odoo.connect", json!({"login":"member@example.test","api_key":KEY})).await);
     assert_eq!(f.db.odoo_credential_status(&live.user_id).unwrap().unwrap().state, "ok");
+}
+
+#[tokio::test]
+async fn odoo_member_json2_checks_login_and_does_not_reuse_a_legacy_key_on_switch() {
+    let s = stub().await;
+    let f = fixture(&s).await;
+    payload(rpc(&f, &f.member, "me.odoo.status", json!({})).await);
+    payload(connect(&f).await);
+
+    let path = f.home.path().join("config.toml");
+    let legacy = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{legacy}protocol='json2'\n")).unwrap();
+    let status = payload(rpc(&f, &f.member, "me.odoo.status", json!({})).await);
+    assert_eq!(status["protocol"], "json2");
+    assert_eq!(status["requires_new_key"], true);
+    let before = s.calls.load(Ordering::SeqCst);
+    refused(rpc(&f, &f.member, "me.odoo.test", json!({})).await);
+    assert_eq!(s.calls.load(Ordering::SeqCst), before);
+
+    s.mode.store(1, Ordering::SeqCst);
+    refused(connect(&f).await);
+    s.mode.store(0, Ordering::SeqCst);
+    let status = payload(connect(&f).await);
+    assert_eq!(status["state"], "ok");
+    assert!(status.get("requires_new_key").is_none());
+    let row = f.db.odoo_credential_status(&f.member.user_id).unwrap().unwrap();
+    assert_eq!(row.odoo_uid, 7);
+    assert_eq!(row.server_fp, duduclaw_odoo::rpc::json2::server_fingerprint(&s.url, "test", true));
+
+    s.mode.store(2, Ordering::SeqCst);
+    refused(rpc(&f, &f.member, "me.odoo.test", json!({})).await);
+    let row = f.db.odoo_credential_status(&f.member.user_id).unwrap().unwrap();
+    assert_eq!(row.state, "invalid");
+    std::fs::write(&path, legacy).unwrap();
+    let status = payload(rpc(&f, &f.member, "me.odoo.status", json!({})).await);
+    assert_eq!(status["requires_new_key"], true);
+}
+
+#[tokio::test]
+async fn odoo_member_json2_retries_transient_statuses_and_stops_on_permanent_denials() {
+    for (mode, expected_calls, success) in [(6, 3, true), (7, 3, true), (2, 1, false), (5, 1, false), (1, 2, false)] {
+        let s = stub().await;
+        s.mode.store(mode, Ordering::SeqCst);
+        let f = fixture(&s).await;
+        let path = f.home.path().join("config.toml");
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, format!("{config}protocol='JSON2'\n")).unwrap();
+        payload(rpc(&f, &f.member, "me.odoo.status", json!({})).await);
+        let frame = connect(&f).await;
+        assert_eq!(matches!(frame, WsFrame::Response { ok: true, .. }), success);
+        assert_eq!(s.calls.load(Ordering::SeqCst), expected_calls);
+    }
 }

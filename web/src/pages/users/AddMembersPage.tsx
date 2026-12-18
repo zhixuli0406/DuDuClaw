@@ -85,7 +85,7 @@ export function AddMembersPage({ onBack, onCreated }: { onBack: () => void; onCr
   };
   const pending = members.filter(member => !member.result?.user);
   const ready = pending.length > 0 && pending.every(member =>
-    member.display_name.trim() && member.email.trim() && member.bindings[0].access_level === 'operator' && member.bindings.every(binding => binding.agent_name));
+    member.display_name.trim() && member.email.trim() && member.bindings.slice(1).every(binding => binding.agent_name));
 
   const sameAdmin = () => {
     const current = useAuthStore.getState().user;
@@ -111,8 +111,10 @@ export function AddMembersPage({ onBack, onCreated }: { onBack: () => void; onCr
         locale: intl.locale,
         members: pending.map(member => ({
           display_name: member.display_name.trim(), email: member.email.trim(), role: member.role,
-          department: member.department.trim() || undefined, primary_agent_id: member.bindings[0].agent_name, avatar_agent_id: member.bindings[0].agent_name,
-          bindings: member.bindings, invite: member.invite,
+          department: member.department.trim() || undefined,
+          primary_agent_id: member.bindings[0].agent_name || null,
+          avatar_agent_id: member.bindings[0].agent_name || null,
+          bindings: member.bindings.filter(binding => binding.agent_name), invite: member.invite,
         })),
       });
       if (!sameAdmin()) return;
@@ -164,9 +166,12 @@ export function AddMembersPage({ onBack, onCreated }: { onBack: () => void; onCr
             const labelId = `member-${member.key}-agent-${index}`;
             return <div key={index} className="flex flex-wrap items-center gap-3 rounded-lg border border-border p-3">
               <Badge id={labelId} variant="outline">{t(index === 0 ? 'members.primary' : 'members.additional')}</Badge>
-              <div className="min-w-40 flex-1"><Select value={binding.agent_name} onValueChange={value => updateBinding(member, index, { agent_name: String(value) })}>
-                <SelectTrigger aria-labelledby={labelId}><SelectValue>{chosen ? <span className="flex items-center gap-2"><ActorAvatar actorType="agent" name={chosen.display_name || chosen.name} size="sm" />{chosen.display_name || chosen.name}</span> : t('users.bind.chooseAgent')}</SelectValue></SelectTrigger>
-                <SelectContent>{(staff ?? []).filter(agent => agent.name === binding.agent_name || !member.bindings.some(b => b.agent_name === agent.name)).map(agent => <SelectItem key={agent.name} value={agent.name}><ActorAvatar actorType="agent" name={agent.display_name || agent.name} size="sm" />{agent.display_name || agent.name}</SelectItem>)}</SelectContent>
+              <div className="min-w-40 flex-1"><Select value={index === 0 && !binding.agent_name ? '__none__' : binding.agent_name} onValueChange={value => updateBinding(member, index, { agent_name: value === '__none__' ? '' : String(value) })}>
+                <SelectTrigger aria-labelledby={labelId}><SelectValue>{chosen ? <span className="flex items-center gap-2"><ActorAvatar actorType="agent" name={chosen.display_name || chosen.name} size="sm" />{chosen.display_name || chosen.name}</span> : t(index === 0 ? 'users.manager.none' : 'users.bind.chooseAgent')}</SelectValue></SelectTrigger>
+                <SelectContent>
+                  {index === 0 && <SelectItem value="__none__">{t('users.manager.none')}</SelectItem>}
+                  {(staff ?? []).filter(agent => agent.name === binding.agent_name || !member.bindings.some(b => b.agent_name === agent.name)).map(agent => <SelectItem key={agent.name} value={agent.name}><ActorAvatar actorType="agent" name={agent.display_name || agent.name} size="sm" />{agent.display_name || agent.name}</SelectItem>)}
+                </SelectContent>
               </Select></div>
               <Select value={binding.access_level} onValueChange={value => updateBinding(member, index, { access_level: value as Binding['access_level'] })}>
                 <SelectTrigger aria-label={intl.formatMessage({ id: 'members.accessLabel' }, { number: index + 1 })}><SelectValue>{t(`users.access.${binding.access_level}`)}</SelectValue></SelectTrigger>
@@ -176,7 +181,7 @@ export function AddMembersPage({ onBack, onCreated }: { onBack: () => void; onCr
             </div>;
           })}
           {member.bindings.some(binding => binding.access_level === 'viewer') && <p className="text-sm text-muted-foreground">{t('members.viewerHint')}</p>}
-          <Button variant="outline" disabled={!staff || member.bindings.length >= staff.length} onClick={() => update(member.key, { bindings: [...member.bindings, { agent_name: '', access_level: 'viewer' }] })}><Plus />{t('members.addStaff')}</Button>
+          <Button variant="outline" disabled={!staff || member.bindings.filter(binding => binding.agent_name).length >= staff.length || member.bindings.slice(1).some(binding => !binding.agent_name)} onClick={() => update(member.key, { bindings: [...member.bindings, { agent_name: '', access_level: 'viewer' }] })}><Plus />{t('members.addStaff')}</Button>
         </CardContent></Card>
         <Card><CardContent className="space-y-3">
           <label className="flex items-start gap-3 text-sm"><Checkbox checked={member.invite} onCheckedChange={checked => update(member.key, { invite: checked === true })} /><span>{t('members.sendInvite')}</span></label>
@@ -192,7 +197,7 @@ export function AddMembersPage({ onBack, onCreated }: { onBack: () => void; onCr
     <footer className="flex flex-wrap items-center justify-between gap-3">
       <Button variant="outline" disabled={busy || members.length >= 10} onClick={() => setMembers(rows => [...rows, blankMember(nextKey.current++)])}><Plus />{t('members.addNext')}</Button>
       <div className="flex gap-2"><Button variant="outline" disabled={busy} onClick={onBack}>{t(pending.length ? 'common.cancel' : 'common.done')}</Button>
-        {pending.length > 0 && <Button variant="brand" disabled={busy || !ready || !staff?.length} onClick={() => void submit()}>{busy ? <Spinner label={t('common.loading')} /> : <UserPlus />}{t('members.submit')}</Button>}
+        {pending.length > 0 && <Button variant="brand" disabled={busy || !ready} onClick={() => void submit()}>{busy ? <Spinner label={t('common.loading')} /> : <UserPlus />}{t('members.submit')}</Button>}
       </div>
     </footer>
     {preview && <Dialog open onOpenChange={open => !open && setPreview(null)}><DialogContent className="sm:max-w-2xl"><DialogHeader><DialogTitle>{preview.subject}</DialogTitle></DialogHeader>

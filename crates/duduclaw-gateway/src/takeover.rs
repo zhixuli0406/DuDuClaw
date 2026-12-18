@@ -120,12 +120,18 @@ pub fn identity_available(home_dir: &Path) -> bool {
 /// Deliberately a free function rather than a method on a handle so the
 /// scheduler paths in other crates can call it without plumbing state through.
 pub fn is_target_paused(home_dir: &Path, channel: &str, chat_id: &str) -> bool {
+    if crate::session::routed_takeover::is_routed_channel(channel) {
+        return false;
+    }
     takeover_state::is_target_paused(home_dir, channel, chat_id)
 }
 
 /// [`is_target_paused`] plus the record, for callers that want to defer until
 /// exactly when the human hands back rather than dropping.
 pub fn target_record(home_dir: &Path, channel: &str, chat_id: &str) -> Option<TakeoverRecord> {
+    if crate::session::routed_takeover::is_routed_channel(channel) {
+        return None;
+    }
     takeover_state::target_record(home_dir, channel, chat_id)
 }
 
@@ -435,7 +441,9 @@ async fn record_turn(
 /// tick; the sweep itself is a locked read-modify-write, so a second sweeper
 /// (or a restart mid-tick) can never announce the same handback twice.
 pub async fn sweep_and_announce(home_dir: &Path) -> usize {
-    let expired = takeover_state::sweep_expired(home_dir, Utc::now());
+    let expired = takeover_state::sweep_expired_where(home_dir, Utc::now(), |record| {
+        !crate::session::routed_takeover::is_routed_channel(&record.channel)
+    });
     if expired.is_empty() {
         return 0;
     }
@@ -608,7 +616,7 @@ mod tests {
             .await
             .unwrap();
         assert!(out.is_started());
-        assert!(is_target_paused(home, "telegram", "1"));
+        assert!(takeover_state::is_target_paused(home, "telegram", "1"));
         assert!(!is_target_paused(home, "telegram", "2"));
         assert!(!is_target_paused(home, "slack", "1"));
 
@@ -741,15 +749,17 @@ mod tests {
             duration_minutes: 1,
             ..cfg()
         };
-        begin_takeover(home, "telegram:1", "alice", "555", "王小明", &c)
-            .await
-            .unwrap();
+        for conversation in ["telegram:1", "webchat:1"] {
+            begin_takeover(home, conversation, "alice", "555", "王小明", &c).await.unwrap();
+        }
         // Rewrite the record so it has expired without waiting a minute.
         let path = takeover_state::state_path(home);
         let raw = std::fs::read_to_string(&path).unwrap();
         let mut state: std::collections::HashMap<String, TakeoverRecord> =
             serde_json::from_str(&raw).unwrap();
-        state.get_mut("telegram:1").unwrap().until = Utc::now() - chrono::Duration::minutes(1);
+        for record in state.values_mut() {
+            record.until = Utc::now() - chrono::Duration::minutes(1);
+        }
         std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
 
         assert_eq!(sweep_and_announce(home).await, 1);
@@ -759,6 +769,10 @@ mod tests {
             "a handback is announced exactly once"
         );
         assert!(!is_target_paused(home, "telegram", "1"));
+        let after: std::collections::HashMap<String, TakeoverRecord> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(after.contains_key("telegram:1"));
+        assert!(!after.contains_key("webchat:1"));
     }
 
     #[test]
@@ -916,7 +930,7 @@ mod tests {
             Some(Intercepted::Announce(msg)) => assert!(msg.contains("王小明")),
             other => panic!("expected an announcement, got {other:?}"),
         }
-        assert!(is_target_paused(home, "telegram", "1"));
+        assert!(takeover_state::is_target_paused(home, "telegram", "1"));
 
         // The second message refreshes silently — no repeat announcement.
         assert_eq!(

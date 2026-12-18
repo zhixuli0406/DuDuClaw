@@ -12,7 +12,31 @@ struct Hooks {
     handed_off: Arc<dyn Fn() + Send + Sync>,
 }
 
-tokio::task_local! { static HOOKS: Hooks; }
+pub type ModelCheckFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+type ModelCheck = Arc<dyn Fn() -> ModelCheckFuture + Send + Sync>;
+
+tokio::task_local! {
+    static HOOKS: Hooks;
+    static FOREGROUND_MODEL_CHECKS: Vec<ModelCheck>;
+}
+
+/// Add a live foreground model check without replacing autonomous admission.
+pub fn scope_foreground_model_check<F: Future>(
+    check: impl Fn() -> ModelCheckFuture + Send + Sync + 'static,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    let mut checks = FOREGROUND_MODEL_CHECKS.try_with(Clone::clone).unwrap_or_default();
+    checks.push(Arc::new(check));
+    FOREGROUND_MODEL_CHECKS.scope(checks, Box::pin(future))
+}
+
+pub async fn check_foreground_model() -> Result<(), String> {
+    let checks = FOREGROUND_MODEL_CHECKS.try_with(Clone::clone).unwrap_or_default();
+    for check in checks {
+        check().await?;
+    }
+    Ok(())
+}
 
 pub fn scope<F: Future>(
     admit: fn() -> AdmissionFuture,
@@ -41,12 +65,21 @@ pub fn scope_owned<F: Future>(
 }
 
 #[derive(Clone)]
-pub struct CapturedScope(Option<Hooks>, Option<crate::model_handoff::Check>);
+pub struct CapturedScope {
+    hooks: Option<Hooks>,
+    tier: Option<crate::model_handoff::Check>,
+    foreground: Option<Vec<ModelCheck>>,
+}
 
 pub fn capture() -> Option<CapturedScope> {
     let hooks = HOOKS.try_with(Clone::clone).ok();
     let tier = crate::model_handoff::capture();
-    if hooks.is_none() && tier.is_none() { None } else { Some(CapturedScope(hooks, tier)) }
+    let foreground = FOREGROUND_MODEL_CHECKS.try_with(Clone::clone).ok();
+    if hooks.is_none() && tier.is_none() && foreground.is_none() {
+        None
+    } else {
+        Some(CapturedScope { hooks, tier, foreground })
+    }
 }
 
 pub fn restore<F: Future>(
@@ -56,8 +89,17 @@ pub fn restore<F: Future>(
     let future = Box::pin(future);
     async move {
         match scope {
-            Some(scope) => crate::model_handoff::restore(scope.1, async move {
-                match scope.0 { Some(hooks) => HOOKS.scope(hooks, future).await, None => future.await }
+            Some(scope) => crate::model_handoff::restore(scope.tier, async move {
+                let invocation = async move {
+                    match scope.hooks {
+                        Some(hooks) => HOOKS.scope(hooks, future).await,
+                        None => future.await,
+                    }
+                };
+                match scope.foreground {
+                    Some(checks) => FOREGROUND_MODEL_CHECKS.scope(checks, invocation).await,
+                    None => invocation.await,
+                }
             }).await,
             None => future.await,
         }
@@ -95,6 +137,7 @@ pub struct HandoffGuard {
 
 pub async fn admit() -> Result<HandoffGuard, String> {
     let autonomy = admit_autonomy().await?;
+    check_foreground_model().await?;
     crate::model_handoff::revalidate()?;
     let tier = crate::model_handoff::capture().ok_or("model_call_scope_missing")?;
     Ok(HandoffGuard { tier, autonomy })
@@ -142,6 +185,36 @@ mod tests {
         let payload = [0u8; 64 * 1024];
         std::future::pending::<()>().await;
         std::hint::black_box(payload);
+    }
+
+    #[tokio::test]
+    async fn foreground_model_check_survives_nested_and_captured_scopes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let live = Arc::new(AtomicBool::new(true));
+        let guard = live.clone();
+        let snapshot = scope_foreground_model_check(
+            move || {
+                let guard = guard.clone();
+                Box::pin(async move {
+                    if guard.load(Ordering::SeqCst) { Ok(()) } else { Err("route revoked".into()) }
+                })
+            },
+            async {
+                scope_foreground_model_check(
+                    || Box::pin(async { Ok(()) }),
+                    async {
+                        check_foreground_model().await.unwrap();
+                        capture().unwrap()
+                    },
+                ).await
+            },
+        ).await;
+        live.store(false, Ordering::SeqCst);
+        check_foreground_model().await.unwrap();
+        let result = tokio::spawn(restore(Some(snapshot), check_foreground_model()))
+            .await.unwrap();
+        assert_eq!(result, Err("route revoked".into()));
     }
 
     #[test]

@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("workflow_guards", ROOT / "scripts/release_asset_guards.py")
 GUARD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GUARD)
+NOTICES = GUARD.sibling("test_linux_vendor_notices", "linux_vendor_notices.py")
 
 
 def release_binary(version=GUARD.TAG[1:]):
@@ -46,7 +48,11 @@ class ReleaseWorkflowGuardsTests(unittest.TestCase):
             with zipfile.ZipFile(path, "w") as data:
                 data.writestr(executable, payload)
         else:
-            write_tar(path, [("duduclaw", payload)])
+            members = [("duduclaw", payload)]
+            if name.startswith("duduclaw-linux-") and tuple(map(int, version.split("."))) >= (1, 89, 0):
+                members.extend((str(NOTICES.DESTINATION / relative), data)
+                               for relative, data in NOTICES.source_notices().items())
+            write_tar(path, members)
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         path.with_name(name + ".sha256").write_text(f"{digest}  {name}\n")
         return path
@@ -99,6 +105,31 @@ class ReleaseWorkflowGuardsTests(unittest.TestCase):
         with patch.object(GUARD.subprocess, "run") as runner, self.assertRaisesRegex(ValueError, "signed minisign identity"):
             GUARD.verify_set(self.directory, minisign=True)
         runner.assert_not_called()
+
+    def test_189_linux_archive_command_enforces_vendor_notice_payload(self):
+        expected = [(str(NOTICES.DESTINATION / relative), data)
+                    for relative, data in NOTICES.source_notices().items()]
+        first, data = expected[0]
+        env = dict(os.environ, DUDUCLAW_RELEASE_ASSET_TAG="v1.89.0")
+        for arch in ("x64", "arm64"):
+            archive = self.directory / f"duduclaw-linux-{arch}.tar.gz"
+            for status, notices in (
+                (0, expected),
+                (1, expected[1:]),
+                (1, expected + [(first, data)]),
+                (1, [(first, data + b" ")] + expected[1:]),
+            ):
+                with self.subTest(arch=arch, status=status, count=len(notices)):
+                    write_tar(archive, [("duduclaw", release_binary("1.89.0")), *notices])
+                    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                    archive.with_name(archive.name + ".sha256").write_text(f"{digest}  {archive.name}\n")
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", str(ROOT / "scripts/release_asset_guards.py"),
+                         "archives", str(archive)], env=env, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    if status:
+                        self.assertIn("Linux vendor notice", result.stderr)
 
     def test_189_rejects_previous_archive_marker_and_signature_identity(self):
         tag = "v1.89.0"

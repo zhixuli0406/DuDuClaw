@@ -760,6 +760,43 @@ pub(crate) async fn channel_dm_token_candidates_with_owners(home_dir: &Path, cha
     out
 }
 
+#[cfg(test)]
+#[test]
+fn managed_webhook_preserves_existing_machine_ciphertext() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let key = [0x31; 32];
+    let path = home.join(".keyfile");
+    std::fs::write(&path, key).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let old = duduclaw_security::crypto::CryptoEngine::new(&key).unwrap();
+    let config = old.encrypt_string("fixture").unwrap();
+    assert!(decrypt_value(&config, home).as_deref() == Some("fixture"));
+    // Never query a real OS store. With explicit opt-in check the legacy
+    // decoder here and leave OS selection to the injected lookup tests.
+    if duduclaw_core::keychain::is_available() {
+        assert!(decode_master_key(&hex::encode(key)) == Some(key));
+        assert!(decode_master_key("invalid").is_none());
+        assert!(std::fs::read(&path).unwrap() == key);
+        return;
+    }
+    let aad = b"synthetic-record-v1";
+    let before = old.encrypt_with_aad(b"before", aad).unwrap();
+    assert!(open_bytes(home, aad, &before).unwrap() == b"before");
+    let after = seal_bytes(home, aad, b"after").unwrap();
+    assert!(old.decrypt_with_aad(&after, aad).unwrap() == b"after");
+    assert!(open_bytes(home, b"wrong-context", &before).is_err());
+    assert!(std::fs::read(&path).unwrap() == key);
+    std::fs::remove_file(&path).unwrap();
+    assert!(open_bytes(home, aad, &before).is_err());
+    assert!(seal_bytes(home, aad, b"missing").is_err());
+    assert!(!path.exists());
+}
+
 /// DM token candidate resolution (2026-08-13 login-OTP outage regression).
 #[cfg(test)]
 mod dm_token_candidate_tests {

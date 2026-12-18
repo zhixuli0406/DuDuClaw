@@ -145,6 +145,31 @@ async fn group_context_prompt_excludes_trigger_and_future_rows() {
     assert!(prompt_context_before(&ctx,"telegram","-100",None,"missing").await.is_empty());
 }
 
+#[tokio::test]
+async fn group_context_prompt_excludes_pre_reset_rows_and_late_old_replies() {
+    let home = home();
+    let ctx = context(home.path());
+    set(home.path(), &config()).unwrap();
+    let reset_second = chrono::Utc::now().timestamp() - 10;
+    for (id, at, text) in [
+        (1, reset_second - 1, "before reset"),
+        (2, reset_second + 1, "new discussion"),
+        (3, reset_second, "old reply captured late"),
+        (4, reset_second + 2, "trigger"),
+    ] {
+        let mut row = message(id, text);
+        row.timestamp = at;
+        if id == 3 { row.direction = "bot_reply".into(); }
+        insert(home.path(), "global", &row).unwrap();
+    }
+    let block = prompt_context_after_reset(&ctx, "telegram", "-100", None, "m4",
+        Some(reset_second * 1000 + 500)).await;
+    assert!(block.contains("new discussion"));
+    assert!(!block.contains("before reset"));
+    assert!(!block.contains("old reply captured late"));
+    assert!(!block.contains("trigger"));
+}
+
 #[test]
 fn group_context_discord_thread_whitelist_is_checked_again_on_read() {
     let home=home(); let mut cfg=config(); cfg.channel="discord".into(); cfg.group_id="parent".into(); cfg.scope_id="guild".into();

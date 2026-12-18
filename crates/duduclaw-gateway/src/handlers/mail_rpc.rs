@@ -296,6 +296,7 @@ impl MethodHandler {
         // showing nothing — an empty list must mean "no such mail", never
         // "your filter was a typo".
         let status = match params.get("status").and_then(|v| v.as_str()) {
+            Some("draft") => Some(crate::mail::OutboxStatus::Draft),
             Some("pending") => Some(crate::mail::OutboxStatus::Pending),
             Some("sent") => Some(crate::mail::OutboxStatus::Sent),
             Some("rejected") => Some(crate::mail::OutboxStatus::Rejected),
@@ -327,6 +328,7 @@ impl MethodHandler {
                             "body": m.body,
                             "created_at": m.created_at,
                             "status": m.status.as_str(),
+                            "draft_mailbox": m.draft_mailbox,
                             "approval_id": m.approval_id,
                             "in_reply_to": m.in_reply_to,
                             "note": m.note,

@@ -223,6 +223,127 @@ fn transaction<T>(
     result.map_err(|_| UNAVAILABLE)?
 }
 
+pub(crate) struct PushScope<'a> {
+    pub tenant: &'a str,
+    pub member: &'a str,
+    pub session: &'a str,
+    pub epoch: u64,
+    pub department: Option<&'a str>,
+    pub id: &'a str,
+    pub expires: i64,
+}
+
+/// Admit a device attempt under the same account, source and policy fences as
+/// the Inbox projection. The callback performs only bounded local work.
+pub(crate) async fn admit_push<T>(
+    rc: &crate::channel_reply::ReplyContext,
+    users: &Arc<UserDb>,
+    scope: &PushScope<'_>,
+    claim: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<Option<T>, &'static str> {
+    let home = &rc.home_dir;
+    let reader = UserDb::open_read_only(&home.join("users.db")).map_err(|_| UNAVAILABLE)?;
+    let Some(mut ctx) = reader.live_user_context(scope.member).map_err(|_| UNAVAILABLE)? else {
+        return Ok(None);
+    };
+    ctx.origin = ContextOrigin::DashboardSession;
+    if ctx.must_change_password || ctx.credential_epoch != scope.epoch {
+        return Ok(None);
+    }
+    let user = active_account(&reader, scope.member)?;
+    if user.department.as_deref() != scope.department {
+        return Ok(None);
+    }
+    let target = scoped(scope.tenant, &user);
+    let row = {
+        let conn = rc.session_manager.acquire().await;
+        store::get(&conn, &target, scope.id).map_err(|_| UNAVAILABLE)?
+    };
+    let Some(row) = row.filter(store::Row::is_webchat_session) else { return Ok(None); };
+    let Some(policy) = target_policy(rc, users.clone(), scope.member, &row.source.agent).await else {
+        return Ok(None);
+    };
+    let mut conn = rc.session_manager.acquire().await;
+    transaction(users, &ctx, &mut conn, home, |tx| {
+        let now = chrono::Utc::now().timestamp();
+        if !crate::team_edition::team_grants_enabled(home)
+            || reader.isolation_tenant_id().map_err(|_| UNAVAILABLE)? != scope.tenant
+            // Direct department and some credential writes do not bump the
+            // ACL generation. Read them while their writer is excluded.
+            || !reader.get_user(scope.member).map_err(|_| UNAVAILABLE)?.is_some_and(|current|
+                current.status == UserStatus::Active && !current.must_change_password
+                && current.credential_epoch == scope.epoch && current.department.as_deref() == scope.department)
+            || !reader.remember_session_valid(Some(scope.session), scope.member, now)
+                .map_err(|_| UNAVAILABLE)?
+            || now >= scope.expires
+        {
+            return Ok(None);
+        }
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM member_notifications
+             WHERE id=?1 AND tenant_id=?2 AND recipient_id=?3 AND department IS ?4
+               AND canceled_at IS NULL AND first_read_at IS NULL)",
+            params![scope.id, scope.tenant, scope.member, target.department],
+            |row| row.get(0),
+        ).map_err(|_| UNAVAILABLE)?;
+        if !pending {
+            return Ok(None);
+        }
+        policy.with_current(|| {
+            if !source_allowed(home, scope.member, &row.source.agent)
+                || crate::history_privacy::mode(home, &ctx, &row.source.agent).is_err()
+                || web_source(tx, scope.member, &row.source.agent, Some(&row.source))?.is_none()
+            {
+                return Ok(None);
+            }
+            claim().map(Some)
+        }).map_err(|_| UNAVAILABLE)?
+    })
+}
+
+/// A failure rule is visible only to the original live Admin recipient. This
+/// reuses the Inbox's exact origin checks; no device credentials reach a rule.
+pub(crate) fn delivery_failure_source(
+    home: &std::path::Path, reader: &UserDb, scope: &PushScope<'_>,
+) -> Result<Option<(String, String)>, &'static str> {
+    let now = chrono::Utc::now().timestamp();
+    if !crate::team_edition::team_grants_enabled(home) || now >= scope.expires
+        || reader.isolation_tenant_id().map_err(|_| UNAVAILABLE)? != scope.tenant
+    {
+        return Ok(None);
+    }
+    let Some(mut ctx) = reader.live_user_context(scope.member).map_err(|_| UNAVAILABLE)? else { return Ok(None); };
+    ctx.origin = ContextOrigin::DashboardSession;
+    if !ctx.is_admin() || ctx.must_change_password || ctx.credential_epoch != scope.epoch
+        || !reader.remember_session_valid(Some(scope.session), scope.member, now).map_err(|_| UNAVAILABLE)?
+    {
+        return Ok(None);
+    }
+    let Some(user) = reader.get_user(scope.member).map_err(|_| UNAVAILABLE)? else { return Ok(None); };
+    if user.status != UserStatus::Active || user.department.as_deref() != scope.department {
+        return Ok(None);
+    }
+    let conn = crate::session_origin::store::open_existing_sessions(home, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| UNAVAILABLE)?;
+    let Some(row) = store::get(&conn, &scoped(scope.tenant, &user), scope.id)
+        .map_err(|_| UNAVAILABLE)?.filter(store::Row::is_webchat_session)
+    else { return Ok(None); };
+    let pending: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM member_notifications
+         WHERE id=?1 AND tenant_id=?2 AND recipient_id=?3 AND department IS ?4
+           AND producer_kind='dashboard_admin' AND canceled_at IS NULL AND first_read_at IS NULL)",
+        params![scope.id, scope.tenant, scope.member, scope.department], |row| row.get(0),
+    ).map_err(|_| UNAVAILABLE)?;
+    if !pending || !source_allowed(home, scope.member, &row.source.agent)
+        || crate::history_privacy::mode(home, &ctx, &row.source.agent).is_err()
+        || web_source(&conn, scope.member, &row.source.agent, Some(&row.source))?.is_none()
+        || reader.acl_generation().map_err(|_| UNAVAILABLE)? != ctx.acl_generation
+    {
+        return Ok(None);
+    }
+    Ok(Some((user.id, row.source.agent)))
+}
+
 impl MethodHandler {
     pub(super) async fn handle_member_notifications(
         &self,

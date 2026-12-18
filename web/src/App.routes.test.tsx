@@ -11,6 +11,19 @@ import { useAgentsStore } from '@/stores/agents-store';
 import { useSystemStore } from '@/stores/system-store';
 import type { SystemStatus } from '@/lib/api';
 
+// Evaluate the real pages whose content is asserted before measuring route
+// rendering. App still selects and mounts them through its lazy routes.
+import './pages/AccountPage';
+import './pages/ApprovalConfirmPage';
+import './pages/CausalCurationPage';
+import './pages/CcrDashboardPage';
+import './pages/DecisionLabPage';
+import './pages/MyHistoryViewsPage';
+import './pages/SystemHomePage';
+import './pages/TeamHistoryPage';
+import './pages/TeamPage';
+
+
 /**
  * Route-level redirects and the edition gate (WP-A). These are one-line route
  * declarations, which is exactly why they are worth a test: nothing else fails

@@ -56,19 +56,20 @@ fn record_message_blocking(
     if result.is_err() { tracing::warn!(channel, "Channel message receipt was not recorded"); }
 }
 
-fn quoted_blocking(home: &Path, channel: &str, conversation: &str, platform_id: &str, exact_session: Option<&str>) -> Option<QuotedRow> {
+fn quoted_blocking(home: &Path, channel: &str, conversation: &str, platform_id: &str, exact_session: Option<&str>, owner: Option<&str>) -> Option<QuotedRow> {
     if platform_id.is_empty() || conversation.split(':').next() != Some(channel) { return None; }
     let conn = Connection::open_with_flags(home.join("sessions.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let (session, role, raw): (String, String, String) = conn.query_row(&format!(
         "SELECT m.session_id, m.role, m.content FROM message_session_map r
          JOIN session_messages m ON m.id=r.session_message_id AND m.session_id=r.session_id
-         JOIN (SELECT id FROM sessions WHERE NOT {}) s ON s.id=m.session_id
+         JOIN (SELECT id,inbound_route_owner FROM sessions WHERE NOT {}) s ON s.id=m.session_id
          WHERE r.channel=?1 AND r.message_id=?2 AND r.conversation=?3
            AND (?4 IS NULL OR m.session_id=?4)
+           AND (?5 IS NULL OR s.inbound_route_owner=?5)
            AND ((r.direction='in' AND m.role='user') OR (r.direction='out' AND m.role='assistant'))
            AND m.hidden=0 AND m.undone_at IS NULL AND COALESCE(m.delivery_pending,0)=0
            AND m.notice_kind IS NOT 'turn_failure'", crate::session::STUCK_USER_CLEAR),
-        params![channel, platform_id, conversation, exact_session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        params![channel, platform_id, conversation, exact_session, owner], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional().ok()??;
     if base_conversation(&session) != conversation { return None; }
     let body = crate::session_notice::strip_envelope(&raw);
@@ -95,7 +96,28 @@ pub(crate) async fn with_quoted_message<F: std::future::Future>(
 /// Resolve only at prompt composition, keeping the host frame out of user text.
 pub(crate) async fn current_context_in_session(home: &Path, session: &str) -> crate::session_notice::PreparedPrompt {
     if let Some(context) = crate::googlechat::quote::current_context(home, session).await { return context; }
-    current_context(home).await
+    let Some(route) = crate::channel_routes::scoped_route().flatten() else { return current_context(home).await; };
+    let coordinates = CURRENT_QUOTE.try_with(Clone::clone).ok().flatten();
+    let Some((channel, conversation, id)) = coordinates else {
+        return crate::session_notice::PreparedPrompt::default();
+    };
+    let queried_channel = channel.clone();
+    let home = home.to_path_buf();
+    let session = session.to_owned();
+    let row = tokio::task::spawn_blocking(move || {
+        quoted_blocking(
+            &home,
+            &queried_channel,
+            &conversation,
+            &id,
+            Some(&session),
+            Some(&route.owner_digest()),
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+    display_quote(&channel, row)
 }
 
 pub(crate) async fn current_context(home: &Path) -> crate::session_notice::PreparedPrompt {
@@ -111,7 +133,11 @@ pub(crate) const WHATSAPP_QUOTE_UNAVAILABLE: &str = "〔使用者以「回覆」
 pub(crate) const QUOTE_UNAVAILABLE: &str = "〔使用者引用了一則較早的訊息，內容無法取得〕";
 
 pub(crate) async fn quoted_context(home: &Path, channel: &str, conversation: &str, platform_id: &str) -> crate::session_notice::PreparedPrompt {
-    match quoted(home, channel, conversation, platform_id).await {
+    display_quote(channel, quoted(home, channel, conversation, platform_id).await)
+}
+
+fn display_quote(channel: &str, row: Option<QuotedRow>) -> crate::session_notice::PreparedPrompt {
+    match row {
         Some(row) => crate::channel_format::format_untrusted_quoted_context(
             if row.role == "assistant" { crate::channel_format::QUOTED_SELF_LABEL } else { "使用者先前發送的訊息" }, &row.text),
         None => crate::session_notice::PreparedPrompt::literal(if channel == "whatsapp" {
@@ -164,14 +190,15 @@ pub(crate) async fn quoted(home: &Path, channel: &str, conversation: &str, platf
     let (home, channel, conversation, platform_id) = (
         home.to_path_buf(), channel.to_owned(), conversation.to_owned(), platform_id.to_owned(),
     );
-    tokio::task::spawn_blocking(move || quoted_blocking(&home, &channel, &conversation, &platform_id, None))
+    tokio::task::spawn_blocking(move || quoted_blocking(&home, &channel, &conversation, &platform_id, None, None))
         .await.ok().flatten()
 }
 
 /// Google Chat additionally pins the routed session, including its agent bucket.
 pub(crate) async fn quoted_in_session(home: &Path, conversation: &str, platform_id: &str, session: &str) -> Option<QuotedRow> {
     let (home, conversation, platform_id, session) = (home.to_path_buf(), conversation.to_owned(), platform_id.to_owned(), session.to_owned());
-    tokio::task::spawn_blocking(move || quoted_blocking(&home, "googlechat", &conversation, &platform_id, Some(&session)))
+    let owner = crate::channel_routes::scoped_route().flatten().map(|route| route.owner_digest());
+    tokio::task::spawn_blocking(move || quoted_blocking(&home, "googlechat", &conversation, &platform_id, Some(&session), owner.as_deref()))
         .await.ok().flatten()
 }
 
@@ -307,6 +334,9 @@ pub(crate) async fn thread_context(home: &Path, session: &str) -> crate::session
         ))).ok().flatten();
     let Some((channel, id, remote, unavailable)) = coordinates else { return Default::default(); };
     let (home, conversation, session) = (home.to_path_buf(), base_conversation(session).to_owned(), session.to_owned());
+    let owner = crate::channel_routes::scoped_route().flatten().map(|route| route.owner_digest());
+    // A provider transcript may predate the current owner's authorization.
+    let use_remote = owner.is_none();
     let (known, local) = tokio::task::spawn_blocking(move || {
         // A stored but hidden/undone row cannot be resurrected by a remote fetch.
         let known = Connection::open_with_flags(home.join("sessions.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -316,9 +346,9 @@ pub(crate) async fn thread_context(home: &Path, session: &str) -> crate::session
                 crate::session::STUCK_USER_CLEAR),
                 params![channel, id, session], |r| r.get::<_, bool>(0)))
             .unwrap_or(true);
-        (known, quoted_blocking(&home, channel, &conversation, &id, Some(&session)))
+        (known, quoted_blocking(&home, channel, &conversation, &id, Some(&session), owner.as_deref()))
     }).await.unwrap_or((true, None));
-    match if known { local } else { remote } {
+    match if known || !use_remote { local } else { remote } {
         Some(row) => crate::channel_format::format_untrusted_quoted_context(
             if row.role == "assistant" { crate::channel_format::QUOTED_SELF_LABEL }
             else { "使用者先前發送的訊息" },

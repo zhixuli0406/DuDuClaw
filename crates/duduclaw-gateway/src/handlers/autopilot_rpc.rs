@@ -24,7 +24,12 @@ impl MethodHandler {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn handle_autopilot_list(&self) -> WsFrame {
+        self.list_autopilot_for(None).await
+    }
+
+    pub(super) async fn list_autopilot_for(&self, ctx: Option<&UserContext>) -> WsFrame {
         let store = match self.ap_store().await {
             Ok(s) => s,
             Err(f) => return f,
@@ -32,13 +37,15 @@ impl MethodHandler {
         match store.list_rules().await {
             Ok(rows) => {
                 let mut display = crate::dept_grants::DisplayAutopilotCreatorAccessCache::load(self).await;
-                let rules: Vec<Value> = rows.iter().map(|r| {
+                let editor = ctx.filter(|user| webhook_admin(&self.home_dir, user));
+                let destinations = editor.map(|user| crate::autopilot_webhook::catalog(&self.home_dir, &user.user_id)).unwrap_or_default();
+                let rules: Vec<Value> = rows.iter().filter(|r| editor.is_some() || !has_webhook(r)).map(|r| {
                     let mut rule = autopilot_rule_to_json(r);
                     rule["creator_access_lost"] = json!(display.display_creator_access_lost(
                         r.created_by_user_id.as_deref(), r.owner_department.as_deref()));
                     rule
                 }).collect();
-                WsFrame::ok_response("", json!({ "rules": rules }))
+                WsFrame::ok_response("", json!({ "rules": rules, "webhook_destinations": destinations }))
             }
             Err(e) => WsFrame::error_response("", &format!("list autopilot: {e}")),
         }
@@ -57,6 +64,9 @@ impl MethodHandler {
             Ok(row) => row,
             Err(e) => return WsFrame::error_response("", &e),
         };
+        if let Err(e) = validate_webhook_editor(&self.home_dir, &row, ctx) {
+            return WsFrame::error_response("", &e);
+        }
         if let Err(e) = store.insert_rule(&row).await {
             return WsFrame::error_response("", &format!("create autopilot rule: {e}"));
         }
@@ -80,11 +90,19 @@ impl MethodHandler {
             Ok(None) => return WsFrame::error_response("", &format!("Rule not found: {rule_id}")),
             Err(e) => return WsFrame::error_response("", &format!("update rule: {e}")),
         };
+        if has_webhook(&stored) && !webhook_admin(&self.home_dir, ctx) {
+            return WsFrame::error_response("", "permission denied");
+        }
         let definition = autopilot_update_definition(&self.home_dir, &params, &stored);
         let row = match definition {
             Ok(row) => row,
             Err(e) => return WsFrame::error_response("", &e),
         };
+        if row.enabled || params.get("action").is_some() {
+            if let Err(e) = validate_webhook_editor(&self.home_dir, &row, ctx) {
+                return WsFrame::error_response("", &e);
+            }
+        }
         let now = Utc::now().to_rfc3339();
         match store.replace_company_rule_definition(rule_id, &row, Some(&ctx.user_id), &now).await {
             Ok(Some(row)) => WsFrame::ok_response("", json!({ "rule": autopilot_rule_to_json(&row) })),
@@ -159,7 +177,7 @@ impl MethodHandler {
                 "state": step.state,
                 "started_at": step.started_at,
                 "finished_at": step.finished_at,
-                "detail": step.detail,
+                "detail": step.detail.as_deref().filter(|detail| *detail != "delegate_unstarted_v1"),
             })).collect();
             result.push(json!({
                 "run_id": run.run_id,
@@ -179,7 +197,7 @@ impl MethodHandler {
     }
 
     pub(crate) async fn handle_autopilot_runs_cancel(&self, params: Value, ctx: &UserContext) -> WsFrame {
-        use crate::autopilot_store::{RUN_PENDING, RUN_WAITING, RUN_AWAITING_APPROVAL};
+        use crate::autopilot_store::{RUN_PENDING, RUN_WAITING, RUN_DEFERRED, RUN_AWAITING_APPROVAL, RUN_AWAITING_HANDOFF};
         let Some(run_id) = params.get("run_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
             return WsFrame::error_response("", "run_id is required and must be a non-empty string");
         };
@@ -192,7 +210,7 @@ impl MethodHandler {
             Ok(None) => return WsFrame::error_response("", &format!("Run not found: {run_id}")),
             Err(error) => return WsFrame::error_response("", &format!("get autopilot run: {error}")),
         };
-        if !matches!(run.state.as_str(), RUN_PENDING | RUN_WAITING | RUN_AWAITING_APPROVAL) {
+        if !matches!(run.state.as_str(), RUN_PENDING | RUN_WAITING | RUN_DEFERRED | RUN_AWAITING_APPROVAL | RUN_AWAITING_HANDOFF) {
             return autopilot_run_cancel_refused(&run.state);
         }
         let detail = format!("由 {} 取消", ctx.user_id);
@@ -267,6 +285,29 @@ impl MethodHandler {
             Err(e) => WsFrame::error_response("", &format!("autopilot history: {e}")),
         }
     }
+}
+
+fn has_webhook(row: &AutopilotRuleRow) -> bool {
+    serde_json::from_str::<Value>(&row.action).is_ok_and(|a|
+        a["steps"].as_array().is_some_and(|steps| steps.iter().any(|s| s["type"] == "webhook")))
+}
+
+fn webhook_admin(home: &Path, ctx: &UserContext) -> bool {
+    ctx.is_admin() && !ctx.must_change_password && ctx.user_id != "system" && ctx.member_key_id.is_none()
+        && ctx.origin == duduclaw_auth::acl::ContextOrigin::DashboardSession
+        && crate::review_evidence::audience::fresh_dashboard_context(home, ctx).is_ok_and(|live| live.is_admin() && !live.must_change_password)
+}
+
+fn validate_webhook_editor(home: &Path, row: &AutopilotRuleRow, ctx: &UserContext) -> Result<(), String> {
+    let action: Value = serde_json::from_str(&row.action).map_err(|_| "invalid action")?;
+    for step in action["steps"].as_array().into_iter().flatten().filter(|s| s["type"] == "webhook") {
+        if !webhook_admin(home, ctx) {
+            return Err("webhook requires a signed-in administrator".into());
+        }
+        validate_rule_action(&action, row)?;
+        crate::autopilot_webhook::validate_registration(home, step, &row.trigger_event, &ctx.user_id)?;
+    }
+    Ok(())
 }
 
 /// Shared normalization and validation for company and department creates.
@@ -375,7 +416,8 @@ fn wrap_rule_action_if_needed(row: &mut AutopilotRuleRow) -> Result<(), String> 
     let action: Value = serde_json::from_str(&row.action).map_err(|_| "invalid action JSON")?;
     let has_params = action.get("type").and_then(Value::as_str) == Some("run_skill")
         && action.get("params").is_some();
-    if has_params || row.active_window.is_some() || row.run_policy.is_some() || row.owner_department.is_some() {
+    if has_params || row.active_window.is_some() || row.run_policy.is_some() || row.owner_department.is_some()
+        || crate::autopilot_scope::is_protected_trigger(&row.trigger_event) {
         row.action = wrap_in_steps_envelope(action).to_string();
     }
     Ok(())
@@ -384,6 +426,26 @@ fn wrap_rule_action_if_needed(row: &mut AutopilotRuleRow) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn webhook_authority_refuses_member_key_and_unprivileged_users() {
+        use crate::handlers::task_privacy_tests::{admin, fixture};
+        let f = fixture().await;
+        let root = admin(&f);
+        let mut browser = f.db.live_user_context(&root.user_id).unwrap().unwrap();
+        browser.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+        assert!(webhook_admin(&f.home, &browser));
+        assert!(!webhook_admin(&f.home, &root));
+        let mut member = browser.clone();
+        member.member_key_id = Some("synthetic".into());
+        let mut employee = f.bob.clone();
+        employee.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+        for denied in [&member, &employee] {
+            assert!(!webhook_admin(&f.home, denied));
+        }
+        browser.must_change_password = true;
+        assert!(!webhook_admin(&f.home, &browser));
+    }
 
     #[tokio::test]
     async fn autopilot_breakers_require_admin_and_report_unavailable() {

@@ -2,6 +2,7 @@
 //! ([`super::channel_presenter::StatusSurface`]). Best effort: a failed post
 //! or edit is logged at debug level and never affects the reply.
 
+use crate::isolation_http::LiveRequest;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
@@ -47,8 +48,14 @@ async fn post_outcome(
     req: reqwest::RequestBuilder,
     what: &'static str,
     id_of: impl Fn(&Value) -> Option<String>,
+    authorized: bool,
 ) -> PostOutcome {
-    let resp = match req.send().await {
+    let response = if authorized {
+        req.send_authorized().await
+    } else {
+        req.send().await.map_err(|error| error.without_url().to_string())
+    };
+    let resp = match response {
         Ok(r) => r,
         Err(e) => {
             tracing::debug!(error = %e, what, "thinking status post failed");
@@ -95,7 +102,7 @@ impl StatusSurface for TelegramStatus {
             data.pointer("/result/message_id")
                 .and_then(Value::as_i64)
                 .map(|id| id.to_string())
-        })
+        }, true)
         .await
     }
 
@@ -109,7 +116,7 @@ impl StatusSurface for TelegramStatus {
             .post(format!("{}/editMessageText", self.api_base))
             .json(&json!({"chat_id": self.chat_id, "message_id": message_id,
                 "text": text, "parse_mode": mode}));
-        send_json(req, "telegram editMessageText").await;
+        let _ = req.send_authorized().await;
     }
 
     async fn delete(&self, id: &str) {
@@ -120,7 +127,7 @@ impl StatusSurface for TelegramStatus {
             .http
             .post(format!("{}/deleteMessage", self.api_base))
             .json(&json!({"chat_id": self.chat_id, "message_id": message_id}));
-        send_json(req, "telegram deleteMessage").await;
+        let _ = req.send_authorized().await;
     }
 }
 
@@ -152,7 +159,7 @@ impl StatusSurface for DiscordStatus {
             .post(self.url(""))
             .header("Authorization", format!("Bot {}", self.token))
             .json(&Self::body(view));
-        match req.send().await {
+        match req.send_authorized().await {
             Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
                 Ok(data) => match data.get("id").and_then(Value::as_str) {
                     Some(id) => PostOutcome::Posted(id.to_string()),
@@ -174,7 +181,7 @@ impl StatusSurface for DiscordStatus {
             .patch(self.url(&format!("/{id}")))
             .header("Authorization", format!("Bot {}", self.token))
             .json(&Self::body(view));
-        send_json(req, "discord edit").await;
+        let _ = req.send_authorized().await;
     }
 
     async fn delete(&self, id: &str) {
@@ -182,7 +189,7 @@ impl StatusSurface for DiscordStatus {
             .http
             .delete(self.url(&format!("/{id}")))
             .header("Authorization", format!("Bot {}", self.token));
-        if let Err(e) = req.send().await {
+        if let Err(e) = req.send_authorized().await {
             tracing::debug!(error = %e, "thinking status: discord delete failed");
         }
     }
@@ -215,7 +222,7 @@ impl StatusSurface for SlackStatus {
         }
         post_outcome(self.call("chat.postMessage", body), "slack post", |data| {
             data.get("ts").and_then(Value::as_str).map(str::to_string)
-        })
+        }, false)
         .await
     }
 

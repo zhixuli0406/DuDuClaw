@@ -39,6 +39,9 @@ struct FeishuEvent {
 #[derive(Debug, Deserialize)]
 struct EventHeader {
     event_type: String,
+    event_id: Option<String>,
+    app_id: Option<String>,
+    token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,18 +73,18 @@ struct FeishuState {
     /// (mirroring `line.rs`'s per-request pattern), so a dashboard credential
     /// edit takes effect on the very next inbound webhook or outbound token
     /// refresh instead of requiring this task (or the gateway) to restart.
-    token: RwLock<(String, std::time::Instant)>,
+    token: RwLock<(String, std::time::Instant, String)>,
     http: reqwest::Client,
 }
 
 impl FeishuState {
     async fn get_quote_token(&self) -> Option<String> {
+        let app_id = read_feishu_config(&self.ctx.home_dir, "feishu_app_id").await?;
         let cached = self.token.read().await;
-        if !cached.0.is_empty() && cached.1.elapsed().as_secs() < 6900 {
+        if !cached.0.is_empty() && cached.1.elapsed().as_secs() < 6900 && cached.2 == app_id {
             return Some(cached.0.clone());
         }
         drop(cached);
-        let app_id = read_feishu_config(&self.ctx.home_dir, "feishu_app_id").await?;
         let app_secret = read_feishu_config(&self.ctx.home_dir, "feishu_app_secret").await?;
         let http = crate::conversation_ledger::quote::quote_http()?;
         let response = crate::conversation_ledger::quote::fetch_quote_json(http
@@ -89,24 +92,19 @@ impl FeishuState {
             .json(&serde_json::json!({"app_id":app_id,"app_secret":app_secret}))).await?;
         if response["code"] != 0 { return None; }
         let token = response["tenant_access_token"].as_str().filter(|s| !s.is_empty())?.to_owned();
-        *self.token.write().await = (token.clone(), std::time::Instant::now());
+        *self.token.write().await = (token.clone(), std::time::Instant::now(), app_id);
         Some(token)
     }
 
     async fn get_token(&self) -> Result<String, String> {
+        let app_id = read_feishu_config(&self.ctx.home_dir, "feishu_app_id")
+            .await.ok_or_else(|| "Feishu app_id not configured".to_string())?;
         {
             let cached = self.token.read().await;
-            // Token valid for 2 hours, refresh 5 minutes early
-            if !cached.0.is_empty() && cached.1.elapsed().as_secs() < 6900 {
+            if !cached.0.is_empty() && cached.1.elapsed().as_secs() < 6900 && cached.2 == app_id {
                 return Ok(cached.0.clone());
             }
         }
-
-        // Refresh token — re-read app_id/app_secret fresh rather than trust a
-        // value captured at task-spawn time (WP-8A).
-        let app_id = read_feishu_config(&self.ctx.home_dir, "feishu_app_id")
-            .await
-            .ok_or_else(|| "Feishu app_id not configured".to_string())?;
         let app_secret = read_feishu_config(&self.ctx.home_dir, "feishu_app_secret")
             .await
             .ok_or_else(|| "Feishu app_secret not configured".to_string())?;
@@ -130,7 +128,7 @@ impl FeishuState {
         }
 
         let token = resp.tenant_access_token.ok_or("No token returned")?;
-        *self.token.write().await = (token.clone(), std::time::Instant::now());
+        *self.token.write().await = (token.clone(), std::time::Instant::now(), app_id);
         info!(
             "Feishu tenant_access_token refreshed (expires in {}s)",
             resp.expire.unwrap_or(7200)
@@ -177,7 +175,7 @@ pub async fn start_feishu_webhook(home_dir: &Path, ctx: Arc<ReplyContext>) -> Op
 
     let state = Arc::new(FeishuState {
         ctx,
-        token: RwLock::new((String::new(), std::time::Instant::now())),
+        token: RwLock::new((String::new(), std::time::Instant::now(), String::new())),
         http: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
@@ -219,6 +217,20 @@ pub async fn start_feishu_webhook(home_dir: &Path, ctx: Arc<ReplyContext>) -> Op
 // ── Webhook handler ─────────────────────────────────────────────
 
 async fn handle_webhook(
+    state: State<Arc<FeishuState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        accept_webhook(state, headers, body),
+    )
+    .await
+    .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+}
+
+async fn accept_webhook(
     State(state): State<Arc<FeishuState>>,
     headers: HeaderMap,
     body: Bytes,
@@ -268,15 +280,10 @@ async fn handle_webhook(
         }
     };
 
-    // Verify the in-body verification token. Constant-time compare to avoid
-    // timing leaks.
-    if let Some(token) = event.token.as_deref() {
-        if !constant_time_eq(token.as_bytes(), verification_token.as_bytes()) {
-            warn!("Feishu webhook token mismatch — possible spoofed request");
-            return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
-        }
-    } else {
-        return (StatusCode::UNAUTHORIZED, "missing token").into_response();
+    // The v1 challenge uses the top-level token; v2 delivery uses the
+    // header token. Conflicting copies cannot authenticate an event.
+    if !feishu_event_authenticated(&event, &verification_token) {
+        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
     }
 
     // 2. Then handle challenge
@@ -291,13 +298,182 @@ async fn handle_webhook(
     // Handle message event
     if let Some(header) = &event.header {
         if header.event_type == "im.message.receive_v1" {
+            let Some(app) = read_feishu_config(&state.ctx.home_dir, "feishu_app_id").await
+                .filter(|app| !app.is_empty() && header.app_id.as_deref() == Some(app.as_str()))
+            else { return (StatusCode::UNAUTHORIZED, "app mismatch").into_response(); };
             if let Some(event_data) = &event.event {
-                handle_message(event_data, &state).await;
+                if let Some(text) = feishu_control_text(event_data) {
+                    let Some(event_id) =
+                        header.event_id.as_deref().filter(|value| !value.is_empty())
+                    else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let Some((context, shared, mentioned)) =
+                        feishu_control_context(event_data, &app)
+                    else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let reply = context.clone();
+        let preflight_home = state.ctx.home_dir.clone();
+        let preflight_account = context.account_id.clone();
+                    let execution_token = verification_token.clone();
+                    let st = state.clone();
+                    if crate::channel_routes::run_verified_callback(
+                        &state.ctx.home_dir,
+                        "feishu",
+                        &context.account_id,
+                        &context.conversation_id,
+                        &context.principal_id,
+                        event_id,
+                        crate::channel_routes::callback_control_kind(&text), async move {
+                            use crate::channel_routes::CallbackAuthority;
+                            let app = CallbackAuthority::compare(read_feishu_config(&preflight_home, "feishu_app_id").await, &preflight_account);
+                            let token = CallbackAuthority::compare(read_feishu_config(&preflight_home, "feishu_verification_token").await, &verification_token);
+                            match (app, token) {
+                                (CallbackAuthority::Stale, _) | (_, CallbackAuthority::Stale) => CallbackAuthority::Stale,
+                                (CallbackAuthority::Current, CallbackAuthority::Current) => CallbackAuthority::Current,
+                                _ => CallbackAuthority::Unavailable,
+                            }
+                        }, async move {
+                            use crate::channel_routes::ControlOutcome;
+                if read_feishu_config(&st.ctx.home_dir, "feishu_app_id").await.as_deref() != Some(reply.account_id.as_str())
+                    || read_feishu_config(&st.ctx.home_dir, "feishu_verification_token").await.as_deref() != Some(execution_token.as_str())
+                { return ControlOutcome::NotApplied; }
+
+                            let chat = reply.conversation_id.as_str();
+                            if crate::product_policy::require_channel(&st.ctx.home_dir, "feishu")
+                                .is_err()
+                                || !st
+                                    .ctx
+                                    .channel_settings
+                                    .group_message_allowed("feishu", chat, shared, mentioned)
+                                    .await
+                            {
+                                return ControlOutcome::NotApplied;
+                            }
+                            let session = format!("feishu:{chat}");
+                            let scope = crate::decision_notify::DecisionAccessScope {
+                                channel_id: shared.then_some(chat),
+                                guild_id: None,
+                                session_id: Some(&session),
+                            };
+                            if let Some(answer) = crate::channel_routes::run_verified_text_control(
+                                &st.ctx, &reply, &session, scope, &text,
+                            )
+                            .await
+                                && !answer.is_empty()
+                            {
+                                let content = serde_json::json!({"text": answer}).to_string();
+                                if !send_feishu_payload(
+                                    &st,
+                                    FeishuTarget::Chat(chat),
+                                    "text",
+                                    &content,
+                                    &reply.account_id,
+                                )
+                                .await
+                                {
+                                    return ControlOutcome::NotificationUnconfirmed;
+                                }
+                            }
+                            ControlOutcome::Finished
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                } else {
+                    let Some((identity, _, _)) = feishu_control_context(event_data, &app) else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let session = format!("feishu:{}", identity.conversation_id);
+                    let route = crate::channel_routes::admit(
+                        &state.ctx,
+                        "feishu",
+                        &app,
+                        &session,
+                        &identity.principal_id,
+                    )
+                    .await;
+                    if let Some(route) = route {
+                        let Some(event_id) = header.event_id.as_deref().filter(|id| !id.is_empty())
+                        else { return StatusCode::BAD_REQUEST.into_response(); };
+                        let route = route.with_provider_event(Some(event_id.to_owned()));
+                        let event_data = event_data.clone();
+                        let st = state.clone();
+                        let app_id = app.clone();
+                        if crate::channel_routes::run_verified_callback(
+                            &state.ctx.home_dir, "feishu", &app, &identity.conversation_id, &identity.principal_id,
+                            event_id, "message", async { crate::channel_routes::CallbackAuthority::Current },
+                            async move {
+                                if !route.current(&st.ctx).await { return crate::channel_routes::ControlOutcome::Finished; }
+                                handle_message(&event_data, &st, &app_id, Some(route)).await;
+                                crate::channel_routes::ControlOutcome::Finished
+                            },
+                        ).await.is_err() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+                    } else {
+                        handle_message(event_data, &state, &app, None).await;
+                    }
+                }
             }
         }
     }
 
     StatusCode::OK.into_response()
+}
+
+fn feishu_control_text(event: &serde_json::Value) -> Option<String> {
+    let message = event.get("message")?;
+    if message.get("message_type")?.as_str()? != "text" {
+        return None;
+    }
+    let content: serde_json::Value =
+        serde_json::from_str(message.get("content")?.as_str()?).ok()?;
+    let text = strip_feishu_mentions(content.get("text")?.as_str()?);
+    crate::channel_routes::control(&text).then_some(text)
+}
+
+fn feishu_control_context(
+    event: &serde_json::Value,
+    app: &str,
+) -> Option<(crate::approval::DecisionContext, bool, bool)> {
+    if event.pointer("/sender/sender_type")?.as_str()? != "user" {
+        return None;
+    }
+    let message = event.get("message")?;
+    let context = crate::approval::DecisionContext {
+        channel: "feishu".into(),
+        account_id: app.into(),
+        conversation_id: message.get("chat_id")?.as_str()?.into(),
+        principal_id: event.pointer("/sender/sender_id/open_id")?.as_str()?.into(),
+    };
+    context.validate().ok()?;
+    let shared = crate::thinking::channel_policy::feishu_is_group(message);
+    let mentioned = message
+        .get("mentions")
+        .and_then(|value| value.as_array())
+        .is_some_and(|mentions| !mentions.is_empty());
+    Some((context, shared, mentioned))
+}
+
+fn feishu_event_authenticated(event: &FeishuEvent, expected: &str) -> bool {
+    let header_token = event.header.as_ref().and_then(|header| header.token.as_deref());
+    let root_token = event.token.as_deref();
+    (header_token.is_some() || root_token.is_some()) && [header_token, root_token].into_iter().flatten()
+        .all(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
+}
+
+#[cfg(test)]
+#[test]
+fn rm246_feishu_message_requires_the_verified_header_account() {
+    let event: FeishuEvent = serde_json::from_value(serde_json::json!({"header":{
+        "event_type":"im.message.receive_v1","app_id":"fixture-app","token":"synthetic-token"
+    }})).unwrap();
+    assert!(feishu_event_authenticated(&event, "synthetic-token"));
+    assert!(!feishu_event_authenticated(&event, "other-token"));
+    assert_eq!(event.header.unwrap().app_id.as_deref(), Some("fixture-app"));
 }
 
 /// Remove Feishu-style `@_user_N` mentions from message text.
@@ -414,7 +590,8 @@ async fn feishu_thread_quote(event: &serde_json::Value, state: &FeishuState, ses
     Some(quote)
 }
 
-async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
+async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>, app: &str,
+    admission: Option<crate::channel_routes::InboundRoute>) {
     if crate::product_policy::require_channel(&state.ctx.home_dir, "feishu").is_err() { return; }
     let message = match event.get("message") {
         Some(m) => m,
@@ -463,7 +640,6 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
     // chats with `chat_type = "group"` and lists @-mentions in `mentions`
     // (the bot's own mention is not singled out, so any mention counts).
     let is_group = message.get("chat_type").and_then(|v| v.as_str()) == Some("group");
-    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, is_group, "feishu", "global", chat_id, None, msg_id, sender, sender, if raw_text.is_empty() { "[附件]" } else { &raw_text }).await;
     let mentioned = message
         .get("mentions")
         .and_then(|v| v.as_array())
@@ -477,14 +653,42 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
         return;
     }
 
-    let mut drop_files = false;
+    let session_id = format!("feishu:{chat_id}");
+    if chat_id.is_empty() || app.is_empty()
+        || event.pointer("/sender/sender_type").and_then(serde_json::Value::as_str) != Some("user")
+    {
+        return;
+    }
+    if crate::channel_routes::control(&text) {
+        return;
+    }
+    let Some(admission) =
+        admission.filter(|route| route.matches("feishu", app, &session_id, sender))
+    else {
+        if (!is_group || mentioned)
+            && crate::channel_routes::setup_notice(&state.ctx, &session_id, sender).await
+        {
+            let content =
+                serde_json::json!({"text": crate::channel_routes::SETUP_NOTICE}).to_string();
+            send_feishu_payload(state, FeishuTarget::Chat(chat_id), "text", &content, app).await;
+        }
+        return;
+    };
+    if !admission.current(&state.ctx).await {
+        return;
+    }
+    let admission = Some(admission);
+    let mut drop_files = admission.is_none();
     if matches!(msg_type, "file" | "image") && !msg_id.is_empty() {
         let session = format!("feishu:{chat_id}");
-        match crate::channel_reply::attachment_gate::check(
+        match crate::channel_reply::attachment_gate::check_with_route(
             &state.ctx, &session, &session,
-            crate::ccr_runtime::reply_principal_for_sender(sender), &text, None, None,
+            crate::ccr_runtime::reply_principal_for_sender(sender), &text, admission.as_ref().map(|route| route.agent()), None, admission.as_ref(),
         ).await {
-            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {}
+            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {
+                let Some(route) = &admission else { return; };
+                if !route.prepare_session(&state.ctx, &session).await { return; }
+            }
             crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles => drop_files = true,
             crate::channel_reply::attachment_gate::AttachmentEntry::DropFilesAndContinue(command) => {
                 drop_files = true;
@@ -499,6 +703,7 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
 
     // WP1.3: download a file/image resource via the message resource API
     // (Bearer tenant token) into the resolved agent's dir.
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, is_group && crate::channel_routes::allows_adapter_effect(&state.ctx, admission.as_ref(), &session_id, sender, None).await, "feishu", "global", chat_id, None, msg_id, sender, sender, if raw_text.is_empty() { "[附件]" } else { &raw_text }).await;
     let mut attachment_lines: Vec<String> = Vec::new();
     if !drop_files && matches!(msg_type, "file" | "image") && !msg_id.is_empty() {
         let (key_field, res_type, default_name) = if msg_type == "image" {
@@ -511,12 +716,11 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
                 .get("file_name")
                 .and_then(|v| v.as_str())
                 .unwrap_or(default_name);
-            match download_feishu_resource(state, msg_id, file_key, res_type).await {
+            if !crate::channel_routes::current(&state.ctx, admission.as_ref()).await { return; }
+            match download_feishu_resource(state, msg_id, file_key, res_type, app, admission.as_ref()).await {
                 Ok(bytes) => {
-                    let attach_base =
-                        crate::channel_reply::resolve_attachment_base(state.ctx.as_ref(), None)
-                            .await;
-                    match crate::media::save_attachment_in_base(&attach_base, &bytes, filename)
+
+                    match crate::media::save_routed_attachment(&state.ctx, admission.as_ref(), &bytes, filename)
                         .await
                     {
                         Ok(path) => attachment_lines.push(crate::media::format_attachment_ref(
@@ -553,18 +757,16 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
     if crate::chat_commands::is_command(&text) {
         if let Some(cmd) = crate::chat_commands::parse_command(&text, None) {
             let session_id = format!("feishu:{chat_id}");
-            let agent_id = {
-                let reg = state.ctx.registry.read().await;
-                reg.main_agent()
-                    .map(|a| a.config.agent.name.clone())
-                    .unwrap_or_default()
-            };
+            let agent_id = admission.as_ref().map(|route| route.agent()).unwrap_or_default();
+            if let Some(route) = admission.as_ref() {
+                if !route.current(&state.ctx).await || !route.allows_session(&state.ctx, &session_id).await { return; }
+            }
             // Same access gate as the reply path (same session, same laundered
             // sender); a group chat's history is cleared only by a verified
             // Admin/Manager.
             let origin = feishu_command_origin(message, &session_id, sender, &text);
             let reply =
-                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, &agent_id)
+                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, agent_id)
                     .await;
             if !reply.trim().is_empty() {
                 send_message(state, chat_id, &reply).await;
@@ -583,6 +785,8 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
             .checked_sub(std::time::Duration::from_secs(120))
             .unwrap_or_else(std::time::Instant::now),
     ));
+    let progress_route = admission.clone();
+    let progress_context = state.ctx.clone();
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
         // Allowlist: dashboard-only events (Step / ModelInfo / Thinking) never
         // reach the channel — and never consume the progress throttle.
@@ -605,12 +809,14 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
         let msg_text = event.to_display();
         let st = progress_state.clone();
         let ch = progress_chat.clone();
+        let route = progress_route.clone();
+        let context = progress_context.clone();
         tokio::spawn(async move {
+            if !crate::channel_routes::current(&context, route.as_ref()).await { return; }
             send_message(&st, &ch, &msg_text).await;
         });
     });
 
-    let session_id = format!("feishu:{chat_id}");
     // `sender` falls back to a literal placeholder when the event carries no
     // `open_id`; that placeholder stays in the log line, the chat-command
     // identity and the audit trail, but it must never become the CCR
@@ -629,13 +835,13 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
     let thread_quote = feishu_thread_quote(event, state, &session_id).await;
     let guarded = crate::conversation_ledger::quote::with_thread_receipt("feishu", feishu_thread_receipt(event),
         crate::conversation_ledger::quote::THREAD_QUOTE.scope(thread_quote, group_turn.scope(thinking
-        .scope(build_guarded_reply_with_session(
+        .scope(crate::channel_routes::guarded(&state.ctx, admission.as_ref(), app, build_guarded_reply_with_session(
             &input_text,
             &state.ctx,
             &session_id,
             crate::ccr_runtime::reply_principal_for_sender(sender),
             Some(on_progress),
-        )))))
+        ))))))
         .await;
     let thinking_footer = thinking.finish().await;
     if !guarded.still_valid().await {
@@ -708,9 +914,9 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
             return;
         }
         if !msg_id.is_empty() {
-            delivery.scope(send_feishu_payload(state, FeishuTarget::Reply(msg_id), "interactive", &card)).await
+            delivery.scope(crate::channel_routes::transport(Some(&guarded), send_feishu_payload(state, FeishuTarget::Reply(msg_id), "interactive", &card, app))).await
         } else {
-            delivery.scope(send_feishu_payload(state, FeishuTarget::Chat(chat_id), "interactive", &card)).await
+            delivery.scope(crate::channel_routes::transport(Some(&guarded), send_feishu_payload(state, FeishuTarget::Chat(chat_id), "interactive", &card, app))).await
         }
     } else {
         false
@@ -728,7 +934,7 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
         }
         let target = if !msg_id.is_empty() { FeishuTarget::Reply(msg_id) } else { FeishuTarget::Chat(chat_id) };
         let content = serde_json::json!({ "text": &reply }).to_string();
-        delivery.scope(send_feishu_payload(state, target, "text", &content)).await;
+        delivery.scope(crate::channel_routes::transport(Some(&guarded), send_feishu_payload(state, target, "text", &content, app))).await;
     }
 }
 
@@ -749,8 +955,14 @@ async fn download_feishu_resource(
     message_id: &str,
     file_key: &str,
     res_type: &str,
+    app: &str,
+    route: Option<&crate::channel_routes::InboundRoute>,
 ) -> Result<Vec<u8>, String> {
     let token = state.get_token().await?;
+    if read_feishu_config(&state.ctx.home_dir, "feishu_app_id").await.as_deref() != Some(app)
+        || !crate::channel_routes::current(&state.ctx, route).await {
+        return Err("Feishu route changed".into());
+    }
     let url =
         format!("{FEISHU_API}/im/v1/messages/{message_id}/resources/{file_key}?type={res_type}");
     crate::media::download_url(
@@ -768,6 +980,7 @@ async fn send_feishu_payload(
     target: FeishuTarget<'_>,
     msg_type: &str,
     content: &str,
+    expected_app: &str,
 ) -> bool {
     if crate::product_policy::require_channel(&state.ctx.home_dir, "feishu").is_err() { return false; }
     let token = match state.get_token().await {
@@ -787,6 +1000,8 @@ async fn send_feishu_payload(
             serde_json::json!({ "receive_id": cid, "msg_type": msg_type, "content": content }),
         ),
     };
+    if read_feishu_config(&state.ctx.home_dir, "feishu_app_id").await.as_deref() != Some(expected_app) { return false; }
+    if !crate::channel_routes::before_transport().await { return false; }
     match state
         .http
         .post(&url)
