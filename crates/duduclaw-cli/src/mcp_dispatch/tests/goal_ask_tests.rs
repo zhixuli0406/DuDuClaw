@@ -96,6 +96,11 @@ async fn goal_ask_only_in_goal_round() {
 
 #[tokio::test]
 async fn goal_ask_only_by_assignee() {
+    // Keep the complete async state machine off nextest's 2 MiB test thread stack.
+    Box::pin(goal_ask_only_by_assignee_inner()).await;
+}
+
+async fn goal_ask_only_by_assignee_inner() {
     for (assigned, expected) in [("other", false), ("dudu", true)] {
         let (home, dispatcher) = fixture(assigned, true, "in_progress").await;
         ISOLATED_CALL.scope(round(home.path(), Some("ask-task"), true), async {
@@ -193,6 +198,11 @@ async fn tools_blocked_after_ask_in_same_turn() {
 
 #[tokio::test]
 async fn concurrent_tool_is_refused_before_ask_claim_across_clients() {
+    // The joined requests are already boxed below; box their enclosing state too.
+    Box::pin(concurrent_tool_is_refused_before_ask_claim_across_clients_inner()).await;
+}
+
+async fn concurrent_tool_is_refused_before_ask_claim_across_clients_inner() {
     use crate::mcp::ask_owner::{with_dispatch_barrier, tests::{serve, register_turn, in_turn, principal}};
     // Independent dispatchers share only the home and authenticated turn.
     let home = tempfile::tempdir().unwrap();
