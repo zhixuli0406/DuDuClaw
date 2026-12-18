@@ -191,12 +191,17 @@ async fn tools_blocked_after_ask_in_same_turn() {
     }).await;
 }
 
-#[tokio::test]
-async fn concurrent_tool_is_refused_before_ask_claim_across_clients() {
-    // Keep the complete async state machine off nextest's 2 MiB test thread stack.
-    // The individual request futures are boxed below as well; both boundaries are
-    // required when the full workspace suite runs this test under nextest.
-    Box::pin(concurrent_tool_is_refused_before_ask_claim_across_clients_inner()).await;
+#[test]
+fn concurrent_tool_is_refused_before_ask_claim_across_clients() {
+    // Construct both the runtime and the async state machine on the crate's
+    // established 32 MiB test thread, never on nextest's 2 MiB caller thread.
+    crate::test_support::run_on_big_stack(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(concurrent_tool_is_refused_before_ask_claim_across_clients_inner());
+    });
 }
 
 async fn concurrent_tool_is_refused_before_ask_claim_across_clients_inner() {
