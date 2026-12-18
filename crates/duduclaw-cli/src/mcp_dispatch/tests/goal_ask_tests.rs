@@ -193,6 +193,13 @@ async fn tools_blocked_after_ask_in_same_turn() {
 
 #[tokio::test]
 async fn concurrent_tool_is_refused_before_ask_claim_across_clients() {
+    // Keep the complete async state machine off nextest's 2 MiB test thread stack.
+    // The individual request futures are boxed below as well; both boundaries are
+    // required when the full workspace suite runs this test under nextest.
+    Box::pin(concurrent_tool_is_refused_before_ask_claim_across_clients_inner()).await;
+}
+
+async fn concurrent_tool_is_refused_before_ask_claim_across_clients_inner() {
     use crate::mcp::ask_owner::{with_dispatch_barrier, tests::{serve, register_turn, in_turn, principal}};
     // Independent dispatchers share only the home and authenticated turn.
     let home = tempfile::tempdir().unwrap();
