@@ -53,13 +53,13 @@ async fn fixture(assigned: &str, goal: bool, status: &str) -> (tempfile::TempDir
 async fn list_and_call(home: &Path, dispatcher: &McpDispatcher, expected: bool) {
     let mut principal = make_principal(vec![Scope::Admin], false);
     principal.client_id = duduclaw_gateway::mcp_internal_key::INTERNAL_CLIENT_ID.into();
-    let listed = crate::mcp::visible_tools_for_principal(&principal, home, "dudu", true,
-        &duduclaw_core::ProcessLane::Explore, None).await;
+    let listed = Box::pin(crate::mcp::visible_tools_for_principal(&principal, home, "dudu", true,
+        &duduclaw_core::ProcessLane::Explore, None)).await;
     let visible = listed.iter().any(|tool| tool.name == "goal_ask");
     assert_eq!(visible, expected);
-    let result = dispatcher.dispatch_tool_call(&principal, &make_ns_ctx(false),
+    let result = Box::pin(dispatcher.dispatch_tool_call(&principal, &make_ns_ctx(false),
         &make_params("goal_ask", json!({"question":"要選哪一個？", "options":["甲"]})),
-        &json!(1)).await;
+        &json!(1))).await;
     let callable = result.get("error").is_none() && result["result"]["isError"] != true;
     assert_eq!(callable, visible, "{result}");
     let store = duduclaw_gateway::task_store::TaskStore::open(home).unwrap();
@@ -68,10 +68,10 @@ async fn list_and_call(home: &Path, dispatcher: &McpDispatcher, expected: bool) 
     if expected {
         assert_eq!(task.status, "needs_human");
         assert_eq!(task.pause_reason.as_deref(), Some("awaiting_reply"));
-        assert!(crate::mcp::visible_tools_for_principal(&principal, home, "dudu", true,
-            &duduclaw_core::ProcessLane::Explore, None).await.is_empty());
-        let denied = dispatcher.dispatch_tool_call(&principal, &make_ns_ctx(false),
-            &make_params("goal_ask", json!({"question":"再問一次"})), &json!(2)).await;
+        assert!(Box::pin(crate::mcp::visible_tools_for_principal(&principal, home, "dudu", true,
+            &duduclaw_core::ProcessLane::Explore, None)).await.is_empty());
+        let denied = Box::pin(dispatcher.dispatch_tool_call(&principal, &make_ns_ctx(false),
+            &make_params("goal_ask", json!({"question":"再問一次"})), &json!(2))).await;
         assert_eq!(denied["error"]["code"], -32003);
     }
 }
@@ -96,19 +96,14 @@ async fn goal_ask_only_in_goal_round() {
 
 #[tokio::test]
 async fn goal_ask_only_by_assignee() {
-    // Keep the complete async state machine off nextest's 2 MiB test thread stack.
-    Box::pin(goal_ask_only_by_assignee_inner()).await;
-}
-
-async fn goal_ask_only_by_assignee_inner() {
     for (assigned, expected) in [("other", false), ("dudu", true)] {
         let (home, dispatcher) = fixture(assigned, true, "in_progress").await;
         ISOLATED_CALL.scope(round(home.path(), Some("ask-task"), true), async {
-            assert!(!crate::mcp::goal_ask::allowed(home.path(), "other").await);
-            let operator = crate::mcp::goal_ask::handle(&json!({"question":"問題"}), home.path(),
-                crate::mcp::RecordActor::Operator("dudu")).await;
+            assert!(!Box::pin(crate::mcp::goal_ask::allowed(home.path(), "other")).await);
+            let operator = Box::pin(crate::mcp::goal_ask::handle(&json!({"question":"問題"}), home.path(),
+                crate::mcp::RecordActor::Operator("dudu"))).await;
             assert_eq!(operator["isError"], true);
-            list_and_call(home.path(), &dispatcher, expected).await;
+            Box::pin(list_and_call(home.path(), &dispatcher, expected)).await;
         }).await;
     }
 }
@@ -198,11 +193,6 @@ async fn tools_blocked_after_ask_in_same_turn() {
 
 #[tokio::test]
 async fn concurrent_tool_is_refused_before_ask_claim_across_clients() {
-    // The joined requests are already boxed below; box their enclosing state too.
-    Box::pin(concurrent_tool_is_refused_before_ask_claim_across_clients_inner()).await;
-}
-
-async fn concurrent_tool_is_refused_before_ask_claim_across_clients_inner() {
     use crate::mcp::ask_owner::{with_dispatch_barrier, tests::{serve, register_turn, in_turn, principal}};
     // Independent dispatchers share only the home and authenticated turn.
     let home = tempfile::tempdir().unwrap();
@@ -219,15 +209,15 @@ async fn concurrent_tool_is_refused_before_ask_claim_across_clients_inner() {
         with_dispatch_barrier(home.path(), "dudu", "ask_owner", async {
             entered.notify_one();
             proceed.notified().await;
-            asker.dispatch_tool_call(&principal(), &make_ns_ctx(false), &make_params("ask_owner",
-                json!({"question":"格式？","options":["文字","表格"],"default_option":0})), &json!(1)).await
+            Box::pin(asker.dispatch_tool_call(&principal(), &make_ns_ctx(false), &make_params("ask_owner",
+                json!({"question":"格式？","options":["文字","表格"],"default_option":0})), &json!(1))).await
         }).await.unwrap()
     }));
     let tool = Box::pin(async {
         entered.notified().await;
         let call = in_turn(home.path(), "dudu", &turn, None, async {
-            reader.dispatch_tool_call(&principal(), &make_ns_ctx(false),
-                &make_params("plan_get", json!({})), &json!(2)).await
+            Box::pin(reader.dispatch_tool_call(&principal(), &make_ns_ctx(false),
+                &make_params("plan_get", json!({})), &json!(2))).await
         });
         let out = call.await;
         assert_eq!(out["error"]["code"], -32003, "{out}");
