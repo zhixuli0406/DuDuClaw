@@ -45,6 +45,54 @@ pub(super) async fn webchat_command_gate(
     crate::channel_reply::check_command_access_gate(ctx, sid, user_id, content).await
 }
 
+/// Keep failsafe recovery on the authenticated WebChat connection when the
+/// employee cannot run. Never use the channel command handler's global resume.
+async fn local_safety_reply(
+    state: &WebChatState, cmd: &crate::chat_commands::ChatCommand,
+    user: &str, agent: &str, sid: &str, credential: Option<&crate::webchat::ChatCredential>,
+) -> Option<String> {
+    use crate::chat_commands::ChatCommand::{SafetyResume, SafetyStatus, SafetyStop, SafetyStopAll};
+
+    if !matches!(cmd, SafetyStop | SafetyStopAll | SafetyResume | SafetyStatus) {
+        return None;
+    }
+    let profile_unavailable = {
+        let registry = state.ctx.registry.read().await;
+        crate::entry_gate::resolve_and_check(&state.ctx.home_dir, &registry, agent).is_err()
+    };
+    if !profile_unavailable {
+        return None;
+    }
+    if is_widget_visitor(user)
+        || super::super::ag_ui::is_session(sid)
+        || !crate::scheduled_webchat::parse(sid).is_some_and(|(owner, selected)|
+            owner == webchat_owner_tag(user) && selected.is_none_or(|selected| selected == agent))
+        || !matches!(state.chat_credential_validity(credential, true).await,
+            crate::handlers::live_context::SocketValidity::Valid)
+        || state.authorize_turn(user, Some(agent), true).await.is_err()
+        || (cmd.requires_admin() && !webchat_command_admin(&state.user_db, user))
+        || matches!(cmd, SafetyStopAll)
+    {
+        return Some("此指令目前無法使用。".into());
+    }
+    let Some(failsafe) = &state.ctx.failsafe else {
+        return Some("安全控制目前無法使用。".into());
+    };
+    match cmd {
+        SafetyStop => {
+            failsafe.force_halt(sid, "local safety stop").await;
+            Some("已停止此對話。".into())
+        }
+        SafetyResume => {
+            // Resume only removes the existing local failsafe entry.
+            failsafe.resume(sid).await;
+            Some("已解除此對話的停止狀態。".into())
+        }
+        SafetyStatus => Some(format!("此對話安全狀態：{}", failsafe.get_level(sid).await)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "run_command_gate_tests.rs"]
 mod command_gate_tests;
@@ -217,8 +265,10 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
             // (`/status`) records who owns it (B5 session origin).
             let principal = &crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL;
             let mut command_generation = None;
-            let (reply, task) = match &cmd {
-                crate::chat_commands::ChatCommand::Assign(assign_cmd) => {
+            let local_reply = local_safety_reply(&state, &cmd, &auth_user, effective_agent_id, sid, credential.as_ref()).await;
+            let (reply, task) = match (&cmd, local_reply) {
+                (_, Some(reply)) => (reply, None),
+                (crate::chat_commands::ChatCommand::Assign(assign_cmd), None) => {
                     // Commands bypass the normal reply pipeline. Establish the
                     // authenticated conversation even when assignment is its
                     // first turn; a failed stamp still permits task creation,
@@ -239,7 +289,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                     ))).await;
                     (r.text, r.task)
                 }
-                crate::chat_commands::ChatCommand::Rules { .. } => (
+                (crate::chat_commands::ChatCommand::Rules { .. }, None) => (
                     principal
                         .scope(
                             auth_user.clone(),
@@ -255,7 +305,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                         .await,
                     None,
                 ),
-                _ => (
+                (_, None) => (
                     principal
                         .scope(
                             auth_user.clone(),

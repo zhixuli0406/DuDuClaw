@@ -380,7 +380,7 @@ fn import_refuses_unknown_schema_with_diff() {
     assert!(refusal.differences.contains(&Difference::Missing { object: "index".into(), name: "idx_cron_scoped_actor".into() }));
     assert!(refusal.differences.contains(&Difference::Changed { object: "table".into(), name: "cron_tasks".into(), missing_columns: vec!["scoped_by_user_id".into()] }));
     let message = refusal.to_string();
-    for expected in ["cron_tasks.db", "known catalogs (v1.79.3, v1.80.x, v1.82)", "closest (v1.80.x)",
+    for expected in ["cron_tasks.db", "known catalogs (v1.79.3, v1.80.x, v1.82, v1.89)", "closest (v1.80.x)",
         "missing index idx_cron_scoped_actor", "changed table cron_tasks (missing column scoped_by_user_id)"] {
         assert!(message.contains(expected), "{message}");
     }
@@ -460,6 +460,31 @@ fn import_accepts_v182_cron_without_importing_delivery_authority() {
     let proposals = extract(&request(SourceKind::AuthorityCronSqlite, "cron_tasks"), source(&file), None).unwrap();
     assert_eq!(proposals.len(), 1);
     assert!(!serde_json::to_string(&proposals).unwrap().contains("SECRET"));
+}
+
+#[test]
+fn cron_v189_catalog_imports_schedule_without_routed_authority() {
+    let request = request(SourceKind::AuthorityCronSqlite, "cron_tasks");
+    let schedule = "INSERT INTO cron_tasks(id,name,agent_id,cron,task,created_at,updated_at,notify_origin_proof)
+        VALUES('c','Daily','sales','0 9 * * *','report','then','then','PRIVATE-ORIGIN');";
+    let legacy = store(CRON_V182, schedule);
+    let current = store(CRON_V189, &format!(
+        "{schedule}
+         INSERT INTO cron_routed_sources_v1(cron_id,proof,created_at,generation)
+         VALUES('c','PRIVATE-ROUTE-PROOF','then',9);",
+    ));
+
+    let expected = extract(&request, source(&legacy), None).unwrap();
+    let actual = extract(&request, source(&current), None).unwrap();
+    assert_eq!(actual.len(), 1);
+    assert_eq!(serde_json::to_value(actual).unwrap(), serde_json::to_value(expected).unwrap());
+
+    Connection::open(current.path()).unwrap()
+        .execute_batch("DROP TRIGGER cron_routed_source_generation_v1;").unwrap();
+    assert_eq!(extract(&request, source(&current), None).err(), Some(Error::Schema));
+    let conn = Connection::open(current.path()).unwrap();
+    conn.execute_batch("DROP TABLE cron_routed_sources_v1;").unwrap();
+    assert_eq!(detect(&conn, Store::Cron, None).unwrap().version, SchemaVersion::V180);
 }
 
 #[test]

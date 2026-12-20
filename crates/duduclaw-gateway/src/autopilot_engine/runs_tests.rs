@@ -362,8 +362,9 @@ async fn webhook_pause_before_running_records_not_sent() {
     *engine.before_webhook_admission_hook.lock().unwrap() = Some(Box::new(move || {
         duduclaw_core::autonomy_gate::set_pause(&home, None, "test pause", "admin").unwrap();
     }));
-    engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), now()).await.unwrap();
-    engine.resume_runs_once(now()).await.unwrap();
+    // Webhook settlement checks lease expiry against the live clock.
+    engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), Utc::now()).await.unwrap();
+    engine.resume_runs_once(Utc::now()).await.unwrap();
 
     let run = h.run().await;
     assert!(engine.before_webhook_admission_hook.lock().unwrap().is_none());
@@ -2407,6 +2408,106 @@ async fn paused_replay_rejects_entire_mixed_workflow_and_external_origin() {
     let mut action = flow();
     action["screen"] = json!({});
     assert!(!runs::replayable(EventOrigin::gateway(), &rule, "task_created", &action, &fields()));
+}
+
+#[tokio::test]
+async fn paused_task_history_survives_failed_write_and_restart_before_notice() {
+    let h = Harness::new();
+    let (registry, _users, owner) = rm138_account(&h).await;
+    let mut rule = h.rule(json!({"type":"steps","steps":[
+        {"type":"create_task","target_agent":"plain","title":"Review","description":"Review {{task.title}}"}
+    ]})).await;
+    assert!(h.store.remove_rule(&rule.id).await.unwrap());
+    rule.created_by_user_id = Some(owner);
+    h.store.insert_rule(&rule).await.unwrap();
+    h.acquire();
+    duduclaw_core::autonomy_gate::set_pause(&h.home, Some("plain"), "test", "admin").unwrap();
+    let engine = h.approval_engine().with_registry(registry.clone());
+    engine.start_run(EventOrigin::gateway(), &rule, "task_created", &fields(), now()).await.unwrap();
+    let run = h.run().await;
+    assert_eq!(run.state, "deferred");
+    let step_id = format!("run:{}:step:0", run.run_id);
+    let outcome_id = format!("run:{}:outcome", run.run_id);
+    let conn = rusqlite::Connection::open(
+        duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db"),
+    ).unwrap();
+
+    // The separate task receipt survives a failed step transaction.
+    conn.execute_batch("CREATE TRIGGER reject_task_history BEFORE INSERT ON autopilot_history
+        WHEN NEW.result='step_done' BEGIN SELECT RAISE(ABORT,'injected history failure'); END;").unwrap();
+    duduclaw_core::autonomy_gate::resume(&h.home, Some("plain")).unwrap();
+    engine.resume_runs_once(now() + ChronoDuration::minutes(1)).await.unwrap();
+    drop(engine);
+    let receipt = h.tasks.autopilot_task_receipt(&run.run_id, 0).await.unwrap().unwrap();
+    let interrupted = h.run().await;
+    assert_eq!(interrupted.state, crate::autopilot_store::RUN_RUNNING);
+    assert!(interrupted.outcome.is_none() && !interrupted.notice_pending);
+    let steps = h.store.list_run_steps(&run.run_id).await.unwrap();
+    assert_eq!(steps[0].state, STEP_RUNNING);
+    assert!(steps[0].finished_at.is_none());
+    assert!(!h.store.list_history(None, 100).await.unwrap().iter()
+        .any(|row| row.id == step_id || row.id == outcome_id));
+
+    // Interrupt the first post-commit notice, then reopen from the durable state.
+    conn.execute_batch("DROP TRIGGER reject_task_history;
+        CREATE TRIGGER reject_outcome BEFORE INSERT ON autopilot_history
+        WHEN NEW.result='completed' AND EXISTS (
+            SELECT 1 FROM autopilot_history WHERE result='step_done' AND rule_id=NEW.rule_id)
+        BEGIN SELECT RAISE(ABORT,'injected notice failure'); END;").unwrap();
+    let reopen = || {
+        let (_, rx) = tokio::sync::broadcast::channel(16);
+        AutopilotEngine::new(h.home.clone(), Arc::new(AutopilotStore::open(&h.home).unwrap()),
+            Arc::new(TaskStore::open(&h.home).unwrap()), Some(h.mq.clone()), rx)
+            .with_registry(registry.clone())
+    };
+    // Reopening the engine keeps the process owner. Equality is still a live lease.
+    let expiry = now() + ChronoDuration::minutes(1)
+        + ChronoDuration::seconds(crate::autopilot_store::RUN_LEASE_SECS);
+    assert_eq!(interrupted.lease_owner.as_deref(), Some(runs::lease_owner()));
+    assert_eq!(interrupted.lease_until, Some(run_ts(expiry)));
+    reopen().resume_runs_once(expiry).await.unwrap();
+    assert_eq!(h.run().await, interrupted);
+    assert_eq!(h.store.list_run_steps(&run.run_id).await.unwrap(), steps);
+    assert_eq!(h.tasks.autopilot_task_receipt(&run.run_id, 0).await.unwrap().as_ref(), Some(&receipt));
+    assert!(!h.store.list_history(None, 100).await.unwrap().iter()
+        .any(|row| row.id == step_id || row.id == outcome_id));
+
+    let recovered_at = now() + ChronoDuration::seconds(121);
+    reopen().resume_runs_once(recovered_at).await.unwrap();
+    let committed = h.run().await;
+    assert_eq!(committed.state, RUN_SETTLED);
+    assert!(committed.lease_owner.is_none() && committed.lease_until.is_none());
+    assert_eq!(committed.outcome.as_deref(), Some("completed"));
+    assert!(committed.notice_pending);
+    let history = h.store.list_history(None, 100).await.unwrap();
+    assert!(history.iter().any(|row| row.id == step_id && row.result == "step_done"));
+    assert!(!history.iter().any(|row| row.id == outcome_id));
+    conn.execute_batch("DROP TRIGGER reject_outcome;").unwrap();
+
+    for seconds in [122, 123] {
+        reopen().resume_runs_once(now() + ChronoDuration::seconds(seconds)).await.unwrap();
+        let settled = h.assert_outcome("completed", 0).await;
+        assert_eq!(settled.run_id, run.run_id);
+        assert!(!settled.notice_pending);
+        let steps = h.store.list_run_steps(&run.run_id).await.unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].state, STEP_DONE);
+        assert_eq!(steps[0].detail.as_deref(), Some(receipt.detail().as_str()));
+        assert_eq!(steps[0].finished_at, Some(run_ts(recovered_at)));
+        let rows = h.store.list_history(None, 100).await.unwrap();
+        let done: Vec<_> = rows.iter().filter(|row| row.id == step_id).collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].rule_id, run.rule_id);
+        assert_eq!(done[0].rule_name, run.rule_name);
+        assert_eq!(done[0].triggered_at, run_ts(recovered_at));
+        assert_eq!(done[0].result, "step_done");
+        assert_eq!(done[0].details, steps[0].detail);
+        let tasks = h.tasks.list_tasks(None, Some("plain"), None).await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, receipt.task_id);
+        assert_eq!(h.tasks.autopilot_task_receipt(&run.run_id, 0).await.unwrap().as_ref(), Some(&receipt));
+        assert_eq!(h.store.get_rule(&rule.id).await.unwrap().unwrap().trigger_count, 1);
+    }
 }
 
 #[tokio::test]

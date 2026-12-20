@@ -695,6 +695,10 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
+            Self::new_with_acl(|_| ()).await.0
+        }
+
+        async fn new_with_acl<T>(prepare_accounts: impl FnOnce(&Path) -> T) -> (Self, T) {
             let home = tempfile::tempdir().unwrap();
             let fake = chat::start_fake().await;
             let sa = chat::service_account(&fake, APP);
@@ -707,6 +711,8 @@ mod tests {
                 &chat::googlechat_section(home.path(), "111111111", &sa),
             );
             chat::install_googlechat_routes(home.path(), &[(APP, ADDRESS, AGENT), (APP, OTHER_TOPIC, AGENT)]);
+            // All fixture grants must exist before the host captures the route's ACL generation.
+            let prepared = prepare_accounts(home.path());
             let ctx = e2e_tests::reply_ctx(home.path()).await;
             let route = channel_routes::admit(&ctx, "googlechat", APP, ADDRESS, SENDER)
                 .await
@@ -747,13 +753,13 @@ mod tests {
             row.on_behalf_of = Some(format!("user:{human}"));
             store.insert(&row).await.unwrap();
             assert_eq!(store.routed_source_generation(&row).await.unwrap(), Some(1));
-            Self {
+            (Self {
                 home,
                 ctx,
                 fake,
                 store,
                 row,
-            }
+            }, prepared)
         }
 
         fn launch(&self) -> Launch {
@@ -813,8 +819,30 @@ mod tests {
 
     #[tokio::test]
     async fn cron_member_run_now_acknowledges_actual_exact_route_and_deduplicates() {
-        let f = Fixture::new().await;
+        let (f, wrong_id) = Fixture::new_with_acl(|home| {
+            let users = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+            let wrong = users.create_user(
+                "another-member@example.test",
+                "Another member",
+                "Synthetic-Pass-12345",
+                duduclaw_auth::UserRole::Employee,
+            ).unwrap();
+            users.bind_agent(&wrong.id, AGENT, duduclaw_auth::AccessLevel::Operator).unwrap();
+            wrong.id
+        }).await;
         let home = f.home.path();
+        // The member gate reads the gateway default even for a specialist.
+        // Give the fixture a real Main distinct from the scheduled employee.
+        std::fs::write(home.join("config.toml"), "[general]\ndefault_agent='main'\n").unwrap();
+        crate::trigger_route::tests::write_agent(
+            &home.join("agents"), "main", "Main", "", "main", "",
+        );
+        {
+            let mut registry = f.ctx.registry.write().await;
+            registry.scan().await.unwrap();
+            assert_eq!(registry.main_agent().unwrap().config.agent.name, "main");
+            assert_eq!(registry.get(AGENT).unwrap().config.agent.role, duduclaw_core::types::AgentRole::Specialist);
+        }
         let user = f
             .row
             .on_behalf_of
@@ -826,21 +854,11 @@ mod tests {
             crate::review_evidence::audience::trusted_dashboard_principal(home, user).unwrap();
         assert!(!member.is_admin());
         assert!(member.has_agent_access(AGENT, duduclaw_auth::AccessLevel::Operator));
-        let wrong = duduclaw_auth::UserDb::new(&home.join("users.db"))
-            .unwrap()
-            .create_user(
-                "another-member@example.test",
-                "Another member",
-                "Synthetic-Pass-12345",
-                duduclaw_auth::UserRole::Employee,
-            )
-            .unwrap();
-        duduclaw_auth::UserDb::new(&home.join("users.db"))
-            .unwrap()
-            .bind_agent(&wrong.id, AGENT, duduclaw_auth::AccessLevel::Operator)
-            .unwrap();
         let wrong =
-            crate::review_evidence::audience::trusted_dashboard_principal(home, &wrong.id).unwrap();
+            crate::review_evidence::audience::trusted_dashboard_principal(home, &wrong_id).unwrap();
+        assert_ne!(wrong.user_id, member.user_id);
+        assert!(!wrong.is_admin());
+        assert!(wrong.has_agent_access(AGENT, duduclaw_auth::AccessLevel::Operator));
 
         let handler = crate::handlers::MethodHandler::new(home.to_path_buf()).await;
         handler.registry().write().await.scan().await.unwrap();
@@ -865,6 +883,13 @@ mod tests {
             manual,
             crate::protocol::WsFrame::Response { ok: false, .. }
         ));
+        let (launch_proof, launch_route) = origin::verify_scheduled_route(
+            home, AGENT, RECIPIENT, f.row.notify_origin_proof.as_deref(),
+        ).expect("the foreign Operator fixture must not stale the original proof");
+        assert_eq!(launch_route.transport_subject(), ("googlechat", APP, ADDRESS, SENDER));
+        assert_eq!(launch_proof.user_id, member.user_id);
+        assert!(launch_route.session_current(&f.ctx, &launch_proof.session, &launch_proof.generation).await);
+
         let params = serde_json::json!({"id":f.row.id, "request_id":"stable-click"});
         let before = handler
             .handle_scoped_cron("cron.run_now", params.clone(), &wrong)
@@ -1184,12 +1209,117 @@ mod tests {
         }
     }
 
+    async fn configure_distinct_main(f: &Fixture) {
+        const MAIN: &str = "main";
+        crate::trigger_route::tests::write_agent(
+            &f.home.path().join("agents"), MAIN, MAIN, "", "main", "",
+        );
+        std::fs::write(f.home.path().join("config.toml"), "[general]\ndefault_agent='main'\n").unwrap();
+        let mut registry = f.ctx.registry.write().await;
+        registry.scan().await.unwrap();
+        assert!(registry.get(MAIN).is_some_and(|agent| {
+            agent.config.agent.role == duduclaw_core::types::AgentRole::Main
+        }));
+        assert!(registry.get(AGENT).is_some_and(|agent| {
+            agent.config.agent.role == duduclaw_core::types::AgentRole::Specialist
+        }));
+        let member = f.row.on_behalf_of.as_deref().unwrap().strip_prefix("user:").unwrap();
+        let users = crate::decision_notify::open_user_db_read_only(f.home.path()).unwrap().unwrap();
+        assert_eq!(users.get_user(member).unwrap().unwrap().role, duduclaw_auth::UserRole::Employee);
+    }
+
+    async fn report_cron_preflight(f: &Fixture) {
+        let home = f.home.path();
+        let default = match crate::webchat::access::gateway_default_id(home).await {
+            Ok(value) if value == "main" && value != f.row.agent_id => "distinct_main",
+            Ok(_) => "unexpected_default",
+            Err(_) => "default_unreadable",
+        };
+        let registry = f.ctx.registry.read().await;
+        let host_target = super::super::scoped_cron_target_allowed(&registry, &f.row.agent_id);
+        let main_gate = if let Some(agent) = registry.get(&f.row.agent_id) {
+            crate::on_behalf_of::access::check_loaded_main_target(
+                home, f.row.on_behalf_of.as_deref(), agent,
+            ).await.is_ok()
+        } else {
+            false
+        };
+        drop(registry);
+        let launch_source = source(home, &f.store, &f.row).await;
+        let (source_code, target_code) = match launch_source {
+            Ok((proof, route)) => {
+                let valid = crate::googlechat::prepare_scheduled_route_delivery(
+                    &f.ctx, &route, &proof.generation,
+                ).await.is_some();
+                ("source_current", if valid { "target_current" } else { "target_refused" })
+            }
+            Err(_) => ("source_refused", "not_checked"),
+        };
+        eprintln!("cron75080 preflight default={default} host_target={host_target} main_gate={main_gate} {source_code} {target_code}");
+    }
+
+    async fn report_cron_slot(f: &Fixture, launch: &Launch, pass: usize, invocations: usize) {
+        let Trigger::Slot(slot) = &launch.trigger else { return; };
+        let key = slot.timestamp().to_string();
+        let row = f.store.get(&f.row.id).await.ok().flatten();
+        let schedule = match row.as_ref().and_then(|row| row.last_status.as_deref()) {
+            None if row.is_some() => "schedule_unset",
+            Some("success") => "schedule_success",
+            Some("failure") => "schedule_failed",
+            Some("skipped") if row.as_ref().and_then(|row| row.last_error.as_deref())
+                == Some("主代理僅管理員可以使用。") => "main_gate_refused",
+            Some("skipped") if row.as_ref().and_then(|row| row.last_error.as_deref())
+                == Some(super::super::SCOPED_SCHEDULE_SKIPPED) => "cadence_refused",
+            Some("skipped") => "schedule_skipped",
+            _ => "schedule_unclassified",
+        };
+        let enabled = row.as_ref().is_some_and(|row| row.enabled);
+        let Ok(conn) = sessions(f.home.path(), OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+            eprintln!("cron75080 pass={pass} invocations={invocations} {schedule} enabled={enabled} receipt_unreadable");
+            return;
+        };
+        let occurrence = conn.query_row(
+            "SELECT state,attempts,body IS NOT NULL,ticket IS NOT NULL
+             FROM routed_cron_occurrences_v1 WHERE cron_id=?1 AND trigger_kind='slot' AND trigger_key=?2",
+            params![f.row.id, key], |row| Ok((
+                match row.get::<_, String>(0)?.as_str() {
+                    "running" => "running", "ready" => "ready", "attempting" => "attempting",
+                    "sent" => "sent", "uncertain" => "uncertain", "review" => "review",
+                    _ => "invalid",
+                },
+                row.get::<_, i64>(1)?, row.get::<_, bool>(2)?, row.get::<_, bool>(3)?,
+            )),
+        );
+        let occurrence = match occurrence {
+            Ok((state, attempts, body, ticket)) => format!("{state}/{attempts}/body={body}/ticket={ticket}"),
+            Err(rusqlite::Error::QueryReturnedNoRows) => "absent".into(),
+            Err(_) => "unreadable".into(),
+        };
+        let execution_count = conn.query_row(
+            "SELECT COUNT(*) FROM routed_cron_execution_v1
+             WHERE cron_id=?1 AND trigger_kind='slot' AND trigger_key=?2",
+            params![f.row.id, key], |row| row.get::<_, i64>(0),
+        ).ok();
+        let origin_matches = origin::verify_scheduled_route(
+            f.home.path(), AGENT, RECIPIENT, f.row.notify_origin_proof.as_deref(),
+        ).ok().and_then(|(proof, _)| conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM routed_cron_execution_v1
+             WHERE cron_id=?1 AND trigger_kind='slot' AND trigger_key=?2
+                AND origin_session=?3 AND origin_generation=?4)",
+            params![f.row.id, key, proof.session, proof.generation],
+            |row| row.get::<_, bool>(0),
+        ).ok());
+        eprintln!("cron75080 pass={pass} invocations={invocations} {schedule} enabled={enabled} occurrence={occurrence} execution_count={execution_count:?} origin_matches={origin_matches:?}");
+    }
+
     #[tokio::test]
     async fn cron_same_slot_launches_once_and_sends_to_the_original_thread() {
         let f = Fixture::new().await;
+        configure_distinct_main(&f).await;
+        report_cron_preflight(&f).await;
         let invoke = Invoker(AtomicUsize::new(0));
         let launch = f.launch();
-        for _ in 0..2 {
+        for pass in 1..=2 {
             LAUNCH
                 .scope(
                     launch.clone(),
@@ -1202,6 +1332,7 @@ mod tests {
                     )),
                 )
                 .await;
+            report_cron_slot(&f, &launch, pass, invoke.0.load(Ordering::SeqCst)).await;
         }
         assert_eq!(invoke.0.load(Ordering::SeqCst), 1);
         let calls = chat::chat_calls(&f.fake);

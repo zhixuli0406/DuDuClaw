@@ -225,11 +225,62 @@ mod tests {
     }
 
     // Google Chat identities use users/<digits>, including in fixtures.
-    fn bind(home: &Path, channel_user: &str, role: duduclaw_auth::UserRole) {
+    fn bind(home: &Path, channel_user: &str, role: duduclaw_auth::UserRole) -> String {
         let db = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
         let email = format!("{}@test.local", channel_user.replace('/', "-"));
         let user = db.create_user(&email, channel_user, "StaffPass-12345", role).unwrap();
         db.bind_channel_identity(&user.id, "googlechat", channel_user, true).unwrap();
+        user.id
+    }
+
+    const COMMAND_APP: &str = "commands@example.test";
+    const COMMAND_AGENT: &str = "agent-a";
+
+    async fn bind_command_routes(ctx: &ReplyContext, principals: &[(&str, &str, &str)]) {
+        let home = &ctx.home_dir;
+        crate::trigger_route::tests::write_agent(
+            &home.join("agents"), COMMAND_AGENT, "Command employee", "", "specialist", "",
+        );
+        ctx.registry.write().await.scan().await.unwrap();
+        let db = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+        let bindings: Vec<_> = principals.iter().map(|&(sender, user, session)| {
+            db.bind_agent(user, COMMAND_AGENT, duduclaw_auth::AccessLevel::Operator).unwrap();
+            ("googlechat", COMMAND_APP, session, sender, user, COMMAND_AGENT)
+        }).collect();
+        let (plan, digest) = crate::channel_routes::fixture_plan(home, "verified-command-actors", &bindings);
+        crate::channel_routes::apply(home, &plan, &digest).unwrap();
+    }
+
+    async fn seed_command_history(
+        ctx: &ReplyContext, session: &str, sender: &str,
+    ) -> (crate::channel_routes::InboundRoute, String) {
+        let route = crate::channel_reply::entry_gate_test_helpers::require_fixture_route(
+            ctx, "googlechat", COMMAND_APP, session, sender, COMMAND_AGENT,
+        ).await;
+        let local = route.open_turn_session(ctx, session).await.unwrap().id;
+        assert_ne!(local, session);
+        ctx.session_manager.append_message(&local, "user", sender, 1).await.unwrap();
+        (route, local)
+    }
+
+    async fn reset_routed(
+        ctx: &ReplyContext, route: Option<crate::channel_routes::InboundRoute>,
+        sender: &str, conversation: &str, shared: bool,
+    ) -> String {
+        let command = CommandOrigin {
+            gate_session: if shared { "googlechat:spaces/A" } else { conversation },
+            command_session: conversation,
+            ..origin(sender, "/new", shared)
+        };
+        crate::channel_routes::scope(route, handle_gated_command(
+            &ChatCommand::New, ctx, &command, COMMAND_AGENT,
+        )).await
+    }
+
+    async fn assert_history(ctx: &ReplyContext, local: &str, sender: &str) {
+        let messages = ctx.session_manager.get_messages(local).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, sender);
     }
 
     fn origin<'a>(sender: &'a str, text: &'a str, shared: bool) -> CommandOrigin<'a> {
@@ -266,30 +317,80 @@ mod tests {
 
     #[tokio::test]
     async fn non_admin_in_space_is_refused_admin_and_manager_allowed() {
+        const THREAD: &str = "googlechat:spaces/A:thread:spaces/A/threads/T";
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
-        bind(dir.path(), "users/101", duduclaw_auth::UserRole::Employee);
-        bind(dir.path(), "users/102", duduclaw_auth::UserRole::Admin);
-        bind(dir.path(), "users/103", duduclaw_auth::UserRole::Manager);
+        let employee = bind(dir.path(), "users/101", duduclaw_auth::UserRole::Employee);
+        let admin = bind(dir.path(), "users/102", duduclaw_auth::UserRole::Admin);
+        let manager = bind(dir.path(), "users/103", duduclaw_auth::UserRole::Manager);
+        bind_command_routes(&ctx, &[
+            ("users/101", &employee, THREAD),
+            ("users/102", &admin, THREAD),
+            ("users/103", &manager, THREAD),
+        ]).await;
+        let (employee_route, employee_session) = seed_command_history(&ctx, THREAD, "users/101").await;
+        let (admin_route, admin_session) = seed_command_history(&ctx, THREAD, "users/102").await;
+        let (manager_route, manager_session) = seed_command_history(&ctx, THREAD, "users/103").await;
         for text in ["/new", "/reset", "/compact"] {
             assert_eq!(run(&ctx, text, "users/101", true).await, GROUP_RESET_REFUSED);
             assert_eq!(run(&ctx, text, "users/104", true).await, GROUP_RESET_REFUSED);
             assert_eq!(run(&ctx, text, "", true).await, GROUP_RESET_REFUSED);
         }
-        for who in ["users/102", "users/103"] {
-            let reply = run(&ctx, "/new", who, true).await;
-            assert!(reply.starts_with('✅'), "{who}: {reply}");
-        }
+        assert_eq!(
+            reset_routed(&ctx, Some(employee_route), "users/101", THREAD, true).await,
+            GROUP_RESET_REFUSED,
+        );
+        // This is the common command's local transaction, separate from the
+        // Google Chat adapter's shared-thread receipt reset.
+        let reply = reset_routed(&ctx, Some(admin_route), "users/102", THREAD, true).await;
+        assert!(reply.starts_with('✅'), "users/102: {reply}");
+        assert!(ctx.session_manager.turn_generation(&admin_session).await.unwrap().is_none());
+        assert_history(&ctx, &manager_session, "users/103").await;
+        let reply = reset_routed(&ctx, Some(manager_route), "users/103", THREAD, true).await;
+        assert!(reply.starts_with('✅'), "users/103: {reply}");
+        assert!(ctx.session_manager.turn_generation(&manager_session).await.unwrap().is_none());
+        assert_history(&ctx, &employee_session, "users/101").await;
+        assert!(ctx.session_manager.turn_generation(THREAD).await.unwrap().is_none());
         // Other commands are not affected by the rule.
         assert_ne!(run(&ctx, "/help", "users/101", true).await, GROUP_RESET_REFUSED);
     }
 
     #[tokio::test]
     async fn one_to_one_member_may_reset_own_conversation() {
+        const OWN: &str = "googlechat:spaces/A";
+        const OTHER: &str = "googlechat:spaces/B";
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
-        let reply = run(&ctx, "/new", "users/101", false).await;
+        let member = bind(dir.path(), "users/101", duduclaw_auth::UserRole::Employee);
+        let other = bind(dir.path(), "users/104", duduclaw_auth::UserRole::Employee);
+        bind_command_routes(&ctx, &[
+            ("users/101", &member, OWN),
+            ("users/104", &other, OTHER),
+        ]).await;
+        let (route, local) = seed_command_history(&ctx, OWN, "users/101").await;
+        let (_, foreign) = seed_command_history(&ctx, OTHER, "users/104").await;
+
+        for (proof, conversation) in [(None, OWN), (Some(route.clone()), OTHER)] {
+            let reply = reset_routed(&ctx, proof, "users/101", conversation, false).await;
+            assert!(!reply.starts_with('✅'), "{reply}");
+        }
+        assert_history(&ctx, &local, "users/101").await;
+        assert_history(&ctx, &foreign, "users/104").await;
+
+        let reply = reset_routed(&ctx, Some(route.clone()), "users/101", OWN, false).await;
         assert!(reply.starts_with('✅'), "{reply}");
+        assert!(ctx.session_manager.turn_generation(&local).await.unwrap().is_none());
+        assert_history(&ctx, &foreign, "users/104").await;
+
+        let (replacement, replacement_id) = seed_command_history(&ctx, OWN, "users/101").await;
+        duduclaw_auth::UserDb::new(&dir.path().join("users.db")).unwrap()
+            .unbind_channel_identity("googlechat", "users/101").unwrap();
+        assert!(!replacement.current(&ctx).await);
+        let reply = reset_routed(&ctx, Some(replacement), "users/101", OWN, false).await;
+        assert!(!reply.starts_with('✅'), "{reply}");
+        assert_history(&ctx, &replacement_id, "users/101").await;
+        assert_history(&ctx, &foreign, "users/104").await;
+        assert!(ctx.session_manager.turn_generation(OWN).await.unwrap().is_none());
     }
 
     #[tokio::test]

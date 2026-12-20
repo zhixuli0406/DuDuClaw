@@ -624,6 +624,27 @@ pub(crate) fn mint_discord_goal(
     }, route)
 }
 
+/// Record the route of an already admitted private turn for Owner ask.
+pub(crate) fn mint_owner_question_route(
+    home: &Path, route: &crate::channel_routes::InboundRoute, generation: &str,
+) -> Result<String, String> {
+    let (channel, _, address, sender) = route.transport_subject();
+    let recipient = duduclaw_core::recipient_policy::normalize_recipient(address)
+        .filter(|_| !generation.is_empty())
+        .ok_or("owner question route is incomplete")?;
+    mint_with_route(home, OriginProof {
+        id: String::new(),
+        agent: route.agent().into(),
+        recipient,
+        user_id: route.scoped_takeover_person().into(),
+        channel: channel.into(),
+        channel_user_id: sender.into(),
+        session: route.session_id(),
+        generation: generation.into(),
+        minted_at: 0,
+    }, route)
+}
+
 fn mint_with_route(
     home: &Path, mut proof: OriginProof, route: &crate::channel_routes::InboundRoute,
 ) -> Result<String, String> {

@@ -173,6 +173,13 @@ pub enum RunInsertOutcome {
     CircuitDeferred,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepCompletion {
+    NotApplied,
+    NeedsHistory,
+    TaskHistoryRecorded,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunNext {
     Continue { step_index: i64 },
@@ -492,16 +499,25 @@ impl AutopilotStore {
         &self, run_id: &str, lease_owner: &str, step_index: i64, step_state: &str,
         detail: Option<&str>, queue_message_id: Option<&str>, next: RunNext, now: DateTime<Utc>,
     ) -> Result<bool, String> {
+        Ok(self.complete_step_with_history(run_id, lease_owner, step_index, step_state, detail,
+            queue_message_id, next, now).await? != StepCompletion::NotApplied)
+    }
+
+    pub(crate) async fn complete_step_with_history(
+        &self, run_id: &str, lease_owner: &str, step_index: i64, step_state: &str,
+        detail: Option<&str>, queue_message_id: Option<&str>, next: RunNext, now: DateTime<Utc>,
+    ) -> Result<StepCompletion, String> {
         if !matches!(step_state, STEP_DONE | STEP_FAILED | STEP_SKIPPED) {
             return Err("invalid completed step state".into());
         }
         let conn = self.conn.lock().await;
         in_immediate_tx(&conn, "complete step", |conn| {
-            let count: Option<i64> = conn.query_row("SELECT step_count FROM autopilot_runs
-                WHERE run_id=?1 AND step_index=?2 AND state='running' AND lease_owner=?3 AND lease_until>=?4",
-                params![run_id, step_index, lease_owner, run_ts(now)], |r| r.get(0))
+            let leased = conn.query_row("SELECT r.step_count, s.step_type='create_task' AND s.dispatch_id IS NULL
+                FROM autopilot_runs r JOIN autopilot_run_steps s ON s.run_id=r.run_id AND s.step_index=r.step_index
+                WHERE r.run_id=?1 AND r.step_index=?2 AND r.state='running' AND r.lease_owner=?3 AND r.lease_until>=?4",
+                params![run_id, step_index, lease_owner, run_ts(now)], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))
                 .optional().map_err(|e| format!("check step lease: {e}"))?;
-            let Some(count) = count else { return Ok(false); };
+            let Some((count, direct_task)) = leased else { return Ok(StepCompletion::NotApplied); };
             let (state, index, next_at, outcome, run_detail) = match next {
                 RunNext::Continue { step_index } => (RUN_PENDING, step_index, None, None, None),
                 RunNext::Wait { step_index, next_at } => (RUN_WAITING, step_index, Some(run_ts(next_at)), None, None),
@@ -513,7 +529,7 @@ impl AutopilotStore {
                 queue_message_id=?4 WHERE run_id=?5 AND step_index=?6 AND state='running'",
                 params![step_state, now, detail, queue_message_id, run_id, step_index])
                 .map_err(|e| format!("complete run step: {e}"))?;
-            if n == 0 { return Ok(false); }
+            if n == 0 { return Ok(StepCompletion::NotApplied); }
             let n = conn.execute("UPDATE autopilot_runs SET state=?1, step_index=?2, next_at=?3,
                 outcome=?4, detail=?5, lease_owner=NULL, lease_until=NULL, updated_at=?6,
                 notice_pending=CASE WHEN ?1='settled' THEN 1 ELSE notice_pending END,
@@ -523,7 +539,13 @@ impl AutopilotStore {
                 params![state, index, next_at, outcome, run_detail, now, run_id, lease_owner, step_index])
                 .map_err(|e| format!("advance run: {e}"))?;
             if n != 1 { return Err("run transition lost after completing step".into()); }
-            Ok(true)
+            // Only a direct task has a durable receipt that recovery can reconcile
+            // if this transaction rolls back. Never reopen a one-shot effect.
+            if direct_task && step_state == STEP_DONE {
+                record_task_completion(conn, run_id, step_index, &now, detail)?;
+                return Ok(StepCompletion::TaskHistoryRecorded);
+            }
+            Ok(StepCompletion::NeedsHistory)
         })
     }
 
@@ -704,6 +726,25 @@ impl AutopilotStore {
             .map_err(|e| format!("append step history: {e}"))?;
         Ok(())
     }
+}
+
+// Use the same connection and frozen rule fields as the step transition.
+fn record_task_completion(
+    conn: &Connection, run_id: &str, step_index: i64, now: &str, detail: Option<&str>,
+) -> Result<(), String> {
+    let id = format!("run:{run_id}:step:{step_index}");
+    conn.execute("INSERT INTO autopilot_history (id,rule_id,rule_name,triggered_at,result,details)
+        SELECT ?1,rule_id,rule_name,?2,'step_done',?3 FROM autopilot_runs WHERE run_id=?4
+        ON CONFLICT(id) DO NOTHING", params![id, now, detail, run_id])
+        .map_err(|e| format!("record task step history: {e}"))?;
+    let matches: bool = conn.query_row("SELECT EXISTS(
+        SELECT 1 FROM autopilot_history h JOIN autopilot_runs r ON r.run_id=?4
+        WHERE h.id=?1 AND h.rule_id=r.rule_id AND h.rule_name=r.rule_name
+        AND h.triggered_at=?2 AND h.result='step_done' AND h.details IS ?3)",
+        params![id, now, detail, run_id], |r| r.get(0))
+        .map_err(|e| format!("verify task step history: {e}"))?;
+    if !matches { return Err("task step history mismatch".into()); }
+    Ok(())
 }
 
 fn count_unsettled(conn: &Connection, rule_id: Option<&str>) -> Result<i64, String> {

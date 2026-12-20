@@ -86,18 +86,76 @@ async fn broken_settings_keep_management_commands_available() {
             assert!(crate::webchat::entry::check(&state, &admin, "worker", "webchat:exempt", &admin, text, false, "entry").await.is_ok(), "{text}");
         }
         // Exercise the real command handlers as well as exemption classification.
+        let owner_tag = crate::webchat::webchat_owner_tag(&admin);
+        let session = format!("webchat:webchat:{owner_tag}:exempt#agent:worker");
         for text in ["!STOP", "!RESUME", "/help"] {
-            let frame = turn(&state, &admin, "webchat:exempt", text, false).await;
+            let frame = turn(&state, &admin, &session, text, false).await;
             assert_eq!(frame["type"], "assistant_done", "{text}: {frame}");
             assert!(!frame.to_string().contains("model_provider_mismatch"));
             assert!(!frame.to_string().contains("agent_config_unreadable"));
         }
-        let frame = turn(&state, &admin, "webchat:stop-with-file", "!STOP", true).await;
+        let session = format!("webchat:webchat:{owner_tag}:stop-with-file#agent:worker");
+        let frame = turn(&state, &admin, &session, "!STOP", true).await;
         assert_eq!(frame["type"], "error", "the file refusal is still reported");
-        assert!(state.ctx.failsafe.as_ref().unwrap().get_state("webchat:stop-with-file").await.is_some());
+        assert!(state.ctx.failsafe.as_ref().unwrap().get_state(&session).await.is_some());
         assert_no_saved_attachments(home.path());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unreadable_profile_limits_webchat_safety_to_the_owned_local_scope() {
+    use duduclaw_security::failsafe::FailsafeLevel::{L0Normal, L4Halted};
+
+    let (home, ctx, _runtime, calls) = misaligned_worker("").await;
+    let (state, admin) = state(ctx);
+    let owner_tag = crate::webchat::webchat_owner_tag(&admin);
+    let sid = format!("webchat:webchat:{owner_tag}:local-safety#agent:worker");
+    let other = format!("webchat:webchat:{owner_tag}:other#agent:worker");
+    let profile = home.path().join("agents/worker/agent.toml");
+    let broken = "[runtime # synthetic-profile-secret";
+    std::fs::write(&profile, broken).unwrap();
+    let before = crate::model_call_probe::calls();
+    let failsafe = state.ctx.failsafe.as_ref().unwrap();
+
+    let stopped = turn(&state, &admin, &sid, "!STOP", false).await;
+    assert_eq!(stopped["content"], "已停止此對話。");
+    assert_eq!(failsafe.get_level(&sid).await, L4Halted);
+    failsafe.force_halt(&sid, "/private/example secret original text").await;
+    failsafe.force_halt("__global__", "existing global halt").await;
+    failsafe.force_halt(&other, "existing other halt").await;
+    let status = turn(&state, &admin, &sid, "!STATUS", false).await;
+    assert_eq!(status["content"], "此對話安全狀態：L4 (Halted)");
+
+    for invalid in ["discord:42", "webchat:webchat:ffffffffffff:other"] {
+        failsafe.force_halt(invalid, "unrelated scope").await;
+        let refused = turn(&state, &admin, invalid, "!RESUME", false).await;
+        assert_eq!(refused["content"], "此指令目前無法使用。");
+        assert_eq!(failsafe.get_level(invalid).await, L4Halted);
+    }
+    let all = turn(&state, &admin, &sid, "!STOP ALL", false).await;
+    assert_eq!(all["content"], "此指令目前無法使用。");
+    let resumed = turn(&state, &admin, &sid, "!RESUME", false).await;
+    assert_eq!(resumed["content"], "已解除此對話的停止狀態。");
+    assert_eq!(failsafe.get_level(&sid).await, L0Normal);
+    assert_eq!(failsafe.get_state("__global__").await.unwrap().reason, "existing global halt");
+    assert_eq!(failsafe.get_state(&other).await.unwrap().reason, "existing other halt");
+
+    let refused = turn(&state, &admin, &sid, "普通訊息", false).await;
+    assert_eq!(refused["type"], "error");
+    let diagnosis = refused["message"].as_str().unwrap();
+    assert!(diagnosis.contains("agent_config_unreadable"));
+    for private in ["synthetic-profile-secret", "agent.toml", "/private/example"] {
+        assert!(!diagnosis.contains(private), "{diagnosis}");
+    }
+    assert_refused_before_any_side_effect(&state.ctx, &sid, &calls, before).await;
+    assert_eq!(std::fs::read_to_string(&profile).unwrap(), broken);
+
+    failsafe.force_halt(&sid, "existing local halt").await;
+    state.user_db.set_user_status(&admin, duduclaw_auth::UserStatus::Suspended).unwrap();
+    let refused = turn(&state, &admin, &sid, "!RESUME", false).await;
+    assert_eq!(refused["type"], "error");
+    assert_eq!(failsafe.get_level(&sid).await, L4Halted);
 }
 
 #[tokio::test(flavor = "current_thread")]

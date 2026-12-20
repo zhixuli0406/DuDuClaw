@@ -1,15 +1,24 @@
 //! Feishu commands treat every chat as shared unless Feishu marks it an
 //! explicit 1:1 (`p2p`) chat (security review H4).
 
-use super::feishu_command_origin;
+use super::*;
 use crate::channel_reply::access_gate_tests::reply_ctx;
+use crate::test_channel_provider::TestChannelProvider;
 
-fn bind(home: &std::path::Path, open_id: &str, role: duduclaw_auth::UserRole) {
-    let db = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
+const APP: &str = "cli_feishu_commands";
+const EMPLOYEE: &str = "ou_employee";
+const ADMIN: &str = "ou_admin";
+const AGENT: &str = "worker";
+const DM: &str = "oc_personal";
+const TOPIC: &str = "oc_team";
+
+fn bind(db: &duduclaw_auth::UserDb, open_id: &str, role: duduclaw_auth::UserRole) -> String {
     let user = db
         .create_user(&format!("{open_id}@test.local"), open_id, "StaffPass-12345", role)
         .unwrap();
     db.bind_channel_identity(&user.id, "feishu", open_id, true).unwrap();
+    db.bind_agent(&user.id, AGENT, duduclaw_auth::AccessLevel::Operator).unwrap();
+    user.id
 }
 
 fn message(chat_type: Option<&str>) -> serde_json::Value {
@@ -29,31 +38,140 @@ fn only_an_explicit_p2p_chat_is_one_to_one() {
     assert!(!feishu_command_origin(&msg, "feishu:oc_1", "ou_a", "/new").shared);
 }
 
+async fn seed(ctx: &ReplyContext, chat: &str, sender: &str) -> crate::session::Session {
+    let native = format!("feishu:{chat}");
+    let route = crate::channel_reply::entry_gate_test_helpers::require_fixture_route(
+        ctx, "feishu", APP, &native, sender, AGENT,
+    ).await;
+    let row = route.open_turn_session(ctx, &native).await.unwrap();
+    assert_ne!(row.id, native);
+    ctx.session_manager.append_message(&row.id, "user", sender, 1).await.unwrap();
+    row
+}
+
+async fn assert_unchanged(ctx: &ReplyContext, row: &crate::session::Session, text: &str) {
+    assert_eq!(
+        ctx.session_manager.turn_generation(&row.id).await.unwrap().as_deref(),
+        Some(row.created_at.as_str()),
+    );
+    let history = ctx.session_manager.get_messages(&row.id).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, text);
+}
+
+fn assert_reply(request: &crate::test_channel_provider::CapturedRequest, chat: &str, expected: &str) {
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/open-apis/im/v1/messages");
+    assert_eq!(request.body["receive_id"], chat);
+    assert_eq!(request.body["msg_type"], "text");
+    let content: serde_json::Value = serde_json::from_str(request.body["content"].as_str().unwrap()).unwrap();
+    assert!(content["text"].as_str().unwrap().starts_with(expected), "{content}");
+}
+
 #[tokio::test]
 async fn non_admin_cannot_clear_a_topic_group_missing_or_unknown_chat() {
     let home = tempfile::tempdir().unwrap();
-    bind(home.path(), "ou_admin", duduclaw_auth::UserRole::Admin);
-    bind(home.path(), "ou_emp", duduclaw_auth::UserRole::Employee);
-    let ctx = reply_ctx(home.path());
-    for text in ["/new", "/compact"] {
-        let cmd = crate::chat_commands::parse_command(text, None).unwrap();
-        for kind in [Some("topic_group"), None, Some("future_kind"), Some("group")] {
-            let msg = message(kind);
-            let origin = feishu_command_origin(&msg, "feishu:oc_1", "ou_emp", text);
-            assert_eq!(
-                crate::chat_commands::handle_gated_command(&cmd, &ctx, &origin, "agent-a").await,
-                crate::chat_commands::GROUP_RESET_REFUSED,
-                "{text} {kind:?}"
-            );
+    std::fs::write(home.path().join("config.toml"), format!(
+        "[channels]\nfeishu_app_id='{APP}'\nfeishu_verification_token='feishu-fixture-token'\n"
+    )).unwrap();
+    crate::trigger_route::tests::write_agent(
+        &home.path().join("agents"), AGENT, "Feishu commands", "", "specialist", "",
+    );
+    let ctx = Arc::new(reply_ctx(home.path()));
+    ctx.registry.write().await.scan().await.unwrap();
+    let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+    let employee = bind(&db, EMPLOYEE, duduclaw_auth::UserRole::Employee);
+    let admin = bind(&db, ADMIN, duduclaw_auth::UserRole::Admin);
+    let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "feishu-command-routes", &[
+        ("feishu", APP, "feishu:oc_personal", EMPLOYEE, &employee, AGENT),
+        ("feishu", APP, "feishu:oc_team", EMPLOYEE, &employee, AGENT),
+        ("feishu", APP, "feishu:oc_team", ADMIN, &admin, AGENT),
+    ]);
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+
+    let dm = seed(&ctx, DM, EMPLOYEE).await;
+    let group_employee = seed(&ctx, TOPIC, EMPLOYEE).await;
+    let group_admin = seed(&ctx, TOPIC, ADMIN).await;
+    let provider = TestChannelProvider::start().await;
+    let state = Arc::new(FeishuState {
+        ctx: ctx.clone(),
+        token: RwLock::new((provider.token.clone(), std::time::Instant::now(), APP.into())),
+        http: reqwest::Client::builder().no_proxy()
+            .resolve("open.feishu.cn", "127.0.0.1:9".parse().unwrap())
+            .timeout(std::time::Duration::from_secs(1))
+            .build().unwrap(),
+    });
+    let submit = async |event: &str, chat: &str, sender: &str, kind: Option<&str>, command: &str| {
+        let mut message = serde_json::json!({
+            "chat_id": chat, "message_type": "text", "message_id": format!("om_{event}"),
+            "content": serde_json::json!({"text": command}).to_string(),
+        });
+        if let Some(kind) = kind {
+            message["chat_type"] = kind.into();
+        }
+        let envelope = serde_json::json!({
+            "header": {"event_type":"im.message.receive_v1", "event_id":event, "app_id":APP,
+                       "token":"feishu-fixture-token"},
+            "event": {"sender":{"sender_type":"user", "sender_id":{"open_id":sender}}, "message":message},
+        });
+        let response = accept_webhook(
+            State(state.clone()), HeaderMap::new(), Bytes::from(serde_json::to_vec(&envelope).unwrap()),
+        ).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    };
+    for (i, kind) in [Some("topic_group"), None, Some("future_kind"), Some("group")].into_iter().enumerate() {
+        for (j, command) in ["/new", "/compact"].into_iter().enumerate() {
+            provider.enqueue_response("/im/v1/messages", serde_json::json!({"code":0}));
+            submit(&format!("group-{i}-{j}"), TOPIC, EMPLOYEE, kind, command).await;
+            let requests = provider.requests();
+            assert_eq!(requests.len(), i * 2 + j + 1);
+            assert_reply(requests.last().unwrap(), TOPIC, crate::chat_commands::GROUP_RESET_REFUSED);
         }
     }
-    let new = crate::chat_commands::parse_command("/new", None).unwrap();
-    let p2p = message(Some("p2p"));
-    let own = feishu_command_origin(&p2p, "feishu:ou_emp", "ou_emp", "/new");
-    let reply = crate::chat_commands::handle_gated_command(&new, &ctx, &own, "agent-a").await;
-    assert!(reply.starts_with('✅'), "{reply}");
-    let topic = message(Some("topic_group"));
-    let admin = feishu_command_origin(&topic, "feishu:oc_1", "ou_admin", "/new");
-    let reply = crate::chat_commands::handle_gated_command(&new, &ctx, &admin, "agent-a").await;
-    assert!(reply.starts_with('✅'), "{reply}");
+    assert_unchanged(&ctx, &group_employee, EMPLOYEE).await;
+    assert_unchanged(&ctx, &group_admin, ADMIN).await;
+    assert_unchanged(&ctx, &dm, EMPLOYEE).await;
+
+    // The same admitted sender cannot clear a chat outside that admission.
+    let before = provider.requests().len();
+    submit("missing-route", "oc_other", EMPLOYEE, Some("p2p"), "/new").await;
+    assert_eq!(provider.requests().len(), before);
+    assert_unchanged(&ctx, &dm, EMPLOYEE).await;
+
+    provider.enqueue_response("/im/v1/messages", serde_json::json!({"code":0}));
+    submit("own-dm", DM, EMPLOYEE, Some("p2p"), "/new").await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), before + 1);
+    assert_eq!(requests.last().unwrap().authorization.as_deref(), Some(format!("Bearer {}", provider.token).as_str()));
+    assert_reply(requests.last().unwrap(), DM, "✅");
+    submit("own-dm", DM, EMPLOYEE, Some("p2p"), "/new").await;
+    assert_eq!(provider.requests().len(), before + 1);
+    assert!(ctx.session_manager.turn_generation(&dm.id).await.unwrap().is_none());
+    assert_unchanged(&ctx, &group_employee, EMPLOYEE).await;
+    assert_unchanged(&ctx, &group_admin, ADMIN).await;
+
+    provider.enqueue_response("/im/v1/messages", serde_json::json!({"code":0}));
+    submit("admin-topic", TOPIC, ADMIN, Some("topic_group"), "/new").await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), before + 2);
+    assert_reply(requests.last().unwrap(), TOPIC, "✅");
+    assert!(ctx.session_manager.turn_generation(&group_admin.id).await.unwrap().is_none());
+    assert_unchanged(&ctx, &group_employee, EMPLOYEE).await;
+
+    let reopened = seed(&ctx, DM, EMPLOYEE).await;
+    db.unbind_channel_identity("feishu", EMPLOYEE).unwrap();
+    submit("revoked-dm", DM, EMPLOYEE, Some("p2p"), "/new").await;
+    assert_eq!(provider.requests().len(), before + 2);
+    assert_unchanged(&ctx, &reopened, EMPLOYEE).await;
+    assert_unchanged(&ctx, &group_employee, EMPLOYEE).await;
+    let conn = ctx.session_manager.acquire().await;
+    let archived: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE archive_reason='user' AND archived_at IS NOT NULL",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(archived, 2);
+    drop(conn);
+    for raw in ["feishu:oc_personal", "feishu:oc_team", "feishu:oc_other"] {
+        assert!(ctx.session_manager.turn_generation(raw).await.unwrap().is_none(), "{raw}");
+    }
 }

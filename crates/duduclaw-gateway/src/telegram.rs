@@ -4463,7 +4463,7 @@ mod ccr_principal_tests {
     }
 }
 
-async fn get_bot_account_id(client: &reqwest::Client, api_base: &str) -> Option<String> {
+pub(crate) async fn get_bot_account_id(client: &reqwest::Client, api_base: &str) -> Option<String> {
     let data: TgResponse<TgUser> = client
         .get(format!("{api_base}/getMe"))
         .send()

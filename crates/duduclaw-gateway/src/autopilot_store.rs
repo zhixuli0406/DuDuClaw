@@ -23,7 +23,7 @@ pub use runs::{
     STEP_PENDING, STEP_RUNNING, STEP_DONE, STEP_FAILED, STEP_SKIPPED,
     MAX_UNSETTLED_RUNS_PER_RULE, MAX_UNSETTLED_RUNS_TOTAL, RUN_LEASE_SECS,
 };
-pub(crate) use runs::RUNS_SCHEMA_SQL;
+pub(crate) use runs::{StepCompletion, RUNS_SCHEMA_SQL};
 
 // ── Rule row ────────────────────────────────────────────────
 

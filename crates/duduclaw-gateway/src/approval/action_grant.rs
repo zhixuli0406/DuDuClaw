@@ -227,11 +227,82 @@ pub enum GrantRefusal {
     Store(String),
 }
 
+/// Read the original message approval for review only. Sending still requires
+/// the live transport gates and the normal atomic consumption transaction.
+pub(crate) async fn message_approval_for_review(
+    broker: &ApprovalBroker, id: &ApprovalId, grant: &ActionGrant,
+    origin: Option<(&str, &str)>, requester: Option<&str>,
+) -> Result<super::ApprovalRecord, GrantRefusal> {
+    let mut conn = broker.store.conn.lock().await;
+    let tx = conn.transaction().map_err(|e| GrantRefusal::Store(e.to_string()))?;
+    let record = super::store::record_in_connection(&tx, id).map_err(GrantRefusal::Store)?
+        .ok_or(GrantRefusal::NotApproved)?;
+    if record.status != ApprovalStatus::Approved
+        || !record.expires_at().is_some_and(|expiry| chrono::Utc::now() < expiry)
+        || !record.decided_by.as_deref().is_some_and(|by| !by.is_empty())
+    {
+        return Err(GrantRefusal::NotApproved);
+    }
+    if grant.tool != "send_message" || record.action_kind != "mcp_call"
+        || record.payload["name"] != "send_message" || record.agent_id != grant.agent_id
+        || record.on_behalf_of.as_deref() != requester
+        || !record.payload.get(ACTION_GRANT_KEY).is_some_and(|stored| grant.matches_stored(stored))
+    {
+        return Err(GrantRefusal::Mismatch);
+    }
+    if let Some(binding) = &record.binding {
+        binding.validate(&record.payload).map_err(GrantRefusal::Store)?;
+    }
+    let (session, turn) = origin.unzip();
+    let incarnation: Option<i64> = rusqlite::OptionalExtension::optional(tx.query_row(
+        &format!(
+            "SELECT employee_incarnation FROM approvals WHERE id=?1 AND {live_origin}
+             AND ((?2 IS NULL AND origin_session_id IS NULL AND origin_turn_id IS NULL)
+               OR (origin_session_id=?2 AND origin_turn_id=?3
+                 AND EXISTS (SELECT 1 FROM approval_authorized_turn_origins o
+                   WHERE o.approval_id=approvals.id AND o.session_id=?2 AND o.turn_id=?3
+                   AND NOT EXISTS (SELECT 1 FROM cancelled_approval_turns c
+                     WHERE c.session_id=o.session_id AND c.turn_id=o.turn_id))))",
+            live_origin = super::turn_origin::LIVE_ORIGIN_SQL,
+        ),
+        rusqlite::params![id.as_str(), session, turn],
+        |row| row.get(0),
+    )).map_err(|e| GrantRefusal::Store(e.to_string()))?.ok_or(GrantRefusal::Mismatch)?;
+    let home = broker.store.db_path.as_deref().and_then(duduclaw_core::private_sqlite::database_home);
+    super::store::card_consumable(home, &record.agent_id, incarnation)
+        .map_err(|(_, refusal)| GrantRefusal::Store(refusal))?;
+    Ok(record)
+}
+
 /// Check that approval `id` covers exactly `grant`, then consume it once.
 pub async fn verify_and_consume(
     broker: &ApprovalBroker,
     id: &ApprovalId,
     grant: &ActionGrant,
+) -> Result<(), GrantRefusal> {
+    consume(broker, id, grant, None, |_| Ok(())).await
+}
+
+/// A routed ledger claim must retain the reviewed row and validate
+/// the original turn in the existing one-use transaction.
+pub(crate) async fn consume_routed_message(
+    broker: &ApprovalBroker,
+    reviewed: &super::ApprovalRecord,
+    grant: &ActionGrant,
+    check: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
+) -> Result<(), GrantRefusal> {
+    if grant.tool != "send_message" {
+        return Err(GrantRefusal::Mismatch);
+    }
+    consume(broker, &reviewed.id, grant, Some(reviewed), check).await
+}
+
+async fn consume(
+    broker: &ApprovalBroker,
+    id: &ApprovalId,
+    grant: &ActionGrant,
+    reviewed: Option<&super::ApprovalRecord>,
+    check: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
 ) -> Result<(), GrantRefusal> {
     let rec = broker
         .get(id)
@@ -279,6 +350,16 @@ pub async fn verify_and_consume(
         || current.payload != rec.payload || current.action_kind != rec.action_kind
         || current.on_behalf_of != rec.on_behalf_of || current.decided_by != rec.decided_by
         || current.decided_at != rec.decided_at {
+        return Err(GrantRefusal::Mismatch);
+    }
+    if reviewed.is_some_and(|reviewed| {
+        current.payload != reviewed.payload || current.agent_id != reviewed.agent_id
+            || current.action_kind != reviewed.action_kind
+            || current.on_behalf_of != reviewed.on_behalf_of
+            || current.decided_by != reviewed.decided_by || current.decided_at != reviewed.decided_at
+            || current.created_at != reviewed.created_at || current.ttl_seconds != reviewed.ttl_seconds
+            || current.binding != reviewed.binding
+    }) {
         return Err(GrantRefusal::Mismatch);
     }
     // An owner marker never falls through to legacy requester authority,
@@ -380,7 +461,10 @@ pub async fn verify_and_consume(
             rec.decided_by],
     ).map_err(|e| GrantRefusal::Store(e.to_string()))?;
     match consumed {
-        1 => super::commit_live_write(tx).map_err(GrantRefusal::Store),
+        1 => {
+            check(&tx).map_err(|error| GrantRefusal::Store(error.to_string()))?;
+            super::commit_live_write(tx).map_err(GrantRefusal::Store)
+        }
         _ => Err(GrantRefusal::AlreadyUsed),
     }
 }

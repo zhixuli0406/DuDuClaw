@@ -312,9 +312,10 @@ async fn shared_google_chat_delivery_refuses_a_different_session_or_revoked_rout
     let (other, _other_turn) = delivery_turn(&ctx, OTHER_SESSION).await;
     assert!(other.allows_session(&ctx, OTHER_SESSION).await);
     assert!(!route.allows_session(&ctx, OTHER_SESSION).await);
+    let other_session_id = other.session_id();
     let generation = ctx
         .session_manager
-        .turn_generation(OTHER_SESSION)
+        .turn_generation(&other_session_id)
         .await
         .unwrap()
         .unwrap();
@@ -326,7 +327,7 @@ async fn shared_google_chat_delivery_refuses_a_different_session_or_revoked_rout
         vec![crate::channel_routes::session_delivery_lease(
             &ctx.home_dir,
             route.clone(),
-            OTHER_SESSION,
+            &other_session_id,
             &generation,
         )],
         None,

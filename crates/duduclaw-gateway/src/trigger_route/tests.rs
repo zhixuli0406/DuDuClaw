@@ -859,7 +859,7 @@ async fn the_shared_channel_pipeline_refuses_a_forbidden_call_without_a_model_ca
         let hits = crate::agent_channels::e2e_seam::take_attendance(t.path());
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].agent, "dudu");
-        assert_eq!(hits[0].session, session);
+        assert_eq!(hits[0].session, row.id);
     }
 }
 

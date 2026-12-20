@@ -1483,25 +1483,15 @@ async fn execute_proactive_check(
                 });
                 let queue_path = home_dir.join("bus_queue.jsonl");
                 let line = format!("{}\n", bus_entry);
-                // Use spawn_blocking + flock for safe concurrent JSONL append
-                let qp = queue_path.clone();
-                let aid = agent_id.to_string();
-                let ch = channel.clone();
-                tokio::task::spawn_blocking(move || {
-                    use std::io::Write;
-                    let file = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&qp);
-                    if let Ok(mut f) = file {
-                        if let Err(e) = duduclaw_core::platform::flock_exclusive(&f) {
-                            tracing::warn!("flock LOCK_EX failed, proceeding without lock: {e}");
-                        }
-                        let _ = f.write_all(line.as_bytes());
-                        // Lock is released on drop
-                        tracing::info!(agent = %aid, channel = %ch, "Proactive notification queued");
+                match tokio::task::spawn_blocking(move || append_proactive_notification(&queue_path, &line)).await {
+                    Ok(Ok(())) => info!(agent = agent_id, %channel, "Proactive notification queued"),
+                    Ok(Err(error)) => {
+                        warn!(agent = agent_id, %channel, %error, "Failed to queue proactive notification");
                     }
-                }).await.ok();
+                    Err(error) => {
+                        warn!(agent = agent_id, %channel, %error, "Proactive notification queue task failed");
+                    }
+                }
             } else {
                 warn!(
                     agent = agent_id,
@@ -1514,6 +1504,21 @@ async fn execute_proactive_check(
 }
 
 // ── Helpers ───────────────────────────────────────────────────
+
+fn append_proactive_notification(queue_path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    // Open the current data inode only after locking the sidecar shared with
+    // the dispatcher, which can atomically replace the queue.
+    duduclaw_core::with_file_lock(queue_path, || {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(queue_path)?;
+        duduclaw_core::platform::flock_exclusive(&file)?;
+        file.write_all(line.as_bytes())
+    })
+}
 
 /// Parse a cron expression via the shared normaliser (5→6 field promotion
 /// plus Unix→Quartz day-of-week translation, same as the cron scheduler).
@@ -1595,6 +1600,40 @@ pub fn start_heartbeat_scheduler_with(
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    const PROACTIVE_QUEUE_ROW: &str = "{\"type\":\"proactive_notification\",\"message\":\"test\"}\n";
+
+    #[test]
+    fn proactive_queue_writer_uses_dispatcher_sidecar_before_opening_data_file() {
+        use duduclaw_core::fs_lock::{lock_exclusive, with_lock_deadline};
+        use std::time::Instant;
+
+        let home = tempfile::tempdir().unwrap();
+        let queue_path = home.path().join("bus_queue.jsonl");
+        let dispatcher_lock = lock_exclusive(&queue_path).unwrap();
+        let error = with_lock_deadline(Instant::now() + Duration::from_millis(100), || {
+            append_proactive_notification(&queue_path, PROACTIVE_QUEUE_ROW)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(!queue_path.exists(), "writer opened the data file before locking the sidecar");
+
+        drop(dispatcher_lock);
+        append_proactive_notification(&queue_path, PROACTIVE_QUEUE_ROW).unwrap();
+        assert_eq!(std::fs::read_to_string(&queue_path).unwrap(), PROACTIVE_QUEUE_ROW);
+    }
+
+    #[test]
+    fn proactive_queue_writer_leaves_data_untouched_if_sidecar_cannot_open() {
+        let home = tempfile::tempdir().unwrap();
+        let queue_path = home.path().join("bus_queue.jsonl");
+        let original = "{\"type\":\"agent_response\",\"message_id\":\"existing\"}\n";
+        std::fs::write(&queue_path, original).unwrap();
+        std::fs::create_dir(home.path().join("bus_queue.jsonl.lock")).unwrap();
+
+        assert!(append_proactive_notification(&queue_path, PROACTIVE_QUEUE_ROW).is_err());
+        assert_eq!(std::fs::read_to_string(&queue_path).unwrap(), original);
+    }
 
     fn make_live_agent(
         cron: &str,

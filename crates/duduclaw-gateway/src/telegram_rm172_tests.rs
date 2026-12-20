@@ -453,6 +453,15 @@ fn bind_dm_route(f: &Fixture, agent: &str) {
     crate::channel_routes::apply(&f.ctx.home_dir, &plan, &digest).unwrap();
 }
 
+async fn dm_route_session(f: &Fixture, agent: &str) -> String {
+    let route = crate::channel_reply::entry_gate_test_helpers::require_fixture_route(
+        &f.ctx, "telegram", DM_BOT, &dm_conversation(), TG_USER, agent,
+    )
+    .await;
+    assert_eq!(route.scoped_takeover_person(), f.user_id);
+    route.session_id()
+}
+
 /// Send a provider-shaped event through the adapter with the model stubbed.
 async fn dm_turn(f: &Fixture, text: &str) -> Vec<crate::test_channel_provider::CapturedRequest> {
     let provider = crate::test_channel_provider::TestChannelProvider::start().await;
@@ -483,6 +492,10 @@ fn assert_dm_answer(f: &Fixture, agent: &str, session: &str, requests: &[crate::
 /// The employee that owns `session` must be `owner`: claiming it for
 /// `other` fails the ownership check.
 async fn assert_owned_by(f: &Fixture, session: &str, owner: &str, other: &str) {
+    assert_eq!(
+        f.ctx.session_manager.session_agent(session).await.unwrap().as_deref(),
+        Some(owner),
+    );
     assert!(
         f.ctx.session_manager.get_or_create(session, owner).await.is_ok(),
         "{session} belongs to {owner}"
@@ -493,14 +506,21 @@ async fn assert_owned_by(f: &Fixture, session: &str, owner: &str, other: &str) {
     );
 }
 
-#[tokio::test]
-async fn rm246_bound_dm_preserves_earlier_default_history_and_clears_only_its_own_history() {
+#[test]
+fn rm246_bound_dm_preserves_earlier_default_history_and_clears_only_its_own_history() {
+    crate::test_support::run_on_big_stack(
+        rm246_bound_dm_preserves_earlier_default_history_and_clears_only_its_own_history_body,
+        false,
+    );
+}
+
+async fn rm246_bound_dm_preserves_earlier_default_history_and_clears_only_its_own_history_body() {
     let f = fixture(true).await;
     bind_dm_route(&f, "finance");
     crate::agent_channels::e2e_seam::arm(f._dir.path());
     let conversation = dm_conversation();
     f.ctx.session_manager.get_or_create(&conversation, "dudu").await.unwrap();
-    let bucket = crate::trigger_route::called_session(&conversation, "finance");
+    let bucket = dm_route_session(&f, "finance").await;
 
     for (text, clear) in [("幫我算帳", "/reset"), ("/ask 幫我算帳", "/new")] {
         let requests = dm_turn(&f, text).await;
@@ -532,9 +552,7 @@ async fn rm246_explicit_dm_route_change_uses_the_new_employee_bucket() {
     let f = fixture(true).await;
     bind_dm_route(&f, "finance");
     crate::agent_channels::e2e_seam::arm(f._dir.path());
-    let conversation = dm_conversation();
-    let finance = crate::trigger_route::called_session(&conversation, "finance");
-    let sales = crate::trigger_route::called_session(&conversation, "sales-rep");
+    let finance = dm_route_session(&f, "finance").await;
 
     let requests = dm_turn(&f, "幫我算帳").await;
     assert_dm_answer(&f, "finance", &finance, &requests);
@@ -545,6 +563,8 @@ async fn rm246_explicit_dm_route_change_uses_the_new_employee_bucket() {
     let requests = dm_turn(&f, "再一個問題").await;
     assert_dm_answer(&f, "finance", &finance, &requests);
     bind_dm_route(&f, "sales-rep");
+    let sales = dm_route_session(&f, "sales-rep").await;
+    assert_ne!(finance, sales);
     let requests = dm_turn(&f, "這個月的報價").await;
     assert_dm_answer(&f, "sales-rep", &sales, &requests);
     assert_owned_by(&f, &finance, "finance", "sales-rep").await;
@@ -556,7 +576,7 @@ async fn rm246_revoked_dm_route_never_falls_back_to_the_default_employee() {
     bind_dm_route(&f, "finance");
     crate::agent_channels::e2e_seam::arm(f._dir.path());
     let conversation = dm_conversation();
-    let finance = crate::trigger_route::called_session(&conversation, "finance");
+    let finance = dm_route_session(&f, "finance").await;
     let requests = dm_turn(&f, "幫我算帳").await;
     assert_dm_answer(&f, "finance", &finance, &requests);
 
@@ -691,6 +711,11 @@ async fn rm246_telegram_mention_group_runs_bound_employee_and_keeps_native_addre
     let f = fixture(true).await;
     mention_group_fixture(&f).await;
     let conversation = bind_mention_topic(&f, topic);
+    let local_session = crate::channel_reply::entry_gate_test_helpers::require_fixture_route(
+        &f.ctx, "telegram", MENTION_BOT, &conversation, TG_USER, "finance",
+    )
+    .await
+    .session_id();
     crate::agent_channels::e2e_seam::arm(&f.ctx.home_dir);
     let pending =
         crate::trigger_route::pending::PendingKey::new("telegram", &conversation, TG_USER);
@@ -726,6 +751,7 @@ async fn rm246_telegram_mention_group_runs_bound_employee_and_keeps_native_addre
         assert!(route.matches("telegram", MENTION_BOT, &conversation, TG_USER));
         assert!(route.current(&f.ctx).await);
         assert_eq!(route.agent(), "finance");
+        assert_eq!(route.session_id(), local_session);
         mention_group_turn(&f, &provider, msg, MENTION_BOT, Some(route)).await;
         let requests = provider.requests();
         let answers: Vec<_> = requests
@@ -738,7 +764,7 @@ async fn rm246_telegram_mention_group_runs_bound_employee_and_keeps_native_addre
             Some(MENTION_GROUP.to_string().as_str())
         );
         assert_eq!(answers[0].body["message_thread_id"].as_i64(), Some(topic));
-        assert_dm_answer(&f, "finance", &conversation, &requests);
+        assert_dm_answer(&f, "finance", &local_session, &requests);
         if id == 50 {
             assert_eq!(peek(&pending, next_seq()).as_deref(), Some("sales-rep"));
             cancel(&pending, "fixture-pick-cleanup", next_seq());
@@ -747,8 +773,8 @@ async fn rm246_telegram_mention_group_runs_bound_employee_and_keeps_native_addre
 
     let sessions = f.ctx.session_manager.list_sessions(None, 10).await.unwrap();
     assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].id, conversation);
-    assert_owned_by(&f, &conversation, "finance", "dudu").await;
+    assert_eq!(sessions[0].id, local_session);
+    assert_owned_by(&f, &local_session, "finance", "dudu").await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -943,8 +969,15 @@ async fn rm246_telegram_mention_group_refuses_unaddressed_or_out_of_scope_work()
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn rm246_telegram_mention_group_rechecks_route_before_sending_answer() {
+#[test]
+fn rm246_telegram_mention_group_rechecks_route_before_sending_answer() {
+    crate::test_support::run_on_big_stack(
+        rm246_telegram_mention_group_rechecks_route_before_sending_answer_body,
+        false,
+    );
+}
+
+async fn rm246_telegram_mention_group_rechecks_route_before_sending_answer_body() {
     let topic = 23;
     let f = fixture(true).await;
     mention_group_fixture(&f).await;
@@ -956,6 +989,8 @@ async fn rm246_telegram_mention_group_rechecks_route_before_sending_answer() {
         .await
         .unwrap();
     assert!(route.current(&f.ctx).await);
+    assert!(route.matches("telegram", MENTION_BOT, &conversation, TG_USER));
+    let session = route.open_turn_session(&f.ctx, &conversation).await.unwrap();
 
     let turn = mention_group_turn(&f, &provider, msg, MENTION_BOT, Some(route.clone()));
     let revoke = async {
@@ -963,7 +998,7 @@ async fn rm246_telegram_mention_group_rechecks_route_before_sending_answer() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(entered.session_id, conversation);
+        assert_eq!(entered.session_id, session.id);
         f.db.unbind_agent(&f.user_id, "finance").unwrap();
         assert!(!route.current(&f.ctx).await);
         entered.release.send(()).unwrap();

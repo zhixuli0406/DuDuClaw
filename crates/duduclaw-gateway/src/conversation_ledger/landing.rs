@@ -261,6 +261,10 @@ async fn resolve_inner(
     sender_agent: Option<&str>, sending_agent: &str, registry: Option<&AgentRegistry>,
 ) -> Result<Landing, OutboundSkip> {
     if !super::config::record_outbound_notices(home) { return Err(OutboundSkip::Disabled); }
+    // A chat ID and the legacy Landing cannot prove a current Telegram route.
+    if channel == "telegram" {
+        return Err(OutboundSkip::NoLanding);
+    }
     if !duduclaw_core::is_valid_agent_id(sending_agent)
         || sender_agent.is_some_and(|a| !duduclaw_core::is_valid_agent_id(a))
         || crate::takeover::is_target_paused(home, channel, chat_id)

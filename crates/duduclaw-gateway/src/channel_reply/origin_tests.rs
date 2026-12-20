@@ -273,9 +273,19 @@ async fn misaligned_employee_is_refused_before_os_intent_goal_confirmation_and_k
     let spy = super::reply_origin::testing::NoImplicitCloud::at(home.path());
     let sid = "discord:1003";
     crate::team_edition::record(home.path(), duduclaw_core::EditionProfile::Personal);
-    let route = worker_route(&ctx, sid).await;
+    let users = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+    let admin = users.create_user(
+        "gate-os@test.invalid", "Admin", "Test-Password-12345", duduclaw_auth::UserRole::Admin,
+    ).unwrap();
+    users.bind_agent(&admin.id, "worker", duduclaw_auth::AccessLevel::Operator).unwrap();
+    users.bind_channel_identity(&admin.id, "discord", "owned-user", true).unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "entry-gate-admin", &[
+        ("discord", "origin-app", sid, "owned-user", &admin.id, "worker"),
+    ]);
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+    let route = require_fixture_route(&ctx, "discord", "origin-app", sid, "owned-user", "worker").await;
     let stored_session = route.session_id();
-    let guarded = crate::on_behalf_of::scope_first(Some("unmapped:discord:owned-user".into()), async {
+    let guarded = crate::on_behalf_of::scope_first(Some(format!("user:{}", admin.id)), async {
         assert!(operator_machine_access_allowed(home.path(), sid), "fixture must reach OS routing without the alignment gate");
         routed_worker_reply(&ctx, sid, route, "幫我看一下裝置狀態，然後建立備份",
             Some(Box::new(|_| panic!("refused turn emitted progress")))).await
@@ -373,41 +383,51 @@ async fn broken_employee_can_stop_resume_and_query_failsafe_before_config_gate()
     let admin_route = require_fixture_route(&ctx, "discord", "origin-app", sid, "owned-user", "worker").await;
     let member_route = require_fixture_route(&ctx, "discord", "origin-app", sid, "non-admin", "worker").await;
     let path = home.path().join("agents/worker/agent.toml");
-    // Cover both a readable mismatch and a file that cannot be parsed.
-    for broken in [false, true] {
-        if broken { std::fs::write(&path, "[runtime").unwrap(); }
-        assert_eq!(admin_route.current(&ctx).await, !broken);
-        assert_eq!(member_route.current(&ctx).await, !broken);
-        let failsafe = ctx.failsafe.as_ref().unwrap();
-        for (text, expected) in [
-            ("!STOP", FailsafeLevel::L4Halted),
-            ("!STATUS", FailsafeLevel::L4Halted),
-            ("!RESUME", FailsafeLevel::L0Normal),
-            ("!STOP ALL", FailsafeLevel::L4Halted),
-            ("!RESUME", FailsafeLevel::L0Normal),
-        ] {
-            let guarded = routed_worker_reply(&ctx, sid, admin_route.clone(), text, None).await;
+    // A readable mismatch keeps the independently authorized safety commands.
+    assert!(admin_route.current(&ctx).await);
+    assert!(member_route.current(&ctx).await);
+    let failsafe = ctx.failsafe.as_ref().unwrap();
+    for (text, expected) in [
+        ("!STOP", FailsafeLevel::L4Halted),
+        ("!STATUS", FailsafeLevel::L4Halted),
+        ("!RESUME", FailsafeLevel::L0Normal),
+        ("!STOP ALL", FailsafeLevel::L4Halted),
+        ("!RESUME", FailsafeLevel::L0Normal),
+    ] {
+        let guarded = routed_worker_reply(&ctx, sid, admin_route.clone(), text, None).await;
+        let reply = &guarded.text;
+        assert!(!reply.is_empty(), "{text}");
+        assert!(!reply.contains("model_provider_mismatch"), "{reply}");
+        assert!(!reply.contains("agent_config_unreadable"), "{reply}");
+        assert_eq!(failsafe.get_level(sid).await, expected, "{text}");
+        for denied in ["!STOP", "!STOP ALL", "!RESUME"] {
+            let guarded = crate::channel_routes::scope(Some(member_route.clone()),
+                build_guarded_reply_for_agent(denied, &ctx, "worker", sid, "non-admin", None),
+            ).await;
             let reply = &guarded.text;
-            assert!(!reply.is_empty(), "{text}");
-            assert!(!reply.contains("model_provider_mismatch"), "{reply}");
-            assert!(!reply.contains("agent_config_unreadable"), "{reply}");
-            assert_eq!(failsafe.get_level(sid).await, expected, "{text}");
-            for denied in ["!STOP", "!STOP ALL", "!RESUME"] {
-                let guarded = crate::channel_routes::scope(Some(member_route.clone()),
-                    build_guarded_reply_for_agent(denied, &ctx, "worker", sid, "non-admin", None),
-                ).await;
-                let reply = &guarded.text;
-                assert!(reply.contains("只有管理員"), "{denied}: {reply}");
-                assert_eq!(failsafe.get_level(sid).await, expected, "{denied}: no state change");
-            }
-            // Inline STOP ALL must retain the old scope-only restriction.
-            assert_eq!(failsafe.get_level("__global__").await, FailsafeLevel::L0Normal);
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-            assert_eq!(crate::model_call_probe::calls(), model_calls_before);
-            assert!(ctx.session_manager.get_messages(sid).await.unwrap().is_empty());
-            assert!(ctx.session_manager.session_agent(sid).await.unwrap().is_none());
+            assert!(reply.contains("只有管理員"), "{denied}: {reply}");
+            assert_eq!(failsafe.get_level(sid).await, expected, "{denied}: no state change");
         }
+        // Inline STOP ALL must retain the old scope-only restriction.
+        assert_eq!(failsafe.get_level("__global__").await, FailsafeLevel::L0Normal);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(crate::model_call_probe::calls(), model_calls_before);
+        assert!(ctx.session_manager.get_messages(sid).await.unwrap().is_empty());
+        assert!(ctx.session_manager.session_agent(sid).await.unwrap().is_none());
     }
+
+    // An unreadable profile cannot attest this channel route. Local WebChat
+    // control has its own authenticated, owner-scoped entry.
+    std::fs::write(&path, "[runtime").unwrap();
+    assert!(!admin_route.current(&ctx).await);
+    assert!(!member_route.current(&ctx).await);
+    for text in ["!STOP", "!STATUS", "!RESUME", "!STOP ALL"] {
+        let reply = routed_worker_reply(&ctx, sid, admin_route.clone(), text, None).await;
+        assert_eq!(reply.text, crate::channel_routes::SETUP_NOTICE);
+        assert!(failsafe.active_states().await.is_empty());
+    }
+    assert_refused_before_any_side_effect(&ctx, sid, &calls, model_calls_before).await;
+    assert!(ctx.session_manager.session_agent(&admin_route.session_id()).await.unwrap().is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -425,8 +445,8 @@ async fn malformed_agent_toml_is_refused_with_a_specific_code_and_no_model_call(
     assert_eq!(route.current(&ctx).await, false);
     let guarded = routed_worker_reply(&ctx, sid, route, "普通訊息", None).await;
     let reply = &guarded.text;
-    assert!(reply.contains("agent_config_unreadable"), "{reply}");
-    assert!(reply.contains("無法讀取這位員工的設定"), "{reply}");
+    assert_eq!(reply, crate::channel_routes::SETUP_NOTICE);
+    assert!(!reply.contains("agent_config_unreadable"), "invalid routes see only setup guidance");
     assert!(!reply.contains("agent.toml"), "no path in the user text: {reply}");
     assert!(!reply.contains(&home.path().display().to_string()), "{reply}");
     assert!(!reply.contains("unknown"), "{reply}");

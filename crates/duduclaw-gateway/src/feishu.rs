@@ -97,8 +97,15 @@ impl FeishuState {
     }
 
     async fn get_token(&self) -> Result<String, String> {
+        self.get_token_for_app(None).await
+    }
+
+    async fn get_token_for_app(&self, expected_app: Option<&str>) -> Result<String, String> {
         let app_id = read_feishu_config(&self.ctx.home_dir, "feishu_app_id")
             .await.ok_or_else(|| "Feishu app_id not configured".to_string())?;
+        if expected_app.is_some_and(|expected| expected != app_id) {
+            return Err("Feishu app changed before token lookup".into());
+        }
         {
             let cached = self.token.read().await;
             if !cached.0.is_empty() && cached.1.elapsed().as_secs() < 6900 && cached.2 == app_id {
@@ -109,6 +116,12 @@ impl FeishuState {
             .await
             .ok_or_else(|| "Feishu app_secret not configured".to_string())?;
 
+        if expected_app.is_some()
+            && (read_feishu_config(&self.ctx.home_dir, "feishu_app_id").await.as_deref() != Some(app_id.as_str())
+                || !crate::channel_routes::before_transport().await)
+        {
+            return Err("Feishu delivery authority changed before token refresh".into());
+        }
         let resp: TokenResponse = self
             .http
             .post(format!("{FEISHU_API}/auth/v3/tenant_access_token/internal"))
@@ -639,7 +652,14 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>, app
     // 通道→行為「允許的頻道」/「只在被 @ 時回覆」 (v1.68.0). Feishu marks group
     // chats with `chat_type = "group"` and lists @-mentions in `mentions`
     // (the bot's own mention is not singled out, so any mention counts).
-    let is_group = message.get("chat_type").and_then(|v| v.as_str()) == Some("group");
+    let history_command = if msg_type == "text" && crate::chat_commands::is_command(&text) {
+        crate::chat_commands::parse_command(&text, None)
+            .filter(crate::chat_commands::clears_conversation)
+    } else {
+        None
+    };
+    let is_group = message.get("chat_type").and_then(|v| v.as_str()) == Some("group")
+        || (history_command.is_some() && crate::thinking::channel_policy::feishu_is_group(message));
     let mentioned = message
         .get("mentions")
         .and_then(|v| v.as_array())
@@ -665,7 +685,7 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>, app
     let Some(admission) =
         admission.filter(|route| route.matches("feishu", app, &session_id, sender))
     else {
-        if (!is_group || mentioned)
+        if history_command.is_none() && (!is_group || mentioned)
             && crate::channel_routes::setup_notice(&state.ctx, &session_id, sender).await
         {
             let content =
@@ -675,6 +695,34 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>, app
         return;
     };
     if !admission.current(&state.ctx).await {
+        return;
+    }
+    if let Some(cmd) = history_command {
+        // Clear commands carry the provider admission into the local history
+        // transaction before ordinary group history or attachments are read.
+        let origin = feishu_command_origin(message, &session_id, sender, &text);
+        if read_feishu_config(&state.ctx.home_dir, "feishu_app_id").await.as_deref() != Some(admission.account())
+            || !admission.matches_reply_session(&session_id, origin.sender)
+            || !admission.allows_session(&state.ctx, &session_id).await
+        {
+            return;
+        }
+        let reply = crate::channel_routes::scope(
+            Some(admission.clone()),
+            crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, admission.agent()),
+        ).await;
+        if reply.trim().is_empty() || !admission.current(&state.ctx).await {
+            return;
+        }
+        // A successful clear removes the live row; fence its reply against
+        // the exact post-command local history, including an absent row.
+        let Some(guards) = crate::channel_routes::route_notice_lease(&state.ctx, &admission, &session_id).await
+        else { return; };
+        let content = serde_json::json!({"text": reply}).to_string();
+        crate::channel_routes::check_transport(
+            Arc::new(FeishuHistoryReplyFence(guards)),
+            send_feishu_history_reply(state, chat_id, &content, admission.account()),
+        ).await;
         return;
     }
     let admission = Some(admission);
@@ -973,6 +1021,29 @@ async fn download_feishu_resource(
     .await
 }
 
+struct FeishuHistoryReplyFence(duduclaw_llm::CcrDeliveryGuards);
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for FeishuHistoryReplyFence {
+    async fn valid(&self) -> bool {
+        self.0.still_valid().await
+    }
+}
+
+async fn send_feishu_history_reply(
+    state: &FeishuState, chat_id: &str, content: &str, app: &str,
+) -> bool {
+    if !crate::channel_routes::before_transport().await { return false; }
+    let token = match state.get_token_for_app(Some(app)).await {
+        Ok(token) => token,
+        Err(err) => {
+            warn!("Feishu history reply withheld: {err}");
+            return false;
+        }
+    };
+    send_feishu_payload_with_token(state, FeishuTarget::Chat(chat_id), "text", content, app, &token).await
+}
+
 /// Send a raw Feishu message payload (`msg_type` + pre-serialised
 /// `content`). Returns `true` on HTTP+API success.
 async fn send_feishu_payload(
@@ -990,6 +1061,13 @@ async fn send_feishu_payload(
             return false;
         }
     };
+    send_feishu_payload_with_token(state, target, msg_type, content, expected_app, &token).await
+}
+
+async fn send_feishu_payload_with_token(
+    state: &FeishuState, target: FeishuTarget<'_>, msg_type: &str, content: &str,
+    expected_app: &str, token: &str,
+) -> bool {
     let (url, body) = match target {
         FeishuTarget::Reply(mid) => (
             format!("{FEISHU_API}/im/v1/messages/{mid}/reply"),
@@ -1001,6 +1079,8 @@ async fn send_feishu_payload(
         ),
     };
     if read_feishu_config(&state.ctx.home_dir, "feishu_app_id").await.as_deref() != Some(expected_app) { return false; }
+    #[cfg(test)]
+    let url = crate::test_channel_provider::url(token, &url);
     if !crate::channel_routes::before_transport().await { return false; }
     match state
         .http

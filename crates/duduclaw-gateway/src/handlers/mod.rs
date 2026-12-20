@@ -108,6 +108,7 @@ mod my_memory_conversations;
 mod chat_link_rpc;
 mod owner_approvals_rpc;
 mod standing_send_rpc;
+pub(crate) mod receipt_audit_rpc;
 mod chat_admin_settings_rpc;
 mod confirm_policy_rpc;
 mod wiki_rpc;
@@ -757,6 +758,11 @@ impl MethodHandler {
                 return WsFrame::error_response("", &e);
             }
             return boxed_frame(|| self.handle_company(method, params, ctx)).await;
+        }
+
+        // Receipt access is gateway-owned and cannot be delegated to extensions.
+        if method.split('.').next() == Some("conversation_receipts") {
+            return boxed_frame(|| self.handle_receipt_audit(method, params, ctx)).await;
         }
 
         if standing_send_rpc::owns(method) {

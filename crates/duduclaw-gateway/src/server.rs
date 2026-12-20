@@ -3705,8 +3705,8 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         crate::egress_guard::RouteState::new(home_dir.clone()),
     )));
     app = app.merge(crate::credential_declaration::router(home_dir.clone()));
-    app = app.merge(crate::conversation_ledger::route::router(
-        home_dir.clone(), state.handler.registry().clone(),
+    app = app.merge(crate::conversation_ledger::route::router_with_reply(
+        home_dir.clone(), state.handler.registry().clone(), Some(reply_ctx.clone()),
     ));
     app = app.merge(crate::owner_ask::route::router(home_dir.clone()));
     // ── Document knowledge base (internal) ────────────────────────
@@ -17332,8 +17332,13 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
     // blocked. The two Option<bool>s are the response-gated
     // os_events_subscribed and logs_subscribed updates (see the
     // os.events.subscribe authorization note below).
-    let (rpc_tx, mut rpc_rx) =
-        tokio::sync::mpsc::channel::<(WsFrame, Option<bool>, Option<bool>, Option<(bool, serde_json::Value)>)>(64);
+    let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::channel::<(
+        WsFrame,
+        Option<bool>,
+        Option<bool>,
+        Option<(bool, serde_json::Value)>,
+        Option<Box<crate::handlers::receipt_audit_rpc::QueuedReceipt>>,
+    )>(64);
 
     let mut recovery = crate::handlers::live_context::SocketRecovery::default();
 
@@ -17350,6 +17355,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                 events: prepared_tx.clone(),
                 push_pause: hooks.push_pause.clone(),
                 handover_pause: hooks.handover_pause.clone(),
+                receipt_pause: hooks.receipt_pause.clone(),
                 unsubscribe_after_stage: hooks.unsubscribe_after_stage.clone(),
             });
         }
@@ -17524,10 +17530,15 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                 let task_tx = rpc_tx.clone();
                                 let task_session = dashboard_session.clone();
                                 tokio::spawn(async move {
-                                    let mut response = crate::mfa::ACCESS_EXPIRY.scope(access_expires, crate::google_personal::DASHBOARD_SESSION.scope(
+                                    let call = crate::mfa::ACCESS_EXPIRY.scope(access_expires, crate::google_personal::DASHBOARD_SESSION.scope(
                                         task_session,
                                         task_state.handler.handle_conn(&method, params, &task_ctx, conn_info),
-                                    )).await;
+                                    ));
+                                    let (mut response, receipt) = if method == crate::handlers::receipt_audit_rpc::GET {
+                                        crate::handlers::receipt_audit_rpc::queue_receipt(call).await
+                                    } else {
+                                        (call.await, None)
+                                    };
 
                                     // P4-3+ OS live event tail: unlike `logs.subscribe` above
                                     // (which flips its flag on the method NAME alone, before
@@ -17564,7 +17575,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                         };
                                         (method == "runs.subscribe", selected)
                                     });
-                                    let _ = task_tx.send((response, os_update, logs_update, run_update)).await;
+                                    let _ = task_tx.send((response, os_update, logs_update, run_update, receipt)).await;
                                 });
                             }
                             other => { warn!("Received non-request frame: {:?}", other); }
@@ -17586,7 +17597,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
             // `rpc_tx` is held by this scope, so recv() can only yield None
             // after every in-flight task dropped its clone AND the local
             // sender was dropped — which never happens while this loop runs.
-            Some((mut response, os_update, logs_update, run_update)) = rpc_rx.recv() => {
+            Some((mut response, os_update, logs_update, run_update, receipt)) = rpc_rx.recv() => {
                 if let Some((subscribe, selected)) = run_update {
                     run_command_pending = false;
                     if let Ok(selector) = crate::live_events::RunSelector::parse(&selected) {
@@ -17608,6 +17619,38 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                     }
                     Some(false) => { os_events_subscribed = false; }
                     None => {}
+                }
+                if let Some(receipt) = receipt {
+                    #[cfg(test)]
+                    if let Some((entered, release)) = live_events_socket_tests::SOCKET_TEST_HOOKS
+                        .try_with(|hooks| hooks.receipt_pause.lock().unwrap().take()).ok().flatten()
+                    {
+                        let _ = entered.send(true);
+                        let _ = release.await;
+                    }
+                    // SplitSink::start_send buffers a slot. This response
+                    // must reach the underlying WebSocket under its own fence.
+                    let Ok(socket) = sink.reunite(stream) else { break; };
+                    let id = match response {
+                        WsFrame::Response { id, .. } => id,
+                        _ => String::new(),
+                    };
+                    let home = state.home_dir.clone();
+                    let caller = user_ctx.clone();
+                    let session = dashboard_session.clone();
+                    let delivery = deliver_receipt_socket(socket, move |socket| {
+                        use futures_util::Sink as _;
+                        use std::pin::Pin;
+
+                        receipt.submit_at_handoff(
+                            &home, &caller, session.as_ref(), access_expires, &id,
+                            |text| Pin::new(&mut *socket).start_send(Message::Text(text.into()))
+                                .map_err(|_| ()),
+                        )
+                    }).await;
+                    let Ok(socket) = delivery else { break; };
+                    (sink, stream) = socket.split();
+                    continue;
                 }
                 let resp_text = serde_json::to_string(&response).unwrap_or_default();
                 if sink.send(Message::Text(resp_text.into())).await.is_err() { break; }
@@ -17802,6 +17845,28 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
 
     run_subscriptions.clear();
     info!("WebSocket connection terminated");
+}
+
+// Only receipt RPCs use this handoff. The synchronous callback is the sole
+// lock-holding step; waiting for readiness and flushing cannot hold its fence.
+async fn deliver_receipt_socket<S>(
+    mut socket: S,
+    checked_submit: impl FnOnce(&mut S) -> Result<(), ()> + Send + 'static,
+) -> Result<S, ()>
+where
+    S: futures_util::Sink<Message> + Unpin + Send + 'static,
+{
+    use std::pin::Pin;
+
+    std::future::poll_fn(|cx| Pin::new(&mut socket).poll_ready(cx))
+        .await.map_err(|_| ())?;
+    let mut socket = tokio::task::spawn_blocking(move || {
+        checked_submit(&mut socket).map(|()| socket)
+    }).await.map_err(|_| ())??;
+    // An accepted submission belongs to transport. A flush failure closes
+    // the connection and never retries or submits an alternative frame.
+    socket.flush().await.map_err(|_| ())?;
+    Ok(socket)
 }
 
 /// Pure decision extracted from [`authenticate_jwt`] so the fix for
@@ -19493,6 +19558,7 @@ async fn reconcile_workflows_on_boot(home_dir: &std::path::Path) {
 #[cfg(test)]
 mod live_events_socket_tests {
     use super::*;
+    include!("server_receipt_handoff_tests.rs");
     use serde_json::{Value, json};
     use tokio_tungstenite::tungstenite::Message as ClientMessage;
 
@@ -19525,6 +19591,7 @@ mod live_events_socket_tests {
         pub(super) events: broadcast::Sender<Arc<crate::handlers::PreparedPush>>,
         pub(super) push_pause: SharedPushPause,
         pub(super) handover_pause: SharedPushPause,
+        pub(super) receipt_pause: SharedPushPause,
         pub(super) unsubscribe_after_stage: SharedUnsubscribeAfterStage,
     }
     pub(super) struct SocketTestHooks {
@@ -19532,6 +19599,7 @@ mod live_events_socket_tests {
         pub(super) checked: tokio::sync::mpsc::UnboundedSender<(bool, bool, bool)>,
         pub(super) push_pause: SharedPushPause,
         pub(super) handover_pause: SharedPushPause,
+        pub(super) receipt_pause: SharedPushPause,
         pub(super) unsubscribe_after_stage: SharedUnsubscribeAfterStage,
     }
     tokio::task_local! {
@@ -19585,6 +19653,7 @@ mod live_events_socket_tests {
             let hooks = Arc::new(std::sync::Mutex::new(Some((SocketTestHooks {
                 ready: std::sync::Mutex::new(Some(ready_tx)), checked: checked_tx,
                 push_pause: Default::default(), handover_pause: Default::default(),
+                receipt_pause: Default::default(),
                 unsubscribe_after_stage: Arc::default(),
             }, done_tx))));
             let socket_state = state.clone();

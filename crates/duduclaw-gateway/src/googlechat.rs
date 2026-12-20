@@ -836,6 +836,43 @@ impl RoutedTakeoverNotice {
     }
 }
 
+impl RoutedTakeoverNotice {
+    pub(crate) async fn ledger_credential(&self) -> Option<String> {
+        self.creds.owner_question_credential_fingerprint().await
+    }
+
+    pub(crate) async fn send_ledger_message(
+        &self,
+        text: &str,
+        message_id: &str,
+        final_check: Arc<dyn crate::channel_routes::LiveTransportCheck>,
+    ) -> Option<String> {
+        let thread = self.access.thread.as_deref()?;
+        let space = self.access.space.as_str();
+        if !self.still_valid().await { return None; }
+        // Obtain the exact app's token under the route fence before claiming
+        // the original approval. An OAuth failure cannot consume that card.
+        let token = self.access.scope(self.creds.get_token()).await.ok()?;
+        let url = format!(
+            "{}/{space}/messages?messageReplyOption=REPLY_MESSAGE_OR_FAIL&messageId={message_id}",
+            self.creds.api_base(),
+        );
+        let body = serde_json::json!({"text": text, "thread": {"name": thread}});
+        let request = self.creds.http.post(url).bearer_auth(token).json(&body);
+        let response = self.access.scope(async {
+            crate::channel_routes::check_transport(final_check, async {
+                request.send_authorized().await
+            }).await
+        }).await.ok()?.error_for_status().ok()?;
+        if !response.status().is_success() { return None; }
+        let receipt: serde_json::Value = response.json().await.ok()?;
+        let name = receipt.get("name")?.as_str()?;
+        (quote::same_space(name, space)
+            && receipt.pointer("/thread/name").and_then(serde_json::Value::as_str) == Some(thread))
+            .then(|| name.to_owned())
+    }
+}
+
 pub(crate) async fn prepare_routed_takeover_notice(
     ctx: &Arc<ReplyContext>, route: &crate::channel_routes::InboundRoute, generation: &str,
 ) -> Option<RoutedTakeoverNotice> {
@@ -846,6 +883,57 @@ pub(crate) async fn prepare_scheduled_route_delivery(
     ctx: &Arc<ReplyContext>, route: &crate::channel_routes::InboundRoute, generation: &str,
 ) -> Option<RoutedTakeoverNotice> {
     prepare_exact_background_text(ctx, route, generation, false).await
+}
+
+pub(crate) fn ledger_turn_app() -> Option<Arc<GoogleChatCreds>> {
+    let route = crate::channel_routes::scoped_route().flatten()?;
+    quote::CURRENT.try_with(|(app, message, conversation)| {
+        let sender = message.pointer("/sender/name")?.as_str()?;
+        (conversation.is_dm() && conversation.delivery_thread().is_some()
+            && route.matches("googlechat", app.client_email(), conversation.session_key(), sender))
+            .then(|| app.clone())
+    }).ok().flatten()
+}
+
+#[cfg(test)]
+pub(crate) async fn with_ledger_turn_app_fixture<F: std::future::Future>(
+    app: Arc<GoogleChatCreds>,
+    event: serde_json::Value,
+    inner: F,
+) -> F::Output {
+    let conversation = crate::googlechat_conversation::GoogleChatConversation::from_event(
+        &event, true, true,
+    ).unwrap();
+    quote::CURRENT.scope((app, event["message"].clone(), conversation), inner).await
+}
+
+pub(crate) async fn prepare_ledger_message(
+    ctx: &Arc<ReplyContext>,
+    route: &crate::channel_routes::InboundRoute,
+    generation: &str,
+    creds: Arc<GoogleChatCreds>,
+) -> Option<Arc<RoutedTakeoverNotice>> {
+    let (channel, account, address, sender) = route.transport_subject();
+    if channel != "googlechat" || creds.client_email() != account || !route.current(ctx).await {
+        return None;
+    }
+    let agent = match &creds.source {
+        CredSource::Global => None,
+        CredSource::Agent(agent) if agent == route.agent() => Some(agent.clone()),
+        _ => return None,
+    };
+    let space = crate::googlechat_conversation::space_from_session(address)?;
+    let thread = crate::googlechat_conversation::thread_from_session(address)?;
+    let message = serde_json::json!({"message":{"space":{"name":space},"thread":{"name":thread}}});
+    let conversation = crate::googlechat_conversation::GoogleChatConversation::from_event(
+        &message, true, true,
+    ).ok()?;
+    if conversation.session_key() != address { return None; }
+    let state = GoogleChatState { ctx: ctx.clone(), creds: creds.clone(), agent };
+    let mut access = OutboundAccess::new(&state, &conversation, route, sender, None)?
+        .with_turn_generation(generation);
+    access.preserve_ordinary_window().await;
+    access.valid().await.then(|| Arc::new(RoutedTakeoverNotice { creds, access }))
 }
 
 async fn prepare_exact_background_text(
@@ -2693,19 +2781,52 @@ pub(crate) async fn send_card_to_space_as(
     send_card_to_space_as_with_id(home_dir, agent, space, markdown, cards_v2).await.map(|_| ())
 }
 
-/// Question cards preserve the originating thread and keep all model text as data.
-pub(crate) async fn send_owner_question(home: &Path, agent: &str, space: &str, thread: Option<&str>,
-    text: &str, markup: Option<serde_json::Value>) -> Result<Option<String>, GoogleChatSendError> {
-    if !crate::google_workspace::chat_read::valid_space(space)
-        || thread.is_some_and(|t| crate::googlechat_conversation::permission_session(&format!("googlechat:{space}:thread:{t}")).is_none()) {
-        return Err(GoogleChatSendError::InvalidTarget);
+pub(crate) async fn prepare_routed_owner_question(
+    home: &Path, agent: &str, account: &str,
+) -> Option<Arc<GoogleChatCreds>> {
+    if let Some(creds) = crate::googlechat_agents::agent_creds(home, agent).await
+        .filter(|creds| creds.client_email() == account)
+    {
+        return Some(creds);
     }
-    let (creds, _) = sending_creds(home, Some(agent), space).await.map_err(GoogleChatSendError::Configuration)?;
-    let mut body = serde_json::json!({"text": crate::goal_state::xml_escape(text)});
-    if let Some(markup) = markup { body["cardsV2"] = markup; }
-    post_message_json(&creds, space, thread, body, None).await.map_err(|status| match status {
-        Some(status) => GoogleChatSendError::Http { status }, None => GoogleChatSendError::Transport,
-    })
+    GoogleChatCreds::from_config(home).await
+        .filter(|creds| creds.client_email() == account).map(Arc::new)
+}
+
+impl GoogleChatCreds {
+    pub(crate) async fn owner_question_credential_fingerprint(&self) -> Option<String> {
+        self.current_service_account_json().await
+            .filter(|raw| Self::parse_service_account_json(raw)
+                .is_some_and(|(email, _, _)| email == self.client_email()))
+            .map(|raw| crate::channel_ingress::digest(&["owner-question-googlechat", &raw]))
+    }
+
+    pub(crate) fn owner_question_account_label(&self) -> String {
+        let owner = match &self.source {
+            CredSource::Agent(agent) => Some(agent.as_str()),
+            _ => None,
+        };
+        crate::chat_link_intercept::account_label("googlechat", owner)
+    }
+
+    pub(crate) async fn send_routed_owner_question(
+        &self, space: &str, thread: Option<&str>, text: &str, markup: Option<serde_json::Value>,
+    ) -> Result<Option<String>, GoogleChatSendError> {
+        if !crate::google_workspace::chat_read::valid_space(space)
+            || thread.is_some_and(|thread| crate::googlechat_conversation::permission_session(
+                &format!("googlechat:{space}:thread:{thread}"),
+            ).is_none())
+        {
+            return Err(GoogleChatSendError::InvalidTarget);
+        }
+        let mut body = serde_json::json!({"text": crate::goal_state::xml_escape(text)});
+        if let Some(markup) = markup { body["cardsV2"] = markup; }
+        BIND_CLEANUP_ACCOUNT.scope((), post_message_json(self, space, thread, body, None))
+            .await.map_err(|status| match status {
+                Some(status) => GoogleChatSendError::Http { status },
+                None => GoogleChatSendError::Transport,
+            })
+    }
 }
 
 pub(crate) async fn send_card_to_space_as_with_id(

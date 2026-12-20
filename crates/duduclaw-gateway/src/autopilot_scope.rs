@@ -103,7 +103,15 @@ fn protected_rule_scope(
     };
     if delivery {
         let (source_owner, subject) = crate::autopilot_store::delivery_failures::current_owner(home, fields)
-            .map_err(|_| DENIED)?.ok_or(DENIED)?;
+            .map_err(|error| {
+                if fields.get("source").and_then(Value::as_str) == Some(crate::autopilot_store::delivery_failures::CRON)
+                    && error == crate::cron_scheduler::DELIVERY_ORIGIN_UNREADABLE
+                {
+                    error
+                } else {
+                    DENIED.into()
+                }
+            })?.ok_or(DENIED)?;
         if source_owner != owner || !employee_is_admissible(&subject)
             || !reader.has_agent_access(&subject, AccessLevel::Operator)
         {

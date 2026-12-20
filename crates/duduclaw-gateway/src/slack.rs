@@ -1167,23 +1167,28 @@ async fn handle_event(
     }
     // Thinking display: one editable status message in the thread (a
     // context block with the summary for senders allowed to see it).
+    let turn_status = crate::channel_routes::TurnStatus::new(
+        ctx.clone(), admission.clone(), &session_id, user, None,
+    ).await;
     let thinking = crate::thinking::channel_presenter::ChannelThinking::new(
         "slack",
         !is_dm,
         crate::trigger_route::texts::lang_for(&ctx.home_dir),
-        Some(Arc::new(crate::thinking::channel_surfaces::SlackStatus {
-            http: http.clone(),
-            token: bot_token.to_string(),
-            channel: channel.to_string(),
-            thread_ts: Some(thread_ts.clone().unwrap_or_else(|| ts.to_string())),
+        Some(Arc::new(crate::thinking::channel_status::RoutedStatusSurface {
+            inner: crate::thinking::channel_surfaces::SlackStatus::new(
+                http.clone(),
+                bot_token.to_string(),
+                channel.to_string(),
+                Some(thread_ts.clone().unwrap_or_else(|| ts.to_string())),
+            ),
+            turn: turn_status.clone(),
         })),
     );
     let on_progress = thinking.wrap(on_progress);
     let thread_quote = if drop_files { None } else {
         slack_thread_quote(payload, bot_token, bot_user_id, quote_team_id, &session_id).await
     };
-    let guarded = crate::conversation_ledger::quote::with_thread_receipt("slack", slack_thread_receipt(payload, quote_team_id),
-        crate::conversation_ledger::quote::THREAD_QUOTE.scope(thread_quote, group_turn.scope(scope_attended_slack_message(event, &session_id, thinking.scope(crate::channel_routes::guarded(ctx, admission.as_ref(), decision_account.map_or("", |account| &account.account_id), crate::approval::scope_trusted_reply(target, async {
+    let model_reply = crate::approval::scope_trusted_reply(target, async {
         if let Some(agent) = agent_name {
             build_guarded_reply_for_agent(
                 &input_text,
@@ -1198,8 +1203,19 @@ async fn handle_event(
             build_guarded_reply_with_session(&input_text, ctx, &session_id, user, Some(on_progress))
                 .await
         }
-    })))))))
-    .await;
+    });
+    let guarded = crate::channel_routes::guarded(
+        ctx, admission.as_ref(), decision_account.map_or("", |account| &account.account_id), model_reply,
+    );
+    let thinking_reply = thinking.scope(turn_status.scope(guarded));
+    let guarded = crate::conversation_ledger::quote::with_thread_receipt(
+        "slack",
+        slack_thread_receipt(payload, quote_team_id),
+        crate::conversation_ledger::quote::THREAD_QUOTE.scope(
+            thread_quote,
+            group_turn.scope(scope_attended_slack_message(event, &session_id, thinking_reply)),
+        ),
+    ).await;
     drop(status_guard);
 
     // WP1.3: 📎DELIVER: outbound — upload generated files via Slack, strip marker.
@@ -2410,6 +2426,14 @@ async fn verified_slack_decision_account(
         team_id: team,
         app_id: app,
     })
+}
+
+pub(crate) async fn owner_question_token_matches(
+    http: &reqwest::Client, token: &str, expected: &str,
+) -> bool {
+    let Some((label, _)) = expected.split_once('|') else { return false; };
+    verified_slack_decision_account(http, token, label).await
+        .is_ok_and(|account| account.account_id == expected)
 }
 
 #[cfg(test)]

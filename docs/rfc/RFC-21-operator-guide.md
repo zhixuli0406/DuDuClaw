@@ -355,13 +355,7 @@ The global `config.toml [odoo]` switches `features_crm`, `features_sale`, `featu
 
 **Behaviour change:** crm, sale, inventory and accounting default to on; **project and hr default to off**. An install that never wrote `features_project` / `features_hr` can no longer search or execute on `project.*` / `hr.*` until those switches are turned on (Odoo page in the dashboard, or `config.toml`).
 
-### Odoo 19 JSON-2
-
-In **Manage → Company tools → Odoo**, select **Odoo 19 JSON-2 (read-only)**, fill in the server, database, and login that owns the API key, then test and save the connection. The equivalent setting is `[odoo] protocol = "json2"` with `auth_method = "api_key"`. An omitted setting uses legacy JSON-RPC. A saved protocol accepts either letter case. Changing the protocol, endpoint, database, login, authentication method, or private-network setting requires re-entering the selected company credential when one is already stored. Use legacy JSON-RPC for Odoo 18 and for per-agent accounts with their own credentials. An employee account with both credential fields uses its configured `auth_method` or inherits the company selection. An employee account with a single field can omit `auth_method`. The administrator's employee connection test can use a saved company credential for the identical connection scope.
-
-If the administrator enables personal connections, members enter their own Odoo login and key under **My connections → Tool accounts**. Switching protocols requires entering a key again. A connection test checks the key's Odoo UID and login in the selected database. An authentication or permission error ends the request for that account.
-
-Existing tools such as `odoo_invoice_list` and `odoo_payment_status` work with a user who can read invoices. The transport supports `search`, `search_count`, `search_read`, `read`, and `fields_get`, plus the existing model ACL probes. DuDuClaw's module switches, identity modes, and model permissions still apply. Odoo applies the selected user's ACLs, record rules, and field access. This transport accepts read operations only. Existing write workflows require their existing legacy connection. The available models and commercial API access depend on the Odoo instance. [Odoo 19 External JSON-2 API](https://www.odoo.com/documentation/19.0/developer/reference/external_api.html)
+`[odoo] protocol = "xmlrpc"` is refused when saved; only JSON-RPC (or an absent key) is accepted.
 
 ### Migration from a single global Odoo account
 

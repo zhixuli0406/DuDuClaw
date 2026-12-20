@@ -1542,6 +1542,16 @@ pub(crate) async fn read_trusted_channel_access(
     context: &crate::approval::DecisionContext,
     scope: DecisionAccessScope<'_>,
 ) -> Result<crate::channel_reply::UserAccessPolicy, String> {
+    read_trusted_channel_access_snapshot(ctx, context, scope).await.map(|(policy, _)| policy)
+}
+
+pub(crate) type ChannelAccessSnapshot = Vec<(String, String, String)>;
+
+pub(crate) async fn read_trusted_channel_access_snapshot(
+    ctx: &crate::channel_reply::ReplyContext,
+    context: &crate::approval::DecisionContext,
+    scope: DecisionAccessScope<'_>,
+) -> Result<(crate::channel_reply::UserAccessPolicy, ChannelAccessSnapshot), String> {
     context.validate()?;
     if scope.session_id == Some("") {
         return Err("無法確認此決策的頻道種類；請使用完整頻道資訊的互動或文字指令。".into());
@@ -1587,11 +1597,11 @@ pub(crate) async fn read_trusted_channel_access(
         Some("true") => true,
         _ => return Err("目前配對權限無法確認".into()),
     };
-    Ok(crate::channel_reply::UserAccessPolicy {
+    Ok((crate::channel_reply::UserAccessPolicy {
         allowed: (!allowed.is_empty()).then_some(allowed),
         blocked,
         require_pairing: pairing,
-    })
+    }, rows))
 }
 pub(crate) async fn check_trusted_decision_access(
     ctx: &crate::channel_reply::ReplyContext,

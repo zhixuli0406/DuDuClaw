@@ -727,6 +727,7 @@ mod googlechat_pubsub_tests {
                 .unwrap();
         assert!(route.matches("googlechat", account, session, "users/42"));
         assert!(route.current(&h.state.ctx).await);
+        let local_session = route.session_id();
 
         duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
         let mut waiting = e2e_seam::arm_waiting(h.home.path());
@@ -742,7 +743,7 @@ mod googlechat_pubsub_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(turn.session_id, session);
+        assert_eq!(turn.session_id, local_session);
         turn.release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while !h.inbox.transition(&stream, &key, "done", "done").unwrap() {
@@ -754,7 +755,7 @@ mod googlechat_pubsub_tests {
         let runs = e2e_seam::take_attendance(h.home.path());
         assert_eq!(runs.len(), 1, "{runs:?}");
         assert_eq!(runs[0].agent, "dudu");
-        assert_eq!(runs[0].session, session);
+        assert_eq!(runs[0].session, local_session);
         assert!(waiting.entered.try_recv().is_err());
         let calls = h.fake.calls.lock().unwrap();
         let answers = calls.iter().filter(|(_, path, body)| {

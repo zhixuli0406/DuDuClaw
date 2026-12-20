@@ -367,14 +367,21 @@ async fn refuses_foreign_app_sender_stale_session_and_revoked_epoch_without_writ
         )
         .unwrap();
         assert!(foreign.current().await.unwrap().is_none());
-        assert_eq!(
-            foreign
-                .apply("foreign-end", 107, Action::End(&state.window))
-                .await
-                .unwrap(),
-            Applied::NoMatchingWindow,
-        );
-        assert!(foreign.claim_notice("start", 108).await.unwrap().is_none());
+        let end = foreign
+            .apply("foreign-end", 107, Action::End(&state.window))
+            .await;
+        if sender == SENDER {
+            // The manager's other app can act only on its own scope.
+            assert_eq!(end.unwrap(), Applied::NoMatchingWindow);
+            assert!(foreign.claim_notice("start", 108).await.unwrap().is_none());
+        } else {
+            assert_eq!(end.unwrap_err(), "takeover requires a current manager");
+            // An admitted employee is denied before any notice lookup.
+            assert_eq!(
+                foreign.claim_notice("start", 108).await.unwrap_err(),
+                "takeover requires a current manager",
+            );
+        }
         assert_eq!(fixture.message_count(&foreign_row.id).await, 0);
     }
     let member = fixture.route(APP, OTHER_CONVERSATION, OTHER_SENDER).await;

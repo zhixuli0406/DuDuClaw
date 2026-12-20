@@ -25,19 +25,9 @@ fn routed(token: &str, url: String) -> String {
     }
 }
 
-async fn send_json(req: reqwest::RequestBuilder, what: &'static str) -> Option<Value> {
-    match req.send().await {
-        Ok(resp) => match resp.json::<Value>().await {
-            Ok(v) => Some(v),
-            Err(e) => {
-                tracing::debug!(error = %e, what, "thinking status: unreadable response");
-                None
-            }
-        },
-        Err(e) => {
-            tracing::debug!(error = %e, what, "thinking status request failed");
-            None
-        }
+async fn send_status_change(req: reqwest::RequestBuilder, what: &'static str) {
+    if let Err(e) = req.send_authorized().await {
+        tracing::debug!(error = %e, what, "thinking status request failed");
     }
 }
 
@@ -48,14 +38,8 @@ async fn post_outcome(
     req: reqwest::RequestBuilder,
     what: &'static str,
     id_of: impl Fn(&Value) -> Option<String>,
-    authorized: bool,
 ) -> PostOutcome {
-    let response = if authorized {
-        req.send_authorized().await
-    } else {
-        req.send().await.map_err(|error| error.without_url().to_string())
-    };
-    let resp = match response {
+    let resp = match req.send_authorized().await {
         Ok(r) => r,
         Err(e) => {
             tracing::debug!(error = %e, what, "thinking status post failed");
@@ -102,7 +86,7 @@ impl StatusSurface for TelegramStatus {
             data.pointer("/result/message_id")
                 .and_then(Value::as_i64)
                 .map(|id| id.to_string())
-        }, true)
+        })
         .await
     }
 
@@ -196,14 +180,24 @@ impl StatusSurface for DiscordStatus {
 }
 
 /// Slack: `chat.postMessage` / `chat.update` / `chat.delete` in the thread.
-pub struct SlackStatus {
-    pub http: reqwest::Client,
-    pub token: String,
-    pub channel: String,
-    pub thread_ts: Option<String>,
+pub(crate) struct SlackStatus {
+    http: reqwest::Client,
+    token: String,
+    channel: String,
+    thread_ts: Option<String>,
+    posted_ts: tokio::sync::Mutex<Option<String>>,
 }
 
 impl SlackStatus {
+    pub(crate) fn new(
+        http: reqwest::Client,
+        token: String,
+        channel: String,
+        thread_ts: Option<String>,
+    ) -> Self {
+        Self { http, token, channel, thread_ts, posted_ts: tokio::sync::Mutex::new(None) }
+    }
+
     fn call(&self, method: &str, body: Value) -> reqwest::RequestBuilder {
         self.http
             .post(routed(&self.token, format!("{SLACK_API}/{method}")))
@@ -215,26 +209,42 @@ impl SlackStatus {
 #[async_trait]
 impl StatusSurface for SlackStatus {
     async fn post(&self, view: &StatusView) -> PostOutcome {
+        let mut posted_ts = self.posted_ts.lock().await;
+        if posted_ts.is_some() {
+            return PostOutcome::Failed;
+        }
         let (text, blocks) = channel_format::slack(view);
         let mut body = json!({"channel": self.channel, "text": text, "blocks": blocks});
         if let Some(th) = &self.thread_ts {
             body["thread_ts"] = json!(th);
         }
-        post_outcome(self.call("chat.postMessage", body), "slack post", |data| {
-            data.get("ts").and_then(Value::as_str).map(str::to_string)
-        }, false)
-        .await
+        let outcome = post_outcome(self.call("chat.postMessage", body), "slack post", |data| {
+            data.get("ts").and_then(Value::as_str).filter(|ts| !ts.is_empty()).map(str::to_string)
+        }).await;
+        if let PostOutcome::Posted(id) = &outcome {
+            *posted_ts = Some(id.clone());
+        }
+        outcome
     }
 
     async fn edit(&self, id: &str, view: &StatusView) {
+        let posted_ts = self.posted_ts.lock().await;
+        if posted_ts.as_deref() != Some(id) {
+            return;
+        }
         let (text, blocks) = channel_format::slack(view);
         let body = json!({"channel": self.channel, "ts": id, "text": text, "blocks": blocks});
-        send_json(self.call("chat.update", body), "slack update").await;
+        send_status_change(self.call("chat.update", body), "slack update").await;
     }
 
     async fn delete(&self, id: &str) {
+        let mut posted_ts = self.posted_ts.lock().await;
+        if posted_ts.as_deref() != Some(id) {
+            return;
+        }
+        posted_ts.take();
         let body = json!({"channel": self.channel, "ts": id});
-        send_json(self.call("chat.delete", body), "slack delete").await;
+        send_status_change(self.call("chat.delete", body), "slack delete").await;
     }
 }
 

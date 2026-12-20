@@ -1310,11 +1310,22 @@ async fn poll_and_dispatch(
     Box::pin(async {
     let queue_path = home_dir.join("bus_queue.jsonl");
 
+    // Match append_line's sidecar-first order. The data inode is replaced,
+    // so locking that inode would not protect the next writer's open.
+    let lock_path = queue_path.clone();
+    let queue_lock = tokio::task::spawn_blocking(move || duduclaw_core::fs_lock::lock_exclusive(&lock_path))
+        .await
+        .map_err(|e| format!("Bus queue lock task failed: {e}"))?
+        .map_err(|e| format!("Failed to lock bus_queue: {e}"))?;
+
     // Read all lines
     let content = match tokio::fs::read_to_string(&queue_path).await {
         Ok(c) if !c.trim().is_empty() => c,
         _ => return Ok(()), // no file or empty — nothing to do
     };
+
+    #[cfg(test)]
+    crate::responsibility::test_hooks::pause_point("jsonl_rewrite_after_read", &queue_path.to_string_lossy()).await;
 
     let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.is_empty() {
@@ -1547,13 +1558,23 @@ async fn poll_and_dispatch(
         s.push('\n');
         s
     };
-    let tmp_path = queue_path.with_extension("jsonl.tmp");
-    tokio::fs::write(&tmp_path, &new_content)
+    #[cfg(test)]
+    crate::responsibility::test_hooks::pause_point("jsonl_rewrite_before_publish", &queue_path.to_string_lossy()).await;
+
+    // The blocking job owns the guard so cancelling the poll cannot unlock
+    // while publication is still in progress. Release before any delivery
+    // or dispatch path can re-enter append_line.
+    let publish_path = queue_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let _queue_lock = queue_lock;
+        let tmp_path = publish_path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp_path, &new_content)
+            .map_err(|e| format!("Failed to write temp bus_queue: {e}"))?;
+        std::fs::rename(&tmp_path, &publish_path)
+            .map_err(|e| format!("Failed to rename temp bus_queue: {e}"))
+    })
         .await
-        .map_err(|e| format!("Failed to write temp bus_queue: {e}"))?;
-    tokio::fs::rename(&tmp_path, &queue_path)
-        .await
-        .map_err(|e| format!("Failed to rename temp bus_queue: {e}"))?;
+        .map_err(|e| format!("Bus queue rewrite task failed: {e}"))??;
 
     // ── WP21 C1: tell the requester why nothing will happen ──────────────
     // A refused delegation must not look like a hang. If the original

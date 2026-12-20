@@ -1872,6 +1872,18 @@ async fn handle_message_create(
                 let _ = send_discord_message(http, token, channel_id, json!({ "content": refusal })).await;
                 return;
             }
+            if matches!(cmd, crate::chat_commands::ChatCommand::New) {
+                let Some(admission) = admission else { return; };
+                let reset = Arc::new(RoutedInteraction {
+                    ctx: ctx.clone(),
+                    admission,
+                    access: StatusAccess::new(app_id, channel_id, user_id, guild_id, status_parent),
+                    session: session_id.to_owned(),
+                    shared: !guild_id.is_empty(),
+                });
+                Box::pin(reset.reset_message(http, token)).await;
+                return;
+            }
             // Real per-channel admin status (fail-closed) — never hardcoded.
             let is_admin =
                 crate::channel_reply::is_channel_admin(ctx, "discord", &[user_id, &session_id])
@@ -2551,6 +2563,18 @@ impl StatusAccess {
         route: &crate::channel_routes::InboundRoute,
         session: &str,
     ) -> Option<crate::channel_reply::UserAccessPolicy> {
+        self.read_snapshot(ctx, route, session).await.map(|(policy, _)| policy)
+    }
+
+    async fn read_snapshot(
+        &self,
+        ctx: &ReplyContext,
+        route: &crate::channel_routes::InboundRoute,
+        session: &str,
+    ) -> Option<(
+        crate::channel_reply::UserAccessPolicy,
+        crate::decision_notify::ChannelAccessSnapshot,
+    )> {
         let guild = (!self.guild.is_empty()).then_some(self.guild.as_str());
         let channel = self.parent.as_deref().unwrap_or(self.context.conversation_id.as_str());
         let scope = crate::decision_notify::DecisionAccessScope {
@@ -2558,7 +2582,7 @@ impl StatusAccess {
             guild_id: guild,
             session_id: Some(session),
         };
-        let mut policy = crate::decision_notify::read_trusted_channel_access(
+        let (mut policy, rows) = crate::decision_notify::read_trusted_channel_access_snapshot(
             ctx, &self.context, scope,
         ).await.ok()?;
         if let Some(parent) = &self.parent {
@@ -2575,7 +2599,7 @@ impl StatusAccess {
             }
             inherit_discord_parent_access(&mut policy, &parent_session, session);
         }
-        Some(policy)
+        Some((policy, rows))
     }
 }
 
@@ -2623,6 +2647,84 @@ impl RoutedInteraction {
         )
     }
 
+    /// Ordinary /new uses the route already admitted for MESSAGE_CREATE.
+    async fn reset_message(self: Arc<Self>, http: &reqwest::Client, token: &str) {
+        let home = &self.ctx.home_dir;
+        let sender = &self.access.context.principal_id;
+        if !self.admission.matches("discord", &self.access.context.account_id, &self.session, sender)
+            || self.reset_role_refused()
+        {
+            return;
+        }
+        let exact_session = self.admission.session_id();
+        let owner = self.admission.owner_digest();
+        let generation = {
+            let conn = self.ctx.session_manager.acquire().await;
+            crate::session_origin::store::inbound_identity(&conn, &exact_session).ok().flatten()
+                .filter(|(agent, _, digest)| {
+                    agent == self.admission.agent() && digest.as_deref() == Some(owner.as_str())
+                })
+                .map(|(_, generation, _)| generation)
+        };
+        let Some(generation) = generation else { return; };
+        let Some((policy, rows)) = self.access.read_snapshot(
+            &self.ctx, &self.admission, &self.session,
+        ).await else { return; };
+        if crate::channel_reply::check_command_access_with_policy(
+            &self.ctx, &self.session, sender, "", &policy,
+        ).await.is_some() {
+            return;
+        }
+        let takeover = crate::session::routed_takeover::ordinary_delivery_lease(
+            home, self.admission.clone(),
+        ).await;
+        if !takeover.still_valid().await {
+            return;
+        }
+        let change = self.ctx.session_manager.clear_routed_history(
+            home, &self.admission, &exact_session, false, false,
+            || {
+                duduclaw_mcp_boundary::io_authority::verify_before_io()
+                    .map_err(|error| error.to_string())?;
+                // The session transaction reserves the same database that
+                // holds the current room ACL and the takeover state.
+                let conn = crate::session_origin::store::open_existing_sessions(
+                    home, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                let scope = if self.shared { self.access.guild.as_str() } else { "global" };
+                let mut statement = conn.prepare(
+                    "SELECT scope_id,key,value FROM channel_settings WHERE channel_type='discord'
+                     AND scope_id IN ('global',?1) ORDER BY scope_id,key",
+                ).map_err(|error| error.to_string())?;
+                let live_rows = statement.query_map([scope], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                }).map_err(|error| error.to_string())?
+                    .collect::<rusqlite::Result<Vec<_>>>().map_err(|error| error.to_string())?;
+                let same_generation = crate::session_origin::store::inbound_identity(&conn, &exact_session)
+                    .map_err(|error| error.to_string())?
+                    .is_some_and(|(agent, epoch, digest)| {
+                        agent == self.admission.agent() && epoch == generation
+                            && digest.as_deref() == Some(owner.as_str())
+                    });
+                if live_rows != rows || !same_generation || self.reset_role_refused()
+                    || !crate::session::routed_takeover::ordinary_delivery_allowed(home, &self.admission)
+                {
+                    return Err("Discord /new authorization changed".into());
+                }
+                Ok(())
+            },
+        ).await;
+        if !matches!(change, Ok(Ok(crate::session::RoutedHistoryChange::Cleared))) {
+            return;
+        }
+        self.ctx.voice_failure_notices.lock().await.remove(&exact_session);
+        let check = Arc::new(MessageResetReply { reset: self.clone(), takeover, exact_session });
+        let _ = crate::channel_routes::check_transport(check, send_discord_message(
+            http, token, &self.access.context.conversation_id,
+            json!({ "content": "✅ Session cleared. Starting fresh!" }),
+        )).await;
+    }
+
     async fn reset(&self, payload: &str) -> Option<&'static str> {
         use crate::channel_routes::LiveTransportCheck;
 
@@ -2668,6 +2770,25 @@ impl crate::channel_routes::LiveTransportCheck for RoutedInteraction {
             && crate::channel_reply::check_command_access_with_policy(
                 &self.ctx, &self.session, &self.access.context.principal_id, "", &policy,
             ).await.is_none()
+    }
+}
+
+struct MessageResetReply {
+    reset: Arc<RoutedInteraction>,
+    takeover: duduclaw_llm::CcrDeliveryGuards,
+    exact_session: String,
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for MessageResetReply {
+    async fn valid(&self) -> bool {
+        if !crate::channel_routes::LiveTransportCheck::valid(self.reset.as_ref()).await || self.reset.reset_role_refused() || !self.takeover.still_valid().await {
+            return false;
+        }
+        let conn = self.reset.ctx.session_manager.acquire().await;
+        // A reopened generation must not receive the old command's reply.
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [&self.exact_session],
+            |row| row.get::<_, bool>(0)).is_ok_and(|exists| !exists)
     }
 }
 
@@ -4896,26 +5017,30 @@ mod ordinary_current_channel_acl_tests {
         crate::channel_routes::apply(home, &plan, &digest).unwrap();
     }
 
-    async fn seed(fixture: &NativeCuFixture, conversations: &[&str]) {
+    async fn seed(fixture: &NativeCuFixture, conversations: &[&str]) -> [String; 2] {
         bind_routes(fixture, conversations).await;
-        for (session, text) in [
-            ("discord:9001", "base-history"),
-            ("discord:thread:9001", "thread-history"),
-        ] {
-            if conversations.contains(&session) {
-                let route = crate::channel_routes::admit(&fixture.ctx, "discord", "A1", session, "H1")
+        let mut ids = ["discord:9001".to_owned(), "discord:thread:9001".to_owned()];
+        for (id, text) in ids.iter_mut().zip([
+            "base-history",
+            "thread-history",
+        ]) {
+            if conversations.contains(&id.as_str()) {
+                let route = crate::channel_routes::admit(&fixture.ctx, "discord", "A1", id, "H1")
                     .await.unwrap();
-                assert!(route.prepare_session(&fixture.ctx, session).await);
+                let session = route.open_turn_session(&fixture.ctx, id).await.unwrap();
+                assert_ne!(session.id, *id);
+                *id = session.id;
             } else {
-                fixture.ctx.session_manager.get_or_create(session, "alice").await.unwrap();
+                fixture.ctx.session_manager.get_or_create(id, "alice").await.unwrap();
             }
             fixture
                 .ctx
                 .session_manager
-                .append_message(session, "user", text, 1)
+                .append_message(id, "user", text, 1)
                 .await
                 .unwrap();
         }
+        ids
     }
     /// RM-173: `/new` moves the conversation to `{id}#cleared:{ms}` (archived,
     /// reason `user`) and leaves no row at `id`. Asserts exactly one of the
@@ -4994,7 +5119,7 @@ mod ordinary_current_channel_acl_tests {
                             crate::test_channel_provider::TestChannelProvider::start().await;
                         let fixture = NativeCuFixture::new(&provider.token).await;
                         let bound_session = if mode == "base_only" { "discord:9001" } else { "discord:thread:9001" };
-                        seed(&fixture, &[bound_session]).await;
+                        let [base_session, thread_session] = seed(&fixture, &[bound_session]).await;
                         let records = ordinary_dispatch_probe::install(&provider.token);
                         fixture
                             .ctx
@@ -5056,13 +5181,13 @@ mod ordinary_current_channel_acl_tests {
                         let base = fixture
                             .ctx
                             .session_manager
-                            .get_messages("discord:9001")
+                            .get_messages(&base_session)
                             .await
                             .unwrap();
                         // RM-173: a cleared thread's history moves with it
                         // (kept, restorable) and the thread id starts fresh.
-                        let thread_id = cleared_id(&fixture, "discord:thread:9001")
-                            .unwrap_or_else(|| "discord:thread:9001".to_owned());
+                        let thread_id = cleared_id(&fixture, &thread_session)
+                            .unwrap_or_else(|| thread_session.clone());
                         let thread = fixture
                             .ctx
                             .session_manager
@@ -5077,17 +5202,24 @@ mod ordinary_current_channel_acl_tests {
                             assert!(fixture
                                 .ctx
                                 .session_manager
-                                .get_messages("discord:thread:9001")
+                                .get_messages(&thread_session)
                                 .await
                                 .unwrap()
                                 .is_empty());
                         }
-                        assert!(!archived(&fixture, "discord:9001"));
+                        assert!(!archived(&fixture, &base_session));
                         assert_eq!(
-                            archived(&fixture, "discord:thread:9001"),
+                            archived(&fixture, &thread_session),
                             allowed && content == "/new"
                         );
                         let requests = provider.requests();
+                        if allowed && content == "/new" {
+                            let mut replies = requests.iter().filter(|request| request.method == "POST");
+                            let reply = replies.next().expect("clear acknowledges its original thread");
+                            assert!(reply.path.ends_with("/channels/9001/messages"));
+                            assert!(reply.body["content"].as_str().unwrap().contains("Session cleared"));
+                            assert!(replies.next().is_none());
+                        }
                         assert_eq!(
                             requests
                                 .iter()
@@ -5109,7 +5241,8 @@ mod ordinary_current_channel_acl_tests {
             for content in ["ordinary conversation", "/new"] {
                 let provider = crate::test_channel_provider::TestChannelProvider::start().await;
                 let fixture = NativeCuFixture::new(&provider.token).await;
-                seed(&fixture, &["discord:9001", "discord:thread:9001"]).await;
+                let [base_session, thread_session] =
+                    seed(&fixture, &["discord:9001", "discord:thread:9001"]).await;
                 let records = ordinary_dispatch_probe::install(&provider.token);
                 fixture
                     .ctx
@@ -5127,20 +5260,19 @@ mod ordinary_current_channel_acl_tests {
                 provider.enqueue_response("/channels/9001", channel);
                 invoke(&fixture, &provider, content).await;
                 assert!(records.lock().unwrap().is_empty());
-                for session in ["discord:9001", "discord:thread:9001"] {
+                for (session, expected) in [
+                    (&base_session, "base-history"),
+                    (&thread_session, "thread-history"),
+                ] {
+                    let history = fixture.ctx.session_manager.get_messages(session).await.unwrap();
                     assert_eq!(
-                        fixture
-                            .ctx
-                            .session_manager
-                            .get_messages(session)
-                            .await
-                            .unwrap()
-                            .len(),
+                        history.len(),
                         1
                     );
+                    assert_eq!(history[0].content, expected);
                 }
-                assert!(!archived(&fixture, "discord:9001"));
-                assert!(!archived(&fixture, "discord:thread:9001"));
+                assert!(!archived(&fixture, &base_session));
+                assert!(!archived(&fixture, &thread_session));
                 assert_eq!(
                     provider.requests().len(),
                     1,
@@ -5152,10 +5284,51 @@ mod ordinary_current_channel_acl_tests {
         }
     }
     #[tokio::test]
+    async fn message_create_new_refuses_foreign_app_and_active_takeover() {
+        for takeover in [false, true] {
+            let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+            let fixture = NativeCuFixture::new(&provider.token).await;
+            let native = "discord:thread:9001";
+            let [base, thread] = seed(&fixture, &[native]).await;
+            fixture.ctx.channel_settings.set(
+                "discord", "global", "allowed_users", r#"["discord:thread:9001","H1"]"#,
+            ).await.unwrap();
+            if takeover {
+                let path = fixture.home.path().join("config.toml");
+                let raw = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(path, format!("{raw}\n[takeover]\nenabled=true\nduration_minutes=10\n")).unwrap();
+                let route = crate::channel_routes::admit(&fixture.ctx, "discord", "A1", native, "H1")
+                    .await.unwrap();
+                crate::session::routed_takeover::with_event(
+                    Some("synthetic-control".to_owned()),
+                    crate::session::routed_takeover::intercept(&fixture.ctx, &route, "human handling"),
+                ).await.unwrap().unwrap();
+                assert!(!crate::session::routed_takeover::allows_ordinary(fixture.home.path(), &route).await);
+            }
+            let history = fixture.ctx.session_manager.get_messages(&thread).await.unwrap()
+                .into_iter().map(|row| row.content).collect::<Vec<_>>();
+            provider.enqueue_response("/channels/9001", json!({"id":"9001","guild_id":"G1","type":11}));
+            handle_message_create(
+                &message("/new"), "BOT", &reqwest::Client::new(), &provider.token,
+                &fixture.ctx, None, if takeover { "A1" } else { "OTHER-APP" },
+            ).await;
+            assert!(!archived(&fixture, &base));
+            assert!(!archived(&fixture, &thread));
+            assert_eq!(fixture.ctx.session_manager.get_messages(&base).await.unwrap()[0].content, "base-history");
+            assert_eq!(fixture.ctx.session_manager.get_messages(&thread).await.unwrap()
+                .into_iter().map(|row| row.content).collect::<Vec<_>>(), history);
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "GET");
+            assert!(requests[0].path.ends_with("/channels/9001"));
+            assert_eq!(fixture.executed.load(Ordering::SeqCst), 0);
+        }
+    }
+    #[tokio::test]
     async fn authoritative_base_channel_can_create_thread_and_dispatch_new_identity() {
         let provider = crate::test_channel_provider::TestChannelProvider::start().await;
         let fixture = NativeCuFixture::new(&provider.token).await;
-        seed(&fixture, &["discord:9001"]).await;
+        let [base_session, _] = seed(&fixture, &["discord:9001"]).await;
         let records = ordinary_dispatch_probe::install(&provider.token);
         fixture
             .ctx
@@ -5187,16 +5360,9 @@ mod ordinary_current_channel_acl_tests {
                 .count(),
             1
         );
-        assert_eq!(
-            fixture
-                .ctx
-                .session_manager
-                .get_messages("discord:9001")
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        let base = fixture.ctx.session_manager.get_messages(&base_session).await.unwrap();
+        assert_eq!(base.len(), 1);
+        assert_eq!(base[0].content, "base-history");
     }
     #[tokio::test]
     async fn authoritative_base_subject_with_auto_thread_off_preserves_thread_history() {
@@ -5205,7 +5371,7 @@ mod ordinary_current_channel_acl_tests {
                 let provider = crate::test_channel_provider::TestChannelProvider::start().await;
                 let fixture = NativeCuFixture::new(&provider.token).await;
                 let bound_session = if mode == "thread_only" { "discord:thread:9001" } else { "discord:9001" };
-                seed(&fixture, &[bound_session]).await;
+                let [base_session, thread_session] = seed(&fixture, &[bound_session]).await;
                 let records = ordinary_dispatch_probe::install(&provider.token);
                 fixture
                     .ctx
@@ -5256,15 +5422,23 @@ mod ordinary_current_channel_acl_tests {
                     }
                 );
                 assert_eq!(
-                    archived(&fixture, "discord:9001"),
+                    archived(&fixture, &base_session),
                     mode == "base_allow" && content == "/new"
                 );
-                assert!(!archived(&fixture, "discord:thread:9001"));
+                if mode == "base_allow" && content == "/new" {
+                    let requests = provider.requests();
+                    let mut replies = requests.iter().filter(|request| request.method == "POST");
+                    let reply = replies.next().expect("clear acknowledges its original channel");
+                    assert!(reply.path.ends_with("/channels/9001/messages"));
+                    assert!(reply.body["content"].as_str().unwrap().contains("Session cleared"));
+                    assert!(replies.next().is_none());
+                }
+                assert!(!archived(&fixture, &thread_session));
                 assert_eq!(
                     fixture
                         .ctx
                         .session_manager
-                        .get_messages("discord:thread:9001")
+                        .get_messages(&thread_session)
                         .await
                         .unwrap()[0]
                         .content,

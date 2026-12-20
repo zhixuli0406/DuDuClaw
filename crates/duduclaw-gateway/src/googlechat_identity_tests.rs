@@ -728,10 +728,15 @@ async fn rm246_googlechat_identity_http_dm_blocks_conflict_and_runs_when_consist
     assert!(!home.join("googlechat_inbox.db").exists());
 
     h.link_google(&[(&member, "42", "connected")]);
+    let route = crate::channel_reply::entry_gate_test_helpers::require_fixture_route(
+        &ctx, CHANNEL, &account, session, "users/42", "worker",
+    )
+    .await;
+    assert_eq!(route.scoped_takeover_person(), member);
     assert_eq!(post("second").await, StatusCode::OK);
     chat::wait_text(&fake, &bearer, "OWN_BOT_REPLY agent=worker").await;
     let observations = e2e_seam::take_attendance(home);
     assert_eq!(observations.len(), 1, "{observations:?}");
     assert_eq!(observations[0].agent, "worker");
-    assert_eq!(observations[0].session, session);
+    assert_eq!(observations[0].session, route.session_id());
 }

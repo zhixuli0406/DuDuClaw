@@ -149,9 +149,9 @@ async fn rm246_held_provider_request_and_attachment_lose_authority_on_reassignme
     let old = crate::channel_routes::admit(&ctx, "telegram", "app-a", root, "42").await.unwrap();
     assert!(old.matches("telegram", "app-a", root, "42"));
     assert!(!old.matches("telegram", "app-b", root, "42"));
-    let session = ctx.session_manager.get_or_create_routed_session(root, "worker", &old.owner_digest()).await.unwrap();
+    let session = old.open_turn_session(&ctx, root).await.unwrap();
     let reply = GuardedReply::new("synthetic".into(), None, vec![crate::channel_routes::session_delivery_lease(
-        home.path(), old.clone(), root, &session.created_at,
+        home.path(), old.clone(), &session.id, &session.created_at,
     )], None).await;
     let provider = crate::test_channel_provider::TestChannelProvider::start().await;
     let api = crate::telegram::telegram_poll_api_base(&provider.token);
@@ -169,11 +169,15 @@ async fn rm246_held_provider_request_and_attachment_lose_authority_on_reassignme
     let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "other-delivery", &[("telegram", "app-b", root, "42", &other.id, "worker")]);
     crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
     let replacement = crate::channel_routes::admit(&ctx, "telegram", "app-b", root, "42").await.unwrap();
-    assert!(!replacement.allows_session(&ctx, root).await);
+    assert!(!replacement.allows_session(&ctx, &session.id).await);
     assert!(held.await.is_err());
     assert_eq!(provider.requests().len(), 1);
     assert!(crate::media::save_routed_attachment(&ctx, Some(&old), b"synthetic", "denied.txt").await.is_err());
     assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+    let replacement_session = replacement.open_turn_session(&ctx, root).await.unwrap();
+    assert_ne!(session.id, replacement_session.id);
+    assert_ne!(session.created_at, replacement_session.created_at);
+    assert!(ctx.session_manager.get_messages(&replacement_session.id).await.unwrap().is_empty());
 }
 
 #[cfg(test)]
@@ -224,7 +228,7 @@ async fn rm246_legacy_and_reassigned_channel_history_use_distinct_generations() 
     let first_route = crate::channel_routes::admit(&ctx, "whatsapp", "phone-a", sid, "42")
         .await
         .unwrap();
-    assert!(!first_route.allows_session(&ctx, sid).await);
+    assert!(ctx.session_manager.turn_generation(&first_route.session_id()).await.unwrap().is_none());
     assert!(first_route.matches_turn(sid, "42"));
     for account in ["", " invalid", "phone-b"] {
         let refused = crate::channel_routes::guarded(&ctx, Some(&first_route), account, async {
@@ -248,6 +252,7 @@ async fn rm246_legacy_and_reassigned_channel_history_use_distinct_generations() 
             .is_none()
     );
     let current = first_route.open_turn_session(&ctx, sid).await.unwrap();
+    assert_ne!(current.id, raw.id);
     assert_ne!(current.created_at, raw.created_at);
     assert_eq!(
         first_route
@@ -259,13 +264,13 @@ async fn rm246_legacy_and_reassigned_channel_history_use_distinct_generations() 
     );
     assert!(
         ctx.session_manager
-            .get_messages(sid)
+            .get_messages(&current.id)
             .await
             .unwrap()
             .is_empty()
     );
     ctx.session_manager
-        .append_message(sid, "user", "owner A synthetic history", 3)
+        .append_message(&current.id, "user", "owner A synthetic history", 3)
         .await
         .unwrap();
 
@@ -288,24 +293,27 @@ async fn rm246_legacy_and_reassigned_channel_history_use_distinct_generations() 
     );
     assert!(first_route.open_turn_session(&ctx, sid).await.is_none());
     let replacement = next.open_turn_session(&ctx, sid).await.unwrap();
+    assert_ne!(replacement.id, current.id);
+    assert_ne!(replacement.id, raw.id);
     assert_ne!(replacement.created_at, current.created_at);
+    assert_ne!(replacement.created_at, raw.created_at);
     assert!(
         ctx.session_manager
-            .get_messages(sid)
+            .get_messages(&replacement.id)
             .await
             .unwrap()
             .is_empty()
     );
 
-    let connection = rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
-    let retained: u64 = connection
-        .query_row(
-            "SELECT count(*) FROM session_messages WHERE session_id LIKE 'whatsapp:42#cleared:%'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(retained, 2);
+    for (session, expected) in [
+        (&raw, "old synthetic history"),
+        (&current, "owner A synthetic history"),
+    ] {
+        let history = ctx.session_manager.get_messages(&session.id).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, expected);
+        assert_eq!(ctx.session_manager.turn_generation(&session.id).await.unwrap().as_deref(), Some(session.created_at.as_str()));
+    }
 }
 
 #[cfg(test)]

@@ -1890,10 +1890,18 @@ pub(crate) fn delivery_failure_generation(task: &CronTaskRow) -> Option<String> 
     Some(format!("{:x}", Sha256::digest(projection.to_string())))
 }
 
+pub(crate) const DELIVERY_ORIGIN_UNREADABLE: &str = "cron_delivery_origin_unreadable";
+
 pub(crate) fn delivery_failure_owner(home: &Path, id: &str, generation: &str) -> Result<Option<(String, String)>, String> {
     let Some(task) = CronStore::read_delivery_schedule(home, id)? else { return Ok(None); };
     if delivery_failure_generation(&task).as_deref() != Some(generation) { return Ok(None); }
-    let Ok(origin) = telegram_delivery_origin(home, &task) else { return Ok(None); };
+    let origin = match telegram_delivery_origin(home, &task) {
+        Ok(origin) => origin,
+        Err(crate::recipient_guard::origin::OriginDenial::Unreadable) => {
+            return Err(DELIVERY_ORIGIN_UNREADABLE.into());
+        }
+        Err(_) => return Ok(None),
+    };
     Ok(same_telegram_thread(&task, &origin).then_some((origin.user_id, task.agent_id)))
 }
 

@@ -1606,7 +1606,7 @@ impl AutopilotEngine {
             if crate::handlers::validate_drive_file_rule(&self.home_dir, rule).is_err() {
                 continue;
             }
-            if !self.admit_department_rule(event.origin(), rule, &fields, chrono::Utc::now()).await {
+            if !self.admit_rule_or_retry(event.origin(), rule, &fields, chrono::Utc::now()).await? {
                 continue;
             }
             let conditions: Value = match serde_json::from_str(&rule.conditions) {
@@ -1623,29 +1623,41 @@ impl AutopilotEngine {
         Ok(())
     }
 
-    /// Admission precedes all content predicates, model calls and persistence.
-    /// Subject failures never change the marker: foreign events must not reveal
-    /// timing/counts or reset a configuration denial's deduplication state.
     async fn admit_department_rule(
         &self, origin: EventOrigin, rule: &AutopilotRuleRow, fields: &serde_json::Map<String, Value>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> bool {
+        self.admit_rule_or_retry(origin, rule, fields, now).await.unwrap_or(false)
+    }
+
+    /// Admission precedes all content predicates, model calls and persistence.
+    /// Subject failures never change the marker: foreign events must not reveal
+    /// timing/counts or reset a configuration denial's deduplication state.
+    async fn admit_rule_or_retry(
+        &self, origin: EventOrigin, rule: &AutopilotRuleRow, fields: &serde_json::Map<String, Value>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, String> {
         use crate::autopilot_scope::{check, ScopeDecision};
         match check(&self.home_dir, rule, None, fields, origin) {
             ScopeDecision::Allow => {
                 self.department_denials.lock().await.remove(&rule.id);
-                true
+                Ok(true)
             }
             ScopeDecision::Deny { reason } => {
+                // The outbox must retain a terminal cron receipt when a
+                // source read fails during any rule admission check.
+                if reason == crate::cron_scheduler::DELIVERY_ORIGIN_UNREADABLE {
+                    return Err(reason);
+                }
                 debug!(reason = %reason, "autopilot: department scope denied");
                 if matches!(reason.as_str(), "origin_untrusted" | "subject_missing" | "subject_invalid"
                     | "subject_unavailable" | "subject_outside_department"
                     | "trigger_unsupported" | "department_invalid" | "department_missing" | "approval_scope_denied")
-                { return false; }
+                { return Ok(false); }
                 let mut markers = self.department_denials.lock().await;
                 if markers.get(&rule.id) == Some(&reason)
                     || (!markers.contains_key(&rule.id) && markers.len() >= MAX_DEPARTMENT_DENIALS)
-                { return false; }
+                { return Ok(false); }
                 // Hold the marker lock through the write to deduplicate concurrent
                 // admissions too. A failed write retains the marker (no retry spam).
                 markers.insert(rule.id.clone(), reason);
@@ -1656,7 +1668,7 @@ impl AutopilotEngine {
                 }).await.is_err() {
                     warn!("autopilot: department scope history write failed");
                 }
-                false
+                Ok(false)
             }
         }
     }
@@ -1787,7 +1799,7 @@ impl AutopilotEngine {
                 return Ok(());
             }
         }
-        if !self.admit_department_rule(origin, rule, fields, now).await { return Ok(()); }
+        if !self.admit_rule_or_retry(origin, rule, fields, now).await? { return Ok(()); }
         debug!(rule = %rule.name, event = event_name, "autopilot: rule matched");
 
         if rule.active_window.is_some() {
@@ -1927,7 +1939,7 @@ impl AutopilotEngine {
         }
 
         // Recheck after awaited screening before filing approvals or actions.
-        if !self.admit_department_rule(origin, rule, fields, now).await { return Ok(()); }
+        if !self.admit_rule_or_retry(origin, rule, fields, now).await? { return Ok(()); }
         if let Some(delivery) = delivery {
             // Acceptance is durable and deduped by private outbox row + rule.
             // Execution is resumed separately, after the consumer may ACK.

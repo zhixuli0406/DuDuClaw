@@ -6,7 +6,7 @@ use crate::autopilot_webhook::{self, Delivery};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use crate::autopilot_approval::{event_ref, rule_revision_hash, run_dedupe_key};
 use crate::autopilot_store::{
-    AutopilotRunRow, AutopilotRunStepRow, RunInsertOutcome, RunNext,
+    AutopilotRunRow, AutopilotRunStepRow, RunInsertOutcome, RunNext, StepCompletion,
     run_ts, step_idempotency_key, RUN_PENDING, RUN_RUNNING, RUN_AWAITING_APPROVAL,
     STEP_PENDING, STEP_RUNNING, STEP_DONE, STEP_FAILED, STEP_SKIPPED,
 };
@@ -274,7 +274,7 @@ impl AutopilotEngine {
         &self, origin: EventOrigin, rule: &AutopilotRuleRow, event_name: &str,
         fields: &serde_json::Map<String, Value>, now: DateTime<Utc>, delivery: Option<DurableDelivery<'_>>,
     ) -> Result<(), String> {
-        if !self.admit_department_rule(origin, rule, fields, now).await { return Ok(()); }
+        if !self.admit_rule_or_retry(origin, rule, fields, now).await? { return Ok(()); }
         let actions = match steps_action(rule) {
             Ok(actions) => actions,
             Err(detail) => {
@@ -1280,10 +1280,12 @@ impl AutopilotEngine {
         next: RunNext, now: DateTime<Utc>,
     ) -> Result<bool, String> {
         let settling = matches!(&next, RunNext::Settle { .. });
-        if !self.store.complete_step(&run.run_id, lease_owner(), run.step_index, state, detail, queue_id, next, now).await? {
-            return Ok(false);
-        }
+        let completion = self.store.complete_step_with_history(
+            &run.run_id, lease_owner(), run.step_index, state, detail, queue_id, next, now,
+        ).await?;
+        if completion == StepCompletion::NotApplied { return Ok(false); }
         if settling { self.announce_run_notices_once(now).await?; }
+        if completion == StepCompletion::TaskHistoryRecorded { return Ok(true); }
         self.store.append_step_history(&AutopilotHistoryRow {
             id: format!("run:{}:step:{}", run.run_id, run.step_index),
             rule_id: run.rule_id.clone(), rule_name: run.rule_name.clone(), triggered_at: run_ts(now),

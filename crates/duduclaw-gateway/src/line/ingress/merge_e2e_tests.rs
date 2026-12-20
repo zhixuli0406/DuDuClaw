@@ -271,6 +271,7 @@ async fn rm246_public_trigger_in_line_group_requires_current_route_and_addressin
     )
     .await;
     let stamp = route.stamp();
+    let local_session = route.session_id();
 
     // Public callability exists at the selector, independently of admission.
     {
@@ -372,19 +373,19 @@ async fn rm246_public_trigger_in_line_group_requires_current_route_and_addressin
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(turn.session_id, CONVERSATION);
+    assert_eq!(turn.session_id, local_session);
     turn.release.send(()).unwrap();
     wait_until(&state, |rows| status(rows, "authorized") == "completed").await;
 
     let observations = e2e_seam::take_attendance(home);
     assert_eq!(observations.len(), 1);
     assert_eq!(observations[0].agent, "alice");
-    assert_eq!(observations[0].session, CONVERSATION);
+    assert_eq!(observations[0].session, local_session);
     assert_eq!(
         state
             .ctx
             .session_manager
-            .session_agent(CONVERSATION)
+            .session_agent(&local_session)
             .await
             .unwrap()
             .as_deref(),
@@ -394,7 +395,7 @@ async fn rm246_public_trigger_in_line_group_requires_current_route_and_addressin
     let generation = state
         .ctx
         .session_manager
-        .turn_generation(CONVERSATION)
+        .turn_generation(&local_session)
         .await
         .unwrap()
         .unwrap();
@@ -413,7 +414,7 @@ async fn rm246_public_trigger_in_line_group_requires_current_route_and_addressin
     let messages = state
         .ctx
         .session_manager
-        .get_messages(CONVERSATION)
+        .get_messages(&local_session)
         .await
         .unwrap()
         .len();
@@ -454,7 +455,7 @@ async fn rm246_public_trigger_in_line_group_requires_current_route_and_addressin
         state
             .ctx
             .session_manager
-            .get_messages(CONVERSATION)
+            .get_messages(&local_session)
             .await
             .unwrap()
             .len(),
@@ -464,7 +465,7 @@ async fn rm246_public_trigger_in_line_group_requires_current_route_and_addressin
         state
             .ctx
             .session_manager
-            .turn_generation(CONVERSATION)
+            .turn_generation(&local_session)
             .await
             .unwrap()
             .as_deref(),

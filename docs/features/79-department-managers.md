@@ -58,6 +58,8 @@ The official org chart record must agree with the employee's own department sett
 
 When an org chart move changes Managers' reach, the change summary says who gains or loses which controls. Approval checks that effect again. If it changed after the Admin reviewed it, the Admin must review and confirm again. Org sync also reports the effect.
 
+When you approve an organization change in the inbox, the approval includes the management-scope summary you just reviewed.
+
 ## Revocation and existing work
 
 Revoking a grant does not automatically pause or delete routines or rules the Manager created. Routines keep running under their existing execution checks; rules retain their saved enabled state and continue under the department checks above. Admins should disable unwanted work separately.

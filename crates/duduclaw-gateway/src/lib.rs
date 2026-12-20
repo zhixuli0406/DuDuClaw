@@ -38,6 +38,32 @@ mod source_fingerprints {
 #[path = "source_fingerprints.rs"]
 mod source_fingerprint_inputs;
 
+#[cfg(test)]
+mod test_support {
+    pub(crate) fn run_on_big_stack<F>(
+        test: impl FnOnce() -> F + Send + 'static,
+        start_paused: bool,
+    ) where
+        F: std::future::Future<Output = ()>,
+    {
+        // Match the CLI's test stack size. Construct and poll the future on
+        // this thread so its debug stack frames never reach the libtest stack.
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .start_paused(start_paused)
+                    .build()
+                    .unwrap()
+                    .block_on(test());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
 pub mod company_timezone_init;
 pub mod isolation_mcp;
 pub mod isolation_background;

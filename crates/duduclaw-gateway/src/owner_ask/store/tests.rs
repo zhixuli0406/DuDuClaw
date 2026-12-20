@@ -241,6 +241,8 @@ fn sending_completion_cannot_reopen_resolved_ask() {
     assert_eq!(store.get(&ask.id).unwrap().unwrap().state, State::Sending);
     assert!(store.finish_sending(&ask.id, "telegram").unwrap());
     assert_eq!(store.get(&ask.id).unwrap().unwrap().delivered_surface.as_deref(), Some("telegram"));
+    assert!(!store.begin_sending(&ask.id).unwrap(), "a delivered question cannot be claimed again");
+    let ask = store.create(&context("delivery-race"), &args(), None, now()).unwrap();
     assert!(store.begin_sending(&ask.id).unwrap());
     store.answer(&ask.id, answer(0), now()).unwrap().unwrap();
     assert!(!store.finish_sending(&ask.id, "webchat").unwrap());

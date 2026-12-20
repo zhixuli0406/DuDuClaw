@@ -2,10 +2,6 @@
 
 在「設定 → 進階設定 → 自動化」設定最多五個步驟（委派、通知、執行技能、等待）、執行時段與技能參數；參數可用「插入事件欄位」，執行紀錄可逐步查看與取消。舊規則標示「升級前建立」。在「自動化」（`/routines`），獲授權主管使用「部門自動化規則」，成員使用唯讀的「作用在我的 AI 員工上的規則」分頁；排程會在適用時標示「建立者已無權限」。
 
-公司管理員可新增「建立郵件草稿」步驟。選擇員工與 CoDrive 或 Gmail，填寫固定的寄件信箱、單一收件人、主旨及內文。只有主旨和內文可套用事件欄位。每封都要在儀表板收件匣核對展開後的全文，核准只會儲存一份草稿，不授予寄送權限。
-
-CoDrive 使用已設定的寄件地址、收件人限制和員工郵件權限。已儲存的草稿狀態為 `draft`，不會排入寄件佇列。Gmail 需使用可直接驗證信箱、具備讀取個人資料與建立草稿權限的帳號。身分變更、權限不足或無法確認信箱時會停止建立。若結果未確認，請先到信箱核對，規則不會自動重建。
-
 > 事件驅動的自動化，當*這件事*發生，就做*那件事*，並配備一塊在規則失控時自動跳脫的斷路器面板。
 
 ---
@@ -43,7 +39,7 @@ MCP bridge         ─┘                                   1. 事件相符？  
 
 ## 事件型別
 
-規則可訂閱下列 `AutopilotEvent`。每種都攜帶一個 payload，會被攤平成一個欄位映射供條件比對：
+規則可以訂閱十四種 `AutopilotEvent`。每種都攜帶一個 payload，會被攤平成一個欄位映射供條件比對：
 
 | 事件 | `event_name` | 觸發時機 | 關鍵欄位 |
 |------|--------------|----------|----------|
@@ -60,39 +56,9 @@ MCP bridge         ─┘                                   1. 事件相符？  
 | **Tick** | `tick` | 常駐感知來源（`[[tick.sources]]`，v1.68.0 起可在系統設定 → 進階設定 → 自動化引擎 →「常駐感知」編輯）產生一筆觀測 | `source`、`ts`、擷取欄位及其 `prev_` / `delta_` / `pct_` 衍生欄位 |
 | **SecurityEvent** | `security_event` | warning 或 critical 等級的稽核事件，或安全態勢改變（只接受閘道內部產生的事件，見「只限閘道內部的事件」） | `severity`、`event_type`、`agent_id`、`source` |
 | **OdooEvent** | `odoo_event` | Odoo 輪詢或 `POST /webhook/odoo` 回報 ERP 變更 | `event_type`、`model`、`record_id`、`record`（其頂層純量欄位也會攤平） |
-| **Odoo 18／19 業務員指派** | `odoo_assignee` | 企業版啟用個人 Odoo 連線及輪詢或 webhook 後，可建立公司規則，或由具 Automation 授權的主管建立部門規則。目標為 `$odoo_assignee`，最多五步，可組合等待、委派及執行技能，支援模型篩選與逐步核准。公司帳號與唯一有效成員都須能讀取該公司下的 CRM 線索、商機或銷售單（含草稿、已送出、已確認及取消）。可用 `kind` 篩選狀態。主要 AI 留空才考慮本人分身，主要 AI 失效就停止。首次符合時可在個人 Odoo 連線的「指派授權」核對用途及授權後續事件，隨時可撤回。個人專屬員工只接受本人授權的公司規則。派發前重查授權、技能與兩邊的讀取權。 | `model`, `record_id`, `kind`, `company_id`, `write_date` |
 | **DriveFileEvent** | `drive_file` | 監看中的公司雲端硬碟資料夾有檔案新增、修改或刪除（v1.88.0，見下方「雲端硬碟資料夾監看」） | `watch_id`、`file_id`、`name`、`mime_type`、`kind`（created / modified / removed）、`modified_time`、`web_link` |
-| **ApprovalLifecycle** | `approval_created` | Broker 持久寫入新的待決審批 | `event_id`, `approval_id`, `agent_id`, `status` |
-| **ApprovalLifecycle** | `approval_resolved` | Broker 持久寫入審批決定 | `event_id`, `approval_id`, `agent_id`, `status` |
-| **廠商額度** | `vendor_budget_reached` | 帳本確認廠商按量支出達到月上限 | `event_id`, `vendor`, `month_key` |
 
-規則會宣告它關心哪個 `trigger_event`，因此 `channel_message` 規則不會看到 `task_created`。`autopilot.create` 接受表中 `cron_tick` 以外的觸發事件；`autopilot.update` 只在規則原本就是 `cron_tick` 時接受它，讓這種已存規則能照常儲存；把其他規則改成 `cron_tick` 會和建立時一樣被拒絕。要定時執行的工作請交給排程器（「例行工作」頁，或帶 `schedule` 的 `tasks_create`）。除了 `odoo_assignee`、`drive_file`、`approval_created`、`approval_resolved` 和 `vendor_budget_reached`，其他名稱都是 `sequence` 規則合法的 `first` / `then` 事件。引擎另有一個內部事件 `cep_trigger`，由序列比對器發出以觸發已比對成功的規則，不能當 `trigger_event` 使用。
-
-### Odoo 指派的接收與重試
-
-普通事件維持 POST `/webhook/odoo`。其 200 與 `delivered` 只表示普通事件的處理和廣播結果。請開啟個人連線 `member_credentials`，啟用規則，再選用輪詢或另設 HTTPS POST `/webhook/odoo/assignee`。原本只送普通 webhook 的設定不會啟動指派。使用 webhook 時須啟用 `webhook_enabled`，由傳送端安全填入共用密鑰。模型可為 `crm.lead` 或 `sale.order`，時間取自該筆的 UTC `write_date`。
-
-```json
-{"event":"odoo_assignee","model":"sale.order","record_id":42,"data":{"write_date":"2026-12-17 10:00:00"},"secret":"<shared-secret>"}
-```
-
-傳送端需單獨保存指派請求。收到 503 或未取得回覆時，退避後只重送原指派，勿重送普通事件。400 請檢查格式，409 請確認已啟用規則。202 代表指派已收件，執行前仍須用公司及成員身分回讀並核對版本與權限。輪詢另存進度，初次掃描回看五分鐘。需要本人同意時，第一次符合只建立申請，不執行。授權僅適用於之後的新事件，不能補派舊事件，撤回會停止尚未派發的工作。
-
-同一帳套、模型、紀錄與版本只接納一次。私有輪詢與指派 webhook 共用這項判斷。完成滿七日後，系統可在後續收件時清除詳細回執，持續保留防重摘要與首次接納時的授權序號上限。即使遺失 202 或日後撤回再同意，重送也不會重新派發。新版本仍依當時的規則與權限處理。
-
-從舊版指派功能升級時，即使收件匣為空，系統也無法確認以前是否清過資料。升級後每筆紀錄首次由公司帳號從 Odoo 讀到的版本只作為基準，不會派發或要求本人同意。這也適用於升級後第一次看到的新紀錄。之後只有同一帳套、模型與紀錄的 `write_date` 嚴格晚於基準，且通過回讀和權限檢查，才會處理。輪詢與 webhook 共用基準，無須手動確認。系統保存紀錄識別摘要與基準時間，輪替金鑰、切換公司或更改規則不會重設基準。全新安裝維持原流程。
-
-### 審批生命週期（v1.89.0）
-
-選擇「建立審批」或「審批結案」，即可委派 AI 員工、執行技能或加入等待步驟。建立時的 `status` 為 `pending`。結案可依 `approved`、`denied`、`expired` 或 `cancelled` 篩選。WebChat 最後一個有效來源取消並撤回待決審批時，狀態為 `cancelled`。一般撤回沿用 `denied`。
-
-閘道處理升級後建立的審批，並重查規則編寫者的審批讀取權及目標員工操作權。部門規則同時檢查審批來源和目標是否在管轄範圍。規則接收該版本儲存後的事件，每個事件對同一規則最多啟動一次執行。最後一個有效來源撤回審批後，尚未領取的建立事件工作失去授權，取消事件仍可觸發規則。斷路器開啟或執行容量已滿時會延後接收。步驟入列後等候派發結果才會繼續。已確認失敗記為 `delivery_failed`。已領取但重啟後無法確認結果的工作記為 `handoff_unknown`，不會重送。
-
-### 廠商按量月額度（未發布）
-
-公司管理員可建立規則。閘道先讀到按量支出低於正數上限，再於同一設定月份從帳本確認支出達到上限時觸發。既有預算檢查照常運作。事件提供廠商、月份與回執 ID。同一廠商同一期間的回執跨重啟只保留一份。訂閱用量、帳本或設定無法讀取，以及尚未入帳的即時用量不會產生回執。
-
-首次觀察已達上限、上限為零，或已觀察的期間中上限或月界變動時，閘道沒有足夠證據判定支出跨過上限。派發前會重查現行額度、規則編輯者的管理員身分與目標操作權。動作可委派員工、執行技能或等待。投遞失敗觸發須由能證明明確終局結果的受管流程提供回執。
+規則會宣告它關心哪個 `trigger_event`，因此 `channel_message` 規則不會看到 `task_created`。`autopilot.create` 接受 `cron_tick` 以外的十三個名稱；`autopilot.update` 只在規則原本就是 `cron_tick` 時接受它，讓這種已存規則能照常儲存；把其他規則改成 `cron_tick` 會和建立時一樣被拒絕。要定時執行的工作請交給排程器（「例行工作」頁，或帶 `schedule` 的 `tasks_create`）。除了 `drive_file`，其他名稱仍都是 `sequence` 規則合法的 `first` / `then` 事件。引擎另有一個內部事件 `cep_trigger`，由序列比對器發出以觸發已比對成功的規則，不能當 `trigger_event` 使用。
 
 ### 雲端硬碟資料夾監看（v1.88.0）
 
@@ -147,32 +113,21 @@ sqlite3 ~/.duduclaw/autopilot.db \
 
 ---
 
-## 動作與流程步驟
+## 月支出觸發條件與內部任務
 
-當規則的事件相符、條件通過、且斷路器閉合時，引擎會執行所選的動作或流程。
+公司管理員可將廠商按量支出跨過月上限設為自動化觸發條件。排入工作時會重查權限。
+
+自動化建立內部任務時，完成狀態與歷史紀錄會一併保存。
+
+## 三種動作型別
+
+當規則的事件相符、條件通過、且斷路器閉合時，引擎會派發三種動作之一：
 
 | 動作 | 作用 | 必要欄位 |
 |------|------|----------|
 | **delegate** | 為目標 agent 排入一個 bus task | `target_agent`、`prompt` |
 | **notify** | 向 channel 發送訊息 | `channel`、`chat_id`、`text` |
 | **run_skill** | 以目標 agent 身分執行 skill | `target_agent`、`skill_name` |
-| **create_task**（未發布，僅限步驟） | 建立任務並指定 AI 員工 | `target_agent`、`title`，可選 `description` |
-| **draft_mail** | 逐封核准後儲存一份郵件草稿 | `target_agent`、`provider`、`mailbox`、`to`、`subject`、`body`、`require_approval=true` |
-| **webhook**（未發布） | 以 HTTPS POST 傳送已選取的 JSON 欄位 | `destination`、`revision`、`fields` |
-
-### 受管 Webhook
-
-登入核准的管理員帳號，開啟「設定 → 進階 → 自動化」。選擇公司規則的觸發事件，從「新增步驟 → 受管 Webhook」選擇目的地，核對唯讀版本並勾選欄位。只有符合登記的事件才會出現選項。支援閘道產生的 `task_created`、`task_updated`、`task_status_changed`、`drive_file`、`security_event`，不開放部門、事件序列、衍生規則與逐次審批。
-
-1. 維運人員在閘道家目錄下的 `managed-webhooks/<destination>.json` 登記，每檔最多 64 KiB。代號用 1 至 64 個小寫英文字母、數字或底線。Unix 目錄與檔案須由閘道使用者持有，權限分別為 0700、0600。macOS 拒絕額外 ACL，Windows 須使用受保護的私人 DACL。拒絕符號連結、重新分析點與多重硬連結。
-2. 填入 `destination`、32 個隨機位元組轉小寫十六進位的 `nonce`、帳號 ID `admin`、`event`、`url`、`network`、`fields`。每個欄位包含唯一的輸出名稱 `name`、事件路徑 `path` 與 `kind`（`Text`、`Number`、`Boolean`）。HTTPS 網址限 DNS 主機名與固定路徑，不得含帳密、查詢或片段。公開網路使用 `network.scope=public`，在 `addresses` 登記完整 DNS 位址集合。內網須明確選 `private`、單一 RFC 1918 或允許的 fd00::/8 `address`，並提供 DER 葉憑證的 `leaf_sha256`。可用 `ca_der_hex` 僅替該目的地指定信任根，仍驗證主機名和憑證鏈。
-3. 需要 Bearer 時設定 `use_bearer=true`，不可在檔案填入秘密。以完整檔案位元組的 SHA-256 小寫十六進位值作為作業系統鑰匙圈的帳號，服務名稱為 `duduclaw.managed-webhook`。正式執行檔與桌面版隨附的閘道透過 `managed-webhook-keychain` 支援 Windows 認證管理員、macOS 鑰匙圈及 Linux Secret Service。未編入後端時隱藏相應登記，憑證缺失或鎖定時拒送。Webhook 功能不會遷移既有 `.keyfile` 或密文。只有另外明確啟用舊版 `keychain` 功能時，主金鑰才會優先從作業系統取得。把相同摘要設為閘道服務環境變數 `DUDUCLAW_WEBHOOK_SHA256_<大寫代號>` 並重啟。異動後換新 nonce、摘要與登記，重新選取目的地和欄位。每次限 1 至 32 欄，JSON 最多 16 KiB。
-
-Linux 服務與伺服器映像可在沒有桌面工作階段時使用私人掛載。先在登記指定 `use_bearer=true` 與 `bearer_source="service_file"` 再計算摘要，將權杖掛載為 `/run/secrets/duduclaw.managed-webhook.<revision>`。檔案須由閘道 UID 持有、權限為 0400 或 0600，且不得有連結。兩層目錄只接受 root 或該 UID 持有，群組與其他人不可寫。預設來源是 `keychain`，失敗時不切換來源或改為匿名。不可將權杖放進規則、登記或環境變數。
-
-移除登記或在 HTTP 入列前停用、修改、刪除規則可阻止送出，入列後無法撤回。歷史顯示「對方已接受」（HTTP 2xx，後續處理仍待確認）、「確定未送出」或「送達結果未知」。閘道不跟隨轉址，也不自動重送。結果未知時先向接收端查證。
-
-### 技能驗證
 
 `run_skill` 最為敏感，因為 agent 與 skill 名稱都來自規則設定。引擎會驗證兩者：
 
@@ -201,19 +156,9 @@ canonicalize(skills_dir/skill_name)
 
 ---
 
-### 用規則建立任務（未發布，待驗收）
-
-審批和廠商月額度事件只能委派員工、執行技能或等待，不能建立任務、傳送通知或再要求核准。
-
-在「設定 → 進階設定 → 自動化」新增一般規則，設定觸發事件和條件。選「建立任務」步驟，指定有權交辦的 AI 員工並填寫標題。若只要建立任務，請移除預設的委派步驟。說明可以留空。標題不可含控制字元，以 UTF-8 計算最多 400 位元組。說明連同安全提示最多 16,000 位元組。表單會預留固定提示的空間，執行時還要檢查事件欄位展開後的長度。
-
-流程以規則最後編輯者的帳號執行。若規則從未編輯，則使用建立者的帳號。其他帳號重新儲存規則後，原流程與核准單不能改用新帳號執行。勾選「執行前要人核准」後，請在收件匣核對執行帳號、員工、標題與說明。
-
-重啟恢復的設計是先比對該步驟的建立回執。符合原操作的回執只用來確認已建立的任務，即使任務已刪除也不重建。新寫入仍須通過當下的交辦權限檢查。跨程序重啟、撤權和實機操作仍待驗收。
-
 ## 執行前等人核准（`require_approval`）
 
-一般規則可以在支援核准的動作加上 `"require_approval": true`。這種規則被觸發時**不會直接執行**動作。**v1.82 行為改變：** v1.81 以前這個設定在運作中的閘道沒有作用，動作會立刻執行，歷史紀錄顯示「成功」。升級後，原本就設了 `require_approval: true` 的規則會開始停下來等核准。
+任何動作都可以加上 `"require_approval": true`。這種規則被觸發時**不會直接執行**動作。**v1.82 行為改變：** v1.81 以前這個設定在運作中的閘道沒有作用，動作會立刻執行，歷史紀錄顯示「成功」。升級後，原本就設了 `require_approval: true` 的規則會開始停下來等核准。
 
 ```
 規則觸發 ─> 依實際執行時的樣子套好動作內容
@@ -362,11 +307,10 @@ autopilot.history ── 執行記錄
 
 在「設定 → 進階設定 → 自動化」建立與編輯規則。v1.67.1 之前，這個表單送出的動作用 `agent_id`、`prompt_template`，伺服器要的是 `target_agent`、`prompt`；它還提供不存在的 `schedule` 觸發事件，寫入的 `from_status`／`idle_minutes`／`cron` 也不是欄位／運算子／值的條件格式。伺服器每次都拒絕儲存，所以從儀表板建不出任何規則。v1.67.1 起：
 
-- 觸發事件清單與 `autopilot.create` 接受的事件一致，包括 `tick`（監控來源有新資料時）、`odoo_event`（Odoo 資料變動時）與 `drive_file`（v1.88.0，選擇監看的資料夾、事件種類，可加檔案類型前綴）。已存規則的觸發事件若不在清單裡（例如 `cron_tick`），會照原值顯示並保留。
+- 觸發事件清單就是 `autopilot.create` 接受的十三個事件，包括 `tick`（監控來源有新資料時）、`odoo_event`（Odoo 資料變動時）與 `drive_file`（v1.88.0，選擇監看的資料夾、事件種類，可加檔案類型前綴）。已存規則的觸發事件若不在清單裡（例如 `cron_tick`），會照原值顯示並保留。
 - 條件是一列一列的「欄位／比較方式／比較值」，用「全部符合才執行」（`all`）或「任一符合就執行」（`any`）串起來。每種觸發事件會建議欄位名稱，也可以自己輸入。`tick` 與 `odoo_event` 的欄位名稱來自你的監控來源或 Odoo 紀錄，表單會提示這一點。`gt` / `gte` / `lt` / `lte` 的比較值必須是數字；`in` / `not_in` 用逗號分隔多個值。一列都沒有時，表單存成 `{ "all": [] }`，每次事件都會執行。
-- 步驟最多五個，可選 `delegate`、`notify`、`run_skill`、`wait`、`draft_mail`、`webhook`，以及尚未發布的「建立任務」（`create_task`）。必填欄位見上方表格。`notify` 可選 telegram、line、discord、slack、whatsapp、feishu、googlechat、teams、wecom、dingtalk。
-- 含有 Webhook 的流程在暫停後不會自動回放。核准一封郵件草稿不會授予 Webhook 權限。
-- 每條規則都有編輯按鈕，編輯時只送出有改動的欄位。表單無法攤成清單的條件、事件序列規則、以及上述步驟以外的動作會顯示為鎖定，原樣保留。核准勾選控制動作步驟的 `require_approval`。表單未提供的其他欄位（`screen`、`context_ticks` 等）也原樣保留；新規則無法在表單加上它們，請改用 `autopilot.create` / `autopilot.update`。
+- 步驟最多五個，可選 `delegate`、`notify`、`run_skill`、`wait`，必填欄位見上方表格。`notify` 可選 telegram、line、discord、slack、whatsapp、feishu、googlechat、teams、wecom、dingtalk。
+- 每條規則都有編輯按鈕，編輯時只送出有改動的欄位。表單無法攤成清單的條件、事件序列規則、以及上述四種步驟以外的動作會顯示為鎖定，原樣保留。表單不管的動作欄位（`screen`、`context_ticks`、`require_approval` 等）也原樣保留；新規則無法在表單加上它們，請改用 `autopilot.create` / `autopilot.update`。
 - 儲存被拒絕時，對話框裡會顯示伺服器的訊息。
 
 ---
@@ -420,4 +364,4 @@ emit "task.created" ──> events.db ──> 背景讀取器
 
 ## 總結
 
-智慧家庭自動對事件作出反應，而斷路器面板防止失控迴圈把房子燒掉。DuDuClaw 的 Autopilot 規則引擎將兩者帶給你的 agent 機群：一條 broadcast 事件匯流排、帶有 `all`/`any` 條件的宣告式規則、經驗證的動作和流程步驟，以及每條規則一個三態斷路器。行程內生產者直接發布；行程外生產者透過 WAL 支撐的 `events.db` 橋接餵入。你可以放心讓它無人監督運行的自動化，因為斷路器會在迴圈造成損害之前先跳脫。
+智慧家庭自動對事件作出反應，而斷路器面板防止失控迴圈把房子燒掉。DuDuClaw 的 Autopilot 規則引擎將兩者帶給你的 agent 機群：一條 broadcast 事件匯流排、帶有 `all`/`any` 條件的宣告式規則、三種經驗證的動作型別，以及每條規則一個三態斷路器。行程內生產者直接發布；行程外生產者透過 WAL 支撐的 `events.db` 橋接餵入。你可以放心讓它無人監督運行的自動化，因為斷路器會在迴圈造成損害之前先跳脫。

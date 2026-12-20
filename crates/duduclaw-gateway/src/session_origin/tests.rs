@@ -369,24 +369,46 @@ async fn a_webchat_status_command_records_the_owner() {
         ctx.session_manager.session_origin(&sid).await.unwrap(),
         Some(SessionOrigin::webchat_user("u-emp1"))
     );
-    // The same command from a messaging app.
-    crate::chat_commands::handle_command(
-        &crate::chat_commands::ChatCommand::Status,
-        &ctx,
-        "telegram:42",
-        "main",
-        false,
-        "42",
-    )
-    .await;
-    assert_eq!(
-        ctx.session_manager
-            .session_origin("telegram:42")
-            .await
-            .unwrap()
-            .map(|o| o.kind()),
-        Some(OriginKind::Channel)
+    const SESSION: &str = "telegram:42";
+    const AGENT: &str = "worker";
+    const ACCOUNT: &str = "telegram|9000";
+    let (channel_home, channel_ctx, _runtime, calls) =
+        crate::channel_reply::entry_gate_test_helpers::owned_channel(
+            duduclaw_core::types::RuntimeType::Codex,
+        ).await;
+    let status = || crate::chat_commands::handle_command(
+        &crate::chat_commands::ChatCommand::Status, &channel_ctx, SESSION, AGENT, false, "42",
     );
+    assert!(status().await.contains("Session: N/A"));
+    let route = crate::channel_reply::entry_gate_test_helpers::bind_and_require_fixture_route(
+        &channel_ctx, "telegram", ACCOUNT, SESSION, "42", AGENT,
+    ).await;
+    let local = route.session_id();
+    let reply = crate::channel_routes::scope(Some(route.clone()), status()).await;
+    assert!(reply.contains("Session: N/A"), "{reply}");
+    assert!(channel_ctx.session_manager.session_origin(&local).await.unwrap().is_none());
+
+    let row = route.open_turn_session(&channel_ctx, SESSION).await.unwrap();
+    assert_eq!(row.id, local);
+    assert_ne!(local, SESSION);
+    let reply = crate::channel_routes::scope(Some(route.clone()), status()).await;
+    assert!(reply.contains(&format!("Session: #{}", row.lineage)), "{reply}");
+    assert_eq!(
+        channel_ctx.session_manager.session_origin(&local).await.unwrap().map(|o| o.kind()),
+        Some(OriginKind::Channel),
+    );
+    duduclaw_auth::UserDb::new(&channel_home.path().join("users.db")).unwrap()
+        .unbind_channel_identity("telegram", "42").unwrap();
+    assert!(!route.current(&channel_ctx).await);
+    let reply = crate::channel_routes::scope(Some(route), status()).await;
+    assert!(reply.contains("Session: N/A"), "{reply}");
+    assert!(channel_ctx.session_manager.session_origin(SESSION).await.unwrap().is_none());
+    assert_eq!(
+        channel_ctx.session_manager.turn_generation(&local).await.unwrap().as_deref(),
+        Some(row.created_at.as_str()),
+    );
+    assert!(channel_ctx.session_manager.get_messages(&local).await.unwrap().is_empty());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

@@ -751,7 +751,7 @@ async fn broken_employees_keep_exempt_commands_available() {
                     assert!(crate::chat_commands::parse_command(text, None).is_none());
                     continue;
                 }
-                let f = Fixture::new(config).await;
+                let f = Fixture::new_for_entry(config, !webchat && text == "/takeover").await;
                 let case = Case { config, session: "telegram:42" };
                 let before = crate::model_call_probe::calls();
                 if webchat {
@@ -765,9 +765,30 @@ async fn broken_employees_keep_exempt_commands_available() {
                         // This separate parser never creates a ChatCommand.
                         let cmd = crate::chat_commands::parse_takeover(text).unwrap();
                         assert!(crate::entry_gate::takeover_is_exempt(&cmd));
-                        crate::chat_commands::handle_takeover(&f.ctx, case.session, "42", &cmd).await
+                        let config_path = f.home().join("config.toml");
+                        let settings = std::fs::read_to_string(&config_path).unwrap();
+                        std::fs::write(config_path, format!("{settings}\n[takeover]\nenabled = true\n")).unwrap();
+                        let route = f.channel_route.as_ref().unwrap();
+                        let session_id = route.session_id();
+                        assert!(crate::chat_commands::handle_takeover(&f.ctx, case.session, "42", &cmd).await.is_empty());
+                        let reply = crate::channel_routes::scope(
+                            Some(route.clone()),
+                            crate::chat_commands::handle_takeover(&f.ctx, case.session, "42", &cmd),
+                        ).await;
+                        assert!(f.ctx.session_manager.session_agent(&session_id).await.unwrap().is_none());
+                        assert!(f.ctx.session_manager.session_agent(case.session).await.unwrap().is_none());
+                        if config == Config::Malformed {
+                            assert!(!route.current(&f.ctx).await);
+                            assert!(reply.is_empty(), "{config:?} {text}: {reply}");
+                        } else {
+                            assert!(route.current(&f.ctx).await);
+                            assert_eq!(reply, "目前沒有人接手這個對話。");
+                        }
+                        reply
                     } else { command(&f, case, text).await };
-                    assert!(!reply.is_empty(), "{text}");
+                    if text != "/takeover" || config != Config::Malformed {
+                        assert!(!reply.is_empty(), "{text}");
+                    }
                     assert!(!reply.contains(f.expected_code.unwrap()), "{text}: {reply}");
                 }
                 f.no_models(before);

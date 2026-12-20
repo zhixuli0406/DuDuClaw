@@ -47,7 +47,16 @@ pub fn valid_message_arguments(arguments: &Value) -> bool {
     Message::parse(arguments).is_ok()
 }
 
+/// A routed message must go through the gateway's current route checks.
+pub fn message_requires_gateway(channel: &str) -> bool {
+    crate::session::routed_takeover::is_routed_channel(channel)
+}
+
+mod routed;
+pub(crate) use routed::{RECEIPT_DB, RECEIPT_DIRECTORY};
+
 struct RouteState {
+    reply: Option<Arc<crate::channel_reply::ReplyContext>>,
     home: PathBuf,
     registry: Arc<RwLock<AgentRegistry>>,
     replay: ReplayGuard,
@@ -56,9 +65,16 @@ struct RouteState {
 }
 
 pub fn router(home: PathBuf, registry: Arc<RwLock<AgentRegistry>>) -> Router {
+    router_with_reply(home, registry, None)
+}
+
+pub(crate) fn router_with_reply(
+    home: PathBuf, registry: Arc<RwLock<AgentRegistry>>,
+    reply: Option<Arc<crate::channel_reply::ReplyContext>>,
+) -> Router {
     Router::new().route(ROUTE, post(handle))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(Arc::new(RouteState { home, registry, replay: ReplayGuard::default(),
+        .with_state(Arc::new(RouteState { home, registry, reply, replay: ReplayGuard::default(),
             rate: RateLimiter::default(), http: reqwest::Client::new() }))
 }
 
@@ -112,11 +128,12 @@ fn current_conversation(agent: &str, turn: Option<&str>, channel: &str, chat: &s
         })
 }
 
-async fn admit(state: &RouteState, agent: &str, request: &Request, message: &Message) -> Result<crate::egress_client::SinkLease, ()> {
-    use duduclaw_core::recipient_policy::{self, Decision};
-    use crate::approval::{ApprovalBroker, ApprovalId, action_grant::{ActionGrant, verify_and_consume}};
-    let dir = crate::ephemeral::resolve_agent_dir(&state.home, agent)
-        .unwrap_or_else(|| state.home.join("agents").join(agent));
+async fn message_access(
+    home: &std::path::Path, agent: &str, turn: Option<&str>, channel: &str, chat: &str,
+) -> Result<duduclaw_core::recipient_policy::Decision, ()> {
+    use duduclaw_core::recipient_policy;
+    let dir = crate::ephemeral::resolve_agent_dir(home, agent)
+        .unwrap_or_else(|| home.join("agents").join(agent));
     // Lenient capability readers must never turn an unreadable file into a grant.
     {
         let raw = duduclaw_core::agent_toml::read_effective_text(&dir).map_err(|_| ())?;
@@ -125,23 +142,58 @@ async fn admit(state: &RouteState, agent: &str, request: &Request, message: &Mes
             capabilities.clone().try_into::<duduclaw_core::types::CapabilitiesConfig>().map_err(|_| ())?;
         }
     }
-    Box::pin(crate::computer_use_sessions::gates::tool_gates(&state.home, agent, "send_message")).await.map_err(|_| ())?;
-    let recipient = recipient_policy::channel_recipient(&message.channel, &message.chat_id).ok_or(())?;
-    let policy = recipient_policy::load(&state.home, Some(&dir));
+    Box::pin(crate::computer_use_sessions::gates::tool_gates(home, agent, "send_message")).await.map_err(|_| ())?;
+    let recipient = recipient_policy::channel_recipient(channel, chat).ok_or(())?;
+    let policy = recipient_policy::load(home, Some(&dir));
     if !policy.valid { return Err(()); }
-    let source = request.turn_id.as_deref().and_then(|turn| crate::turn_context::source_conversation_for(agent, turn));
-    let owners = crate::recipient_guard::owners(&state.home, agent).map_err(|_| ())?;
-    let decision = policy.evaluate(&[recipient], source.as_deref(), &owners);
+    let source = turn.and_then(|turn| crate::turn_context::source_conversation_for(agent, turn));
+    let owners = crate::recipient_guard::owners(home, agent).map_err(|_| ())?;
+    Ok(policy.evaluate(&[recipient], source.as_deref(), &owners))
+}
+
+async fn admit(state: &RouteState, agent: &str, request: &Request, message: &Message)
+    -> Result<(crate::egress_client::SinkLease, Option<crate::approval::ApprovalRecord>), ()>
+{
+    use duduclaw_core::recipient_policy::Decision;
+    use crate::approval::{ApprovalBroker, ApprovalId, action_grant::{
+        ActionGrant, message_approval_for_review, verify_and_consume,
+    }};
+    let decision = message_access(&state.home, agent, request.turn_id.as_deref(),
+        &message.channel, &message.chat_id).await?;
+    let requires_gateway = message_requires_gateway(&message.channel);
     let mut approved = None;
+    let mut reviewed = None;
     if let Some(id) = &request.approval_id {
         let broker = ApprovalBroker::open(&state.home).map_err(|_| ())?;
         let id = ApprovalId::from(id.clone());
-        let row = Box::pin(broker.get(&id)).await.map_err(|_| ())?.ok_or(())?;
-        let egress = row.payload.get("egress_guard").cloned();
-        drop(row);
         let grant = ActionGrant::build(agent, "send_message", &json!({"arguments":request.arguments}));
-        Box::pin(verify_and_consume(&broker, &id, &grant)).await.map_err(|_| ())?;
-        approved = egress;
+        if requires_gateway {
+            use duduclaw_knowledge::requester::RequesterIdentity;
+            let (session, requester) = if let Some(turn) = request.turn_id.as_deref() {
+                let session = crate::turn_context::session_for(agent, turn).ok_or(())?;
+                let requester = match crate::knowledge::turn_requesters::lookup(agent, turn).ok_or(())? {
+                    RequesterIdentity::DashboardUser { user_id }
+                    | RequesterIdentity::ChannelUser { user_id: Some(user_id), .. } => {
+                        Some(duduclaw_core::HumanPrincipal::user(&user_id).ok_or(())?.to_string())
+                    }
+                    RequesterIdentity::System { on_behalf_of, .. } => on_behalf_of,
+                    _ => return Err(()),
+                };
+                (Some(session), requester)
+            } else {
+                (None, None)
+            };
+            let origin = session.as_deref().zip(request.turn_id.as_deref());
+            let row = Box::pin(message_approval_for_review(&broker, &id, &grant, origin, requester.as_deref()))
+                .await.map_err(|_| ())?;
+            approved = row.payload.get("egress_guard").cloned();
+            reviewed = Some(row);
+        } else {
+            let row = Box::pin(broker.get(&id)).await.map_err(|_| ())?.ok_or(())?;
+            approved = row.payload.get("egress_guard").cloned();
+            drop(row);
+            Box::pin(verify_and_consume(&broker, &id, &grant)).await.map_err(|_| ())?;
+        }
     } else if crate::computer_use_sessions::gates::approval_required(&state.home, agent, "send_message") {
         return Err(());
     }
@@ -152,14 +204,30 @@ async fn admit(state: &RouteState, agent: &str, request: &Request, message: &Mes
         &state.home, agent, request.turn_id.as_deref(), None).map_err(|_| ())?;
     crate::egress_gate::confirm_dispatch(&state.home, agent, "send_message", true,
         taint, approved.as_ref()).map_err(|_| ())?;
-    Ok(lease)
+    Ok((lease, reviewed))
 }
 
 async fn execute(state: &RouteState, agent: &str, request: &Request) -> Result<(), ()> {
     crate::egress_client::builtin_not_dispatched();
     if request.op != "send_message" { return Err(()); }
     let message = Message::parse(&request.arguments)?;
-    let lease = Box::pin(admit(state, agent, request, &message)).await?;
+    let (lease, reviewed) = Box::pin(admit(state, agent, request, &message)).await?;
+    if message_requires_gateway(&message.channel) {
+        if let ("googlechat", Some(reply), Some(reviewed)) =
+            (message.channel.as_str(), state.reply.as_ref(), reviewed.as_ref())
+        {
+            match Box::pin(routed::send(reply, agent, request, &message, reviewed, lease)).await {
+                routed::Outcome::Confirmed => return Ok(()),
+                routed::Outcome::Uncertain => return Err(()),
+                routed::Outcome::Review => {}
+            }
+        }
+        crate::session::routed_takeover::hold_unverified_background(
+            &state.home, "ledger.route", &message.channel, &message.chat_id,
+            reviewed.as_ref().map_or("ledger", |row| row.id.as_str()),
+        );
+        return Err(());
+    }
     let same = current_conversation(agent, request.turn_id.as_deref(), &message.channel, &message.chat_id);
     let sender = if same { request.turn_id.as_deref().and_then(|turn| crate::turn_context::reply_sender_for(agent, turn)) } else { None };
     // Resolve the app once. A Google Chat roster change while resolving the
@@ -178,11 +246,6 @@ async fn execute(state: &RouteState, agent: &str, request: &Request) -> Result<(
         Box::pin(super::resolve_landing(&state.home, &message.channel, &message.chat_id, None,
             owner.as_deref(), agent, Some(&registry))).await.ok()
     };
-    if crate::session::routed_takeover::hold_unverified_background(
-        &state.home, "ledger.route", &message.channel, &message.chat_id, "ledger",
-    ) {
-        return Err(());
-    }
     lease.dispatched();
     let (result, not_dispatched) = crate::egress_client::observe_builtin_dispatch(
         Box::pin(super::delivery::record_delivery(&state.home, landing.as_ref(), &message.channel,

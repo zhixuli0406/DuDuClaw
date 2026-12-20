@@ -96,6 +96,7 @@ struct FakeGoogle {
     post_delay: Mutex<Option<Duration>>,
     unparseable_post: std::sync::atomic::AtomicBool,
     history_messages: Mutex<HashMap<String, Value>>,
+    echo_confirmation_thread: std::sync::atomic::AtomicBool,
 }
 
 async fn fake_google(
@@ -144,7 +145,7 @@ async fn fake_google(
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let n = {
         let mut calls = f.calls.lock().unwrap();
-        calls.push((method.to_string(), path.clone(), bearer, body));
+        calls.push((method.to_string(), path.clone(), bearer, body.clone()));
         calls.len()
     };
     if method == Method::GET && path.starts_with("/v1/projects/") && path.contains("/subscriptions/") {
@@ -192,12 +193,20 @@ async fn fake_google(
         Some(id) => format!("{}/{id}", path.trim_start_matches('/')),
         None => format!("{}/messages/m{n}", path.trim_end_matches("/messages").trim_start_matches('/')),
     };
-    axum::Json(json!({"name": name})).into_response()
+    let mut response = json!({"name": name});
+    if f.echo_confirmation_thread.load(std::sync::atomic::Ordering::SeqCst) {
+        response["thread"] = body["thread"].clone();
+    }
+    axum::Json(response).into_response()
 }
 
 pub(crate) struct Fake {
     state: Arc<FakeGoogle>,
     origin: String,
+}
+
+pub(crate) fn echo_confirmation_thread(fake: &Fake) {
+    fake.state.echo_confirmation_thread.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 pub(crate) async fn start_fake() -> Fake {
@@ -503,6 +512,8 @@ async fn own_app_requests_queue_in_order_while_other_apps_keep_running() {
 
 #[tokio::test]
 async fn each_app_reaches_only_its_employee_and_wrong_audiences_are_refused() {
+    use crate::channel_reply::entry_gate_test_helpers::require_fixture_route;
+
     let home = tempfile::tempdir().unwrap();
     let agents = home.path().join("agents");
     let fake = start_fake().await;
@@ -579,6 +590,13 @@ async fn each_app_reaches_only_its_employee_and_wrong_audiences_are_refused() {
 
     // Both apps live in the same space; each answers as its own employee
     // with its own credentials.
+    let sales = require_fixture_route(&ctx, "googlechat", &email_a, conversation, "users/42", "sales")
+        .await
+        .session_id();
+    let hr = require_fixture_route(&ctx, "googlechat", &email_b, conversation, "users/42", "hr")
+        .await
+        .session_id();
+    assert_ne!(sales, hr, "the two apps must have separate local sessions");
     assert_eq!(
         post(&app, "sales", Some(&chat_jwt("111111111")), &event).await,
         StatusCode::OK
@@ -590,11 +608,11 @@ async fn each_app_reaches_only_its_employee_and_wrong_audiences_are_refused() {
     let as_a = wait_text(&fake, &format!("Bearer tok-{email_a}"), "OWN_BOT_REPLY").await;
     let as_b = wait_text(&fake, &format!("Bearer tok-{email_b}"), "OWN_BOT_REPLY").await;
     assert!(
-        as_a.contains("agent=sales session=googlechat:spaces/SHARED:thread:spaces/SHARED/threads/T#agent:sales"),
+        as_a.contains(&format!("agent=sales session={sales}")),
         "{as_a}"
     );
     assert!(
-        as_b.contains("agent=hr session=googlechat:spaces/SHARED:thread:spaces/SHARED/threads/T#agent:hr"),
+        as_b.contains(&format!("agent=hr session={hr}")),
         "{as_b}"
     );
     assert!(

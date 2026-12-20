@@ -4916,7 +4916,35 @@ fn prepare_claude_cmd(
     identity: SpawnIdentity<'_>,
 ) -> Result<(tokio::process::Command, ClaudeCmdGuards), String> {
     let mut cmd = duduclaw_core::platform::async_command_for(claude_path);
+    let guards = configure_claude_cmd(
+        &mut cmd,
+        claude_path,
+        prompt,
+        model,
+        system_prompt,
+        capabilities,
+        work_dir,
+        home_dir,
+        effort,
+        identity,
+        tempfile::NamedTempFile::new,
+    )?;
+    Ok((cmd, guards))
+}
 
+fn configure_claude_cmd(
+    cmd: &mut tokio::process::Command,
+    claude_path: &str,
+    prompt: &str,
+    model: &str,
+    system_prompt: &str,
+    capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
+    work_dir: Option<&Path>,
+    home_dir: &Path,
+    effort: Option<duduclaw_core::effort::Effort>,
+    identity: SpawnIdentity<'_>,
+    create_prompt_file: impl FnOnce() -> std::io::Result<tempfile::NamedTempFile>,
+) -> Result<ClaudeCmdGuards, String> {
     // WP-8B (credentials doctrine P3, 2026-08): the child used to inherit the
     // gateway's FULL environment (`tokio::process::Command` default), which
     // meant every vendor `*_API_KEY` configured for ANY agent/provider on
@@ -4950,7 +4978,7 @@ fn prepare_claude_cmd(
     };
     let budget_prompt = duduclaw_core::turn_limits::budget_prompt(system_prompt, max_turns);
     let system_prompt = budget_prompt.as_str();
-    let git_env_granted = duduclaw_core::apply_agent_cli_env_allowlist_for(&mut cmd, capabilities);
+    let git_env_granted = duduclaw_core::apply_agent_cli_env_allowlist_for(cmd, capabilities);
     // A team role is a short-lived `-p` main conversation, so give its
     // otherwise stable role/identity prefix the one-hour cache window. This
     // applies only to a validated role-member scaffold; ordinary agent and
@@ -5163,27 +5191,15 @@ fn prepare_claude_cmd(
     };
     let system_prompt = system_prompt_cli.as_ref();
     let prompt_guard = if !system_prompt.is_empty() {
-        match tempfile::NamedTempFile::new() {
-            Ok(mut f) => {
-                use std::io::Write;
-                match f.write_all(system_prompt.as_bytes()) {
-                    Ok(()) => {
-                        let path = f.into_temp_path();
-                        cmd.args(["--system-prompt-file", &path.to_string_lossy()]);
-                        Some(path)
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "Failed to write system prompt tempfile, using arg fallback");
-                        cmd.args(["--system-prompt", system_prompt]);
-                        None
-                    }
-                }
-            }
-            Err(_) => {
-                cmd.args(["--system-prompt", system_prompt]);
-                None
-            }
-        }
+        use std::io::Write;
+        // A prompt passed in argv would be visible in the process list.
+        let mut file = create_prompt_file()
+            .map_err(|e| format!("cannot create Claude system prompt file: {e}"))?;
+        file.write_all(system_prompt.as_bytes())
+            .map_err(|e| format!("cannot write Claude system prompt file: {e}"))?;
+        let path = file.into_temp_path();
+        cmd.args(["--system-prompt-file", &path.to_string_lossy()]);
+        Some(path)
     } else {
         None
     };
@@ -5212,7 +5228,7 @@ fn prepare_claude_cmd(
         cmd.env(duduclaw_core::ENV_REPLY_SENDER, &sender);
     }
     // RM-124: the WebChat conversation this turn answers (webchat turns only).
-    crate::scheduled_webchat::inject_env(&mut cmd);
+    crate::scheduled_webchat::inject_env(cmd);
 
     // v1.10: Inject wiki RL trust feedback context so the MCP server can
     // attach turn_id / session_id to sub-agent dispatch BusMessages.
@@ -5237,10 +5253,10 @@ fn prepare_claude_cmd(
     if let Some(turn) = crate::runtime_turn::current() {
         cmd.env(duduclaw_core::egress_guard::ENV_TURN_ALIAS, turn);
     }
-    crate::memory_provenance::inject_turn_user_message_env(&mut cmd);
-    crate::memory_provenance::inject_dispatch_run_env(&mut cmd);
+    crate::memory_provenance::inject_turn_user_message_env(cmd);
+    crate::memory_provenance::inject_dispatch_run_env(cmd);
     // The person this turn or run is for (never an inherited gateway value).
-    crate::on_behalf_of::inject_env(&mut cmd);
+    crate::on_behalf_of::inject_env(cmd);
 
     // The spawned employee is the one whose identity owns this spawn's
     // config directory (its `.mcp.json` names the same id). Recorded only
@@ -5252,29 +5268,71 @@ fn prepare_claude_cmd(
     let knowledge = spawned.and_then(crate::knowledge::turn_requesters::register_current_turn);
     let principal_context =
         spawned.and_then(|agent| crate::on_behalf_of::context::register(home_dir, agent));
-    crate::on_behalf_of::context::inject(&mut cmd, principal_context.as_ref());
+    crate::on_behalf_of::context::inject(cmd, principal_context.as_ref());
 
     // RM-166: the spawned employee's own identity pair for the
     // agent-file-guard hook, which inherits this CLI's (allowlist-cleared)
     // env. `config_dir` is the directory whose hook settings this spawn loads
     // (`claude_hook_args` above), i.e. the employee this spawn runs for — a
     // team role member gets its own scaffold's identity, never its parent's.
-    crate::agent_hook_installer::apply_hook_identity_env(&mut cmd, config_dir);
+    crate::agent_hook_installer::apply_hook_identity_env(cmd, config_dir);
 
     let run_identity = crate::run_identity::issue(home_dir, spawned.unwrap_or("system"), "claude",
         crate::runtime_config::claude_timeout_secs(home_dir, config_dir))?;
-    run_identity.apply(&mut cmd);
-    Ok((
-        cmd,
-        ClaudeCmdGuards {
-            identity: run_identity,
-            prompt: prompt_guard,
-            mcp_proxy: mcp_proxy_guard,
-            turn,
-            knowledge,
-            principal_context,
-        },
-    ))
+    run_identity.apply(cmd);
+    Ok(ClaudeCmdGuards {
+        identity: run_identity,
+        prompt: prompt_guard,
+        mcp_proxy: mcp_proxy_guard,
+        turn,
+        knowledge,
+        principal_context,
+    })
+}
+
+#[test]
+fn tempfile_failure_refuses_without_argv_fallback() {
+    let home = tempfile::tempdir().unwrap();
+    let file = tempfile::NamedTempFile::new_in(home.path()).unwrap();
+    let read_only = std::fs::File::open(file.path()).unwrap();
+    let read_only_file = tempfile::NamedTempFile::from_parts(read_only, file.into_temp_path());
+    let system_prompt = "private system prompt fixture";
+    let mut spawn_attempts = 0;
+
+    for (file, operation) in [
+        (
+            tempfile::NamedTempFile::new_in(home.path().join("missing")),
+            "create",
+        ),
+        (Ok(read_only_file), "write"),
+    ] {
+        let claude_path = "claude-fixture";
+        let mut cmd = duduclaw_core::platform::async_command_for(claude_path);
+        let result = configure_claude_cmd(
+            &mut cmd,
+            claude_path,
+            "report",
+            "fixture-model",
+            system_prompt,
+            None,
+            None,
+            home.path(),
+            None,
+            SpawnIdentity::default(),
+            || file,
+        );
+        // The caller reaches the spawn boundary only after preparation succeeds.
+        let result = result.map(|_guards| spawn_attempts += 1);
+        assert!(!cmd.as_std().get_args().any(|arg| {
+            arg == "--system-prompt"
+                || arg == "--system-prompt-file"
+                || arg.to_string_lossy().contains(system_prompt)
+        }));
+        let error = result.unwrap_err();
+        assert!(error.starts_with(&format!("cannot {operation} Claude system prompt file:")));
+        assert!(!error.contains(system_prompt));
+    }
+    assert_eq!(spawn_attempts, 0);
 }
 
 /// Exercise the actual CLI preparation/registration boundary without starting

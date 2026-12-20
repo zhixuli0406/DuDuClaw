@@ -18,7 +18,7 @@ pub(crate) async fn handle_send_message(
         turn_id: crate::mcp_isolation_identity::var(duduclaw_core::ENV_TRUST_TURN_ID).ok(),
         approval_id: super::approval::take_message_approval(),
     };
-    let result = complete_message_send(send_via_gateway(home_dir, agent_id, &request).await, || async {
+    let result = complete_message_send(channel, send_via_gateway(home_dir, agent_id, &request).await, || async {
         Box::pin(consume_direct_message_approval(home_dir, agent_id, &request)).await?;
         let sender = duduclaw_gateway::claude_runner::reply_sender_for(channel, chat_id);
         duduclaw_gateway::reminder_scheduler::send_channel_message_as(
@@ -58,7 +58,7 @@ impl From<&str> for GatewaySendError {
     fn from(message: &str) -> Self { Self::Final(message.into()) }
 }
 
-async fn complete_message_send<F, Fut>(gateway: std::result::Result<(), GatewaySendError>, direct_send: F) -> std::result::Result<(), String>
+async fn complete_message_send<F, Fut>(channel: &str, gateway: std::result::Result<(), GatewaySendError>, direct_send: F) -> std::result::Result<(), String>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = std::result::Result<(), String>>,
@@ -66,6 +66,10 @@ where
     match gateway {
         Ok(()) => Ok(()),
         Err(GatewaySendError::Final(error)) => Err(error),
+        Err(GatewaySendError::Unavailable) if duduclaw_gateway::conversation_ledger::route::message_requires_gateway(channel) => {
+            duduclaw_gateway::egress_client::builtin_not_dispatched();
+            Err("此通道需要 gateway 驗證目前的路由權限。訊息尚未送出。".into())
+        }
         Err(GatewaySendError::Unavailable) => {
             tracing::warn!("Gateway unavailable; sending directly without recording. This notice will not be recorded.");
             direct_send().await
@@ -101,7 +105,7 @@ async fn post_message(home: &Path, agent: &str, key: &str, token: &str, request:
     for (name, value) in super::computer_use_client::signed_headers(&key, agent, &token, timestamp, &nonce, &bytes) {
         post = post.header(name, value);
     }
-    // Only a failure to establish the connection can safely use the legacy sender.
+    // A connection failure only permits the legacy sender for non-routed channels.
     // Timeouts and lost replies may follow a real send and must never retry.
     let mut response = post.body(bytes).send().await.map_err(|error| {
         if error.is_connect() && !error.is_timeout() {
@@ -353,7 +357,7 @@ mod outbound_tests {
     }
 
     #[tokio::test]
-    async fn offline_send_consumes_only_the_exact_message_approval_once() {
+    async fn routed_offline_send_preserves_approval_without_direct_send() {
         use duduclaw_gateway::approval::{ApprovalBroker, ApprovalStatus, action_grant::{ActionGrant, ACTION_GRANT_KEY}};
         let home = tempfile::tempdir().unwrap();
         let broker = ApprovalBroker::open(home.path()).unwrap();
@@ -364,22 +368,23 @@ mod outbound_tests {
         let id = broker.request("bot", "mcp_call", "send", payload, 300).await.unwrap();
         broker.decide(&id, true, "dashboard:test").await.unwrap();
         request.approval_id = Some(id.as_str().into());
-        assert!(consume_direct_message_approval(home.path(), "other", &request).await.is_err());
-        request.arguments["chat_id"] = serde_json::json!("43");
-        assert!(consume_direct_message_approval(home.path(), "bot", &request).await.is_err());
-        assert_eq!(broker.get(&id).await.unwrap().unwrap().status, ApprovalStatus::Approved);
-        request.arguments["chat_id"] = serde_json::json!("42");
+        let before = broker.get(&id).await.unwrap().unwrap();
         let sends = std::cell::Cell::new(0);
-        for expected in [true, false] {
-            let result = complete_message_send(Err(GatewaySendError::Unavailable), || async {
+        for _ in 0..2 {
+            let result = complete_message_send("telegram", Err(GatewaySendError::Unavailable), || async {
                 consume_direct_message_approval(home.path(), "bot", &request).await?;
                 sends.set(sends.get() + 1);
                 Ok(())
             }).await;
-            assert_eq!(result.is_ok(), expected);
+            assert!(result.is_err());
         }
-        assert_eq!(sends.get(), 1);
-        assert_eq!(broker.get(&id).await.unwrap().unwrap().status, ApprovalStatus::Invalidated);
+        assert_eq!(sends.get(), 0);
+        let after = broker.get(&id).await.unwrap().unwrap();
+        assert_eq!(after.status, ApprovalStatus::Approved);
+        assert_eq!(after.payload, before.payload);
+        assert_eq!(after.decided_by, before.decided_by);
+        assert_eq!(after.created_at, before.created_at);
+        assert_eq!(after.ttl_seconds, before.ttl_seconds);
         assert!(!home.path().join("sessions.db").exists());
     }
 
@@ -402,7 +407,7 @@ mod outbound_tests {
     }
 
     #[tokio::test]
-    async fn gateway_unreachable_uses_direct_send_without_recording() {
+    async fn unreachable_gateway_only_allows_non_routed_fallback() {
         let home = tempfile::tempdir().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -411,7 +416,14 @@ mod outbound_tests {
         let gateway = post_message(home.path(), "bot", "key", "token", &message_request()).await;
         assert!(matches!(&gateway, Err(GatewaySendError::Unavailable)));
         let called = std::cell::Cell::new(false);
-        let result = complete_message_send(gateway, || async {
+        let result = complete_message_send("telegram", gateway, || async {
+            called.set(true);
+            Ok(())
+        }).await;
+        assert!(result.is_err());
+        assert!(!called.get());
+
+        let result = complete_message_send("mail", Err(GatewaySendError::Unavailable), || async {
             called.set(true);
             Ok(())
         }).await;
@@ -456,7 +468,7 @@ mod outbound_tests {
             let gateway = post_message(home.path(), "bot", "key", "token", &message_request()).await;
             assert!(matches!(&gateway, Err(GatewaySendError::Final(_))));
             let called = std::cell::Cell::new(false);
-            let result = complete_message_send(gateway, || async {
+            let result = complete_message_send("telegram", gateway, || async {
                 called.set(true);
                 Ok(())
             }).await;

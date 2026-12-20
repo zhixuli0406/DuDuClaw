@@ -990,8 +990,28 @@ async fn delivery_failure_cron_rule_rechecks_origin_after_ack_and_restart() {
     let id = delivery_failures::claim_cron(home, &schedule.id, &generation, 1).unwrap().unwrap();
     delivery_failures::complete_cron(home, &id, true).unwrap();
     let receipt = h.store.pending_cron_failures().await.unwrap().remove(0);
-    let engine = h.engine(h.broker.clone());
     let event = AutopilotEvent::DeliveryFailure(receipt);
+    let engine = h.engine(h.broker.clone());
+
+    let sessions = home.join("sessions.db");
+    let offline_sessions = home.join("sessions.moved");
+    std::fs::rename(&sessions, &offline_sessions).unwrap();
+    let poll = engine.process_delivery_failures(CRON).await;
+    let admission = engine.process_ordinary_rules(&event, Some(DurableDelivery::DeliveryFailure(&id))).await;
+    let reopened = AutopilotStore::open(home).unwrap();
+    let pending = reopened.pending_cron_failures().await.unwrap();
+    std::fs::rename(&offline_sessions, &sessions).unwrap();
+
+    let unavailable = crate::cron_scheduler::DELIVERY_ORIGIN_UNREADABLE;
+    assert_eq!(poll.unwrap_err(), unavailable);
+    assert_eq!(admission.unwrap_err(), unavailable);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, id);
+    assert!(h.store.list_runs_for_rule(rule, 10).await.unwrap().is_empty());
+    assert!(h.queue.pending_messages(10).await.unwrap().is_empty());
+    drop(engine);
+
+    let engine = h.engine(h.broker.clone());
     let created_rule = h.store.get_rule(rule).await.unwrap().unwrap();
     let action = serde_json::from_str(&created_rule.action).unwrap();
     assert!(!super::runs::replayable(event.origin(), &created_rule, TRIGGER, &action, &event.to_fields()));
@@ -1007,6 +1027,11 @@ async fn delivery_failure_cron_rule_rechecks_origin_after_ack_and_restart() {
     assert_eq!(messages.len(), 1);
     let message = messages.remove(0);
     assert!(crate::autopilot_scope::queued_work_allowed(home, &message).await);
+    let revoked = delivery_failures::claim_cron(home, &schedule.id, &generation, 2).unwrap().unwrap();
+    delivery_failures::complete_cron(home, &revoked, true).unwrap();
     h.fixture.db.unbind_channel_identity("telegram", "912345").unwrap();
     assert!(!crate::autopilot_scope::queued_work_allowed(home, &message).await);
+    engine.process_delivery_failures(CRON).await.unwrap();
+    assert!(reopened.pending_cron_failures().await.unwrap().is_empty());
+    assert_eq!(reopened.list_runs_for_rule(rule, 10).await.unwrap().len(), 1);
 }

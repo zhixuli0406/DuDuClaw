@@ -209,7 +209,7 @@ Odoo 有兩個版本：社區版（CE，開源）和企業版（EE，付費）�
 
 | 管道 | 開關 | 運作方式 |
 |---|---|---|
-| 輪詢 | `config.toml [odoo] poll_enabled`（預設 `false`） | 每隔 `poll_interval_seconds`（60–86400，預設 60）向 Odoo 查詢 `poll_models` 裡的變更記錄，用 `write_date` 和記錄 ID 續讀。單批達到筆數上限時，下一輪從最後一筆已讀取的記錄接續。 |
+| 輪詢 | `config.toml [odoo] poll_enabled`（預設 `false`） | 每隔 `poll_interval_seconds`（60–86400，預設 60）向 Odoo 查詢 `poll_models` 裡 `write_date` 在上一輪之後變動的記錄。 |
 | Webhook | `config.toml [odoo] webhook_enabled`（預設 `false`） | Odoo 的 automated action 帶著 `[odoo] webhook_secret` 的共用密鑰 POST 到 `POST /webhook/odoo`。 |
 
 ```

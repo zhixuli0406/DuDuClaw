@@ -37,6 +37,6 @@ WhatsApp 與企業微信不在此功能範圍。本次變更尚未實測各平�
 
 ## Discord 可選員工
 
-Admin 可在同一區設定 `/agent` 與員工選單的可選名單。儲存偏好需有 Discord「管理伺服器」權限，並選擇名單內仍為 Active 的非主要員工。名單留空時無法儲存偏好。實際對話依 Discord app、對話與發訊者的明確綁定分配。需要改綁時，由主機管理員使用 [route-upgrade CLI](../../guides/zh-TW/channel-route-upgrade.md)。
+Admin 可在同一區設定每個伺服器的 `/agent` 與員工選單可選名單；空清單代表關閉切換。使用者仍需 Discord 伺服器管理權限，且不能從這些控制選擇主要員工。員工移出清單後，舊的選擇會在下次路由時失效。員工專屬 bot 沿用既有設定，`/config mention_only` 不變。
 
-專屬員工 bot 仍須使用可運作的員工。`/config mention_only` 維持原設定方式。
+只有 Active 員工能列入 Discord 可選名單或儲存為選項；Paused、Terminated、Archived、Deleted 均不可選。員工從 Active 轉為上述狀態後，下一次解析即停用舊選擇。專屬員工機器人同樣必須確認員工可運作。
