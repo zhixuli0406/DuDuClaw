@@ -2678,10 +2678,10 @@ duduclaw-spawnd/transport.rs::bind_fixed#1|non-security|State/file publication; 
 duduclaw-spawnd/transport.rs::prepare_runtime_directory#1|non-security|State/file publication; no model or process terminal|811b75478f0a2e82|publication:create=1
 duduclaw-spawnd/work_broker.rs::copy_bounded#1|non-security|State/file publication; no model or process terminal|602388a5031588b6|publication:write_all=1
 duduclaw-sysd/client.rs::call_raw#2|non-security|State/file publication; no model or process terminal|883d26440e2022c0|publication:write_all=1
-duduclaw-sysd/dispatch.rs::dispatch_clear_exhausted_update_target#1|non-security|State/file publication; no model or process terminal|d107256ffa59b78a|publication:remove_file=1
+duduclaw-sysd/dispatch.rs::dispatch_clear_exhausted_update_target#1|non-security|State/file publication; no model or process terminal|622f1fddc559f828|publication:remove_file=1
 duduclaw-sysd/dispatch.rs::end_ssh_sessions#1|non-security|State/file publication; no model or process terminal|7e4533e9abe3ec21|publication:write=1
 duduclaw-sysd/dispatch.rs::remove_wired_static_config#1|non-security|State/file publication; no model or process terminal|5559108eede81a8f|publication:remove_file=1
-duduclaw-sysd/dispatch.rs::rollback_by_renaming_selected_entry#1|non-security|State/file publication; no model or process terminal|6f26b55a901232c1|publication:rename=1
+duduclaw-sysd/dispatch.rs::rollback_by_renaming_selected_entry#1|non-security|State/file publication; no model or process terminal|59d425d9ba9e5646|publication:rename=1
 duduclaw-sysd/dispatch.rs::wipe_dir_contents#1|non-security|State/file publication; no model or process terminal|d206492c9229c71e|publication:remove_file=1
 duduclaw-sysd/dispatch.rs::write_reset_marker#1|non-security|State/file publication; no model or process terminal|c4f0f5e0db66013a|publication:create_new=1,publication:remove_file=1,publication:rename=1,publication:write=1,publication:write_all=1
 duduclaw-sysd/dispatch.rs::write_wired_static_config#1|non-security|State/file publication; no model or process terminal|0c58b279c1757847|publication:rename=1,publication:write=1
