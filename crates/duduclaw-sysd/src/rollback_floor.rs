@@ -19,9 +19,9 @@
 //! version that does not parse, or a filename that disagrees with the
 //! embedded version all count as "cannot determine": refused.
 //!
-//! Every ESP entry other than the running one is checked, exhausted ones
-//! included (sd-boot still boots an exhausted entry when nothing else
-//! works); when the running entry cannot be identified, every entry is.
+//! Check every Type #2 entry, including the running and exhausted entries.
+//! Only the named standalone rescue UKI with rescue-only metadata is exempt
+//! from the version floor.
 //!
 //! Only Type #2 entries (UKIs under `EFI/Linux`) can be verified this way.
 //! A Type #1 entry (`loader/entries/*.conf`) names a kernel and initrd
@@ -188,8 +188,7 @@ pub fn pe_section(header: &[u8], name: &str) -> Option<(u64, u64)> {
     None
 }
 
-/// `IMAGE_VERSION` embedded in the UKI at `path` (its `.osrel` section).
-pub fn uki_image_version(path: &Path) -> Result<String, String> {
+fn uki_osrel(path: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut header = Vec::with_capacity(PE_HEADER_READ);
     (&mut file).take(PE_HEADER_READ as u64).read_to_end(&mut header).map_err(|e| e.to_string())?;
@@ -199,10 +198,15 @@ pub fn uki_image_version(path: &Path) -> Result<String, String> {
         return Err(format!("{}: .osrel section has an unusable size", path.display()));
     }
     file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-    let mut osrel = Vec::new();
-    file.take(len).read_to_end(&mut osrel).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&osrel);
-    image_version_from_osrel(&text).ok_or_else(|| format!("{}: .osrel carries no IMAGE_VERSION", path.display()))
+    let mut osrel = vec![0; len as usize];
+    file.read_exact(&mut osrel).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    String::from_utf8(osrel).map_err(|e| format!("{}: invalid .osrel text: {e}", path.display()))
+}
+
+/// `IMAGE_VERSION` embedded in the UKI at `path` (its `.osrel` section).
+pub fn uki_image_version(path: &Path) -> Result<String, String> {
+    image_version_from_osrel(&uki_osrel(path)?)
+        .ok_or_else(|| format!("{}: .osrel carries no IMAGE_VERSION", path.display()))
 }
 
 /// The version of one ESP entry: the embedded one, which must agree with
@@ -243,14 +247,32 @@ pub fn esp_root_of(entries_dir: &Path) -> Option<&Path> {
     entries_dir.parent()?.parent()
 }
 
-/// The entries a rollback could end up booting: every entry but the
-/// running one (all of them when the running one is unknown).
-pub fn rollback_candidates<'a>(entries: &'a [String], running: Option<&str>) -> Vec<&'a String> {
-    let running_stem = running.and_then(crate::dispatch::entry_stem);
-    entries
-        .iter()
-        .filter(|e| running_stem.is_none() || crate::dispatch::entry_stem(e) != running_stem)
-        .collect()
+const RESCUE_UKI: &str = "duduclaw-os-rescue.efi";
+
+fn validate_rescue_uki(path: &Path) -> Result<(), String> {
+    let osrel = uki_osrel(path)?;
+    let mut fields = osrel.trim_end_matches('\0').lines().filter_map(|line| line.split_once('='));
+    let mut ids = fields.clone().filter(|(key, _)| key.trim() == "ID");
+    if ids.next().map(|(_, value)| value.trim()) != Some("duduclaw-os-rescue")
+        || ids.next().is_some()
+        || fields.any(|(key, _)| key.trim() == "IMAGE_VERSION")
+    {
+        return Err(format!("{}: expected rescue ID and no IMAGE_VERSION", path.display()));
+    }
+    Ok(())
+}
+
+/// Apply the floor to the complete, case-insensitive Type #2 inventory.
+pub(crate) fn check_type2_floor(floor: &RollbackFloor, dir: &Path, entries: &[String]) -> Result<(), String> {
+    let mut versions = Vec::new();
+    for name in entries {
+        if name == RESCUE_UKI {
+            validate_rescue_uki(&dir.join(name)).map_err(|why| format!("refusing to roll back: {why}"))?;
+        } else {
+            versions.push((name.as_str(), entry_version(dir, name)));
+        }
+    }
+    check_floor(floor, &versions)
 }
 
 /// The decision (pure): with a floor, every candidate's version must be
@@ -366,12 +388,44 @@ mod tests {
     }
 
     #[test]
-    fn candidates_are_every_entry_but_the_running_one() {
-        let entries: Vec<String> =
-            ["duduclaw-os_0.4.0+2-1.efi", "duduclaw-os_0.3.0.efi", "duduclaw-os_0.2.0+0-1.efi"].map(String::from).to_vec();
-        let c = rollback_candidates(&entries, Some("duduclaw-os_0.4.0.efi"));
-        assert_eq!(c, vec![&entries[1], &entries[2]], "exhausted entries count too");
-        assert_eq!(rollback_candidates(&entries, None).len(), 3, "unknown running entry: check all");
+    fn type2_floor_exempts_only_the_standalone_rescue_uki() {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = "duduclaw-os_1.73.4-y1-bringup.efi";
+        let previous_osrel = b"ID=duduclaw\nIMAGE_VERSION=1.73.4-y1-bringup\n";
+        let rescue_osrel = b"ID=duduclaw-os-rescue\nNAME=Rescue\n";
+        let write_uki = |name: &str, osrel: &[u8]| {
+            std::fs::write(dir.path().join(name), fake_uki(&[(".osrel", osrel)])).unwrap();
+        };
+        write_uki(previous, previous_osrel);
+        write_uki(RESCUE_UKI, rescue_osrel);
+        let mut entries = vec![previous.to_owned(), RESCUE_UKI.to_owned()];
+        let floor = RollbackFloor::Min(v("1.73.4-y1-bringup"));
+        assert!(check_type2_floor(&floor, dir.path(), &entries).is_ok());
+
+        for name in ["other-os.efi", "DUDUCLAW-OS_1.73.4.EFI", "duduclaw-os_1.73.4-y1-bringup.EFI"] {
+            write_uki(name, previous_osrel);
+            entries.push(name.to_owned());
+            assert!(check_type2_floor(&floor, dir.path(), &entries).unwrap_err().contains(name));
+            entries.pop();
+        }
+        let other_rescue = "DUDUCLAW-OS-RESCUE.EFI";
+        write_uki(other_rescue, rescue_osrel);
+        assert!(check_type2_floor(&floor, dir.path(), &[other_rescue.to_owned()]).is_err());
+
+        let exhausted = "duduclaw-os_1.60.0+0-1.efi";
+        write_uki(exhausted, b"ID=duduclaw\nIMAGE_VERSION=1.60.0\n");
+        entries.push(exhausted.to_owned());
+        assert!(check_type2_floor(&floor, dir.path(), &entries).unwrap_err().contains(exhausted));
+        entries.pop();
+
+        for osrel in [
+            previous_osrel.as_slice(),
+            b"ID=duduclaw-os-rescue\nIMAGE_VERSION=1.60.0\n",
+            b"ID=duduclaw-os-rescue\nID=duduclaw\n",
+        ] {
+            write_uki(RESCUE_UKI, osrel);
+            assert!(check_type2_floor(&floor, dir.path(), &entries).is_err());
+        }
     }
 
     #[test]

@@ -1102,20 +1102,31 @@ fn running_entry_name() -> Option<String> {
         })
 }
 
-/// The ESP's Type#2 boot entries: the directory plus every `*.efi` filename
-/// in it. One reader for both rollback tiers, so "what counts as an entry"
-/// is defined in exactly one place.
-async fn read_esp_entries() -> Result<(std::path::PathBuf, Vec<String>), SysdError> {
-    let dir = esp_entries_dir().await?;
-    let rd = std::fs::read_dir(&dir)
-        .map_err(|e| SysdError::io(format!("cannot list {}: {e}", dir.display())))?;
-    let mut entries: Vec<String> = Vec::new();
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_entry_filename(&name) {
-            entries.push(name);
+/// A/B slot entries use the versioned sysupdate prefix, including names
+/// with systemd-boot counters. The unversioned rescue UKI is independent.
+fn is_ab_slot_entry(name: &str) -> bool {
+    is_entry_filename(name) && name.starts_with(ENTRY_STEM_PREFIX)
+}
+
+/// Inventory every Type #2 entry that systemd-boot could consider, even
+/// if its name fails DuDuClaw's stricter A/B slot naming rules.
+fn esp_uki_names(dir: &std::path::Path) -> Result<Vec<String>, SysdError> {
+    let list_error = |e| SysdError::io(format!("cannot list {}: {e}", dir.display()));
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(list_error)? {
+        let name = entry.map_err(list_error)?.file_name();
+        if name.to_string_lossy().to_ascii_lowercase().ends_with(".efi") {
+            entries.push(name.into_string().map_err(|_| {
+                SysdError::unsupported("the ESP contains a UKI with a non-UTF-8 filename".to_string())
+            })?);
         }
     }
+    Ok(entries)
+}
+
+async fn read_esp_entries() -> Result<(std::path::PathBuf, Vec<String>), SysdError> {
+    let dir = esp_entries_dir().await?;
+    let entries = esp_uki_names(&dir)?;
     Ok((dir, entries))
 }
 
@@ -1177,15 +1188,16 @@ async fn dispatch_update_rollback() -> DispatchResult {
     // reboot to end up exactly where it started. Refusing is the honest
     // answer, and it is the T7 case.
     let (dir, entries) = read_esp_entries().await?;
+    let slots: Vec<String> = entries.iter().filter(|name| is_ab_slot_entry(name)).cloned().collect();
     match running_entry_name() {
         Some(running) => {
-            check_rollback_target(&entries, &running).map_err(SysdError::unsupported)?
+            check_rollback_target(&slots, &running).map_err(SysdError::unsupported)?
         }
         // Nothing could tell us which entry we are. Fall back to the weaker
         // "is there more than one at all", which still catches the case that
         // matters: a single installed version, where rollback can only waste
         // a reboot.
-        None if entries.len() < 2 => {
+        None if slots.len() < 2 => {
             return Err(SysdError::unsupported(
                 "there is no other version installed to fall back to".to_string(),
             ));
@@ -1193,19 +1205,13 @@ async fn dispatch_update_rollback() -> DispatchResult {
         None => {}
     }
 
-    // Rollback floor (`--min-rollback-version`): every entry this could end
-    // up booting must carry a known version at or above the floor, read from
-    // the UKI itself (`rollback_floor`). Checked before any tier marks or
-    // renames anything, so a refusal leaves the ESP untouched.
+    // Verify the full ESP inventory before either tier mutates it. The
+    // rollback floor excludes only the standalone rescue UKI, regardless
+    // of which entries qualify as A/B slots.
     let floor = crate::rollback_floor::floor();
     if *floor != crate::rollback_floor::RollbackFloor::Off {
-        let running = running_entry_name();
-        let versions: Vec<(&str, Result<crate::rollback_floor::OsVersion, String>)> =
-            crate::rollback_floor::rollback_candidates(&entries, running.as_deref())
-                .into_iter()
-                .map(|name| (name.as_str(), crate::rollback_floor::entry_version(&dir, name)))
-                .collect();
-        crate::rollback_floor::check_floor(floor, &versions).map_err(SysdError::unsupported)?;
+        crate::rollback_floor::check_type2_floor(floor, &dir, &entries)
+            .map_err(SysdError::unsupported)?;
         // Type #1 entries cannot be verified as strictly: refuse while any exist.
         let type1 = crate::rollback_floor::esp_root_of(&dir)
             .ok_or_else(|| "the ESP root could not be determined".to_string())
@@ -1281,14 +1287,15 @@ async fn rollback_by_renaming_selected_entry() -> Result<String, SysdError> {
                 .to_string(),
         )
     })?;
-    if !is_entry_filename(&selected) {
+    if !is_ab_slot_entry(&selected) {
         return Err(SysdError::unsupported(format!(
             "unusable boot entry name ({selected:?})"
         )));
     }
     tracing::info!("[update_rollback] running entry resolved via {how}: {selected}");
 
-    let (dir, entries) = read_esp_entries().await?;
+    let (dir, mut entries) = read_esp_entries().await?;
+    entries.retain(|name| is_ab_slot_entry(name));
     check_rollback_target(&entries, &selected).map_err(SysdError::unsupported)?;
 
     // Rename the file that is ACTUALLY on the ESP for this version, not the
@@ -1456,7 +1463,8 @@ async fn dispatch_clear_exhausted_update_target(version: &str) -> DispatchResult
         ));
     }
 
-    let (dir, entries) = read_esp_entries().await?;
+    let (dir, mut entries) = read_esp_entries().await?;
+    entries.retain(|name| is_ab_slot_entry(name));
     let Some(target) = find_exhausted_entry(&entries, &want_stem) else {
         return Ok(SysdOpOutput {
             success: true,
@@ -2039,6 +2047,33 @@ mod tests {
         assert!(is_exhausted_entry("duduclaw-os_0.2.0+0-3.efi"));
         assert!(!is_exhausted_entry("duduclaw-os_0.2.0+1-2.efi"));
         assert!(!is_exhausted_entry("duduclaw-os_0.2.0.efi"));
+    }
+
+    #[test]
+    fn rollback_excludes_rescue_uki_from_ab_slots() {
+        let selected = "duduclaw-os_1.88.0-y1-bringup.efi";
+        let previous = "duduclaw-os_1.73.4-y1-bringup+2-1.efi";
+        let rescue = "duduclaw-os-rescue.efi";
+        let mut entries: Vec<String> = [selected, rescue, "other-os.efi"]
+            .into_iter()
+            .filter(|name| is_ab_slot_entry(name))
+            .map(str::to_owned)
+            .collect();
+        assert!(check_rollback_target(&entries, selected).is_err());
+        assert!(is_ab_slot_entry(previous));
+        entries.push(previous.to_owned());
+        assert!(check_rollback_target(&entries, selected).is_ok());
+    }
+
+    #[test]
+    fn esp_inventory_includes_unknown_and_mixed_case_ukis() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["other-os.efi", "DUDUCLAW-OS_1.60.0.EFI", "duduclaw-os-rescue.efi", "README"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let mut entries = esp_uki_names(dir.path()).unwrap();
+        entries.sort();
+        assert_eq!(entries, ["DUDUCLAW-OS_1.60.0.EFI", "duduclaw-os-rescue.efi", "other-os.efi"]);
     }
 
     #[test]
