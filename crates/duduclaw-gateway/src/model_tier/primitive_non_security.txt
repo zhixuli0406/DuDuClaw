@@ -11,7 +11,7 @@ duduclaw-agent/account_rotator/select.rs::update_seat_token#1|non-security|State
 duduclaw-agent/budget.rs::record_usage#1|non-security|State/file publication; no model or process terminal|52b37ea61563a5cd|publication:write=1
 duduclaw-agent/budget.rs::register#1|non-security|State/file publication; no model or process terminal|bc31bad80fab089b|publication:write=1
 duduclaw-agent/builtin_skills.rs::install_skills#1|non-security|State/file publication; no model or process terminal|2c41d3c19d1d47b3|publication:create_new=3,publication:write_all=3
-duduclaw-agent/heartbeat.rs::append_proactive_notification#1|non-security|Reviewed non-security primitive; classification and source pinned in the 75112 receipts|7b5b132589027052|publication:create=1,publication:write_all=1
+duduclaw-agent/heartbeat.rs::append_proactive_notification#1|non-security|Reviewed non-security primitive; classification and source pinned in the 75112 receipts|a071ff0954641b83|publication:create=1,publication:write_all=1
 duduclaw-agent/heartbeat.rs::append_task_board_activity#1|non-security|SQLite execute; database mutation only|16579b30c54b0ab9|transport:execute=1
 duduclaw-agent/heartbeat.rs::execute_proactive_check#1|non-security|State/file publication; no model or process terminal|8573b0df7b6714f8|publication:write_all=1
 duduclaw-agent/heartbeat.rs::explore_lane_mcp_config#1|non-security|State/file publication; no model or process terminal|2157b926b0226467|publication:write_all=1
@@ -1730,7 +1730,7 @@ duduclaw-gateway/native_sessions/sweep.rs::spawn#1|non-security|Rust task schedu
 duduclaw-gateway/native_sessions/sweep.rs::wipe_all#1|non-security|Local cleanup queue request; no HTTP or model request|582577f1a9b3454e|transport:request=1
 duduclaw-gateway/network/wired.rs::delete_wired_config#1|non-security|State/file publication; no model or process terminal|bbe0a08749f0bbc5|publication:remove_file=1
 duduclaw-gateway/network/wired.rs::save_wired_config#1|non-security|State/file publication; no model or process terminal|d05b511dccabb42c|publication:rename=1,publication:write=1
-duduclaw-gateway/night_engine.rs::append_night_cache#1|non-security|State/file publication; no model or process terminal|5fb6d2d738dfbb77|publication:create=1,publication:write_all=1
+duduclaw-gateway/night_engine.rs::append_night_cache#1|non-security|State/file publication; no model or process terminal|6bd3cdd79752cc44|publication:create=1,publication:write_all=1
 duduclaw-gateway/night_engine.rs::save_to#1|non-security|State/file publication; no model or process terminal|eb66ef3f2d37511c|publication:rename=1,publication:write=1
 duduclaw-gateway/night_engine.rs::spawn_night_engine#1|non-security|Rust task/thread scheduling; no model or OS process terminal|8f0214da50be1e4a|transport:spawn=1
 duduclaw-gateway/notify_digest.rs::claim_today#1|non-security|State/file publication; no model or process terminal|80ad585e95fe8270|publication:rename=1,publication:write=1

@@ -208,13 +208,19 @@ async fn webhook_never_resumes_from_a_paused_queue_marker() {
     let later = now() + ChronoDuration::minutes(5);
     {
         // Model a legacy interrupted pause, without registering a destination.
-        let db = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+        let db = rusqlite::Connection::open(
+            duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db"),
+        )
+        .unwrap();
         assert_eq!(db.execute("UPDATE autopilot_runs SET state='deferred', detail='autonomy_paused',
             next_at=created_at WHERE run_id=?1", [&id]).unwrap(), 1);
     }
     assert!(!h.store.claim_run(&id, "fixture", later).await.unwrap());
     {
-        let db = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+        let db = rusqlite::Connection::open(
+            duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db"),
+        )
+        .unwrap();
         assert_eq!(db.execute("UPDATE autopilot_runs SET state='pending' WHERE run_id=?1", [&id]).unwrap(), 1);
     }
     h.acquire();
@@ -396,7 +402,10 @@ async fn webhook_running_is_revocable_up_to_enqueue() {
             assert!(fence.mark_step_running(&id, 0, "fixture", now())?);
             Ok(Ok::<_, ()>(()))
         }).unwrap().unwrap();
-        let other = rusqlite::Connection::open(h.home.join("autopilot.db")).unwrap();
+        let other = rusqlite::Connection::open(
+            duduclaw_core::private_sqlite::private_db_path(&h.home, "autopilot.db"),
+        )
+        .unwrap();
         let accounts = rusqlite::Connection::open(h.home.join("users.db")).unwrap();
         for db in [&other, &accounts] { db.busy_timeout(Duration::ZERO).unwrap(); }
         let _local = if case == "local_writer" { Some(h.store.writer_fence().await.unwrap()) } else { None };
