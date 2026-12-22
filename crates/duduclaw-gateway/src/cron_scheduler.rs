@@ -2670,24 +2670,62 @@ mod tests {
                 provider.enqueue_response("sendMessage", serde_json::json!({"__status":403,"ok":false,"description":"Forbidden"}));
             }
             let text = format!("{}未送出的尾端", "貓🙂".repeat(if mode == "capped" { 15000 } else { 1200 }));
-            let result = deliver_cron_result(home.path(), &task, &text).await;
-            assert_eq!(result.is_ok(), matches!(mode, "success" | "disabled" | "capped"), "{mode}");
+            let error = deliver_cron_result(home.path(), &task, &text).await.unwrap_err();
+            assert_eq!(error.to_string(), crate::session::routed_takeover::BACKGROUND_REVIEW, "{mode}");
+            assert!(provider.requests().is_empty(), "{mode}");
+            assert!(notices(home.path()).is_empty(), "{mode}");
+            let conn = rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='cron.deliver' AND source_ref=?1",
+                [&task.id], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, 1, "{mode}");
+            drop(conn);
+            if mode == "refused" {
+                continue;
+            }
+
+            // The routed entry point cannot reach Telegram without verified
+            // authority. Check accepted chunks directly at the sender boundary.
+            let (sent, accepted) = crate::telegram_send::track_delivered(
+                crate::telegram_send::send_cron_in_thread(
+                    &reqwest::Client::new(), &crate::telegram::telegram_poll_api_base(&provider.token),
+                    "42", &text, &task.name, &task.id, home.path(), Some(7),
+                ),
+            ).await;
+            assert_eq!(sent.is_ok(), matches!(mode, "success" | "disabled" | "capped"), "{mode}");
+            let requests = provider.requests();
+            assert!(!requests.is_empty(), "{mode}");
+            assert!(requests.iter().all(|r| r.body["message_thread_id"] == 7), "{mode}");
+            let accepted_requests = match mode { "failure" => 0, "partial" => 1, _ => requests.len() };
+            let sent_body: String = requests.iter().take(accepted_requests)
+                .map(|r| r.body["text"].as_str().unwrap()).collect();
+            assert_eq!(accepted, sent_body, "{mode}");
+            if matches!(mode, "partial" | "capped") {
+                assert!(!accepted.contains("未送出的尾端"), "{mode}");
+            }
+            seed(home.path(), "agnes", "discord:42").await;
+            let landing = crate::conversation_ledger::resolve_landing(
+                home.path(), "discord", "42", None, None, "agnes", None,
+            ).await.ok();
+            assert_eq!(landing.is_none(), mode == "disabled", "{mode}");
+            if !accepted.is_empty() {
+                crate::conversation_ledger::delivery::record_delivery(
+                    home.path(), landing.as_ref(), "discord",
+                    crate::session_notice::NoticeKind::ScheduledResult, "cron", &task.name,
+                    async { Ok::<_, String>(accepted.clone()) },
+                ).await.unwrap();
+            }
             let rows = notices(home.path());
-            if matches!(mode, "failure" | "disabled" | "refused") {
+            if matches!(mode, "failure" | "disabled") {
                 assert!(rows.is_empty(), "{mode}");
             } else {
                 assert_eq!(rows.len(), 1, "{mode}");
-                assert_eq!(rows[0].0, "telegram:42:7");
+                assert_eq!(rows[0].0, "discord:42");
                 assert_eq!(rows[0].1, "scheduled_result");
                 assert_eq!(crate::session_notice::notice_name(&rows[0].2).as_deref(), Some("每天摘要"));
-                let requests = provider.requests();
-                assert!(requests.iter().all(|r| r.body["message_thread_id"] == 7));
-                let sent: String = requests.iter().take(if mode == "partial" { 1 } else { requests.len() })
-                    .map(|r| r.body["text"].as_str().unwrap()).collect();
-                assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), sent);
-                if matches!(mode, "partial" | "capped") { assert!(!rows[0].2.contains("未送出的尾端")); }
+                assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), accepted);
             }
-            if mode == "refused" { assert!(provider.requests().is_empty()); }
         }
     }
 
@@ -2774,18 +2812,23 @@ mod tests {
     #[tokio::test]
     async fn cron_delivery_is_skipped_while_a_human_holds_the_conversation() {
         let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let _sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        std::fs::write(home.join("config.toml"), format!("[channels]\ntelegram_bot_token={:?}\n", provider.token)).unwrap();
         let task = task_with_notify(Some("telegram"), Some("12345"), None);
-
-        // Baseline: with no takeover and no configured token, delivery fails
-        // loudly — that is the signal we are actually reaching the send path.
-        let err = deliver_cron_result(dir.path(), &task, "結果").await;
-        assert!(err.is_err(), "control: unconfigured delivery must error");
-
-        begin_takeover(dir.path(), "telegram", "12345");
-        assert!(
-            deliver_cron_result(dir.path(), &task, "結果").await.is_ok(),
-            "a held conversation short-circuits before any send attempt"
-        );
+        let deliver = || deliver_cron_result(home, &task, "結果");
+        assert_eq!(deliver().await.unwrap_err().to_string(), crate::session::routed_takeover::BACKGROUND_REVIEW);
+        begin_takeover(home, "telegram", "12345");
+        assert_eq!(deliver().await.unwrap_err().to_string(), crate::session::routed_takeover::BACKGROUND_REVIEW);
+        assert!(provider.requests().is_empty());
+        assert!(crate::conversation_ledger::delivery::tests::notices(home).is_empty());
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='cron.deliver' AND source_ref=?1",
+            [&task.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]
@@ -2804,11 +2847,26 @@ mod tests {
     #[tokio::test]
     async fn cron_discord_thread_delivery_respects_a_thread_takeover() {
         let dir = tempfile::tempdir().unwrap();
-        // Discord threads are addressed by the thread id, so the takeover is
-        // keyed on it — not on the parent channel.
-        begin_takeover(dir.path(), "discord", "thread-42");
-        let task = task_with_notify(Some("discord"), Some("parent"), Some("thread-42"));
-        assert!(deliver_cron_result(dir.path(), &task, "結果").await.is_ok());
+        let home = dir.path();
+        let _sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        std::fs::write(home.join("config.toml"), format!("[channels]\ndiscord_bot_token={:?}\n", provider.token)).unwrap();
+        begin_takeover(home, "discord", "thread-42");
+        let mut task = task_with_notify(Some("discord"), Some("parent"), Some("thread-42"));
+        assert_eq!(deliver_cron_result(home, &task, "結果").await.unwrap_err().to_string(),
+            crate::session::routed_takeover::BACKGROUND_REVIEW);
+        task.notify_chat_id = Some("thread-42".into());
+        task.notify_thread_id = None;
+        assert_eq!(deliver_cron_result(home, &task, "結果").await.unwrap_err().to_string(),
+            crate::session::routed_takeover::BACKGROUND_REVIEW);
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='cron.deliver' AND source_ref=?1",
+            [&task.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1, "both spellings address the same held thread");
+        assert!(provider.requests().is_empty());
+        assert!(crate::conversation_ledger::delivery::tests::notices(home).is_empty());
     }
 
     // ── RM-124: schedules created from WebChat report back into it. ──

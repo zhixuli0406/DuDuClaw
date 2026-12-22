@@ -47,15 +47,18 @@ mod reply_log_tests {
             assert!(!path.exists());
             drop(guard);
 
-            std::thread::scope(|scope| {
-                for writer in 0..4 {
-                    let path = &path;
-                    scope.spawn(move || {
+            let writers: Vec<_> = (0..4)
+                .map(|writer| {
+                    let path = path.clone();
+                    std::thread::spawn(move || {
                         let record = json!({"writer": writer, "data": "a".repeat(128 * 1024)});
-                        append_reply_log(path, &record.to_string()).unwrap();
-                    });
-                }
-            });
+                        append_reply_log(&path, &record.to_string()).unwrap();
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().unwrap();
+            }
             let data = std::fs::read_to_string(path).unwrap();
             let mut writers: Vec<_> = data
                 .lines()

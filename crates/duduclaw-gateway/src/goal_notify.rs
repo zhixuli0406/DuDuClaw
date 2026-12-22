@@ -3901,8 +3901,9 @@ mod tests {
     async fn goal_progress_is_deferred_to_the_handback_not_pushed() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        begin_takeover(home, "telegram", "12345");
-        let task = goal_task_from("12345");
+        begin_takeover(home, "webhook", "12345");
+        let mut task = goal_task_from("12345");
+        task.source_channel = Some("webhook".into());
 
         let out = notify_goal_progress(
             home,
@@ -3934,8 +3935,9 @@ mod tests {
     async fn goal_progress_for_another_conversation_is_unaffected() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        begin_takeover(home, "telegram", "12345");
-        let task = goal_task_from("99999");
+        begin_takeover(home, "webhook", "12345");
+        let mut task = goal_task_from("99999");
+        task.source_channel = Some("webhook".into());
         // No bot token configured ⇒ NoTarget, i.e. it went down the normal
         // push path rather than being deferred.
         assert_eq!(
@@ -3958,9 +3960,10 @@ mod tests {
         let agent_dir = home.join("agents/alice");
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(agent_dir.join("agent.toml"),
-            "[proactive]\nnotify_channel='telegram'\nnotify_chat_id='12345'\n").unwrap();
-        begin_takeover(home, "telegram", "12345");
+            "[proactive]\nnotify_channel='webhook'\nnotify_chat_id='12345'\n").unwrap();
+        begin_takeover(home, "webhook", "12345");
         let mut task = goal_task_from("12345");
+        task.source_channel = Some("webhook".into());
         task.status = "needs_human".into();
         task.pause_reason = Some("awaiting_reply".into());
         task.pending_question_json = Some(serde_json::json!({"question":"選哪個？", "options":["甲"],
@@ -3985,12 +3988,13 @@ mod tests {
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(
             agent_dir.join("agent.toml"),
-            "[proactive]\nnotify_channel = \"telegram\"\nnotify_chat_id = \"12345\"\n",
+            "[proactive]\nnotify_channel = \"webhook\"\nnotify_chat_id = \"12345\"\n",
         )
         .unwrap();
-        begin_takeover(home, "telegram", "12345");
+        begin_takeover(home, "webhook", "12345");
 
         let mut task = goal_task_from("12345");
+        task.source_channel = Some("webhook".into());
         task.status = "needs_human".into();
         task.judge_feedback = Some("卡住了".into());
         assert_eq!(
@@ -4023,12 +4027,13 @@ mod tests {
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(
             agent_dir.join("agent.toml"),
-            "[proactive]\nnotify_channel = \"telegram\"\nnotify_chat_id = \"12345\"\n",
+            "[proactive]\nnotify_channel = \"webhook\"\nnotify_chat_id = \"12345\"\n",
         )
         .unwrap();
-        begin_takeover(home, "telegram", "12345");
+        begin_takeover(home, "webhook", "12345");
 
-        let task = goal_task_from("12345");
+        let mut task = goal_task_from("12345");
+        task.source_channel = Some("webhook".into());
         assert!(
             notify_goal_observer(home, &task, "已放棄").await,
             "a deferred push is handled, not a failure"
@@ -4113,17 +4118,43 @@ mod origin_gate_tests {
         assert!(audit.contains("origin_unproven"));
     }
 
-    // (d) A proven source is pushed (here: deferred by a takeover) with the
-    // proof on the queued copy; the drainer re-verifies it at delivery.
+    // The drainer re-verifies the proof carried by an existing queued copy.
     #[tokio::test]
     async fn proven_source_is_reverified_when_the_deferred_copy_drains() {
         let f = fixture("alice").await;
         let home = f.home.path();
-        hold(home, "googlechat", "spaces/ORIGIN");
         let mut task = ai_goal("googlechat", "spaces/ORIGIN");
         task.source_origin_proof = Some(f.proof.clone());
         assert!(matches!(goal_target(home, &task), GoalTarget::Send { ref proof, .. } if proof.is_some()));
         assert_eq!(notify_goal_progress(home, &task, GoalProgress::Reviewing).await, NotifyOutcome::Deferred);
+        // The current routed gate holds this source before queueing. Seed a
+        // legacy deferred copy through the real queue to exercise its drain check.
+        assert!(crate::notify_governance::take_due(home, after_handback()).is_empty());
+        assert!(crate::conversation_ledger::delivery::tests::notices(home).is_empty());
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let reviews: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='goal.progress' AND source_ref=?1",
+            [&task.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(reviews, 1);
+        drop(conn);
+        assert!(crate::notify_governance::enqueue(home, crate::notify_governance::DeferredNotice {
+            id: "legacy-deferred".into(),
+            agent_id: task.assigned_to.clone(),
+            channel: "googlechat".into(),
+            chat_id: "spaces/ORIGIN".into(),
+            level: "fyi".into(),
+            notify_type: "goal.progress".into(),
+            queued_at: chrono::Utc::now().to_rfc3339(),
+            deliver_after: after_handback().to_rfc3339(),
+            kind: crate::notify_governance::NoticeKind::Plain,
+            text: "Deferred copy".into(),
+            link: None,
+            no_button_hint: None,
+            decision_source: None,
+            decision_id: None,
+            origin_proof: task.source_origin_proof.clone(),
+        }));
         let due = crate::notify_governance::take_due(home, after_handback());
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].origin_proof.as_deref(), Some(f.proof.as_str()));

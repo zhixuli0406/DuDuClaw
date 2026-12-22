@@ -6690,25 +6690,36 @@ bot_token = "{token}"
         let mut registry = AgentRegistry::new(home.path().join("agents"));
         registry.scan().await.unwrap();
         let registry = Arc::new(RwLock::new(registry));
-        seed(home.path(), "main", "line:member").await;
-        let send = ProactiveSend { agent_id: "main".into(), channel: "line".into(), channel_id: "member".into(),
+        let home = home.path();
+        seed(home, "main", "discord:123").await;
+        let queue = home.join("bus_queue.jsonl");
+        let send = ProactiveSend { agent_id: "main".into(), channel: "webhook".into(), channel_id: "member".into(),
             thread_id: None, message: "主動檢查結果".into(), sender_agent: None };
-        let queue = home.path().join("bus_queue.jsonl");
-        assert!(deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
-            || async { Err("failed".into()) }).await.is_err());
-        assert!(notices(home.path()).is_empty());
-        assert!(deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
+        assert_eq!(deliver_proactive_if_allowed(home, &registry, &queue, "", &send,
+            || async { Err("failed".into()) }).await.unwrap_err(), "failed");
+        assert!(notices(home).is_empty());
+        assert!(deliver_proactive_if_allowed(home, &registry, &queue, "", &send,
             || async { Ok(()) }).await.unwrap());
-        let rows = notices(home.path());
+        assert!(notices(home).is_empty(), "a delivery without a landing must not create history");
+
+        let routed = ProactiveSend { channel: "discord".into(), channel_id: "123".into(), ..send };
+        let original = r#"{"type":"proactive_notification","agent_id":"main","channel":"discord","chat_id":"123","message":"主動檢查結果"}"#;
+        assert!(!deliver_proactive_if_allowed(home, &registry, &queue, original, &routed,
+            || async { panic!("unverified routed delivery must not run") }).await.unwrap());
+        assert_eq!(std::fs::read_to_string(home.join("proactive_pending_route_review.jsonl")).unwrap(),
+            format!("{original}\n"));
+        assert!(notices(home).is_empty());
+
+        // Test post-delivery history separately from the routed entry gate.
+        let landing = crate::conversation_ledger::resolve_landing(home, "discord", "123", None, None, "main", None)
+            .await.unwrap();
+        crate::conversation_ledger::delivery::record_delivery(home, Some(&landing), "discord",
+            crate::session_notice::NoticeKind::Proactive, "heartbeat", "",
+            async { Ok::<_, String>(routed.message.clone()) }).await.unwrap();
+        let rows = notices(home);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, "proactive");
-        duduclaw_core::takeover_state::begin(home.path(), &duduclaw_core::takeover_state::BeginRequest {
-            conversation: "line:member".into(), agent_id: "main".into(), holder_user_id: "owner".into(),
-            holder_display: "Owner".into(),
-        }, &duduclaw_core::takeover_state::TakeoverConfig::default(), chrono::Utc::now()).unwrap();
-        assert!(!deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
-            || async { panic!("takeover must skip the send") }).await.unwrap());
-        assert_eq!(notices(home.path()).len(), 1);
+        assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), routed.message);
     }
 
     // ── WP-OS: proactive_notification consumption ──
@@ -6778,59 +6789,43 @@ bot_token = "{token}"
     #[tokio::test]
     async fn forward_to_channel_is_skipped_while_a_human_holds_the_conversation() {
         let dir = tempfile::tempdir().unwrap();
-        // Control: with no config.toml the forward fails loudly, proving the
-        // test actually reaches the send path.
-        let control = forward_to_channel(
-            dir.path(),
-            "telegram",
-            "12345",
-            None,
-            "回報",
-            "bob",
-            "alice",
-            None,
-        )
-        .await;
-        assert!(control.is_err(), "control: unconfigured forward must error");
-
-        begin_takeover(dir.path(), "telegram", "12345");
-        assert!(
-            forward_to_channel(
-                dir.path(),
-                "telegram",
-                "12345",
-                None,
-                "回報",
-                "bob",
-                "alice",
-                None,
-            )
-            .await
-            .is_ok(),
-            "a held conversation short-circuits before any send attempt"
-        );
+        let home = dir.path();
+        let _sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        std::fs::write(home.join("config.toml"), format!("[channels]\ntelegram_bot_token={:?}\n", provider.token)).unwrap();
+        let deliver = || forward_to_channel(home, "telegram", "12345", None, "回報", "bob", "alice", None);
+        assert_eq!(deliver().await.unwrap_err(), crate::session::routed_takeover::BACKGROUND_REVIEW);
+        begin_takeover(home, "telegram", "12345");
+        assert_eq!(deliver().await.unwrap_err(), crate::session::routed_takeover::BACKGROUND_REVIEW);
+        assert!(provider.requests().is_empty());
+        assert!(crate::conversation_ledger::delivery::tests::notices(home).is_empty());
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='dispatcher.forward' AND source_ref='alice'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]
     async fn forward_to_channel_takeover_covers_the_thread_and_its_parent() {
         let dir = tempfile::tempdir().unwrap();
-        // Holding the parent chat also holds forwards addressed at a thread
-        // inside it — the safe direction is silence.
-        begin_takeover(dir.path(), "telegram", "12345");
-        assert!(
-            forward_to_channel(
-                dir.path(),
-                "telegram",
-                "12345",
-                Some("77"),
-                "回報",
-                "bob",
-                "alice",
-                None,
-            )
-            .await
-            .is_ok()
-        );
+        let home = dir.path();
+        let _sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        std::fs::write(home.join("config.toml"), format!("[channels]\ntelegram_bot_token={:?}\n", provider.token)).unwrap();
+        let deliver = || forward_to_channel(home, "telegram", "12345", Some("77"), "回報", "bob", "alice", None);
+        assert_eq!(deliver().await.unwrap_err(), crate::session::routed_takeover::BACKGROUND_REVIEW);
+        begin_takeover(home, "telegram", "12345");
+        assert_eq!(deliver().await.unwrap_err(), crate::session::routed_takeover::BACKGROUND_REVIEW);
+        assert!(provider.requests().is_empty());
+        assert!(crate::conversation_ledger::delivery::tests::notices(home).is_empty());
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='dispatcher.forward' AND source_ref='alice'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]

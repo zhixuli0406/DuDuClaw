@@ -920,7 +920,7 @@ async fn autonomy_pause_proactive_delivery_preserves_queue_then_resumes() {
     let rig = Rig::new().await;
     let queue = rig.dir.path().join("bus_queue.jsonl");
     let original = serde_json::json!({
-        "type":"proactive_notification", "agent_id":"alice", "channel":"telegram",
+        "type":"proactive_notification", "agent_id":"alice", "channel":"webhook",
         "chat_id":"123456", "message":"scheduled update",
     }).to_string();
     std::fs::write(&queue, format!("{original}\n")).unwrap();

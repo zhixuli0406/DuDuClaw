@@ -82,11 +82,13 @@ async fn persisted_queue_refusal_rechecks_current_assignee() {
 async fn goal_dispatch_freezes_while_a_human_holds_the_conversation() {
     let dir = tempfile::tempdir().unwrap();
     let (store, queue) = open_stores(dir.path()).await;
+    let mut task = goal_task_from_chat("g1", "12345");
+    task.source_channel = Some("webhook".into());
     store
-        .insert_task(&goal_task_from_chat("g1", "12345"))
+        .insert_task(&task)
         .await
         .unwrap();
-    begin_takeover(dir.path(), "telegram", "12345");
+    begin_takeover(dir.path(), "webhook", "12345");
 
     let d = GoalLoopDriver::new(store.clone(), queue.clone(), small_cfg())
         .with_home_dir(dir.path().to_path_buf());
@@ -102,7 +104,7 @@ async fn goal_dispatch_freezes_while_a_human_holds_the_conversation() {
     assert_eq!(t.status, "todo");
 
     // Handback resumes the loop unchanged.
-    duduclaw_core::takeover_state::end(dir.path(), "telegram:12345", chrono::Utc::now())
+    duduclaw_core::takeover_state::end(dir.path(), "webhook:12345", chrono::Utc::now())
         .unwrap();
     d.tick_once().await.unwrap();
     assert_eq!(
