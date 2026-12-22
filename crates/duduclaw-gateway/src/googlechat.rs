@@ -28,7 +28,9 @@
 //! - `googlechat_project_number` — Cloud project number (JWT audience)
 //! - `googlechat_service_account_json` (`_enc`) — service-account JSON key
 
+use crate::channel_routes::LiveTransportCheck;
 use crate::isolation_http::LiveRequest;
+pub(crate) mod public_thread;
 pub(crate) mod quote;
 
 use std::path::Path;
@@ -45,7 +47,7 @@ use tracing::{error, info, warn};
 
 use duduclaw_core::truncate_bytes;
 
-use crate::channel_reply::{ReplyContext, build_guarded_reply_with_session, set_channel_connected};
+use crate::channel_reply::{ReplyContext, set_channel_connected};
 
 const CHAT_API: &str = "https://chat.googleapis.com/v1";
 const CHAT_ISSUER: &str = "chat@system.gserviceaccount.com";
@@ -98,8 +100,8 @@ pub struct GoogleChatCreds {
     private_key: String,
     token_uri: String,
     /// Cached OAuth token (access_token, fetched_at).
-    token: RwLock<(String, std::time::Instant)>,
-    pubsub_token: RwLock<(String, std::time::Instant)>,
+    token: RwLock<(String, std::time::Instant, String)>,
+    pubsub_token: RwLock<(String, std::time::Instant, String)>,
     pub(crate) http: reqwest::Client,
     source: CredSource,
 }
@@ -141,8 +143,8 @@ impl GoogleChatCreds {
             client_email,
             private_key,
             token_uri,
-            token: RwLock::new((String::new(), std::time::Instant::now())),
-            pubsub_token: RwLock::new((String::new(), std::time::Instant::now())),
+            token: RwLock::new((String::new(), std::time::Instant::now(), String::new())),
+            pubsub_token: RwLock::new((String::new(), std::time::Instant::now(), String::new())),
             // 30s request timeout like every other channel client. A bare
             // `Client::new()` has NO request timeout, and `get_token()` is
             // awaited directly on the gateway boot path — an unresponsive
@@ -235,11 +237,17 @@ impl GoogleChatCreds {
         self.get_scoped_token("https://www.googleapis.com/auth/pubsub", &self.pubsub_token).await
     }
 
-    async fn get_scoped_token(&self, scope: &str, cache: &RwLock<(String, std::time::Instant)>) -> Result<String, String> {
+    async fn get_scoped_token(&self, scope: &str, cache: &RwLock<(String, std::time::Instant, String)>) -> Result<String, String> {
+        let bound_app = scope == CHAT_SCOPE
+            && (OUTBOUND_ACCESS.try_with(|_| ()).is_ok() || BIND_CLEANUP_ACCOUNT.try_with(|_| ()).is_ok());
         {
             let cached = cache.read().await;
             // Tokens last 3600s; refresh 5 minutes early.
             if !cached.0.is_empty() && cached.1.elapsed().as_secs() < 3300 {
+                if bound_app && cached.2 != self.client_email {
+                    let _ = OUTBOUND_ACCESS.try_with(OutboundAccess::refuse);
+                    return Err("Google Chat token account no longer matches this turn".into());
+                }
                 return Ok(cached.0.clone());
             }
         }
@@ -267,6 +275,10 @@ impl GoogleChatCreds {
             ),
             None => return Err("this AI employee's Google Chat app is no longer configured".into()),
         };
+        if bound_app && client_email != self.client_email {
+            let _ = OUTBOUND_ACCESS.try_with(OutboundAccess::refuse);
+            return Err("Google Chat token account no longer matches this turn".into());
+        }
         // An employee's key may only post its assertion to Google (B11 L2).
         if !crate::agent_channels::googlechat_config::token_uri_allowed(&token_uri)
         {
@@ -318,7 +330,7 @@ impl GoogleChatCreds {
             .filter(|s| !s.is_empty())
             .ok_or("no access_token in response")?
             .to_string();
-        *cache.write().await = (token.clone(), std::time::Instant::now());
+        *cache.write().await = (token.clone(), std::time::Instant::now(), client_email);
         Ok(token)
     }
 }
@@ -546,21 +558,36 @@ async fn http_handshake_intercept(
     })
 }
 
-/// Only the JWT-verified HTTP entry point calls this. Pub/Sub never records
-/// a decision DM or invokes the bound decision fastlane.
+// Only the JWT-verified HTTP entry point may record a DM destination.
+fn remember_http_dm(
+    state: &GoogleChatState,
+    event: &serde_json::Value,
+    conversation: &crate::googlechat_conversation::GoogleChatConversation,
+) {
+    if !conversation.is_dm() {
+        return;
+    }
+    let Some(principal) = event
+        .pointer("/message/sender/name")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return;
+    };
+    if let Ok(Some(db)) = crate::decision_notify::open_user_db(&state.ctx.home_dir) {
+        let _ =
+            db.record_googlechat_dm(state.creds.client_email(), conversation.space(), principal);
+    }
+}
+
+/// Pub/Sub never records a decision DM or invokes the bound decision fastlane.
 async fn http_dm_decision(state: &Arc<GoogleChatState>, event: &serde_json::Value, conversation: &crate::googlechat_conversation::GoogleChatConversation) -> Option<Result<String, String>> {
     let space = conversation.space().to_owned();
     let principal = event.pointer("/message/sender/name").and_then(serde_json::Value::as_str)?;
-    let is_dm = conversation.is_dm();
     let text = event.pointer("/message/argumentText").or_else(|| event.pointer("/message/text"))
         .and_then(serde_json::Value::as_str).unwrap_or("");
-    if is_dm {
-        if let Ok(Some(db)) = crate::decision_notify::open_user_db(&state.ctx.home_dir) {
-            let _ = db.record_googlechat_dm(state.creds.client_email(), &space, principal);
-        }
-    }
     crate::channel_decision_route::parse_strict_decision(text)?;
-    if !is_dm { return Some(Err(crate::channel_decision_route::DECISION_REFUSED.into())); }
+    if !conversation.is_dm() { return Some(Err(crate::channel_decision_route::DECISION_REFUSED.into())); }
+    remember_http_dm(state, event, conversation);
     let thread = conversation.delivery_thread();
     let context = crate::approval::DecisionContext {
         channel: "googlechat".into(), account_id: state.creds.client_email().to_string(),
@@ -578,16 +605,440 @@ async fn http_dm_decision(state: &Arc<GoogleChatState>, event: &serde_json::Valu
 pub(crate) async fn process_pubsub_event(state: &Arc<GoogleChatState>, event: &serde_json::Value) {
     if pubsub_control_message(event) { return; }
     if let Ok(conversation) = resolve_conversation(state, event).await {
-        process_pubsub_conversation(state, event, &conversation).await;
+        if let Some(route) = admit_message(state, event, &conversation).await {
+            process_pubsub_conversation(state, event, &conversation, route).await;
+        }
+    }
+}
+
+pub(crate) async fn admit_message(
+    state: &Arc<GoogleChatState>,
+    event: &serde_json::Value,
+    conversation: &crate::googlechat_conversation::GoogleChatConversation,
+) -> Option<crate::channel_routes::InboundRoute> {
+    let message = event.get("message")?;
+    if !is_human_message(message) { return None; }
+    let sender = message.pointer("/sender/name")?.as_str()?;
+    crate::channel_routes::admit(&state.ctx, "googlechat", state.creds.client_email(),
+        conversation.session_key(), sender).await
+        .filter(|route| state.agent.as_deref().is_none_or(|agent| agent == route.agent()))
+}
+
+fn adapter_command(text: &str) -> Option<crate::chat_commands::ChatCommand> {
+    if crate::chat_commands::is_command(text) {
+        crate::chat_commands::parse_command(text, None)
+    } else {
+        None
+    }
+}
+
+/// Mirror the pipeline's space-wide policy using the verified sender. A
+/// recognized adapter command keeps its own preflight (including /pair).
+pub(crate) async fn ordinary_access_refusal(
+    state: &GoogleChatState,
+    event: &serde_json::Value,
+    conversation: &crate::googlechat_conversation::GoogleChatConversation,
+) -> Option<String> {
+    if adapter_command(&inbound_text(&event["message"])).is_some() {
+        return None;
+    }
+    let Some(sender) = event
+        .pointer("/message/sender/name")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Some(String::new());
+    };
+    crate::channel_reply::check_user_access_gate(
+        &state.ctx,
+        conversation.gate_session(),
+        crate::ccr_runtime::reply_principal_for_sender(sender),
+        "",
+    )
+    .await
+}
+
+tokio::task_local! {
+    static OUTBOUND_ACCESS: OutboundAccess;
+    // Cleanup can still delete its own placeholder after room access is
+    // lost, but its credential cannot switch to another app.
+    static BIND_CLEANUP_ACCOUNT: ();
+}
+
+#[derive(Clone)]
+struct OutboundAccess {
+    ctx: Arc<ReplyContext>,
+    route: crate::channel_routes::InboundRoute,
+    gate_session: String,
+    reply_session: String,
+    space: String,
+    thread: Option<String>,
+    sender: String,
+    pairing_hint: Option<String>,
+    allow_during_takeover: bool,
+    requires_background_admission: bool,
+    takeover_watermark: Option<duduclaw_llm::CcrDeliveryGuards>,
+    session: Option<duduclaw_llm::CcrDeliveryGuards>,
+    revoked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl OutboundAccess {
+    fn new(
+        state: &GoogleChatState,
+        conversation: &crate::googlechat_conversation::GoogleChatConversation,
+        route: &crate::channel_routes::InboundRoute,
+        sender: &str,
+        pairing_hint: Option<String>,
+    ) -> Option<Self> {
+        route
+            .matches(
+                "googlechat",
+                state.creds.client_email(),
+                conversation.session_key(),
+                sender,
+            )
+            .then(|| Self {
+                ctx: state.ctx.clone(),
+                route: route.clone(),
+                gate_session: conversation.gate_session().to_owned(),
+                reply_session: route.session_id(),
+                space: conversation.space().to_owned(),
+                thread: conversation.delivery_thread().map(str::to_owned),
+                sender: sender.to_owned(),
+                pairing_hint,
+                allow_during_takeover: false,
+                requires_background_admission: false,
+                takeover_watermark: None,
+                session: None,
+                revoked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            })
+    }
+
+    async fn preserve_ordinary_window(&mut self) {
+        if !self.allow_during_takeover && self.pairing_hint.is_none() {
+            self.takeover_watermark = Some(
+                crate::session::routed_takeover::ordinary_delivery_lease(
+                    &self.ctx.home_dir, self.route.clone(),
+                ).await,
+            );
+        }
+    }
+
+    async fn with_current_session(&self) -> Option<Self> {
+        let session =
+            crate::channel_routes::route_notice_lease(&self.ctx, &self.route, &self.reply_session)
+                .await?;
+        Some(Self {
+            session: Some(session),
+            ..self.clone()
+        })
+    }
+
+    fn with_turn_generation(&self, generation: &str) -> Self {
+        let session = crate::channel_routes::session_delivery_lease(
+            &self.ctx.home_dir,
+            self.route.clone(),
+            &self.reply_session,
+            generation,
+        );
+        Self {
+            session: Some(session),
+            ..self.clone()
+        }
+    }
+
+    async fn scope<F: std::future::Future>(&self, request: F) -> F::Output {
+        OUTBOUND_ACCESS
+            .scope(
+                self.clone(),
+                Box::pin(crate::channel_routes::check_transport(
+                    Arc::new(self.clone()),
+                    request,
+                )),
+            )
+            .await
+    }
+
+    fn refuse(&self) {
+        self.revoked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn latched_valid(&self) -> bool {
+        !self.revoked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn targets(&self, creds: &GoogleChatCreds, space: &str, thread: Option<&str>) -> bool {
+        self.route.account() == creds.client_email()
+            && self.space == space
+            && self.thread.as_deref() == thread
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for OutboundAccess {
+    async fn valid(&self) -> bool {
+        if !self.latched_valid() {
+            return false;
+        }
+        let session_current = match &self.session {
+            Some(guards) => guards.still_valid().await,
+            None => false,
+        };
+        let no_intervening_takeover = match &self.takeover_watermark {
+            Some(guards) => guards.still_valid().await,
+            None => true,
+        };
+        let allowed = session_current
+            && no_intervening_takeover
+            && self.route.current(&self.ctx).await
+            && (self.allow_during_takeover || self.pairing_hint.is_some()
+                || crate::session::routed_takeover::allows_ordinary(&self.ctx.home_dir, &self.route).await)
+            && crate::channel_reply::check_user_access_gate(
+                &self.ctx,
+                &self.gate_session,
+                crate::ccr_runtime::reply_principal_for_sender(&self.sender),
+                "",
+            )
+            .await
+                == self.pairing_hint;
+        if !allowed {
+            self.refuse();
+        }
+        self.latched_valid()
+    }
+}
+
+/// A deferred host notice carries no content or credentials from the old
+/// callback. Resolve only the app named by the current verified route.
+pub(crate) struct RoutedTakeoverNotice {
+    creds: Arc<GoogleChatCreds>,
+    access: OutboundAccess,
+}
+
+impl RoutedTakeoverNotice {
+    pub(crate) fn for_autonomous_callback(mut self) -> Self {
+        self.access.requires_background_admission = true;
+        self
+    }
+
+    pub(crate) async fn still_valid(&self) -> bool {
+        crate::channel_routes::LiveTransportCheck::valid(&self.access).await
+    }
+
+    pub(crate) async fn send(&self, text: &str) -> Result<Option<String>, Option<u16>> {
+        self.access.scope(post_message(
+            &self.creds, &self.access.space, self.access.thread.as_deref(), text,
+        )).await
+    }
+
+    pub(crate) fn refused_before_send(&self) -> bool {
+        !self.access.latched_valid()
+    }
+}
+
+impl RoutedTakeoverNotice {
+    pub(crate) async fn ledger_credential(&self) -> Option<String> {
+        self.creds.owner_question_credential_fingerprint().await
+    }
+
+    pub(crate) async fn send_ledger_message(
+        &self,
+        text: &str,
+        message_id: &str,
+        final_check: Arc<dyn crate::channel_routes::LiveTransportCheck>,
+    ) -> Option<String> {
+        let thread = self.access.thread.as_deref()?;
+        let space = self.access.space.as_str();
+        if !self.still_valid().await { return None; }
+        // Obtain the exact app's token under the route fence before claiming
+        // the original approval. An OAuth failure cannot consume that card.
+        let token = self.access.scope(self.creds.get_token()).await.ok()?;
+        let url = format!(
+            "{}/{space}/messages?messageReplyOption=REPLY_MESSAGE_OR_FAIL&messageId={message_id}",
+            self.creds.api_base(),
+        );
+        let body = serde_json::json!({"text": text, "thread": {"name": thread}});
+        let request = self.creds.http.post(url).bearer_auth(token).json(&body);
+        let response = self.access.scope(async {
+            crate::channel_routes::check_transport(final_check, async {
+                request.send_authorized().await
+            }).await
+        }).await.ok()?.error_for_status().ok()?;
+        if !response.status().is_success() { return None; }
+        let receipt: serde_json::Value = response.json().await.ok()?;
+        let name = receipt.get("name")?.as_str()?;
+        (quote::same_space(name, space)
+            && receipt.pointer("/thread/name").and_then(serde_json::Value::as_str) == Some(thread))
+            .then(|| name.to_owned())
+    }
+}
+
+pub(crate) async fn prepare_routed_takeover_notice(
+    ctx: &Arc<ReplyContext>, route: &crate::channel_routes::InboundRoute, generation: &str,
+) -> Option<RoutedTakeoverNotice> {
+    prepare_exact_background_text(ctx, route, generation, true).await
+}
+
+pub(crate) async fn prepare_scheduled_route_delivery(
+    ctx: &Arc<ReplyContext>, route: &crate::channel_routes::InboundRoute, generation: &str,
+) -> Option<RoutedTakeoverNotice> {
+    prepare_exact_background_text(ctx, route, generation, false).await
+}
+
+pub(crate) fn ledger_turn_app() -> Option<Arc<GoogleChatCreds>> {
+    let route = crate::channel_routes::scoped_route().flatten()?;
+    quote::CURRENT.try_with(|(app, message, conversation)| {
+        let sender = message.pointer("/sender/name")?.as_str()?;
+        (conversation.is_dm() && conversation.delivery_thread().is_some()
+            && route.matches("googlechat", app.client_email(), conversation.session_key(), sender))
+            .then(|| app.clone())
+    }).ok().flatten()
+}
+
+#[cfg(test)]
+pub(crate) async fn with_ledger_turn_app_fixture<F: std::future::Future>(
+    app: Arc<GoogleChatCreds>,
+    event: serde_json::Value,
+    inner: F,
+) -> F::Output {
+    let conversation = crate::googlechat_conversation::GoogleChatConversation::from_event(
+        &event, true, true,
+    ).unwrap();
+    quote::CURRENT.scope((app, event["message"].clone(), conversation), inner).await
+}
+
+pub(crate) async fn prepare_ledger_message(
+    ctx: &Arc<ReplyContext>,
+    route: &crate::channel_routes::InboundRoute,
+    generation: &str,
+    creds: Arc<GoogleChatCreds>,
+) -> Option<Arc<RoutedTakeoverNotice>> {
+    let (channel, account, address, sender) = route.transport_subject();
+    if channel != "googlechat" || creds.client_email() != account || !route.current(ctx).await {
+        return None;
+    }
+    let agent = match &creds.source {
+        CredSource::Global => None,
+        CredSource::Agent(agent) if agent == route.agent() => Some(agent.clone()),
+        _ => return None,
+    };
+    let space = crate::googlechat_conversation::space_from_session(address)?;
+    let thread = crate::googlechat_conversation::thread_from_session(address)?;
+    let message = serde_json::json!({"message":{"space":{"name":space},"thread":{"name":thread}}});
+    let conversation = crate::googlechat_conversation::GoogleChatConversation::from_event(
+        &message, true, true,
+    ).ok()?;
+    if conversation.session_key() != address { return None; }
+    let state = GoogleChatState { ctx: ctx.clone(), creds: creds.clone(), agent };
+    let mut access = OutboundAccess::new(&state, &conversation, route, sender, None)?
+        .with_turn_generation(generation);
+    access.preserve_ordinary_window().await;
+    access.valid().await.then(|| Arc::new(RoutedTakeoverNotice { creds, access }))
+}
+
+async fn prepare_exact_background_text(
+    ctx: &Arc<ReplyContext>, route: &crate::channel_routes::InboundRoute, generation: &str,
+    allow_during_takeover: bool,
+) -> Option<RoutedTakeoverNotice> {
+    let (channel, account, address, sender) = route.transport_subject();
+    if channel != "googlechat" || !route.current(ctx).await { return None; }
+    let space = crate::googlechat_conversation::space_from_session(address)?;
+    let thread = crate::googlechat_conversation::thread_from_session(address);
+    let mut message = serde_json::json!({"message":{"space":{"name":space}}});
+    if let Some(thread) = thread {
+        message["message"]["thread"] = serde_json::json!({"name":thread});
+    }
+    let conversation = crate::googlechat_conversation::GoogleChatConversation::from_event(
+        &message, thread.is_none(), false,
+    ).ok()?;
+    let own = crate::googlechat_agents::agent_creds(&ctx.home_dir, route.agent()).await
+        .filter(|creds| creds.client_email() == account);
+    let (creds, agent) = match own {
+        Some(creds) => (creds, Some(route.agent().to_owned())),
+        None => {
+            let creds = GoogleChatCreds::from_config(&ctx.home_dir).await
+                .filter(|creds| creds.client_email() == account)?;
+            (Arc::new(creds), None)
+        }
+    };
+    let state = GoogleChatState { ctx: ctx.clone(), creds: creds.clone(), agent };
+    let mut access = OutboundAccess::new(&state, &conversation, route, sender, None)?.with_turn_generation(generation);
+    if conversation.session_key() != address {
+        return None;
+    }
+    access.allow_during_takeover = allow_during_takeover;
+    access.preserve_ordinary_window().await;
+    access.valid().await.then_some(RoutedTakeoverNotice { creds, access })
+}
+
+/// A pairing hint is fixed policy text. Send it without a turn or placeholder,
+/// using the existing refusal throttle and the same verified destination.
+pub(crate) async fn send_ordinary_access_hint(
+    state: &GoogleChatState,
+    event: &serde_json::Value,
+    conversation: &crate::googlechat_conversation::GoogleChatConversation,
+    admission: &crate::channel_routes::InboundRoute,
+    refusal: &str,
+) {
+    if refusal.is_empty()
+        || ordinary_access_refusal(state, event, conversation)
+            .await
+            .as_deref()
+            != Some(refusal)
+    {
+        return;
+    }
+    let Some(sender) = event
+        .pointer("/message/sender/name")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return;
+    };
+    let Some(access) = OutboundAccess::new(
+        state,
+        conversation,
+        admission,
+        sender,
+        Some(refusal.to_owned()),
+    ) else {
+        return;
+    };
+    let Some(access) = access.with_current_session().await else {
+        return;
+    };
+    if !access.valid().await {
+        return;
+    }
+    if crate::trigger_route::allow_direct_reply(
+        "googlechat",
+        &format!(
+            "{}\0{}",
+            state.creds.client_email(),
+            conversation.session_key()
+        ),
+        sender,
+        crate::trigger_route::turn::ReplyKind::Refusal,
+    ) {
+        // A client ID makes the existing sender require the original thread.
+        let thread = conversation.delivery_thread();
+        let message_id = thread.map(|_| format!("client-{}", uuid::Uuid::new_v4().simple()));
+        let _ = access
+            .scope(post_message_with_id(
+                &state.creds,
+                conversation.space(),
+                thread,
+                refusal,
+                message_id.as_deref(),
+            ))
+            .await;
     }
 }
 
 /// Only the Pub/Sub worker supplies this event, rebuilt from spaces.messages.get.
-pub(crate) async fn process_pubsub_conversation(state: &Arc<GoogleChatState>, event: &serde_json::Value, conversation: &crate::googlechat_conversation::GoogleChatConversation) {
+pub(crate) async fn process_pubsub_conversation(state: &Arc<GoogleChatState>, event: &serde_json::Value, conversation: &crate::googlechat_conversation::GoogleChatConversation, admission: crate::channel_routes::InboundRoute) {
     if pubsub_control_message(event) { return; }
-    let space = event_space(event);
-    crate::agent_channels::gchat_spaces::record(&state.ctx.home_dir, &space, state.agent.as_deref());
-    handle_message(state, event, conversation, false).await;
+    if !admission.current(&state.ctx).await { return; }
+    handle_message(state, event, conversation, false, Some(admission)).await;
 }
 
 async fn dispatch_transport_event(state: Arc<GoogleChatState>, body: Bytes) -> axum::response::Response {
@@ -623,9 +1074,8 @@ async fn dispatch_transport_event(state: Arc<GoogleChatState>, body: Bytes) -> a
     let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
     // Verified event: remember which app is in this space, so sends with no
     // explicit sender (approvals, goals, reminders) use an app that is there.
-    if let Some(space) = event
-        .pointer("/space/name")
-        .or_else(|| event.pointer("/message/space/name"))
+    if let Some(space) = (event_type != "MESSAGE").then(|| event.pointer("/space/name")).flatten()
+        .or_else(|| (event_type != "MESSAGE").then(|| event.pointer("/message/space/name")).flatten())
         .and_then(|v| v.as_str())
     {
         crate::agent_channels::gchat_spaces::record(&state.ctx.home_dir, space, state.agent.as_deref());
@@ -657,6 +1107,27 @@ async fn dispatch_transport_event(state: Arc<GoogleChatState>, body: Bytes) -> a
                 let text = result.unwrap_or_else(|e| e);
                 return (StatusCode::OK, axum::Json(serde_json::json!({"text": text}))).into_response();
             }
+            let admission = admit_message(&state, &event, &verified_conversation).await;
+            if let Some(refusal) = ordinary_access_refusal(&state, &event, &verified_conversation).await {
+                if !handle_feedback(&state, &event, &verified_conversation, true).await
+                    && let Some(route) = &admission
+                {
+                    send_ordinary_access_hint(&state, &event, &verified_conversation, route, &refusal).await;
+                }
+                return (StatusCode::OK, axum::Json(serde_json::json!({}))).into_response();
+            }
+            if let Some(route) = &admission
+                && !route.current(&state.ctx).await
+            {
+                return (StatusCode::OK, axum::Json(serde_json::json!({}))).into_response();
+            }
+            remember_http_dm(&state, &event, &verified_conversation);
+            if admission.is_none() {
+                // Known owner and goal feedback keep their independent proof
+                // paths. An eligible verified DM can receive the setup notice.
+                handle_message(&state, &event, &verified_conversation, true, None).await;
+                return (StatusCode::OK, axum::Json(serde_json::json!({}))).into_response();
+            }
             let st = state.clone();
             let queued = event.clone();
             let queued_conversation = verified_conversation.clone();
@@ -666,7 +1137,7 @@ async fn dispatch_transport_event(state: Arc<GoogleChatState>, body: Bytes) -> a
                 state.ctx.home_dir, state.agent, state.creds.client_email(), name
             ]).to_string());
             let accepted = enqueue_once(dedupe_key.as_deref(), || state.ctx.googlechat_queue
-                .submit_in(&group, &conversation, async move { handle_message(&st, &queued, &queued_conversation, true).await }).is_ok());
+                .submit_in(&group, &conversation, async move { handle_message(&st, &queued, &queued_conversation, true, admission).await }).is_ok());
             if !accepted
             {
                 notify_queue_full(&state, &group, &conversation, &space, verified_conversation.delivery_thread());
@@ -1040,9 +1511,9 @@ pub(crate) async fn resolve_conversation(
     state: &GoogleChatState, event: &serde_json::Value,
 ) -> Result<crate::googlechat_conversation::GoogleChatConversation, &'static str> {
     let space = event_space(event);
-    let is_dm = crate::googlechat_space_kind::is_one_to_one(&state.creds, &space, &event["message"], event).await;
+    let placement = crate::googlechat_space_kind::resolve(&state.creds, &space, &event["message"], event).await;
     let always = state.ctx.channel_settings.get("googlechat", "global", "dm_reply_placement").await.as_deref() == Some("thread");
-    crate::googlechat_conversation::GoogleChatConversation::from_event(event, is_dm, always)
+    crate::googlechat_conversation::GoogleChatConversation::from_resolved_event(event, &space, placement, always)
 }
 
 /// Minted only from the trusted inbound attachment metadata, never tool args.
@@ -1066,12 +1537,12 @@ impl<'a> SenderAttachment<'a> {
     }
 }
 
-async fn handle_message(
+async fn handle_feedback(
     state: &Arc<GoogleChatState>, event: &serde_json::Value,
     conversation: &crate::googlechat_conversation::GoogleChatConversation, verified_http: bool,
-) {
+) -> bool {
     // Pub/Sub may suppress a quoted owner card but never claim its edit reply.
-    if googlechat_owner_edit_reply(state, event, conversation, verified_http).await.is_some() { return; }
+    if googlechat_owner_edit_reply(state, event, conversation, verified_http).await.is_some() { return true; }
     let origin = owner_reply_origin(event, conversation.space(), state.agent.as_deref(), conversation.is_dm(), verified_http);
     let principal = event.pointer("/message/sender/name").and_then(serde_json::Value::as_str).unwrap_or("");
     let context = crate::approval::DecisionContext { channel: "googlechat".into(),
@@ -1083,7 +1554,7 @@ async fn handle_message(
                 guild_id: None, session_id: None },
             event.pointer("/message/text").and_then(serde_json::Value::as_str).unwrap_or("")).await {
             let _ = post_message(&state.creds, conversation.space(), None, &result.unwrap_or_else(|e| e)).await;
-            return;
+            return true;
         }
     }
     if crate::goal_notify::reply::recognizes(&state.ctx.home_dir, &context, &origin) {
@@ -1092,7 +1563,7 @@ async fn handle_message(
             || crate::decision_notify::check_trusted_decision_access(&state.ctx, &context,
                 crate::decision_notify::DecisionAccessScope { channel_id: (!conversation.is_dm()).then_some(conversation.space()),
                     guild_id: None, session_id: None }, "").await.is_err()
-        { return; }
+        { return true; }
     }
     let reply = crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(
         (verified_http && conversation.is_dm()).then(|| crate::ccr_runtime::OneToOneAttestation::googlechat_dm(conversation.space(), principal)).flatten(),
@@ -1102,8 +1573,20 @@ async fn handle_message(
     if let Some(outcome) = reply {
         let text = outcome.unwrap_or_else(|error| error);
         let _ = post_message(&state.creds, conversation.space(), None, &text).await;
+        return true;
+    }
+    false
+}
+
+async fn handle_message(
+    state: &Arc<GoogleChatState>, event: &serde_json::Value,
+    conversation: &crate::googlechat_conversation::GoogleChatConversation, verified_http: bool,
+    admission: Option<crate::channel_routes::InboundRoute>,
+) {
+    if handle_feedback(state, event, conversation, verified_http).await {
         return;
     }
+    let principal = event.pointer("/message/sender/name").and_then(serde_json::Value::as_str).unwrap_or("");
     // No internal caller may reclassify handshake text as model input.
     if handshake_route(event, false) != crate::chat_link_intercept::CodeRoute::Conversation
         || (!verified_http && pubsub_control_message(event)) {
@@ -1122,12 +1605,32 @@ async fn handle_message(
         return;
     }
 
+    let Some(admission) = admission else {
+        if verified_http && conversation.is_dm()
+            && crate::channel_routes::setup_notice(&state.ctx, conversation.session_key(), principal).await
+        {
+            let _ = post_message(&state.creds, conversation.space(), conversation.delivery_thread(), crate::channel_routes::SETUP_NOTICE).await;
+        }
+        return;
+    };
+    if !admission.matches("googlechat", state.creds.client_email(), conversation.session_key(), principal)
+        || !admission.current(&state.ctx).await
+    {
+        return;
+    }
     let _turn = match conversation.turn_lease(&state.ctx.home_dir, state.agent.is_some()).await {
         Ok(lease) => lease,
         Err(_) => { warn!("Google Chat thread lock unavailable; turn refused"); return; }
     };
 
+    // A queued message may have lost access while waiting for the turn lease.
+    if let Some(refusal) = ordinary_access_refusal(state, event, conversation).await {
+        send_ordinary_access_hint(state, event, conversation, &admission, &refusal).await;
+        return;
+    }
+    if !admission.current(&state.ctx).await { return; }
     let space = conversation.space().to_owned();
+    crate::agent_channels::gchat_spaces::record(&state.ctx.home_dir, &space, state.agent.as_deref());
     let is_dm = conversation.is_dm();
     let thread = conversation.delivery_thread().map(str::to_owned);
     let sender = message
@@ -1142,43 +1645,9 @@ async fn handle_message(
         .to_string();
 
     let session_id = conversation.session_key().to_owned();
-    let route = crate::googlechat_shared::route(
-        &state.ctx, state.agent.is_some(), conversation, &sender_id, &text,
-    ).await;
-    let member_turn = matches!(&route, crate::googlechat_shared::Route::Avatar(_));
-    let (routed_agent, own_turn, called_turn) = match route {
-        crate::googlechat_shared::Route::Legacy => (state.agent.clone(), state.agent.is_some(), false),
-        crate::googlechat_shared::Route::Avatar(agent) => (Some(agent), true, false),
-        crate::googlechat_shared::Route::Called { agent, via_trigger } => (Some(agent), false, via_trigger),
-        crate::googlechat_shared::Route::Direct(reply) => {
-            if !reply.trim().is_empty() {
-                let reply = crate::markdown_render::to_googlechat_text(&reply);
-                if post_message(&state.creds, &space, thread.as_deref(), &reply).await.is_err() {
-                    warn!(failed = 1, "Google Chat direct reply delivery failed");
-                }
-            }
-            return;
-        }
-        crate::googlechat_shared::Route::Unbound(reply) => {
-            // Keep blocked/taken-over conversations silent. Never forward an
-            // access-gate diagnostic or command response to an unbound sender.
-            if crate::channel_reply::check_user_access_gate(
-                &state.ctx, conversation.gate_session(),
-                crate::ccr_runtime::reply_principal_for_sender(&sender_id), &text,
-            ).await.is_none()
-                && !crate::takeover::is_target_paused(&state.ctx.home_dir, "googlechat", &space)
-                && !reply.trim().is_empty()
-                && crate::googlechat_shared::allow_unbound_reply(&state.ctx.home_dir, &sender_id)
-            {
-                if post_message(&state.creds, &space, thread.as_deref(), &reply).await.is_err() {
-                    warn!(failed = 1, "Google Chat unbound reply delivery failed");
-                }
-            }
-            return;
-        }
-    };
-
-    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, message.pointer("/space/type").or_else(|| event.pointer("/space/type")).and_then(|v| v.as_str()).is_some_and(|kind| matches!(kind, "ROOM" | "SPACE" | "GROUP_CHAT")), "googlechat", "global", &space, thread.as_deref(), message.get("name").and_then(|v| v.as_str()).unwrap_or(""), &sender_id, &sender, if text.is_empty() { "[附件]" } else { &text }).await;
+    let employee_id = admission.agent().to_owned();
+    let employee_history = conversation.uses_employee_history(state.agent.is_some());
+    let reply_session = admission.session_id();
 
     let raw_text = message.get("argumentText").or_else(|| message.get("text"))
         .and_then(serde_json::Value::as_str).unwrap_or("").trim();
@@ -1186,16 +1655,14 @@ async fn handle_message(
     info!(sender = %sender, message_length = text.len(), link_count, "Google Chat inbound message");
 
     if !attachments.is_empty() {
-        let reply_session = match &routed_agent {
-            Some(agent) if own_turn || called_turn => conversation.session_for(Some(agent)),
-            _ => session_id.clone(),
-        };
-        match crate::channel_reply::attachment_gate::check(
+        match crate::channel_reply::attachment_gate::check_with_route(
             &state.ctx, conversation.gate_session(), &reply_session,
             crate::ccr_runtime::reply_principal_for_sender(&sender_id),
-            &text, routed_agent.as_deref(), None,
+            &text, Some(&employee_id), None, Some(&admission),
         ).await {
-            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {}
+            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {
+                if !admission.prepare_session(&state.ctx, &reply_session).await { return; }
+            }
             crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles
             | crate::channel_reply::attachment_gate::AttachmentEntry::DropFilesAndContinue(_) => {
                 attachments.clear();
@@ -1210,6 +1677,11 @@ async fn handle_message(
         }
     }
 
+    let public_group = conversation.allows_public_history(&message);
+    let buffer_group = public_group
+        && crate::channel_routes::allows_adapter_effect(
+            &state.ctx, Some(&admission), &session_id, &sender_id, None,
+        ).await;
     // ── Inbound attachments (WP1.3 parity with the other 8 channels) ──
     // Uploaded-to-Chat files are fetched through the media API with the
     // service-account token and saved under the agent's `attachments/`.
@@ -1222,19 +1694,16 @@ async fn handle_message(
         } else { None };
         let mut drive_index = 0;
         let mut prepared_drive = Vec::new();
-        let attach_base =
-            crate::channel_reply::resolve_attachment_base(state.ctx.as_ref(), routed_agent.as_deref())
-                .await;
         for att in &attachments {
+            if !admission.current(&state.ctx).await { return; }
             let filename = att.effective_filename();
             match &att.reference {
                 GchatAttachmentRef::Uploaded { resource_name } => {
                     match download_media(&state.creds, resource_name).await {
                         Ok(bytes) => {
                             let mt = crate::media::media_type_from_mime(&att.content_type);
-                            match crate::media::save_attachment_in_base(
-                                &attach_base,
-                                &bytes,
+
+                            match crate::media::save_routed_attachment(&state.ctx, Some(&admission), &bytes,
                                 &filename,
                             )
                             .await
@@ -1258,7 +1727,7 @@ async fn handle_message(
                 }
                 GchatAttachmentRef::Drive { file_id } => {
                     let request = SenderAttachment {
-                        sender: &sender_id, agent: routed_agent.as_deref(), file_id,
+                        sender: &sender_id, agent: Some(&employee_id), file_id,
                         is_dm, verified_http, index: drive_index,
                     };
                     drive_index += 1;
@@ -1304,24 +1773,8 @@ async fn handle_message(
     }
 
     // Resolve the durable identity before creating any visible placeholder.
-    let reply_session = match &routed_agent {
-        Some(agent) if own_turn || called_turn => conversation.session_for(Some(agent)),
-        _ => session_id.clone(),
-    };
-    let employee_id = match &routed_agent {
-        Some(agent) => agent.clone(),
-        None => state.ctx.registry.read().await.main_agent()
-            .map(|a| a.config.agent.name.clone()).unwrap_or_default(),
-    };
-    let (recovery_employee, recovery_session) = if routed_agent.is_none()
-        && !crate::chat_commands::is_command(&text)
-    {
-        crate::googlechat_shared::recovery_identity(
-            &state.ctx, conversation, &sender_id, &input_text,
-        ).await
-    } else {
-        (employee_id.clone(), reply_session.clone())
-    };
+    if !admission.current(&state.ctx).await { return; }
+    let (recovery_employee, recovery_session) = (employee_id.clone(), reply_session.clone());
     // Session tool references and durable recovery have a 512-byte key budget.
     if recovery_session.len() > 512 || reply_session.len() > 512 {
         warn!("Google Chat: conversation bucket exceeds storage limit");
@@ -1332,9 +1785,65 @@ async fn handle_message(
         Ok(store) => store,
         Err(_) => { warn!(failed = 1, "Google Chat placeholder store unavailable"); return; }
     };
-    let (name, registration) = match create_placeholder(
+    let thread_receipts = if public_group {
+        public_thread::Receipts::new(
+            store.clone(), &state.ctx.home_dir, admission.clone(), &session_id,
+            public_thread::event_time(event),
+        )
+    } else {
+        None
+    };
+    // Both reset and reply hold this across the same local session. A
+    // process cannot acknowledge reset while another still dispatches old turns.
+    let mut history_lease = match &thread_receipts {
+        Some(receipts) => match receipts.turn_lease().await {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                warn!(%error, "Google Chat shared history is unavailable");
+                return;
+            }
+        },
+        None if public_group => {
+            warn!("Google Chat shared history has no verified scope");
+            return;
+        }
+        None => None,
+    };
+    if let Some(refusal) = ordinary_access_refusal(state, event, conversation).await {
+        send_ordinary_access_hint(state, event, conversation, &admission, &refusal).await;
+        return;
+    }
+    if !admission.current(&state.ctx).await { return; }
+    let host_command = adapter_command(&text).is_some()
+        || crate::channel_routes::control(&text)
+        || crate::chat_commands::parse_safety_word_with_config(
+            &text, &state.ctx.killswitch.safety_words,
+        ).is_some();
+    let Some(mut access) = OutboundAccess::new(state, conversation, &admission, &sender_id, None) else {
+        return;
+    };
+    access.allow_during_takeover = host_command;
+    access.preserve_ordinary_window().await;
+    let access = Some(access);
+    let create = create_placeholder(
         &state.creds, store, &space, thread.as_deref(), state.agent.clone(), recovery_employee, recovery_session,
-    ).await {
+    );
+    let created = match &access {
+        Some(access) => {
+            match access.with_current_session().await {
+                Some(initial) => {
+                    let result = initial.scope(create).await;
+                    if !initial.latched_valid() { return; }
+                    result
+                }
+                // The model path can still prove or replace a legacy session.
+                // Until it does, the adapter has no witness for a placeholder.
+                None => Ok((None, None)),
+            }
+        }
+        None => create.await,
+    };
+    let (name, registration) = match created {
         Ok(created) => created,
         Err(_) => { warn!(failed = 1, "Google Chat placeholder persistence failed"); return; }
     };
@@ -1348,6 +1857,9 @@ async fn handle_message(
             .checked_sub(std::time::Duration::from_secs(120))
             .unwrap_or_else(std::time::Instant::now),
     ));
+    let generation = Arc::new(std::sync::OnceLock::<String>::new());
+    let progress_generation = generation.clone();
+    let progress_access = access.clone();
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
         // Allowlist: dashboard-only events (Step / ModelInfo / Thinking) never
         // reach the channel — and never consume the progress throttle.
@@ -1367,6 +1879,9 @@ async fn handle_message(
             }
             *last = std::time::Instant::now();
         }
+        let Some(access) = progress_access.as_ref() else { return; };
+        let Some(generation) = progress_generation.get() else { return; };
+        let access = access.with_turn_generation(generation);
         let st = progress_state.clone();
         let msg_text = event.to_display();
         let slot = progress_name.clone();
@@ -1375,7 +1890,7 @@ async fn handle_message(
             // takes the name; queued callbacks observe None and cannot overwrite it.
             let name = slot.lock().await;
             if let Some(name) = name.as_deref() {
-                if let Err(error) = update_message(&st.creds, name, &msg_text).await {
+                if let Err(error) = access.scope(update_message(&st.creds, name, &msg_text)).await {
                     warn!(status = ?error.status, "Google Chat progress update failed");
                 }
             }
@@ -1388,52 +1903,57 @@ async fn handle_message(
         space: &space,
         agent: state.agent.as_deref(),
     };
-    if crate::chat_commands::is_command(&text) {
-        if let Some(cmd) = crate::chat_commands::parse_command(&text, None) {
-            // History is shared by this thread's participants. The permission
-            // and takeover scope is still the whole space; reset only this bucket.
-            let one_to_one = is_dm;
-            let origin = crate::chat_commands::CommandOrigin {
-                channel: "googlechat",
-                gate_session: conversation.gate_session(),
-                command_session: &reply_session,
-                sender: crate::ccr_runtime::reply_principal_for_sender(&sender_id),
-                text: &text,
-                shared: !one_to_one,
-            };
-            let reply = match crate::chat_commands::command_preflight(&cmd, &state.ctx, &origin).await {
-                Some(reply) => reply,
-                None => {
-                    let agent_id = employee_id.clone();
-                    if let Some(refusal) = crate::chat_commands::command_entry_refusal(
-                        &cmd, &state.ctx, &origin, &agent_id,
-                    ).await {
-                        refusal
-                    } else {
+    if let Some(cmd) = adapter_command(&text) {
+        // History is shared by this thread's participants. The permission
+        // and takeover scope is still the whole space; reset only this bucket.
+        let one_to_one = is_dm;
+        let origin = crate::chat_commands::CommandOrigin {
+            channel: "googlechat",
+            gate_session: conversation.gate_session(),
+            command_session: &reply_session,
+            sender: crate::ccr_runtime::reply_principal_for_sender(&sender_id),
+            text: &text,
+            shared: !one_to_one,
+        };
+        let reply = match crate::chat_commands::command_preflight(&cmd, &state.ctx, &origin).await {
+            Some(reply) => reply,
+            None => {
+                let agent_id = employee_id.clone();
+                if let Some(refusal) = crate::chat_commands::command_entry_refusal(
+                    &cmd, &state.ctx, &origin, &agent_id,
+                ).await {
+                    refusal
+                } else if crate::chat_commands::clears_conversation(&cmd)
+                    && let Some(receipts) = thread_receipts.as_ref()
+                    && let Some(lease) = history_lease.take()
+                {
+                    let compact = matches!(cmd, crate::chat_commands::ChatCommand::Compact);
+                    receipts.reset(&state.ctx, &reply_session, compact, lease).await
+                } else {
+                    crate::channel_routes::scope(
+                        Some(admission.clone()),
                         crate::chat_commands::handle_command_for_sender(
-                            &cmd,
-                            &state.ctx,
-                            "googlechat",
-                            &reply_session,
-                            &agent_id,
-                            origin.sender,
-                        )
-                        .await
-                    }
+                            &cmd, &state.ctx, "googlechat",
+                            if crate::chat_commands::clears_conversation(&cmd) { &reply_session } else { &session_id },
+                            &agent_id, origin.sender,
+                        ),
+                    ).await
                 }
-            };
-            // An empty reply (blocked sender) removes the placeholder: silence.
-            report_delivery(delivery_target, deliver_reply(
-                &state.creds,
-                &space,
-                thread.as_deref(),
-                &placeholder,
-                registration.as_ref(),
-                &reply,
-                None,
-            ).await);
+            }
+        };
+        // An empty reply removes only this event's own placeholder.
+        let delivery = deliver_reply(
+            &state.creds, &space, thread.as_deref(), &placeholder,
+            registration.as_ref(), &reply, None, None,
+        );
+        let Some(access) = access.as_ref() else { return; };
+        let result = if let Some(access) = access.clone().with_current_session().await {
+            access.scope(delivery).await
+        } else {
             return;
-        }
+        };
+        report_delivery(delivery_target, result);
+        return;
     }
 
     // `sender_id` falls back to a literal placeholder when the message has no
@@ -1480,95 +2000,105 @@ async fn handle_message(
             Err(e) => Err(e),
         }
     } else { Err("Google Chat bound approvals require a verified HTTP DM".into()) };
+    let public_receipts = thread_receipts.filter(|_| buffer_group);
+    let public_history = match &public_receipts {
+        Some(receipts) => Some(receipts.history(
+            &state.ctx, &state.creds, &reply_session,
+            message.get("name").and_then(serde_json::Value::as_str).unwrap_or(""),
+        ).await),
+        None if public_group => Some(public_thread::TurnHistory::empty(&reply_session, &employee_id)),
+        None => None,
+    };
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture_googlechat(
+        &state.ctx, &space, thread.as_deref(),
+        message.get("name").and_then(serde_json::Value::as_str).unwrap_or(""), &sender_id, &sender,
+        if text.is_empty() { "[附件]" } else { &text },
+        public_history.as_ref().and_then(public_thread::TurnHistory::buffer_window),
+    ).await;
     let recovery_binding = registration.as_ref().map(|r| r.reply_binding());
     let (guarded, deliberate_silence) = crate::conversation_ledger::quote::INBOUND_PLATFORM_MESSAGE.scope(
         ("googlechat".to_owned(), message.get("name").and_then(|v| v.as_str()).filter(|name| quote::same_space(name, &space)).map(|name| quote::receipt_id(&state.creds, name)).unwrap_or_default()),
         Box::pin(quote::CURRENT.scope((state.creds.clone(), message.clone(), conversation.clone()), crate::googlechat_inbox::REPLY_BINDING.scope(
         recovery_binding, crate::approval::scope_trusted_reply(trusted_target,
-        crate::channel_reply::track_silence(group_turn.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(one_to_one, Box::pin(async { match &routed_agent {
-        // Avatars use the same own-bot bucket as employee apps; explicit @
-        // calls retain their existing label and called-session semantics.
-        Some(agent) => {
-            let reply = crate::channel_reply::build_guarded_reply_for_agent(
-                &input_text, &state.ctx, agent, &session_id,
-                crate::ccr_runtime::reply_principal_for_sender(&sender_id), Some(on_progress),
-            );
-            if member_turn {
-                thinking.scope(crate::shared_app_route::member_turn(
-                    crate::trigger_route::as_own_bot_turn(reply),
-                )).await
-            } else if own_turn {
-                thinking.scope(crate::trigger_route::as_own_bot_turn(reply)).await
-            } else {
-                thinking.scope(crate::trigger_route::as_called_turn(called_turn, reply)).await
-            }
+        crate::channel_routes::scope(Some(admission.clone()),
+        crate::session::routed_takeover::with_event(
+            message.get("name").and_then(serde_json::Value::as_str).filter(|name| quote::same_space(name, &space)).map(str::to_owned),
+            crate::channel_reply::track_silence(group_turn.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(one_to_one, Box::pin(async {
+        let reply = crate::channel_reply::build_guarded_reply_for_agent(
+            &input_text, &state.ctx, &employee_id, &session_id,
+            crate::ccr_runtime::reply_principal_for_sender(&sender_id), Some(on_progress),
+        );
+        let reply = crate::channel_reply::OUTBOUND_TURN_GENERATION.scope(
+            generation.clone(), Box::pin(public_thread::INBOUND.scope(public_history, reply)),
+        );
+        if employee_history {
+            // Use the same employee bucket for the model, commands and recovery.
+            thinking.scope(crate::trigger_route::as_own_bot_turn(reply)).await
+        } else {
+            thinking.scope(reply).await
         }
-        None => {
-            thinking
-                .scope(build_guarded_reply_with_session(
-                    &input_text,
-                    &state.ctx,
-                    &session_id,
-                    crate::ccr_runtime::reply_principal_for_sender(&sender_id),
-                    Some(on_progress),
-                ))
-                .await
-        }
-    } }))))))))).await;
-    let thinking_footer = thinking.finish().await;
-    if !guarded.still_valid().await {
-        report_delivery(delivery_target, deliver_reply(
-            &state.creds,
-            &space,
-            thread.as_deref(),
-            &placeholder,
-            registration.as_ref(),
-            crate::channel_reply::CCR_DELIVERY_REFUSED_TEXT,
-            None,
-        ).await);
+    }))))))))))).await;
+    let Some(access) = access else { return; };
+    let live_access = match generation.get() {
+        Some(generation) => Some(access.with_turn_generation(generation)),
+        None => access.with_current_session().await,
+    };
+    let Some(access) = live_access else {
+        guarded.refuse_delivery();
+        thinking.abandon().await;
+        remove_turn_placeholder(&state.creds, &placeholder, registration.as_ref()).await;
+        return;
+    };
+    if !access.valid().await || !guarded.still_valid().await {
+        guarded.refuse_delivery();
+        thinking.abandon().await;
+        remove_turn_placeholder(&state.creds, &placeholder, registration.as_ref()).await;
         return;
     }
+    let thinking_footer = thinking.finish().await;
 
     // Deliver generated files as configured Drive links or explicit notices,
     // preserving the authenticated conversation thread.
     let reply = {
         let delivery_agent = guarded.answered_by.as_ref().map(|who| who.id.as_str())
-            .or(routed_agent.as_deref());
+            .or(Some(employee_id.as_str()));
         let doc_sender = crate::channel_sender::GoogleChatSender {
             home_dir: state.ctx.home_dir.clone(), space: space.clone(),
             thread: thread.clone(), file_creds: Some(state.creds.clone()), user_id: sender_id.clone(), agent: state.agent.clone(),
             delivery_agent: delivery_agent.map(str::to_owned),
         };
-        crate::channel_reply::deliver_documents_for_reply_guarded(
+        access.scope(crate::channel_reply::deliver_documents_for_reply_guarded(
             state.ctx.as_ref(),
             delivery_agent,
             guarded.text.clone(),
             &doc_sender,
             Some(&guarded),
-        )
-        .await
+        )).await
     };
+    if !access.valid().await || !guarded.still_valid().await {
+        guarded.refuse_delivery();
+        remove_turn_placeholder(&state.creds, &placeholder, registration.as_ref()).await;
+        return;
+    }
 
     if reply.trim().is_empty() {
         if deliberate_silence {
-            if let Some(name) = placeholder.lock().await.take() {
-                if delete_placeholder(&state.creds, &name).await.is_terminal() {
-                    if let Some(registration) = registration.as_ref() { registration.retire(); }
-                }
-            }
+            remove_turn_placeholder(&state.creds, &placeholder, registration.as_ref()).await;
         } else {
             report_delivery(delivery_target, deliver_reply(&state.creds, &space, thread.as_deref(),
-                &placeholder, registration.as_ref(), "⚠️ 沒有產生回覆，請再試一次。", None).await);
+                &placeholder, registration.as_ref(), "⚠️ 沒有產生回覆，請再試一次。", Some(&guarded), Some(&access)).await);
         }
         return;
     }
-    let reply = match guarded.answered_by.as_ref() {
-        Some(who) if called_turn && who.via_trigger => {
-            crate::trigger_route::with_reply_prefix(reply, &who.display_name)
-        }
-        _ => reply,
-    };
     let reply = crate::thinking::channel_presenter::with_footer(reply, thinking_footer.as_ref());
+
+    let public_receipts = public_receipts
+        .filter(|_| guarded.answered_by.as_ref().is_some_and(|who| who.id == employee_id));
+    if let (Some(receipts), Some(name)) = (
+        public_receipts.as_ref(), message.get("name").and_then(serde_json::Value::as_str),
+    ) {
+        receipts.record(crate::googlechat_inbox::thread_history::Author::Member, name).await;
+    }
 
     let answered = DeliveryTarget {
         agent: guarded.answered_by.as_ref().map(|who| who.id.as_str()).or(delivery_target.agent),
@@ -1577,7 +2107,8 @@ async fn handle_message(
     let receipt_target = guarded.stored_message_id.map(|row|
         (state.ctx.home_dir.clone(), "googlechat".to_owned(), session_id.clone(), row));
     report_delivery(answered, crate::conversation_ledger::quote::OUTBOUND_PLATFORM_MESSAGE.scope(receipt_target,
-        group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), thread.as_deref()).scope(deliver_reply(
+        group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), thread.as_deref()).scope(
+        public_thread::OUTBOUND.scope(public_receipts, deliver_reply(
         &state.creds,
         &space,
         thread.as_deref(),
@@ -1585,7 +2116,8 @@ async fn handle_message(
         registration.as_ref(),
         &reply,
         Some(&guarded),
-    ))).await);
+        Some(&access),
+    )))).await);
 }
 
 /// Deliver the final reply: first chunk replaces the placeholder (PATCH),
@@ -1632,6 +2164,44 @@ fn send_failure_record(space: &str, agent: Option<&str>, status: Option<u16>) ->
     rec
 }
 
+async fn remove_turn_placeholder(
+    creds: &GoogleChatCreds,
+    slot: &Placeholder,
+    registration: Option<&crate::googlechat_inbox::PlaceholderRegistration>,
+) {
+    let name = slot.lock().await.take();
+    if let Some(name) = name {
+        delete_turn_placeholder(creds, &name, registration).await;
+    }
+}
+
+async fn delete_turn_placeholder(
+    creds: &GoogleChatCreds,
+    name: &str,
+    registration: Option<&crate::googlechat_inbox::PlaceholderRegistration>,
+) {
+    if BIND_CLEANUP_ACCOUNT
+        .scope((), delete_placeholder(creds, name))
+        .await
+        .is_terminal()
+        && let Some(registration) = registration
+    {
+        registration.retire();
+    }
+}
+
+async fn scoped_delivery<F: std::future::Future>(
+    access: Option<&OutboundAccess>,
+    guarded: Option<&crate::channel_reply::GuardedReply>,
+    request: F,
+) -> F::Output {
+    let request = crate::channel_routes::transport(guarded, request);
+    match access {
+        Some(access) => access.scope(request).await,
+        None => request.await,
+    }
+}
+
 async fn deliver_reply(
     creds: &GoogleChatCreds,
     space: &str,
@@ -1640,13 +2210,16 @@ async fn deliver_reply(
     registration: Option<&crate::googlechat_inbox::PlaceholderRegistration>,
     reply_markdown: &str,
     guarded: Option<&crate::channel_reply::GuardedReply>,
+    access: Option<&OutboundAccess>,
 ) -> Result<(), Option<u16>> {
     // Taking the name waits for any in-flight progress PATCH and permanently
     // disables all queued progress updates, including during retry back-off.
     let placeholder = placeholder.lock().await.take();
     if reply_markdown.trim().is_empty() {
         if let Some(name) = placeholder.as_deref() {
-            if delete_placeholder(creds, name).await.is_terminal() {
+            if access.is_some() {
+                delete_turn_placeholder(creds, name, registration).await;
+            } else if delete_placeholder(creds, name).await.is_terminal() {
                 if let Some(registration) = registration { registration.retire(); }
             }
         }
@@ -1659,7 +2232,19 @@ async fn deliver_reply(
     let chunks = crate::channel_format::split_text(&formatted, GCHAT_TEXT_CHUNK);
     let mut failure = None;
     for (index, chunk) in chunks.iter().enumerate() {
-        if crate::channel_reply::guard_lost(guarded).await {
+        let room_denied = match access {
+            Some(access) => !access.valid().await,
+            None => false,
+        };
+        if room_denied || crate::channel_reply::guard_lost(guarded).await {
+            if access.is_some() {
+                if let Some(guarded) = guarded { guarded.refuse_delivery(); }
+                // After the first chunk this resource may already be an answer.
+                if index == 0 && let Some(name) = placeholder.as_deref() {
+                    delete_turn_placeholder(creds, name, registration).await;
+                }
+                return Ok(());
+            }
             let refusal = crate::channel_reply::CCR_DELIVERY_REFUSED_TEXT;
             let result = if index == 0 && let Some(name) = placeholder.as_deref() {
                 replace_placeholder(name, registration,
@@ -1684,20 +2269,32 @@ async fn deliver_reply(
                     if crate::channel_reply::guard_lost(guarded).await {
                         return Err(PatchFailure { status: None, retry_after: std::time::Duration::ZERO });
                     }
-                    update_message(creds, name, chunk).await
+                    scoped_delivery(access, guarded, update_message(creds, name, chunk)).await
                 },
                 || async {
                     if crate::channel_reply::guard_lost(guarded).await { return Err(None); }
-                    post_message(creds, space, thread, chunk).await
+                    scoped_delivery(access, guarded, post_message(creds, space, thread, chunk)).await
                 },
-                || cleanup_placeholder(creds, name, cleanup_text),
+                || async {
+                    if let Some(access) = access {
+                        if !access.valid().await || crate::channel_reply::guard_lost(guarded).await {
+                            if let Some(guarded) = guarded { guarded.refuse_delivery(); }
+                            return BIND_CLEANUP_ACCOUNT.scope((), delete_placeholder(creds, name)).await;
+                        }
+                        return BIND_CLEANUP_ACCOUNT.scope((), cleanup_placeholder(creds, name, cleanup_text)).await;
+                    }
+                    cleanup_placeholder(creds, name, cleanup_text).await
+                },
             ).await
         } else {
-            post_message(creds, space, thread, chunk).await
+            scoped_delivery(access, guarded, post_message(creds, space, thread, chunk)).await
         };
         match result {
             Ok(id) => {
-                if let Some(id) = id.as_deref() { crate::conversation_ledger::quote::record_current_reply(&self::quote::receipt_id(creds, id)).await; }
+                if let Some(id) = id.as_deref() {
+                    crate::conversation_ledger::quote::record_current_reply(&self::quote::receipt_id(creds, id)).await;
+                    public_thread::record_delivery(id).await;
+                }
                 crate::channel_reply::group_buffer::delivered(chunk, id.as_deref()).await;
             }
             Err(status) => {
@@ -2184,19 +2781,52 @@ pub(crate) async fn send_card_to_space_as(
     send_card_to_space_as_with_id(home_dir, agent, space, markdown, cards_v2).await.map(|_| ())
 }
 
-/// Question cards preserve the originating thread and keep all model text as data.
-pub(crate) async fn send_owner_question(home: &Path, agent: &str, space: &str, thread: Option<&str>,
-    text: &str, markup: Option<serde_json::Value>) -> Result<Option<String>, GoogleChatSendError> {
-    if !crate::google_workspace::chat_read::valid_space(space)
-        || thread.is_some_and(|t| crate::googlechat_conversation::permission_session(&format!("googlechat:{space}:thread:{t}")).is_none()) {
-        return Err(GoogleChatSendError::InvalidTarget);
+pub(crate) async fn prepare_routed_owner_question(
+    home: &Path, agent: &str, account: &str,
+) -> Option<Arc<GoogleChatCreds>> {
+    if let Some(creds) = crate::googlechat_agents::agent_creds(home, agent).await
+        .filter(|creds| creds.client_email() == account)
+    {
+        return Some(creds);
     }
-    let (creds, _) = sending_creds(home, Some(agent), space).await.map_err(GoogleChatSendError::Configuration)?;
-    let mut body = serde_json::json!({"text": crate::goal_state::xml_escape(text)});
-    if let Some(markup) = markup { body["cardsV2"] = markup; }
-    post_message_json(&creds, space, thread, body, None).await.map_err(|status| match status {
-        Some(status) => GoogleChatSendError::Http { status }, None => GoogleChatSendError::Transport,
-    })
+    GoogleChatCreds::from_config(home).await
+        .filter(|creds| creds.client_email() == account).map(Arc::new)
+}
+
+impl GoogleChatCreds {
+    pub(crate) async fn owner_question_credential_fingerprint(&self) -> Option<String> {
+        self.current_service_account_json().await
+            .filter(|raw| Self::parse_service_account_json(raw)
+                .is_some_and(|(email, _, _)| email == self.client_email()))
+            .map(|raw| crate::channel_ingress::digest(&["owner-question-googlechat", &raw]))
+    }
+
+    pub(crate) fn owner_question_account_label(&self) -> String {
+        let owner = match &self.source {
+            CredSource::Agent(agent) => Some(agent.as_str()),
+            _ => None,
+        };
+        crate::chat_link_intercept::account_label("googlechat", owner)
+    }
+
+    pub(crate) async fn send_routed_owner_question(
+        &self, space: &str, thread: Option<&str>, text: &str, markup: Option<serde_json::Value>,
+    ) -> Result<Option<String>, GoogleChatSendError> {
+        if !crate::google_workspace::chat_read::valid_space(space)
+            || thread.is_some_and(|thread| crate::googlechat_conversation::permission_session(
+                &format!("googlechat:{space}:thread:{thread}"),
+            ).is_none())
+        {
+            return Err(GoogleChatSendError::InvalidTarget);
+        }
+        let mut body = serde_json::json!({"text": crate::goal_state::xml_escape(text)});
+        if let Some(markup) = markup { body["cardsV2"] = markup; }
+        BIND_CLEANUP_ACCOUNT.scope((), post_message_json(self, space, thread, body, None))
+            .await.map_err(|status| match status {
+                Some(status) => GoogleChatSendError::Http { status },
+                None => GoogleChatSendError::Transport,
+            })
+    }
 }
 
 pub(crate) async fn send_card_to_space_as_with_id(
@@ -2284,6 +2914,12 @@ async fn create_placeholder(
     };
     let registration = crate::googlechat_inbox::PlaceholderRegistration::new(store, &row)?;
     match post_message_with_id(creds, space, thread, "🤔 思考中…", Some(&id)).await {
+        Err(_) if OUTBOUND_ACCESS.try_with(|access| !access.latched_valid()).unwrap_or(false) => {
+            // This operation's check refused before send; no progress task
+            // exists yet that could have invalidated the same check in flight.
+            registration.retire();
+            Ok((None, None))
+        }
         Err(Some(_)) => {
             registration.retire();
             Ok((None, None))
@@ -2321,6 +2957,13 @@ async fn post_message_json(
     creds: &GoogleChatCreds, space: &str, thread: Option<&str>, mut body: serde_json::Value,
     message_id: Option<&str>,
 ) -> Result<Option<String>, Option<u16>> {
+    if OUTBOUND_ACCESS.try_with(|access| {
+        let matches = access.targets(creds, space, thread);
+        if !matches { access.refuse(); }
+        !matches
+    }).unwrap_or(false) {
+        return Err(None);
+    }
     let token = match creds.get_token().await {
         Ok(t) => t,
         Err(_) => {
@@ -2331,20 +2974,36 @@ async fn post_message_json(
     let mut url = format!("{}/{space}/messages", creds.api_base());
     if let Some(th) = thread {
         body["thread"] = serde_json::json!({ "name": th });
-        url.push_str("?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD");
+        // A placeholder may later be edited with a guarded answer. Never
+        // create it in a different thread when the requested one is gone.
+        url.push_str(if message_id.is_some() || crate::channel_routes::transport_fence().is_some() {
+            "?messageReplyOption=REPLY_MESSAGE_OR_FAIL"
+        } else { "?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD" });
     }
     if let Some(id) = message_id {
         url.push_str(if thread.is_some() { "&messageId=" } else { "?messageId=" });
         url.push_str(id);
     }
-    match creds
-        .http
-        .post(&url)
-        .bearer_auth(&token)
-        .json(&body)
-        .send_authorized()
-        .await
-    {
+    let background = OUTBOUND_ACCESS.try_with(|access| {
+        access.requires_background_admission.then(|| {
+            (access.ctx.home_dir.clone(), access.route.agent().to_owned())
+        })
+    }).ok().flatten();
+    let admission = match background {
+        Some((home, agent)) => match duduclaw_core::autonomy_gate::admit(
+            &home, &agent, duduclaw_core::autonomy_gate::AutonomyPath::Background,
+        ).await {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                let _ = OUTBOUND_ACCESS.try_with(OutboundAccess::refuse);
+                return Err(None);
+            }
+        },
+        None => None,
+    };
+    let response = creds.http.post(&url).bearer_auth(&token).json(&body).send_authorized().await;
+    drop(admission);
+    match response {
         Ok(resp) if resp.status().is_success() => Ok(resp
             .json::<serde_json::Value>()
             .await
@@ -2484,6 +3143,16 @@ async fn download_media(creds: &GoogleChatCreds, resource_name: &str) -> Result<
 pub(crate) async fn update_message(creds: &GoogleChatCreds, message_name: &str, text: &str) -> Result<(), PatchFailure> {
     let (space, message) = crate::googlechat_inbox::parse_message_resource_name(message_name)
         .ok_or(PatchFailure { status: None, retry_after: std::time::Duration::ZERO })?;
+    if OUTBOUND_ACCESS.try_with(|access| {
+        // Progress and final PATCH only receive the client resource minted
+        // for this turn. Resource names identify the space but not a thread.
+        let matches = access.route.account() == creds.client_email()
+            && quote::same_space(message_name, &access.space);
+        if !matches { access.refuse(); }
+        !matches
+    }).unwrap_or(false) {
+        return Err(PatchFailure { status: None, retry_after: std::time::Duration::ZERO });
+    }
     let token = creds.get_token().await.map_err(|_| PatchFailure {
         status: None, retry_after: std::time::Duration::from_secs(1),
     })?;
@@ -2843,13 +3512,18 @@ mod ccr_principal_tests {
     const AGENT: &str = "agent-a";
     const SESSION: &str = "googlechat:spaces/AAA";
 
-    /// Structural: every `build_guarded_reply_with_session` call in this file
-    /// must launder its principal. Checked over the real source because the
-    /// call site lives inside a long async webhook handler that cannot be
-    /// driven from a unit test.
+    /// Check all model entry points in the real inbound message handler.
     #[test]
     fn every_guarded_reply_call_launders_the_ccr_principal() {
-        let args = call_args_at(SRC, "build_guarded_reply_with_session(", 3);
+        let (_, handler_and_rest) = SRC.split_once("\nasync fn handle_message(")
+            .expect("Google Chat inbound handler");
+        let (handler, _) = handler_and_rest.split_once("\ntype Placeholder =")
+            .expect("end of Google Chat inbound handler");
+        let args = [
+            ("build_guarded_reply_for_agent(", 4),
+            ("build_guarded_reply_with_session(", 3),
+        ].into_iter().flat_map(|(callee, principal)| call_args_at(handler, callee, principal))
+            .collect::<Vec<_>>();
         assert!(
             !args.is_empty(),
             "no guarded-reply call found — did the call site move?"
@@ -2941,7 +3615,7 @@ mod access_notice_tests {
         let origin = src.find("shared: !one_to_one,").unwrap();
         assert!(resolve < origin);
         let pubsub = include_str!("googlechat_pubsub.rs");
-        assert!(pubsub.contains("crate::googlechat::process_pubsub_conversation(&st, &event, &queued_conversation)"));
+        assert!(pubsub.contains("crate::googlechat::process_pubsub_conversation(&st, &event, &queued_conversation, admission)"));
     }
 
     fn conversation(space: &str, thread: &str) -> crate::googlechat_conversation::GoogleChatConversation {
@@ -3315,6 +3989,487 @@ mod placeholder_lifecycle_tests {
     use crate::agent_channels::{e2e_gchat_tests as chat, e2e_tests, e2e_seam};
     use crate::googlechat_inbox::{Inbox, PendingPlaceholder, PlaceholderRegistration};
 
+    struct RoutedFixture {
+        home: tempfile::TempDir,
+        fake: chat::Fake,
+        state: Arc<GoogleChatState>,
+        raw: String,
+        event: serde_json::Value,
+        conversation: crate::googlechat_conversation::GoogleChatConversation,
+        route: crate::channel_routes::InboundRoute,
+    }
+
+    async fn routed_fixture() -> RoutedFixture {
+        let home = tempfile::tempdir().unwrap();
+        let fake = chat::start_fake().await;
+        let account = format!(
+            "space-policy-{}@test.invalid",
+            uuid::Uuid::new_v4().simple()
+        );
+        let raw = chat::service_account(&fake, &account);
+        crate::trigger_route::tests::write_agent(
+            &home.path().join("agents"),
+            "sales",
+            "sales",
+            "",
+            "specialist",
+            &chat::googlechat_section(home.path(), "444444443", &raw),
+        );
+        let event = chat::message_event("spaces/OUTBOUND", "Please prepare the figures.");
+        let conversation = crate::googlechat_conversation::GoogleChatConversation::from_event(
+            &event, false, false,
+        )
+        .unwrap();
+        chat::install_googlechat_routes(
+            home.path(),
+            &[(&account, conversation.session_key(), "sales")],
+        );
+        let ctx = e2e_tests::reply_ctx(home.path()).await;
+        let creds = Arc::new(GoogleChatCreds::for_agent(&raw, home.path(), "sales").unwrap());
+        let state = Arc::new(GoogleChatState {
+            ctx,
+            creds,
+            agent: Some("sales".into()),
+        });
+        let route = admit_message(&state, &event, &conversation).await.unwrap();
+        assert!(route.current(&state.ctx).await);
+        RoutedFixture {
+            home,
+            fake,
+            state,
+            raw,
+            event,
+            conversation,
+            route,
+        }
+    }
+
+    impl RoutedFixture {
+        async fn set(&self, key: &str, value: &str) {
+            self.state
+                .ctx
+                .channel_settings
+                .set("googlechat", "global", key, value)
+                .await
+                .unwrap();
+        }
+
+        async fn access(&self) -> OutboundAccess {
+            OutboundAccess::new(
+                &self.state,
+                &self.conversation,
+                &self.route,
+                "users/42",
+                None,
+            )
+            .unwrap()
+            .with_current_session()
+            .await
+            .unwrap()
+        }
+
+        async fn block_space(&self) {
+            self.set(
+                crate::channel_settings::keys::BLOCKED_USERS,
+                &serde_json::json!([self.conversation.gate_session()]).to_string(),
+            )
+            .await;
+            assert!(
+                self.route.current(&self.state.ctx).await,
+                "only the room policy changed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_googlechat_callback_rechecks_pause_after_token_wait() {
+        for pause_employee in [None, Some("sales")] {
+            let f = routed_fixture().await;
+            let session = f.route.open_turn_session(&f.state.ctx, f.conversation.session_key())
+                .await.unwrap();
+            let target = prepare_scheduled_route_delivery(&f.state.ctx, &f.route, &session.created_at)
+                .await.unwrap().for_autonomous_callback();
+            let gate = chat::gate_chat_token(&f.fake);
+            let pause = async {
+                chat::chat_token_started(&f.fake).await;
+                duduclaw_core::autonomy_gate::set_pause(
+                    f.home.path(), pause_employee, "fixture pause", "fixture-admin",
+                ).unwrap();
+                gate.add_permits(1);
+            };
+            let (result, ()) = tokio::join!(target.send("Original callback body"), pause);
+            assert!(result.is_err());
+            assert!(target.refused_before_send());
+            assert!(chat::chat_calls(&f.fake).is_empty());
+            assert!(f.route.current(&f.state.ctx).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_googlechat_text_uses_exact_thread_and_refuses_revocation() {
+        let f = routed_fixture().await;
+        let session = f.route.open_turn_session(&f.state.ctx, f.conversation.session_key()).await.unwrap();
+        let target = prepare_scheduled_route_delivery(&f.state.ctx, &f.route, &session.created_at)
+            .await.expect("exact scheduled route");
+        assert!(target.send("Synthetic reminder").await.is_ok());
+        let calls = chat::chat_calls(&f.fake);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[0].3["text"], "Synthetic reminder");
+        assert_eq!(calls[0].3["thread"]["name"].as_str(), f.conversation.delivery_thread());
+        assert!(chat::chat_queries(&f.fake).iter().any(|(_, query)|
+            query.split('&').any(|param| param == "messageReplyOption=REPLY_MESSAGE_OR_FAIL")
+        ));
+        duduclaw_auth::UserDb::new(&f.home.path().join("users.db")).unwrap()
+            .unbind_channel_identity("googlechat", "users/42").unwrap();
+        assert!(target.send("Must stay local").await.is_err());
+        assert_eq!(chat::chat_calls(&f.fake).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn routed_googlechat_send_refuses_an_intervening_takeover_window() {
+        let f = routed_fixture().await;
+        let mut old = f.access().await;
+        old.preserve_ordinary_window().await;
+        assert!(old.valid().await);
+        {
+            // A synthetic closed window tests the delivery fence without
+            // publishing a control event or contacting a provider.
+            let conn = f.state.ctx.session_manager.acquire().await;
+            let (channel, account, conversation, sender) = f.route.transport_subject();
+            conn.execute(
+                "INSERT INTO routed_takeover_scopes_v1 VALUES
+                 ('closed-window',?1,?2,?3,?4,?5,?6,?7,?8,?9,'test-generation')",
+                rusqlite::params![channel, account, conversation, sender, f.route.scoped_takeover_person(),
+                    f.route.agent(), f.route.owner_digest(), f.route.stamp(), f.route.session_id()],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO routed_takeover_events_v1(scope,source,event,kind,window_key,deadline,notice)
+                 VALUES ('closed-window','synthetic','release','end','window',NULL,'none')",
+                [],
+            ).unwrap();
+        }
+        assert!(!old.valid().await);
+        let mut current = f.access().await;
+        current.preserve_ordinary_window().await;
+        assert!(current.valid().await);
+        assert!(chat::chat_calls(&f.fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn rm246_googlechat_policy_is_rechecked_after_initial_placeholder_token() {
+        let f = routed_fixture().await;
+        let access = f.access().await;
+        let store = Inbox::shared(f.home.path()).unwrap();
+        let gate = chat::gate_chat_token(&f.fake);
+        let create = access.scope(create_placeholder(
+            &f.state.creds,
+            store.clone(),
+            f.conversation.space(),
+            f.conversation.delivery_thread(),
+            Some("sales".into()),
+            "sales".into(),
+            access.reply_session.clone(),
+        ));
+        let revoke = async {
+            chat::chat_token_started(&f.fake).await;
+            f.block_space().await;
+            gate.add_permits(1);
+        };
+        let (created, ()) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::join!(create, revoke)
+        })
+        .await
+        .unwrap();
+        let (name, registration) = created.unwrap();
+        assert!(name.is_none() && registration.is_none());
+        assert!(chat::chat_calls(&f.fake).is_empty());
+        assert!(
+            store
+                .stale_placeholders(chrono::Utc::now().timestamp() + 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn rm246_googlechat_policy_is_rechecked_after_pairing_hint_token() {
+        let f = routed_fixture().await;
+        f.set(crate::channel_settings::keys::REQUIRE_PAIRING, "true")
+            .await;
+        let refusal = ordinary_access_refusal(&f.state, &f.event, &f.conversation)
+            .await
+            .unwrap();
+        assert!(refusal.contains("/pair"));
+        let gate = chat::gate_chat_token(&f.fake);
+        let hint =
+            send_ordinary_access_hint(&f.state, &f.event, &f.conversation, &f.route, &refusal);
+        let revoke = async {
+            chat::chat_token_started(&f.fake).await;
+            f.block_space().await;
+            gate.add_permits(1);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::join!(hint, revoke);
+        })
+        .await
+        .unwrap();
+        assert!(chat::chat_calls(&f.fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn rm246_googlechat_policy_allows_progress_then_revokes_and_only_deletes_placeholder() {
+        let f = routed_fixture().await;
+        let session = f
+            .route
+            .open_turn_session(&f.state.ctx, &f.conversation.session_for(Some("sales")))
+            .await
+            .unwrap();
+        let generation = f
+            .state
+            .ctx
+            .session_manager
+            .turn_generation(&session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let access = f.access().await.with_turn_generation(&generation);
+        let store = Inbox::shared(f.home.path()).unwrap();
+        let (name, registration) = access
+            .scope(create_placeholder(
+                &f.state.creds,
+                store.clone(),
+                f.conversation.space(),
+                f.conversation.delivery_thread(),
+                Some("sales".into()),
+                "sales".into(),
+                session.id.clone(),
+            ))
+            .await
+            .unwrap();
+        let name = name.unwrap();
+        access
+            .scope(update_message(&f.state.creds, &name, "Working"))
+            .await
+            .unwrap();
+
+        // A new handle of the same app must still check after refreshing its token.
+        let creds = GoogleChatCreds::for_agent(&f.raw, f.home.path(), "sales").unwrap();
+        let gate = chat::gate_chat_token(&f.fake);
+        let progress = access.scope(update_message(&creds, &name, "Still working"));
+        let revoke = async {
+            chat::chat_token_started(&f.fake).await;
+            f.block_space().await;
+            gate.add_permits(1);
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::join!(progress, revoke)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        let slot = Arc::new(tokio::sync::Mutex::new(Some(name.clone())));
+        deliver_reply(
+            &f.state.creds,
+            f.conversation.space(),
+            f.conversation.delivery_thread(),
+            &slot,
+            registration.as_ref(),
+            "Figures are ready.",
+            None,
+            Some(&access),
+        )
+        .await
+        .unwrap();
+        let calls = chat::chat_calls(&f.fake);
+        assert_eq!(
+            calls.iter().map(|call| call.0.as_str()).collect::<Vec<_>>(),
+            ["POST", "PATCH", "DELETE"]
+        );
+        assert_eq!(calls[2].1, format!("/{name}"));
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.2 == format!("Bearer tok-{}", f.state.creds.client_email()))
+        );
+        assert!(
+            store
+                .stale_placeholders(chrono::Utc::now().timestamp() + 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn rm246_googlechat_live_policy_fallback_stays_in_the_original_thread() {
+        let f = routed_fixture().await;
+        let access = f.access().await;
+        let store = Inbox::shared(f.home.path()).unwrap();
+        let (name, registration) = access
+            .scope(create_placeholder(
+                &f.state.creds,
+                store.clone(),
+                f.conversation.space(),
+                f.conversation.delivery_thread(),
+                Some("sales".into()),
+                "sales".into(),
+                access.reply_session.clone(),
+            ))
+            .await
+            .unwrap();
+        let slot = Arc::new(tokio::sync::Mutex::new(name));
+        chat::placeholder_statuses(
+            &f.fake,
+            Some(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+            None,
+            None,
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            deliver_reply(
+                &f.state.creds,
+                f.conversation.space(),
+                f.conversation.delivery_thread(),
+                &slot,
+                registration.as_ref(),
+                "Figures are ready.",
+                None,
+                Some(&access),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let calls = chat::chat_calls(&f.fake);
+        assert_eq!(
+            calls.iter().map(|call| call.0.as_str()).collect::<Vec<_>>(),
+            ["POST", "PATCH", "PATCH", "POST", "DELETE"]
+        );
+        assert_eq!(calls[3].3["text"], "Figures are ready.");
+        assert_eq!(
+            calls[3].3["thread"]["name"].as_str(),
+            f.conversation.delivery_thread()
+        );
+        assert!(
+            chat::chat_queries(&f.fake)
+                .iter()
+                .any(|(_, query)| query == "messageReplyOption=REPLY_MESSAGE_OR_FAIL")
+        );
+        assert!(
+            store
+                .stale_placeholders(chrono::Utc::now().timestamp() + 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn rm246_googlechat_policy_revocation_stops_patch_retry_and_thread_fallback() {
+        let f = routed_fixture().await;
+        let access = f.access().await;
+        let store = Inbox::shared(f.home.path()).unwrap();
+        let (name, registration) = access
+            .scope(create_placeholder(
+                &f.state.creds,
+                store.clone(),
+                f.conversation.space(),
+                f.conversation.delivery_thread(),
+                Some("sales".into()),
+                "sales".into(),
+                access.reply_session.clone(),
+            ))
+            .await
+            .unwrap();
+        let slot = Arc::new(tokio::sync::Mutex::new(name));
+        chat::placeholder_statuses(
+            &f.fake,
+            Some(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+            None,
+            None,
+        );
+        let gate = chat::gate_chat_patch(&f.fake);
+        let deliver = deliver_reply(
+            &f.state.creds,
+            f.conversation.space(),
+            f.conversation.delivery_thread(),
+            &slot,
+            registration.as_ref(),
+            "Figures are ready.",
+            None,
+            Some(&access),
+        );
+        let revoke = async {
+            chat::chat_patch_started(&f.fake).await;
+            f.block_space().await;
+            gate.add_permits(1);
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::join!(deliver, revoke)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(None));
+        assert!(!access.latched_valid());
+        let calls = chat::chat_calls(&f.fake);
+        assert_eq!(
+            calls.iter().map(|call| call.0.as_str()).collect::<Vec<_>>(),
+            ["POST", "PATCH", "DELETE"]
+        );
+        assert_eq!(calls[1].1, calls[2].1);
+        assert!(
+            store
+                .stale_placeholders(chrono::Utc::now().timestamp() + 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn rm246_googlechat_policy_stops_later_reply_chunks_on_malformed_policy() {
+        let f = routed_fixture().await;
+        let access = f.access().await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        chat::gate_placeholder_post(&f.fake, gate.clone());
+        let slot = Arc::new(tokio::sync::Mutex::new(None));
+        let reply = "Synthetic report. ".repeat(GCHAT_TEXT_CHUNK);
+        let deliver = deliver_reply(
+            &f.state.creds,
+            f.conversation.space(),
+            f.conversation.delivery_thread(),
+            &slot,
+            None,
+            &reply,
+            None,
+            Some(&access),
+        );
+        let revoke = async {
+            chat::placeholder_post_started(&f.fake).await;
+            f.set(crate::channel_settings::keys::BLOCKED_USERS, "invalid-json")
+                .await;
+            gate.add_permits(1);
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::join!(deliver, revoke)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(f.route.current(&f.state.ctx).await);
+        let calls = chat::chat_calls(&f.fake);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(
+            calls[0].3["thread"]["name"].as_str(),
+            f.conversation.delivery_thread()
+        );
+        assert!(
+            chat::chat_queries(&f.fake)
+                .iter()
+                .any(|(_, query)| query == "messageReplyOption=REPLY_MESSAGE_OR_FAIL")
+        );
+    }
+
     #[tokio::test]
     async fn lost_guard_retires_placeholder_at_delivery_and_cancellation_preserves_it() {
         let home = tempfile::tempdir().unwrap();
@@ -3339,7 +4494,7 @@ mod placeholder_lifecycle_tests {
             "hello", &ctx, "sales", &row.session_id, "users/42", None).await;
         guarded.refuse_delivery();
         let placeholder = Arc::new(tokio::sync::Mutex::new(Some(name)));
-        deliver_reply(&creds, &row.space, None, &placeholder, Some(&registration), "SECRET ANSWER", Some(&guarded)).await.unwrap();
+        deliver_reply(&creds, &row.space, None, &placeholder, Some(&registration), "SECRET ANSWER", Some(&guarded), None).await.unwrap();
         // Retirement happens inside delivery, before registration itself is dropped.
         assert!(store.stale_placeholders(chrono::Utc::now().timestamp() + 10).unwrap().is_empty());
         let text = chat::texts_with_bearer(&fake, &format!("Bearer tok-{email}")).join("\n");
@@ -3382,7 +4537,7 @@ mod placeholder_lifecycle_tests {
             let queries = chat::chat_queries(&fake);
             let query = &queries.iter().find(|(p, _)| p == "/spaces/CLIENT/messages").unwrap().1;
             assert!(query.split('&').any(|q| q == format!("messageId={id}")));
-            assert!(query.contains("messageReplyOption="));
+            assert!(query.split('&').any(|q| q == "messageReplyOption=REPLY_MESSAGE_OR_FAIL"));
             gate.add_permits(1);
             rows[0].message_name.clone()
         };
@@ -3440,7 +4595,7 @@ mod placeholder_lifecycle_tests {
             let name = name.unwrap();
             chat::placeholder_statuses(&fake, patch, post, delete);
             let slot = Arc::new(tokio::sync::Mutex::new(Some(name.clone())));
-            let _ = deliver_reply(&creds, "spaces/TERMINAL", None, &slot, registration.as_ref(), reply, None).await;
+            let _ = deliver_reply(&creds, "spaces/TERMINAL", None, &slot, registration.as_ref(), reply, None, None).await;
             let rows = store.stale_placeholders(chrono::Utc::now().timestamp() + 10).unwrap();
             assert_eq!(!rows.is_empty(), kept, "reply={reply}, patch={patch:?}, delete={delete:?}");
             if kept { assert_eq!(rows[0].state, "pending"); }
@@ -3459,7 +4614,7 @@ mod placeholder_lifecycle_tests {
         chat::placeholder_statuses(&fake, Some(StatusCode::SERVICE_UNAVAILABLE),
             Some(StatusCode::SERVICE_UNAVAILABLE), None);
         let slot = Arc::new(tokio::sync::Mutex::new(Some(name.clone())));
-        let result = deliver_reply(&creds, "spaces/FAILED", None, &slot, registration.as_ref(), "ANSWER", None).await;
+        let result = deliver_reply(&creds, "spaces/FAILED", None, &slot, registration.as_ref(), "ANSWER", None, None).await;
         assert!(result.is_err());
         assert!(!chat::chat_calls(&fake).iter().any(|(method, _, _, _)| method == "DELETE"));
         let rows = store.stale_placeholders(chrono::Utc::now().timestamp() + 10).unwrap();
@@ -3477,7 +4632,7 @@ mod placeholder_lifecycle_tests {
         let name = name.unwrap();
         chat::placeholder_statuses(&fake, Some(StatusCode::SERVICE_UNAVAILABLE), None, Some(StatusCode::SERVICE_UNAVAILABLE));
         let slot = Arc::new(tokio::sync::Mutex::new(Some(name.clone())));
-        deliver_reply(&creds, "spaces/CLEANUP", None, &slot, registration.as_ref(), "ANSWER VIA FALLBACK", None).await.unwrap();
+        deliver_reply(&creds, "spaces/CLEANUP", None, &slot, registration.as_ref(), "ANSWER VIA FALLBACK", None, None).await.unwrap();
         assert_eq!(store.stale_placeholders(chrono::Utc::now().timestamp() + 10).unwrap()[0].state, "cleanup_only");
         drop(registration);
         rusqlite::Connection::open(home.path().join("googlechat_inbox.db")).unwrap()
@@ -3504,7 +4659,7 @@ mod placeholder_lifecycle_tests {
         lock_conn.busy_timeout(std::time::Duration::ZERO).unwrap();
         lock_conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         let slot = Arc::new(tokio::sync::Mutex::new(Some(name.clone())));
-        let result = deliver_reply(&creds, "spaces/LOCKED", None, &slot, registration.as_ref(), "ANSWER", None).await;
+        let result = deliver_reply(&creds, "spaces/LOCKED", None, &slot, registration.as_ref(), "ANSWER", None, None).await;
         lock_conn.execute_batch("ROLLBACK").unwrap();
         assert!(result.is_ok());
         let calls = chat::chat_calls(&fake);

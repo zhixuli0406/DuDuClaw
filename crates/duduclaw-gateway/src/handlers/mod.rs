@@ -96,6 +96,7 @@ mod channels_add;
 mod channels_test;
 mod channels_bind;
 mod channels_config;
+pub(crate) mod channel_route_upgrade;
 mod channels_group_context;
 mod channels_discord_choices;
 mod channels_hot;
@@ -107,6 +108,7 @@ mod my_memory_conversations;
 mod chat_link_rpc;
 mod owner_approvals_rpc;
 mod standing_send_rpc;
+pub(crate) mod receipt_audit_rpc;
 mod chat_admin_settings_rpc;
 mod confirm_policy_rpc;
 mod wiki_rpc;
@@ -242,7 +244,7 @@ mod runs_rpc;
 mod runs_live;
 mod chat_sessions_rpc;
 mod chat_threads_rpc;
-mod member_notifications_rpc;
+pub(crate) mod member_notifications_rpc;
 mod owner_asks_rpc;
 mod bound_history_rpc;
 mod bound_runs_rpc;
@@ -756,6 +758,11 @@ impl MethodHandler {
                 return WsFrame::error_response("", &e);
             }
             return boxed_frame(|| self.handle_company(method, params, ctx)).await;
+        }
+
+        // Receipt access is gateway-owned and cannot be delegated to extensions.
+        if method.split('.').next() == Some("conversation_receipts") {
+            return boxed_frame(|| self.handle_receipt_audit(method, params, ctx)).await;
         }
 
         if standing_send_rpc::owns(method) {

@@ -288,6 +288,35 @@ pub(crate) async fn check_user_access_gate(
     }
 }
 
+/// Typed outcome of [`check_command_access_gate_typed`], distinguishing dynamic
+/// `/pair` verification verdicts from fixed prompts and silent denials so callers
+/// never infer pairing outcomes from reply text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CommandAccessGateOutcome {
+    /// Sender is admitted; proceed with command handling.
+    Allow,
+    /// Blocked or policy unreadable; caller must stay silent.
+    Silent,
+    /// `/pair <code>` verified and approved the sender or session.
+    PairingApproved(String),
+    /// `/pair <code>` failed verification (wrong or expired code).
+    PairingRejected(String),
+    /// Fixed prompt telling an unapproved sender how to pair.
+    FixedPrompt(String),
+}
+
+impl CommandAccessGateOutcome {
+    pub(crate) fn into_legacy_reply(self) -> Option<String> {
+        match self {
+            Self::Allow => None,
+            Self::Silent => Some(String::new()),
+            Self::PairingApproved(reply)
+            | Self::PairingRejected(reply)
+            | Self::FixedPrompt(reply) => Some(reply),
+        }
+    }
+}
+
 /// The gate for chat commands and interactive buttons. Same as
 /// [`check_user_access_gate`] (fail-closed snapshot), plus: once a policy
 /// exists, a command without a known human sender is denied — a shared
@@ -300,15 +329,31 @@ pub(crate) async fn check_command_access_gate(
     sender: &str,
     text: &str,
 ) -> Option<String> {
+    check_command_access_gate_typed(ctx, session_id, sender, text)
+        .await
+        .into_legacy_reply()
+}
+
+/// Typed variant of [`check_command_access_gate`] preserving pairing verdict
+/// versus fixed prompt distinction for delivery-time re-verification.
+pub(crate) async fn check_command_access_gate_typed(
+    ctx: &ReplyContext,
+    session_id: &str,
+    sender: &str,
+    text: &str,
+) -> CommandAccessGateOutcome {
     let channel = session_id.split(':').next().unwrap_or("");
     if !GATED_CHANNELS.contains(&channel) {
-        return None;
+        return CommandAccessGateOutcome::Allow;
     }
     let policy = match read_user_access_policy(ctx, channel).await {
         Ok(policy) => policy,
-        Err(err) => return Some(deny_unknown_policy(ctx, session_id, sender, err)),
+        Err(err) => {
+            let _ = deny_unknown_policy(ctx, session_id, sender, err);
+            return CommandAccessGateOutcome::Silent;
+        }
     };
-    check_command_access_with_policy(ctx, session_id, sender, text, &policy).await
+    check_command_access_with_policy_typed(ctx, session_id, sender, text, &policy).await
 }
 
 /// [`check_command_access_gate`] against a snapshot the caller already read
@@ -320,11 +365,28 @@ pub(crate) async fn check_command_access_with_policy(
     text: &str,
     policy: &UserAccessPolicy,
 ) -> Option<String> {
+    check_command_access_with_policy_typed(ctx, session_id, sender, text, policy)
+        .await
+        .into_legacy_reply()
+}
+
+pub(crate) async fn check_command_access_with_policy_typed(
+    ctx: &ReplyContext,
+    session_id: &str,
+    sender: &str,
+    text: &str,
+    policy: &UserAccessPolicy,
+) -> CommandAccessGateOutcome {
     if !policy.is_open() && sender.trim().is_empty() {
-        record_silent_reply(&ctx.home_dir, session_id, sender, "silent_by_design: command_without_sender");
-        return Some(String::new());
+        record_silent_reply(
+            &ctx.home_dir,
+            session_id,
+            sender,
+            "silent_by_design: command_without_sender",
+        );
+        return CommandAccessGateOutcome::Silent;
     }
-    check_user_access_gate_with_policy(ctx, session_id, sender, text, policy).await
+    check_user_access_gate_with_policy_typed(ctx, session_id, sender, text, policy).await
 }
 
 /// Preserve the normal `/pair` contract against the adapter's one validated
@@ -336,48 +398,66 @@ pub(crate) async fn check_user_access_gate_with_policy(
     text: &str,
     policy: &UserAccessPolicy,
 ) -> Option<String> {
+    check_user_access_gate_with_policy_typed(ctx, session_id, user_id, text, policy)
+        .await
+        .into_legacy_reply()
+}
+
+async fn check_user_access_gate_with_policy_typed(
+    ctx: &ReplyContext,
+    session_id: &str,
+    user_id: &str,
+    text: &str,
+    policy: &UserAccessPolicy,
+) -> CommandAccessGateOutcome {
     let allowed = &policy.allowed;
     let blocked = &policy.blocked;
     let require_pairing = policy.require_pairing;
-    // Fast path: nothing configured → open access, zero overhead beyond reads.
-    if policy.is_open() {
-        return None;
+    // Pairing must run before the open-policy shortcut and the access decision.
+    let trimmed = text.trim();
+    if trimmed.starts_with('/')
+        && let Some(crate::chat_commands::ChatCommand::Pair(code)) =
+            crate::chat_commands::parse_command(trimmed, None)
+    {
+        // A block on the sender or conversation also blocks pairing.
+        let conversation = crate::access_control::pairing_subject(session_id);
+        if blocked.iter().any(|b| {
+            b == user_id
+                || b == session_id
+                || crate::access_control::pairing_subject(b) == conversation
+        }) {
+            record_silent_reply(
+                &ctx.home_dir,
+                session_id,
+                user_id,
+                "silent_by_design: pair_blocked",
+            );
+            return CommandAccessGateOutcome::Silent;
+        }
+
+        use crate::access_control::PairingVerificationOutcome::*;
+        let access = &ctx.access_control;
+        let outcome = if user_id.trim().is_empty() {
+            access.verify_pairing_code_persisted(session_id, &code).await
+        } else {
+            match access.verify_pairing_code_persisted(user_id, &code).await {
+                InvalidCode => access.verify_pairing_code_persisted(session_id, &code).await,
+                outcome => outcome,
+            }
+        };
+        return match outcome {
+            VerifiedPersisted => CommandAccessGateOutcome::PairingApproved(
+                "✅ 配對成功，現在可以開始對話了。".to_string(),
+            ),
+            SaveFailed | VerifiedInMemory | Unavailable => CommandAccessGateOutcome::Silent,
+            InvalidCode => CommandAccessGateOutcome::PairingRejected(
+                "❌ 配對碼錯誤或已過期，請向管理員索取新的配對碼。".to_string(),
+            ),
+        };
     }
 
-    // `/pair <code>` must be usable by not-yet-approved users — intercept it
-    // before the access decision. Codes are operator-generated via the
-    // `pairing_manage` MCP tool (`action: "generate"`) for either the user
-    // id or the session id.
-    let trimmed = text.trim();
-    if let Some(code) = trimmed.strip_prefix("/pair ").map(str::trim) {
-        if !code.is_empty() {
-            // Blocked users may not pair (exact match on the sender, the
-            // conversation, or a blocked bucket of the conversation).
-            let conversation = crate::access_control::pairing_subject(session_id);
-            if blocked.iter().any(|b| {
-                b == user_id
-                    || b == session_id
-                    || crate::access_control::pairing_subject(b) == conversation
-            }) {
-                record_silent_reply(
-                    &ctx.home_dir,
-                    session_id,
-                    user_id,
-                    "silent_by_design: pair_blocked",
-                );
-                return Some(String::new());
-            }
-            let ok = ctx.access_control.verify_pairing_code(user_id, code).await
-                || ctx
-                    .access_control
-                    .verify_pairing_code(session_id, code)
-                    .await;
-            return Some(if ok {
-                "✅ 配對成功，現在可以開始對話了。".to_string()
-            } else {
-                "❌ 配對碼錯誤或已過期，請向管理員索取新的配對碼。".to_string()
-            });
-        }
+    if policy.is_open() {
+        return CommandAccessGateOutcome::Allow;
     }
 
     match ctx
@@ -391,7 +471,7 @@ pub(crate) async fn check_user_access_gate_with_policy(
         )
         .await
     {
-        crate::access_control::AccessDecision::Allowed => None,
+        crate::access_control::AccessDecision::Allowed => CommandAccessGateOutcome::Allow,
         crate::access_control::AccessDecision::Blocked => {
             record_silent_reply(
                 &ctx.home_dir,
@@ -399,10 +479,12 @@ pub(crate) async fn check_user_access_gate_with_policy(
                 user_id,
                 "silent_by_design: access_blocked",
             );
-            Some(String::new())
+            CommandAccessGateOutcome::Silent
         }
         crate::access_control::AccessDecision::RequirePairing => {
-            Some("🔒 尚未配對。請向管理員索取配對碼，並輸入：/pair <配對碼>".to_string())
+            CommandAccessGateOutcome::FixedPrompt(
+                "🔒 尚未配對。請向管理員索取配對碼，並輸入：/pair <配對碼>".to_string(),
+            )
         }
     }
 }
@@ -458,7 +540,9 @@ pub(crate) async fn gate_direct_reply(
     if let Some(reply) = check_user_access_gate(ctx, gate_session, user_id, text).await {
         return Some(reply);
     }
-    if crate::odoo_livechat::is_public_visitor_session(session_id) {
+    if crate::odoo_livechat::is_public_visitor_session(session_id)
+        || super::is_messaging_session(session_id)
+    {
         return None;
     }
     match crate::takeover::intercept(ctx, session_id, user_id, text).await {

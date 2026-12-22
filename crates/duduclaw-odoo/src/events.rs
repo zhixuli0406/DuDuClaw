@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use chrono::Utc;
+use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::info;
@@ -34,9 +34,59 @@ pub const EVENT_TYPES: &[&str] = &[
     "odoo.invoice.overdue",
 ];
 
-/// Polling state tracker — stores last poll timestamp per model.
+const POLL_DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+
+/// Ordered continuation key for Odoo's second-precision write timestamps.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PollPosition {
+    write_date: String,
+    record_id: i64,
+}
+
+impl PollPosition {
+    fn at(time: DateTime<Utc>) -> Self {
+        Self { write_date: time.format(POLL_DATE_FORMAT).to_string(), record_id: 0 }
+    }
+
+    fn from_record(record: &Value) -> Result<Self, String> {
+        let write_date = record["write_date"].as_str().ok_or("Odoo poll record has no write date")?;
+        let date = NaiveDateTime::parse_from_str(write_date, POLL_DATE_FORMAT)
+            .map_err(|_| "Odoo poll record has invalid write date")?;
+        let record_id = record["id"].as_i64().filter(|id| *id > 0)
+            .ok_or("Odoo poll record has invalid id")?;
+        Ok(Self { write_date: date.format(POLL_DATE_FORMAT).to_string(), record_id })
+    }
+
+    fn domain(&self, cutoff: &Self) -> Value {
+        json!([
+            "&", ["write_date", "<", cutoff.write_date],
+            "|", ["write_date", ">", self.write_date],
+            "&", ["write_date", "=", self.write_date], ["id", ">", self.record_id]
+        ])
+    }
+
+    fn advance(self, cutoff: Self, records: &[Value], limit: usize) -> Result<Self, String> {
+        if records.len() > limit {
+            return Err("Odoo poll page exceeds the requested limit".into());
+        }
+        let mut last = self;
+        for record in records {
+            let current = Self::from_record(record)?;
+            if current <= last || current >= cutoff {
+                return Err("Odoo poll page is unordered or outside the requested range".into());
+            }
+            last = current;
+        }
+
+        // An exact-sized page may be truncated. Resume after its last row.
+        Ok(if records.len() == limit { last } else { cutoff })
+    }
+}
+
+/// Polling state tracker — stores a per-model continuation key.
+#[derive(Clone)]
 pub struct PollTracker {
-    last_poll: HashMap<String, String>,
+    last_poll: HashMap<String, PollPosition>,
     /// Maximum records to fetch per poll. Default: 500.
     pub poll_limit: Option<usize>,
 }
@@ -57,6 +107,21 @@ impl PollTracker {
         Self { last_poll: HashMap::new(), poll_limit: Some(limit) }
     }
 
+    /// A separate durable reader may resume the same ordered, exclusive
+    /// cursor without changing the ordinary event feed's in-memory tracker.
+    pub fn resume_position(&mut self, model: &str, date: &str, id: i64) -> Result<(), String> {
+        if id < 0 || NaiveDateTime::parse_from_str(date, POLL_DATE_FORMAT)
+            .map_or(true, |d| d.format(POLL_DATE_FORMAT).to_string() != date) {
+            return Err("invalid Odoo poll position".into());
+        }
+        self.last_poll.insert(model.to_owned(), PollPosition { write_date: date.to_owned(), record_id: id });
+        Ok(())
+    }
+
+    pub fn position(&self, model: &str) -> Option<(&str, i64)> {
+        self.last_poll.get(model).map(|p| (p.write_date.as_str(), p.record_id))
+    }
+
     /// Poll a model for records modified since last poll.
     pub async fn poll_model(
         &mut self,
@@ -64,31 +129,43 @@ impl PollTracker {
         model: &str,
         fields: &[&str],
     ) -> Result<Vec<Value>, String> {
-        let since = self
-            .last_poll
-            .get(model)
-            .cloned()
-            .unwrap_or_else(|| {
-                // First poll: only look back 5 minutes
-                (Utc::now() - chrono::Duration::minutes(5)).format("%Y-%m-%d %H:%M:%S").to_string()
-            });
+        self.poll_model_at(conn, model, fields, Utc::now()).await
+    }
 
-        // M53: capture the cutoff BEFORE issuing the query. Recording the
-        // timestamp after `search_read` returns means any record written
-        // during the round-trip falls into the gap `(query_start, now)` and
-        // is skipped forever. Sampling the cutoff first turns the gap into a
-        // harmless overlap (re-seen records are deduped downstream).
-        let cutoff = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    async fn poll_model_at(
+        &mut self,
+        conn: &OdooConnector,
+        model: &str,
+        fields: &[&str],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Value>, String> {
+        let since = self.last_poll.get(model).cloned()
+            .unwrap_or_else(|| PollPosition::at(now - chrono::Duration::minutes(5)));
+        // Use an exclusive upper bound. Records written in the cutoff second
+        // stay eligible for the next poll even if they are not visible yet.
+        let cutoff = PollPosition::at(now);
+        if cutoff <= since {
+            return Ok(Vec::new());
+        }
+        let limit = self.poll_limit.unwrap_or(500);
+        if limit == 0 {
+            return Err("Odoo poll limit must be positive".into());
+        }
 
-        let domain = vec![json!(["write_date", ">", since])];
-        // Use configurable limit; default 500 to reduce missed events (MW-M1)
-        let poll_limit = self.poll_limit.unwrap_or(500);
-        let result = conn.search_read(model, domain, fields, poll_limit).await?;
+        let mut fields = fields.to_vec();
+        for required in ["id", "write_date"] {
+            if !fields.contains(&required) {
+                fields.push(required);
+            }
+        }
+        let data = conn.execute_kw(model, "search_read", vec![since.domain(&cutoff)],
+            json!({"fields": fields, "limit": limit, "order": "write_date asc, id asc"})).await?;
+        let Value::Array(records) = data else {
+            return Err("Odoo poll returned an invalid page".into());
+        };
+        let next = since.advance(cutoff, &records, limit)?;
+        self.last_poll.insert(model.to_string(), next);
 
-        // Update last poll timestamp to the pre-query cutoff.
-        self.last_poll.insert(model.to_string(), cutoff);
-
-        let records = result.as_array().cloned().unwrap_or_default();
         if !records.is_empty() {
             info!(model, count = records.len(), "Polled changes from Odoo");
         }
@@ -374,6 +451,83 @@ mod tests {
     fn poll_tracker_with_limit() {
         let tracker = PollTracker::with_limit(200);
         assert_eq!(tracker.poll_limit, Some(200));
+    }
+
+    fn poll_time(value: &str) -> DateTime<Utc> {
+        NaiveDateTime::parse_from_str(value, POLL_DATE_FORMAT).unwrap().and_utc()
+    }
+
+    fn poll_fields_metadata() -> Value {
+        json!({"id":{"type":"integer"},"write_date":{"type":"datetime"},"name":{"type":"char"}})
+    }
+
+    #[tokio::test]
+    async fn poll_resumes_a_full_page_inside_the_same_second() {
+        let connector = crate::connector::mocked_connector(vec![
+            Ok(poll_fields_metadata()),
+            Ok(json!([{"id":21,"write_date":"2026-12-17 00:57:00"},
+                      {"id":22,"write_date":"2026-12-17 00:57:00"}])),
+            Ok(json!([{"id":23,"write_date":"2026-12-17 00:57:00"}])),
+        ]);
+        let mut tracker = PollTracker::with_limit(2);
+        let first = tracker.poll_model_at(&connector, "crm.lead", &["name"],
+                                          poll_time("2026-12-17 01:00:00")).await.unwrap();
+        let second = tracker.poll_model_at(&connector, "crm.lead", &["name"],
+                                           poll_time("2026-12-17 01:01:00")).await.unwrap();
+        assert_eq!(first.iter().chain(&second).map(|row| row["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(), vec![21, 22, 23]);
+        let requests = connector.mocked_requests();
+        assert_eq!(requests[1].3, json!({"fields":["name","id","write_date"],"limit":2,"order":"write_date asc, id asc"}));
+        assert_eq!(requests[2].2, vec![json!([
+            "&",["write_date","<","2026-12-17 01:01:00"],
+            "|",["write_date",">","2026-12-17 00:57:00"],
+            "&",["write_date","=","2026-12-17 00:57:00"],["id",">",22]
+        ])]);
+        assert_eq!(tracker.last_poll["crm.lead"], PollPosition::at(poll_time("2026-12-17 01:01:00")));
+    }
+
+    #[tokio::test]
+    async fn poll_preserves_cursor_if_a_page_is_invalid() {
+        let connector = crate::connector::mocked_connector(vec![
+            Ok(poll_fields_metadata()),
+            Ok(json!([{"id":22,"write_date":"2026-12-17 00:57:00"},
+                      {"id":21,"write_date":"2026-12-17 00:57:00"}])),
+            Ok(json!([{"id":22,"write_date":"2026-12-17 01:00:00"}])),
+            Ok(json!({"status":"unexpected"})),
+            Ok(json!([{"id":22}])),
+        ]);
+        let mut tracker = PollTracker::with_limit(2);
+        let now = poll_time("2026-12-17 01:00:00");
+        for _ in 0..4 {
+            assert!(tracker.poll_model_at(&connector, "crm.lead", &["id"], now).await.is_err());
+            assert!(tracker.last_poll.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_includes_the_prior_cutoff_second_next_time() {
+        let connector = crate::connector::mocked_connector(vec![
+            Ok(poll_fields_metadata()), Ok(json!([])),
+            Ok(json!([{"id":91,"write_date":"2026-12-17 01:00:00"}])),
+        ]);
+        let mut tracker = PollTracker::new();
+        let now = poll_time("2026-12-17 01:00:00");
+        assert!(tracker.poll_model_at(&connector, "crm.lead", &["id"], now).await.unwrap().is_empty());
+        let records = tracker.poll_model_at(&connector, "crm.lead", &["id"],
+                                            poll_time("2026-12-17 01:01:00")).await.unwrap();
+        assert_eq!(records[0]["id"], 91);
+        let request = &connector.mocked_requests()[2];
+        assert_eq!(request.2[0][5], json!(["write_date", "=", "2026-12-17 01:00:00"]));
+        assert_eq!(request.2[0][6], json!(["id", ">", 0]));
+    }
+
+    #[tokio::test]
+    async fn poll_does_not_issue_an_unbounded_request() {
+        let connector = crate::connector::mocked_connector(Vec::new());
+        let mut tracker = PollTracker::with_limit(0);
+        assert!(tracker.poll_model_at(&connector, "crm.lead", &[],
+                                      poll_time("2026-12-17 01:00:00")).await.is_err());
+        assert!(connector.mocked_requests().is_empty());
     }
 
     #[test]

@@ -369,54 +369,104 @@ async fn a_webchat_status_command_records_the_owner() {
         ctx.session_manager.session_origin(&sid).await.unwrap(),
         Some(SessionOrigin::webchat_user("u-emp1"))
     );
-    // The same command from a messaging app.
-    crate::chat_commands::handle_command(
-        &crate::chat_commands::ChatCommand::Status,
-        &ctx,
-        "telegram:42",
-        "main",
-        false,
-        "42",
-    )
-    .await;
-    assert_eq!(
-        ctx.session_manager
-            .session_origin("telegram:42")
-            .await
-            .unwrap()
-            .map(|o| o.kind()),
-        Some(OriginKind::Channel)
+    const SESSION: &str = "telegram:42";
+    const AGENT: &str = "worker";
+    const ACCOUNT: &str = "telegram|9000";
+    let (channel_home, channel_ctx, _runtime, calls) =
+        crate::channel_reply::entry_gate_test_helpers::owned_channel(
+            duduclaw_core::types::RuntimeType::Codex,
+        ).await;
+    let status = || crate::chat_commands::handle_command(
+        &crate::chat_commands::ChatCommand::Status, &channel_ctx, SESSION, AGENT, false, "42",
     );
+    assert!(status().await.contains("Session: N/A"));
+    let route = crate::channel_reply::entry_gate_test_helpers::bind_and_require_fixture_route(
+        &channel_ctx, "telegram", ACCOUNT, SESSION, "42", AGENT,
+    ).await;
+    let local = route.session_id();
+    let reply = crate::channel_routes::scope(Some(route.clone()), status()).await;
+    assert!(reply.contains("Session: N/A"), "{reply}");
+    assert!(channel_ctx.session_manager.session_origin(&local).await.unwrap().is_none());
+
+    let row = route.open_turn_session(&channel_ctx, SESSION).await.unwrap();
+    assert_eq!(row.id, local);
+    assert_ne!(local, SESSION);
+    let reply = crate::channel_routes::scope(Some(route.clone()), status()).await;
+    assert!(reply.contains(&format!("Session: #{}", row.lineage)), "{reply}");
+    assert_eq!(
+        channel_ctx.session_manager.session_origin(&local).await.unwrap().map(|o| o.kind()),
+        Some(OriginKind::Channel),
+    );
+    duduclaw_auth::UserDb::new(&channel_home.path().join("users.db")).unwrap()
+        .unbind_channel_identity("telegram", "42").unwrap();
+    assert!(!route.current(&channel_ctx).await);
+    let reply = crate::channel_routes::scope(Some(route), status()).await;
+    assert!(reply.contains("Session: N/A"), "{reply}");
+    assert!(channel_ctx.session_manager.session_origin(SESSION).await.unwrap().is_none());
+    assert_eq!(
+        channel_ctx.session_manager.turn_generation(&local).await.unwrap().as_deref(),
+        Some(row.created_at.as_str()),
+    );
+    assert!(channel_ctx.session_manager.get_messages(&local).await.unwrap().is_empty());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn a_takeover_recorded_turn_through_the_reply_pipeline_is_channel() {
-    // Full guarded → inner pipeline: a held conversation records the turn
-    // without any model call.
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
+    use duduclaw_core::types::RuntimeType;
+    use std::sync::atomic::Ordering;
+
+    const SESSION: &str = "telegram:1";
+    const ACCOUNT: &str = "telegram|9000";
+    const SENDER: &str = "555";
+    const AGENT: &str = "worker";
+    const MESSAGE: &str = "我來處理";
+
+    let (home, ctx, _registry, calls) =
+        crate::channel_reply::entry_gate_test_helpers::owned_channel(RuntimeType::Codex).await;
+    let home = home.path();
     std::fs::write(home.join("config.toml"), "[takeover]\nenabled = true\n").unwrap();
-    seed_verified_manager(home, "555");
-    let ctx = test_ctx(home);
-    let reply = crate::channel_reply::build_guarded_reply_with_session(
-        "我來處理",
-        &ctx,
-        "telegram:1",
-        "555",
-        None,
-    )
-    .await
-    .text
-    .clone();
-    assert!(!reply.is_empty(), "takeover announcement expected");
+    let manager = seed_verified_manager(home, SENDER, AGENT);
+
+    let unbound = crate::channel_reply::build_guarded_reply_with_session(
+        MESSAGE, &ctx, SESSION, SENDER, None,
+    ).await;
     assert_eq!(
-        ctx.session_manager
-            .session_origin("telegram:1")
-            .await
-            .unwrap()
-            .map(|o| o.kind()),
-        Some(OriginKind::Channel)
+        unbound.text,
+        format!(
+            "{}{}",
+            crate::channel_routes::SETUP_NOTICE,
+            crate::channel_reply::product_footer_suffix(),
+        ),
     );
+    assert_eq!(ctx.session_manager.session_origin(SESSION).await.unwrap(), None);
+
+    let (plan, digest) = crate::channel_routes::fixture_plan(
+        home, "session-origin-takeover",
+        &[("telegram", ACCOUNT, SESSION, SENDER, &manager, AGENT)],
+    );
+    crate::channel_routes::apply(home, &plan, &digest).unwrap();
+    let route = crate::channel_routes::admit(&ctx, "telegram", ACCOUNT, SESSION, SENDER)
+        .await.unwrap().with_provider_event(Some("101".into()));
+    let reply = crate::channel_routes::guarded(
+        &ctx, Some(&route), ACCOUNT,
+        crate::channel_reply::build_guarded_reply_with_session(
+            MESSAGE, &ctx, SESSION, SENDER, None,
+        ),
+    ).await;
+    assert!(reply.text.is_empty(), "routed takeover records the turn silently");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "takeover stops before the model");
+
+    let routed_session = route.session_id();
+    assert_eq!(
+        ctx.session_manager.session_origin(&routed_session).await.unwrap().map(|o| o.kind()),
+        Some(OriginKind::Channel),
+    );
+    let conn = ctx.session_manager.acquire().await;
+    let recorded: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM routed_takeover_events_v1", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(recorded, 1, "exactly one provider event was recorded");
 }
 
 fn test_ctx(home: &std::path::Path) -> crate::channel_reply::ReplyContext {
@@ -431,7 +481,7 @@ fn test_ctx(home: &std::path::Path) -> crate::channel_reply::ReplyContext {
 }
 
 /// A dashboard Admin with a verified Telegram binding (may take over).
-fn seed_verified_manager(home: &std::path::Path, telegram_id: &str) {
+fn seed_verified_manager(home: &std::path::Path, telegram_id: &str, agent: &str) -> String {
     let db = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
     let u = db
         .create_user(
@@ -443,6 +493,8 @@ fn seed_verified_manager(home: &std::path::Path, telegram_id: &str) {
         .unwrap();
     db.bind_channel_identity(&u.id, "telegram", telegram_id, true)
         .unwrap();
+    db.bind_agent(&u.id, agent, duduclaw_auth::AccessLevel::Operator).unwrap();
+    u.id
 }
 
 // ── Migration and backfill ─────────────────────────────────────

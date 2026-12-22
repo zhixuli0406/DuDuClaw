@@ -153,6 +153,28 @@ publish_pkg() {  # <name> <dir>
   fi
 }
 
+read_npm_registry() {  # <name> <checked tarball>
+  local npm_status=0
+  npm view "$1@$VERSION" dist.integrity --json --prefer-online --fetch-retries=0 --fetch-timeout=15000 \
+    > "$stage/registry.json" || npm_status=$?
+  python3 -I -B "$RELEASE_ASSET_GUARD" npm-registry "$2" "$stage/registry.json" "$npm_status"
+}
+
+wait_for_npm_readback() {  # <name> <checked tarball>
+  local attempt existing
+  for attempt in 1 2 3 4 5 6; do
+    existing="$(read_npm_registry "$1" "$2")" || return 1
+    if [[ "$existing" == identical ]]; then
+      printf '  Verified %s@%s matches the published tarball.\n' "$1" "$VERSION"
+      return 0
+    fi
+    [[ "$existing" == missing ]] || return 1
+    if [[ "$attempt" != 6 ]]; then sleep 3; fi
+  done
+  printf '  ERROR: %s@%s is still missing after publication.\n' "$1" "$VERSION" >&2
+  return 1
+}
+
 if [[ -n "$DUDUCLAW_RELEASE_ASSET_TAG" ]]; then
   packages=(darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 duduclaw)
   declare -A packed registry
@@ -174,10 +196,7 @@ if [[ -n "$DUDUCLAW_RELEASE_ASSET_TAG" ]]; then
     for dir in "${packages[@]}"; do
       name="@duduclaw/$dir"
       [[ "$dir" != duduclaw ]] || name=duduclaw
-      npm_status=0
-      npm view "$name@$VERSION" dist.integrity --json > "$stage/registry.json" || npm_status=$?
-      existing="$(python3 -I -B "$RELEASE_ASSET_GUARD" npm-registry "${packed[$dir]}" "$stage/registry.json" "$npm_status")"
-      registry[$dir]="$existing"
+      registry[$dir]="$(read_npm_registry "$name" "${packed[$dir]}")"
     done
   fi
   for dir in "${packages[@]}"; do
@@ -188,6 +207,11 @@ if [[ -n "$DUDUCLAW_RELEASE_ASSET_TAG" ]]; then
       continue
     fi
     publish_pkg "$name" "${packed[$dir]}"
+    # Do not publish the wrapper until each newly published platform is visible
+    # at its exact version and matches the checked tarball.
+    if [[ -z "$DRY_RUN" ]]; then
+      wait_for_npm_readback "$name" "${packed[$dir]}"
+    fi
   done
   exit 0
 fi

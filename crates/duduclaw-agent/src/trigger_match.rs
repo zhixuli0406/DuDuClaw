@@ -110,9 +110,39 @@ pub fn scan_mentions(
     targets: &[MentionTarget],
     may_call: &dyn Fn(&str) -> bool,
 ) -> MentionScan {
+    scan_mentions_at(text, targets, may_call, mention_starts(text))
+}
+
+/// Parse only the first token of an authored message. The same name and
+/// boundary rules apply, without interpreting mentions inside the task.
+pub fn scan_leading_mention(
+    text: &str,
+    targets: &[MentionTarget],
+    may_call: &dyn Fn(&str) -> bool,
+) -> MentionScan {
+    let text = text.trim_start();
+    if !text.starts_with(is_at) {
+        return MentionScan::None;
+    }
+    scan_mentions_at(text, targets, may_call, [0])
+}
+
+/// Whether the first authored token has a name after its mention marker.
+pub fn has_leading_named_mention(text: &str) -> bool {
+    let text = text.trim_start();
+    let rest = strip_at(text);
+    rest.len() != text.len() && !partial_token(rest).is_empty()
+}
+
+fn scan_mentions_at(
+    text: &str,
+    targets: &[MentionTarget],
+    may_call: &dyn Fn(&str) -> bool,
+    starts: impl IntoIterator<Item = usize>,
+) -> MentionScan {
     let mut forbidden: Option<MentionHit> = None;
     let mut partial: Option<MentionScan> = None;
-    for at in mention_starts(text) {
+    for at in starts {
         let after = at + at_len(text, at);
         let rest = &text[after..];
         match longest_names_at(rest, targets) {

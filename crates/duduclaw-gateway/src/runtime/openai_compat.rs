@@ -1000,14 +1000,27 @@ async fn resolve_account_config_unchecked(home_dir: &std::path::Path, preferred_
         if preferred_provider.is_some_and(|p| p != account.provider)
             || !duduclaw_core::base_url_policy::supports_base_url(&account.provider)
             || policy.require_provider(&account.provider).is_err() { continue; }
-        if rotator.vendor_budget_refused(&account.provider).await { vendor_refused = true; }
+        if rotator.vendor_budget_refused(&account.provider).await {
+            // Selection can reject this vendor before the final dispatch gate.
+            // Observe the authoritative ledger without reopening the account.
+            if account.auth_method == "apikey" {
+                let _ = crate::vendor_budget::gate(home_dir, &account.provider, true).await;
+            }
+            vendor_refused = true;
+        }
         if let Some(config) = selected_config(&rotator, &account.provider).await? { return Ok(config); }
     }
     // An ambient-only vendor has no status row, but its cap still applies.
     for provider in PROVIDERS {
         if policy.require_provider(provider.name).is_ok()
             && duduclaw_core::provider_env::resolve_env_key(provider.name).is_some()
-            && rotator.vendor_budget_refused(provider.name).await { vendor_refused = true; }
+            && rotator.vendor_budget_refused(provider.name).await
+        {
+            if rotator.allows_host_credentials() {
+                let _ = crate::vendor_budget::gate(home_dir, provider.name, true).await;
+            }
+            vendor_refused = true;
+        }
     }
     if vendor_refused { return Err(crate::vendor_budget::REFUSAL.into()); }
     Err("No available OpenAI-compatible account".into())

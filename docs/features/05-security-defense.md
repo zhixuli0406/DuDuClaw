@@ -137,6 +137,12 @@ Two more flows stay outside the check because they repair access or routing and 
 
 **Known limits.** An MCP server started before the gateway has ever run reads the raw `agent.toml`, because the preset-resolved profile is written by the gateway; an employee whose model comes only from its preset can then be refused task creation through MCP until the gateway has started once. The employee's tool restrictions and account pool are still read from `agent.toml` at spawn time, outside the one-read rule.
 
+### Commands for the current conversation
+
+When an employee's settings are invalid, authorized WebChat safety commands can still work on the current session's local state.
+
+An authorized `/new` in Discord clears only the employee conversation in the current channel or thread. A linked Telegram direct message uses the current employee's own conversation. When you switch employees, the previous employee's history is retained. The old Telegram ledger refuses to resolve or write a history entry when it lacks proof of the current route.
+
 ## `code_map` stays inside the employee's own directory (v1.81)
 
 Before v1.81 `code_map` scanned any directory the MCP server could read (default: its working directory), so a caller could map source anywhere on the host and read its signatures. Now:

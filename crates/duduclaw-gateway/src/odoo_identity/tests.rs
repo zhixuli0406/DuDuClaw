@@ -547,3 +547,31 @@ async fn member_credentials_off_explains_personal_refusal_after_service_fallback
     refused(status, &value, "odoo_not_connected");
     assert_eq!(value["message"], duduclaw_odoo::access_policy::not_connected_message(false));
 }
+
+#[tokio::test]
+async fn identity_protocol_distinguishes_legacy_agent_and_json2_company_and_member() {
+    let f = Fixture::new();
+    f.config("company_key_agents=['company','alice']", "https://erp.example.com", &["odoo:read"]);
+    f.avatar(&f.a, "alice");
+    f.credential(&f.a, SECRET_A);
+    f.agent("bob", "[odoo]\nusername='service'\napi_key_enc='fixture-ref'");
+    let path = f.home.path().join("config.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, original.replace("[odoo]", "[odoo]\nprotocol='JSON2'")).unwrap();
+    let (status, stale) = f.employee("alice", read()).await;
+    refused(status, &stale, "odoo_not_connected");
+    f.credential(&f.a, SECRET_A);
+    for (agent, kind, protocol) in [("alice", "personal", "json2"), ("bob", "agent", "jsonrpc"),
+        ("company", "company", "json2")] {
+        let (status, result) = f.employee(agent, read()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["identity"], kind);
+        assert_eq!(result["protocol"], protocol);
+        assert_eq!(result.get("secret").is_some(), kind == "personal");
+    }
+    f.agent("bob", "[odoo]\nusername='service'\napi_key_enc='fixture-ref'\nprotocol='json2'");
+    let (status, invalid_agent) = f.employee("bob", read()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(invalid_agent.get("secret").is_none());
+    assert!(!f.audit().is_empty());
+}

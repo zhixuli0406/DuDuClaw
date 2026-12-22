@@ -1,5 +1,122 @@
 use super::*;
 
+fn append_reply_log(path: &std::path::Path, record: &str) -> std::io::Result<()> {
+    duduclaw_core::with_file_lock(path, || {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        write_reply_record(std::io::BufWriter::new(file), record)
+    })
+}
+
+fn write_reply_record(mut writer: impl std::io::Write, record: &str) -> std::io::Result<()> {
+    writer.write_all(format!("{record}\n").as_bytes())?;
+    writer.flush()
+}
+
+async fn write_reply_log(path: std::path::PathBuf, record: String) {
+    let log_path = path.clone();
+    match tokio::task::spawn_blocking(move || append_reply_log(&path, &record)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            warn!(path = %log_path.display(), %error, "Reply log append or flush failed");
+        }
+        Err(error) => {
+            warn!(path = %log_path.display(), %error, "Reply log writer failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod reply_log_tests {
+    use super::append_reply_log;
+    use serde_json::json;
+
+    #[test]
+    fn reply_jsonl_serializes_large_records_under_the_shared_lock() {
+        let home = tempfile::tempdir().unwrap();
+        for name in ["skill_extraction_audit.jsonl", "feedback.jsonl"] {
+            let path = home.path().join(name);
+            let guard = duduclaw_core::fs_lock::lock_exclusive(&path).unwrap();
+            let denied = duduclaw_core::fs_lock::with_lock_deadline(
+                std::time::Instant::now() + std::time::Duration::from_millis(25),
+                || append_reply_log(&path, "{}"),
+            );
+            assert_eq!(denied.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            assert!(!path.exists());
+            drop(guard);
+
+            let writers: Vec<_> = (0..4)
+                .map(|writer| {
+                    let path = path.clone();
+                    std::thread::spawn(move || {
+                        let record = json!({"writer": writer, "data": "a".repeat(128 * 1024)});
+                        append_reply_log(&path, &record.to_string()).unwrap();
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            let data = std::fs::read_to_string(path).unwrap();
+            let mut writers: Vec<_> = data
+                .lines()
+                .map(|line| {
+                    let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(row["data"].as_str().unwrap().len(), 128 * 1024);
+                    row["writer"].as_u64().unwrap()
+                })
+                .collect();
+            writers.sort_unstable();
+            assert_eq!(writers, [0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn reply_log_append_propagates_open_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("feedback.jsonl");
+        std::fs::create_dir(&path).unwrap();
+        assert!(append_reply_log(&path, "{}").is_err());
+    }
+
+    #[test]
+    fn reply_log_record_propagates_write_and_flush_failures() {
+        use std::io::{self, Write};
+
+        struct FailedSink(bool);
+        impl Write for FailedSink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 {
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "write failed"))
+                } else {
+                    Ok(bytes.len())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "flush failed",
+                ))
+            }
+        }
+
+        for (fail_on_write, expected) in [
+            (true, io::ErrorKind::BrokenPipe),
+            (false, io::ErrorKind::PermissionDenied),
+        ] {
+            assert_eq!(
+                super::write_reply_record(FailedSink(fail_on_write), "{}")
+                    .unwrap_err()
+                    .kind(),
+                expected,
+            );
+        }
+    }
+}
+
 /// Fixed refusal for a removed explicit target, without naming private agents.
 pub(crate) const SELECTED_AGENT_UNAVAILABLE: &str =
     "⚠️ 指定的 AI 員工目前無法使用，請檢查頻道設定或重新選擇。";
@@ -83,6 +200,14 @@ fn live_only_notice(text: String) -> String {
     text
 }
 
+/// Refuse before any turn row can be staged, even for an existing WebChat session.
+fn session_generation_refusal(text: &str) -> String {
+    let _ = super::CCR_TURN_DELIVERY.try_with(|delivery| {
+        delivery.failure_notice_only.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    live_only_notice(text.into())
+}
+
 /// One warn per channel per window: a public widget can be hit repeatedly.
 fn warn_no_responder(channel: &'static str) {
     const WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
@@ -149,6 +274,11 @@ pub(super) async fn build_reply_with_session_inner(
         Box::pin(build_reply_with_session_inner_impl(
             text, ctx, agent_override, session_id, user_id, on_progress,
         ))).await;
+    if super::CCR_TURN_DELIVERY.try_with(|delivery| {
+        delivery.route_notice_only.load(std::sync::atomic::Ordering::SeqCst)
+    }).unwrap_or(false) {
+        return reply;
+    }
     crate::google_authorization_requests::turn::flush(&notice).await;
     // WebChat assistant rows are provisional until publication. Reconcile
     // only after the delivery verdict, so a refresh sees the committed reply.
@@ -291,30 +421,88 @@ async fn build_reply_with_session_inner_impl(
     let public_visitor = super::assembly::public_session(session_id);
     if let Some(tk) = crate::chat_commands::parse_takeover(text)
         .filter(|command| !public_visitor && crate::entry_gate::takeover_is_exempt(command)) {
+        if super::is_messaging_session(ingress_session) {
+            let Some(route) = crate::channel_routes::scoped_route().flatten()
+                .filter(|route| route.matches_turn(ingress_session, user_id)) else {
+                super::mark_deliberate_silence();
+                return String::new();
+            };
+            let reply = crate::session::routed_takeover::command(
+                ctx, &route, crate::session::routed_takeover::provider_event(), &tk,
+            ).await;
+            let Some(guards) = crate::channel_routes::route_notice_lease(ctx, &route, ingress_session).await else {
+                super::mark_deliberate_silence();
+                return String::new();
+            };
+            if !crate::ccr_runtime::capture_delivery_guards(guards).await {
+                super::mark_deliberate_silence();
+                return String::new();
+            }
+            super::mark_route_notice_only();
+            return live_only_notice(reply);
+        }
         return crate::chat_commands::handle_takeover(ctx, gate_session, user_id, &tk).await;
     }
 
-    // ── W3-1 human takeover (D1/D2/D5) ──
-    // Placed immediately after the access gate and before any agent
-    // resolution / LLM work: a manager typing into this conversation IS the
-    // takeover declaration, and while somebody holds the conversation the AI
-    // must not merely stop *starting* work — it must not produce a reply at
-    // all. `Silent` returns an empty string, which every channel already
-    // treats as "send nothing" (the same contract the blocked-user and
-    // circuit-breaker paths use); the inbound turn is still recorded in the
-    // session so the AI resumes with full context.
-    let intercepted = if public_visitor {
-        None
-    } else {
-        crate::takeover::intercept(ctx, session_id, user_id, text).await
-    };
-    match intercepted {
-        Some(crate::takeover::Intercepted::Announce(msg)) => return msg,
-        Some(crate::takeover::Intercepted::Silent) => {
+    let explicit_route = if super::is_messaging_session(ingress_session) && owner_answer.is_none() {
+        let Some(route) = crate::channel_routes::scoped_route().flatten() else {
+            return live_only_notice(crate::channel_routes::SETUP_NOTICE.into());
+        };
+        if !route.matches_turn(ingress_session, user_id) || !route.current(ctx).await {
+            super::mark_route_notice_only();
+            return live_only_notice(crate::channel_routes::SETUP_NOTICE.into());
+        }
+        if let Some(direct) =
+            Box::pin(super::route_request::decide(ctx, &route, ingress_session, text, agent_override)).await
+        {
+            super::mark_route_notice_only();
+            if let Some((notice, guards)) =
+                super::route_request::render(ctx, &route, ingress_session, user_id, direct).await
+                && crate::ccr_runtime::capture_delivery_guards(guards).await
+            {
+                return notice;
+            }
             super::mark_deliberate_silence();
             return String::new();
         }
-        None => {}
+        if agent_override.is_some_and(|provided| provided != route.agent()) {
+            return live_only_notice(crate::channel_routes::SETUP_NOTICE.into());
+        }
+        Some(route)
+    } else {
+        None
+    };
+    let agent_override = explicit_route.as_ref().map(|route| route.agent()).or(agent_override);
+
+    // Routed pauses must never inherit the legacy destination-wide file.
+    let explicit_safety = crate::chat_commands::parse_safety_word_with_config(
+        text, &ctx.killswitch.safety_words,
+    ).is_some();
+    if let Some(route) = &explicit_route {
+        if !explicit_safety
+            && let Some(result) = crate::session::routed_takeover::intercept(ctx, route, text).await
+        {
+            if let Err(error) = result {
+                tracing::warn!(%error, "routed takeover was not recorded");
+                if let Some(guards) = crate::channel_routes::route_notice_lease(ctx, route, ingress_session).await
+                    && crate::ccr_runtime::capture_delivery_guards(guards).await
+                {
+                    super::mark_route_notice_only();
+                    return live_only_notice(crate::session::routed_takeover::SAVE_REFUSED.into());
+                }
+            }
+            super::mark_deliberate_silence();
+            return String::new();
+        }
+    } else if !public_visitor && !explicit_safety && !super::is_messaging_session(ingress_session) {
+        match crate::takeover::intercept(ctx, session_id, user_id, text).await {
+            Some(crate::takeover::Intercepted::Announce(msg)) => return msg,
+            Some(crate::takeover::Intercepted::Silent) => {
+                super::mark_deliberate_silence();
+                return String::new();
+            }
+            None => {}
+        }
     }
 
     // BLOCKER fix (review B1): use a fresh per-turn ID for citation tracking
@@ -515,67 +703,18 @@ async fn build_reply_with_session_inner_impl(
         }
         _ => session_id,
     };
-    if let Some(a) = agent {
-        crate::computer_use_sessions::attended::bind_final_route(
-            source_conversation, session_id, &a.config.agent.name, &turn_id,
-        );
-    }
-    if let Some(a) = agent {
-        if crate::googlechat_inbox::bind_reply_employee(&a.config.agent.name, session_id).is_err() {
-            tracing::warn!(failed = 1, "Google Chat reply identity persistence failed");
-            return "目前無法回覆，請稍後再試。".into();
-        }
-        crate::trigger_route::record_answered_by(crate::trigger_route::AnsweredBy {
-            id: a.config.agent.name.clone(),
-            display_name: crate::trigger_route::display_name(&reg, &a.config.agent.name),
-            via_trigger,
-            session_id: session_id.to_string(),
-        });
-    }
-
-    let authorization_generation = ctx.session_manager.turn_generation(session_id).await;
-    let _authorization_turn = agent.and_then(|a| authorization_generation.ok().and_then(|generation|
-        crate::google_authorization_requests::turn::register(&ctx.home_dir, &a.config.agent.name,
-            &turn_id, text, session_id, ctx.session_manager.clone(),generation)));
-    if let Some(a) = agent {
-        if let Some(tool) = crate::google_authorization_requests::hinted_tool(text) {
-            crate::google_authorization_requests::turn::missing(
-                &ctx.home_dir, &a.config.agent.name, Some(&turn_id), tool, "not_connected").await;
-            if crate::google_authorization_requests::turn::NOTICE.try_with(|n| n.lock().is_ok_and(|v|v.text.is_some())).unwrap_or(false) {
-                // The host pauses before the model can substitute another account.
-                return live_only_notice(String::new());
-            }
-        }
-    }
-
-    if let Some(a) = agent {
-        info!(
-            "Using agent: {} ({})",
-            a.config.agent.display_name, a.config.agent.name
-        );
-    }
-
-    // Test seam (per-employee channels e2e): stands in for the model turn
-    // after the session bucket is chosen, claiming the session the way the
-    // real turn does so a cross-employee session clash shows up.
-    #[cfg(test)]
-    if let Some(reply) = crate::agent_channels::e2e_seam::answer(
-        ctx,
-        agent.map(|a| a.config.agent.name.as_str()),
-        session_id,
-        &turn_id,
-    )
-    .await
-    {
-        return reply;
-    }
-
+    let require_session_owner = public_visitor || super::is_messaging_session(source_conversation);
+    let owner_refusal = if public_visitor {
+        crate::odoo_livechat::VISITOR_FALLBACK_MESSAGE
+    } else {
+        SELECTED_AGENT_UNAVAILABLE
+    };
     let agent_id = agent
         .map(|a| a.config.agent.name.clone())
         .unwrap_or_default();
 
-    // ── L0: Safety word check (highest priority, zero latency) ──
-    // Runs BEFORE session creation to avoid unnecessary DB writes for !STOP etc.
+    // Handle safety words after route and sender checks, before model
+    // validation or session creation so a broken employee can still be halted.
     let safety_action = duduclaw_security::safety_word::check(text, &ctx.killswitch.safety_words);
     if let Some(command) = crate::chat_commands::parse_safety_word_with_config(text, &ctx.killswitch.safety_words)
         .filter(crate::entry_gate::command_is_exempt)
@@ -668,6 +807,108 @@ async fn build_reply_with_session_inner_impl(
         }
     }
 
+    let safety_scope = session_id;
+    let storage_id = explicit_route.as_ref().map(crate::channel_routes::InboundRoute::session_id);
+    let session_id = storage_id.as_deref().unwrap_or(session_id);
+    let prepared_route_session = if let Some(route) = &explicit_route {
+        if !agent.is_some_and(|selected| selected.config.agent.name == route.agent()
+            && selected.config.agent.status.is_operational())
+        {
+            return live_only_notice(owner_refusal.into());
+        }
+        if let Err(refusal) = crate::entry_gate::resolve_and_check(&ctx.home_dir, &reg, route.agent()) {
+            let text = super::failure_notice::entry_refusal_text(ctx, session_id, route.agent(), &turn_id, &refusal).await;
+            return live_only_notice(format!("⚠️ {text}"));
+        }
+        if !route.matches_reply_session(session_id, user_id) {
+            return live_only_notice(owner_refusal.into());
+        }
+        // The registry already guards the exact selected employee here.
+        // The writer fences the route and identity again inside its transaction.
+        let Ok(session) = ctx.session_manager.prepare_inbound_session(&ctx.home_dir, session_id, route).await else {
+            return session_generation_refusal(owner_refusal);
+        };
+        Some(session)
+    } else {
+        None
+    };
+    if let Some(a) = agent {
+        if require_session_owner && explicit_route.is_none()
+            && !ctx
+                .session_manager
+                .session_matches_agent(session_id, &a.config.agent.name)
+                .await
+                .unwrap_or(false)
+        {
+            return live_only_notice(owner_refusal.into());
+        }
+        if let (Some(route), Some(session)) = (&explicit_route, &prepared_route_session) {
+            crate::computer_use_sessions::attended::bind_routed_final_route(
+                source_conversation, session_id, &a.config.agent.name, &turn_id, route,
+                &ctx.home_dir, &session.created_at,
+            );
+        } else {
+            crate::computer_use_sessions::attended::bind_final_route(
+                source_conversation, session_id, &a.config.agent.name, &turn_id,
+            );
+        }
+    }
+    let authorization_generation = match ctx.session_manager.turn_generation(session_id).await {
+        Ok(generation) => generation,
+        Err(e) => {
+            warn!(session_id, error = %e, "turn generation unavailable");
+            return session_generation_refusal(owner_refusal);
+        }
+    };
+    if let Some(a) = agent {
+        if crate::googlechat_inbox::bind_reply_employee(&a.config.agent.name, session_id).is_err() {
+            tracing::warn!(failed = 1, "Google Chat reply identity persistence failed");
+            return "目前無法回覆，請稍後再試。".into();
+        }
+        crate::trigger_route::record_answered_by(crate::trigger_route::AnsweredBy {
+            id: a.config.agent.name.clone(),
+            display_name: crate::trigger_route::display_name(&reg, &a.config.agent.name),
+            via_trigger,
+            session_id: session_id.to_string(),
+        });
+    }
+
+    let _authorization_turn = agent.and_then(|a|
+        crate::google_authorization_requests::turn::register(&ctx.home_dir, &a.config.agent.name,
+            &turn_id, text, session_id, ctx.session_manager.clone(), authorization_generation));
+    if let Some(a) = agent {
+        if let Some(tool) = crate::google_authorization_requests::hinted_tool(text) {
+            crate::google_authorization_requests::turn::missing(
+                &ctx.home_dir, &a.config.agent.name, Some(&turn_id), tool, "not_connected").await;
+            if crate::google_authorization_requests::turn::NOTICE.try_with(|n| n.lock().is_ok_and(|v|v.text.is_some())).unwrap_or(false) {
+                // The host pauses before the model can substitute another account.
+                return live_only_notice(String::new());
+            }
+        }
+    }
+
+    if let Some(a) = agent {
+        info!(
+            "Using agent: {} ({})",
+            a.config.agent.display_name, a.config.agent.name
+        );
+    }
+
+    // Test seam (per-employee channels e2e): stands in for the model turn
+    // after the session bucket is chosen, claiming the session the way the
+    // real turn does so a cross-employee session clash shows up.
+    #[cfg(test)]
+    if let Some(reply) = crate::agent_channels::e2e_seam::answer(
+        ctx,
+        agent.map(|a| a.config.agent.name.as_str()),
+        session_id,
+        &turn_id,
+    )
+    .await
+    {
+        return reply;
+    }
+
     // One owned effective configuration for admission, routing and every
     // runtime leg. The no-responder path already returned above.
     let resolved_turn = match crate::entry_gate::resolve_and_check(&ctx.home_dir, &reg, &agent_id) {
@@ -740,53 +981,6 @@ async fn build_reply_with_session_inner_impl(
         };
 
         return operator_access_refusal(language.as_deref()).to_string();
-    }
-
-    // ── O-4: system-operator routing ────────────────────────────────────
-    // ONLY for an agent explicitly opted in via `[capabilities]
-    // system_operator = true` (the same capability O-0's MCP dispatch gate
-    // requires) — every other agent skips this block entirely, so its reply
-    // path stays byte-identical to before this existed (fail-open by
-    // construction, not by exception handling). Placed after `agent_dir`/
-    // `capabilities` resolve and after the goal-intent precheck above (never
-    // races or overrides it — `os_operator::decide` returns `Continue` for
-    // anything the goal-intent path should keep owning).
-    //
-    // `ShortCircuit` returns immediately: clarify/pending/rejected replies
-    // are produced WITHOUT ever reaching the LLM, so a destructive intent
-    // structurally cannot be auto-executed by this turn. `Guide` instead
-    // carries a hint into the system prompt built further below (search
-    // `operator_guide_hint`) — the model still has to make the actual tool
-    // call, which still passes through every existing MCP gate unchanged.
-    let mut operator_guide_hint: Option<String> = None;
-    if capabilities
-        .as_ref()
-        .map(|c| c.system_operator)
-        .unwrap_or(false)
-    {
-        let os_intent_result =
-            crate::os_intent::route_os_intent(&ctx.home_dir, agent_dir.as_deref(), text).await;
-        match crate::os_operator::decide(&os_intent_result) {
-            crate::os_operator::OperatorAction::ShortCircuit(reply) => {
-                crate::os_operator::audit_operator_decision(
-                    &ctx.home_dir,
-                    &agent_id,
-                    text,
-                    &os_intent_result,
-                );
-                return reply;
-            }
-            crate::os_operator::OperatorAction::Guide { hint, .. } => {
-                crate::os_operator::audit_operator_decision(
-                    &ctx.home_dir,
-                    &agent_id,
-                    text,
-                    &os_intent_result,
-                );
-                operator_guide_hint = Some(hint);
-            }
-            crate::os_operator::OperatorAction::Continue => {}
-        }
     }
 
     // G1: the agent's `[model] account_pool` narrows the rotator candidate set
@@ -944,7 +1138,7 @@ async fn build_reply_with_session_inner_impl(
     if let Some(ref failsafe) = ctx.failsafe {
         // Check global halt first
         let global_level = failsafe.get_level("__global__").await;
-        let scope_level = failsafe.get_level(session_id).await;
+        let scope_level = failsafe.get_level(safety_scope).await;
         let effective_level = std::cmp::max(global_level, scope_level);
 
         use duduclaw_security::failsafe::FailsafeLevel;
@@ -1094,12 +1288,16 @@ async fn build_reply_with_session_inner_impl(
     // instead of being dropped silently. RM-191: a verified member in their
     // own conversation may paste code-call syntax (`super::input_guard_gate`);
     // every other sender is scanned strictly.
+    let trust = super::input_guard_gate::live_inbound_guard_trust_for_turn(
+        ctx, session_id, user_id, &agent_id,
+        explicit_route.as_ref().map(|route| (route, source_conversation)),
+    ).await;
     let scan = duduclaw_security::input_guard::scan_input_with_audit_in(
         text,
         duduclaw_security::input_guard::DEFAULT_BLOCK_THRESHOLD,
         &ctx.home_dir,
         &agent_id,
-        super::input_guard_gate::inbound_guard_trust_for_turn(session_id, user_id, &agent_id),
+        trust,
         &duduclaw_security::input_guard::InjectionAuditContext {
             session_id,
             turn_id: &turn_id,
@@ -1122,6 +1320,85 @@ async fn build_reply_with_session_inner_impl(
         return live_only_notice(super::input_guard_gate::blocked_notice(&scan.matched_rules, language.as_deref(), public));
     }
 
+    // Establish the conversation incarnation before minting user-input tokens.
+    // Records where this conversation comes from (first stamp wins).
+    // RM-173 race guard: bind this turn's writes to the row it starts in —
+    // its `created_at`, returned by the same transaction that created or
+    // loaded the row, so no `/new` can slip in between. A `/new` while the
+    // turn runs moves that row away; the reply must then be dropped, not
+    // written into (or recreate) the fresh conversation.
+    let session = if let (Some(route), Some(session)) = (&explicit_route, prepared_route_session) {
+        if !route
+            .session_current(ctx, session_id, &session.created_at)
+            .await
+        {
+            return session_generation_refusal(owner_refusal);
+        }
+        Ok(session)
+    } else {
+        crate::session_origin::ensure_turn_session(session_mgr, session_id, &agent_id).await
+    };
+    let turn_generation = match session {
+        Ok(session) => session.created_at,
+        Err(e) => {
+            warn!(session_id, error = %e, "turn session not ensured");
+            return session_generation_refusal(owner_refusal);
+        }
+    };
+    if let Some(route) = &explicit_route {
+        if !crate::ccr_runtime::capture_delivery_guards(crate::channel_routes::session_delivery_lease(
+            &ctx.home_dir, route.clone(), session_id, &turn_generation,
+        )).await {
+            return session_generation_refusal(owner_refusal);
+        }
+        crate::channel_routes::bind_turn_status(route, session_id, &turn_generation);
+    }
+    // The WebChat staged-reply fallback binds its write to the same generation.
+    super::record_turn_generation(Some(&turn_generation));
+    crate::google_authorization_requests::turn::bind_generation(
+        &ctx.home_dir, &agent_id, &turn_id, Some(turn_generation.clone()));
+
+    // ── O-4: system-operator routing ────────────────────────────────────
+    // ONLY for an agent explicitly opted in via `[capabilities]
+    // system_operator = true` (the same capability O-0's MCP dispatch gate
+    // requires). Its classifier can use a utility model, so run it after
+    // establishing the session generation and before appending turn messages.
+    //
+    // `ShortCircuit` returns before the reply model. `Guide` instead
+    // carries a hint into the system prompt built further below (search
+    // `operator_guide_hint`) — the model still has to make the actual tool
+    // call, which still passes through every existing MCP gate unchanged.
+    let mut operator_guide_hint: Option<String> = None;
+    if capabilities
+        .as_ref()
+        .map(|c| c.system_operator)
+        .unwrap_or(false)
+    {
+        let os_intent_result =
+            crate::os_intent::route_os_intent(&ctx.home_dir, agent_dir.as_deref(), text).await;
+        match crate::os_operator::decide(&os_intent_result) {
+            crate::os_operator::OperatorAction::ShortCircuit(reply) => {
+                crate::os_operator::audit_operator_decision(
+                    &ctx.home_dir,
+                    &agent_id,
+                    text,
+                    &os_intent_result,
+                );
+                return reply;
+            }
+            crate::os_operator::OperatorAction::Guide { hint, .. } => {
+                crate::os_operator::audit_operator_decision(
+                    &ctx.home_dir,
+                    &agent_id,
+                    text,
+                    &os_intent_result,
+                );
+                operator_guide_hint = Some(hint);
+            }
+            crate::os_operator::OperatorAction::Continue => {}
+        }
+    }
+
     crate::line::attach_credential_holder(&ctx.home_dir, &agent_id).await;
     let credential_source = format!("{session_id}:pending:{}", uuid::Uuid::new_v4().simple());
     let credential_sender = crate::credential_ledger::chat_principal(session_id, user_id);
@@ -1130,41 +1407,8 @@ async fn build_reply_with_session_inner_impl(
     ).await;
     let text = credential_text.as_str();
 
-    // Establish the conversation incarnation before minting user-input tokens.
-    // Records where this conversation comes from (first stamp wins).
-    // RM-173 race guard: bind this turn's writes to the row it starts in —
-    // its `created_at`, returned by the same transaction that created or
-    // loaded the row, so no `/new` can slip in between. A `/new` while the
-    // turn runs moves that row away; the reply must then be dropped, not
-    // written into (or recreate) the fresh conversation.
-    let mut redaction_incarnation_verified = true;
-    let turn_generation: Option<String> =
-        match crate::session_origin::ensure_turn_session(session_mgr, session_id, &agent_id).await {
-            Ok(session) => Some(session.created_at),
-            Err(e) => {
-                redaction_incarnation_verified = false;
-                warn!(session_id, error = %e, "turn session not ensured");
-                // Previous fallback: read the row's identity separately.
-                // `Some("")` (no row) never matches; a read error (`None`)
-                // falls back to the unbound write rather than losing the reply.
-                match session_mgr.turn_generation(session_id).await {
-                    Ok(generation) => Some(generation.unwrap_or_default()),
-                    Err(e) => {
-                        warn!(session_id, error = %e, "turn generation unavailable; reply persist is unbound");
-                        None
-                    }
-                }
-            }
-        };
-    // The WebChat staged-reply fallback (`GuardedReply::persist_webchat`)
-    // binds its write to the same generation.
-    super::record_turn_generation(turn_generation.as_deref());
-    crate::google_authorization_requests::turn::bind_generation(
-        &ctx.home_dir,&agent_id,&turn_id,turn_generation.clone());
-
     let redaction_turn = crate::redaction_authority::register(
-        &ctx.home_dir, &agent_id, &turn_id, session_id,
-        turn_generation.as_deref().filter(|_| redaction_incarnation_verified),
+        &ctx.home_dir, &agent_id, &turn_id, session_id, Some(&turn_generation),
         ctx.session_manager.clone(),
     );
     let input_authority = redaction_turn.as_ref().map(|turn| turn.authority());
@@ -1250,18 +1494,11 @@ async fn build_reply_with_session_inner_impl(
                             "timestamp": chrono::Utc::now().to_rfc3339(),
                         });
                         duduclaw_security::credential_detect::mask_json(&mut audit_entry);
-                        if let Ok(audit_line) = serde_json::to_string(&audit_entry) {
-                            let audit_path = ctx.home_dir.join("skill_extraction_audit.jsonl");
-                            if let Ok(mut f) = tokio::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&audit_path)
-                                .await
-                            {
-                                use tokio::io::AsyncWriteExt;
-                                let _ = f.write_all(format!("{audit_line}\n").as_bytes()).await;
-                            }
-                        }
+                        write_reply_log(
+                            ctx.home_dir.join("skill_extraction_audit.jsonl"),
+                            audit_entry.to_string(),
+                        )
+                        .await;
                     }
                 }
                 debug!(
@@ -1325,7 +1562,7 @@ async fn build_reply_with_session_inner_impl(
     let mut user_message_id = None;
     if let Some(answer) = owner_answer {
         let client_id = history_rows.first().and_then(|(id, _)| id.as_deref());
-        match answer.record(ctx, session_id, &agent_id, turn_generation.as_deref(), client_id).await {
+        match answer.record(ctx, session_id, &agent_id, Some(turn_generation.as_str()), client_id).await {
             Ok((id, prompt)) => { user_message_id = Some(id); owner_answer_prompt = Some(prompt); history_rows.clear(); }
             Err(_) => return live_only_notice(crate::owner_ask::chat::REFUSED.into()),
         }
@@ -1333,7 +1570,7 @@ async fn build_reply_with_session_inner_impl(
     for (msg_id, row) in history_rows {
         match session_mgr.append_delivery_message_in(
             session_id, "user", &row, estimate_tokens(&row), msg_id.as_deref(), false,
-            turn_generation.as_deref(),
+            Some(turn_generation.as_str()),
         ).await {
             Ok(id) => {
                 if user_message_id.is_none() { user_message_id = Some(id); }
@@ -1351,11 +1588,11 @@ async fn build_reply_with_session_inner_impl(
     }
     if let Some(id) = user_message_id {
         crate::member_thread::record_turn(&ctx.home_dir, session_mgr, session_id, &agent_id,
-            user_id, id, turn_generation.as_deref()).await;
+            user_id, id, Some(turn_generation.as_str())).await;
+        crate::owner_ask::routed::observe_turn(&ctx.home_dir, session_id, &agent_id,
+            Some(turn_generation.as_str())).await;
         crate::member_thread::live::changed(&ctx.home_dir, session_mgr, session_id).await;
-        if let Some(generation) = turn_generation.as_deref() {
-            super::bind_failure_session(session_id, generation, &agent_id);
-        }
+        super::bind_failure_session(session_id, &turn_generation, &agent_id);
         let _ = super::WEBCHAT_TURN_DELIVERY.try_with(|turn| turn.accepted.try_send((session_id.to_owned(), id)));
         crate::credential_ledger::bind_message(&ctx.home_dir, &credential_source, session_id, id);
         if let Ok(user) = crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL.try_with(Clone::clone) {
@@ -1385,19 +1622,27 @@ async fn build_reply_with_session_inner_impl(
     //
     // Async summaries belong in system context, never a forged assistant turn.
     let mut native_thread = super::history::ThreadMerge::unavailable();
-    let (compression_summary, async_summary, conversation_history) = match session_mgr.history_snapshot(session_id).await {
-        Ok(snapshot) => {
-            let (summary, history) = crate::session_summarizer::session_history(
-                session_id, &snapshot.messages, &snapshot.rolling_summary, snapshot.summarized_through_turn);
-            let mut thread = super::history::thread_history(&ctx.home_dir, session_mgr,
-                session_id, &agent_id, user_id, &snapshot, &history).await;
-            let history = thread.history.take().unwrap_or(history);
-            native_thread = thread;
-            (snapshot.compression_summary, summary, history)
-        }
-        Err(e) => {
-            warn!("Failed to load session history snapshot: {e}");
-            (String::new(), String::new(), vec![])
+    let (compression_summary, async_summary, conversation_history) = if let Some(history) =
+        crate::googlechat::public_thread::current_history(session_id, &agent_id)
+    {
+        // A group turn can reuse only the provider-visible conversation.
+        // Do not carry private session summaries or native resume across members.
+        (String::new(), String::new(), history)
+    } else {
+        match session_mgr.history_snapshot(session_id).await {
+            Ok(snapshot) => {
+                let (summary, history) = crate::session_summarizer::session_history(
+                    session_id, &snapshot.messages, &snapshot.rolling_summary, snapshot.summarized_through_turn);
+                let mut thread = super::history::thread_history(&ctx.home_dir, session_mgr,
+                    session_id, &agent_id, user_id, &snapshot, &history).await;
+                let history = thread.history.take().unwrap_or(history);
+                native_thread = thread;
+                (snapshot.compression_summary, summary, history)
+            }
+            Err(e) => {
+                warn!("Failed to load session history snapshot: {e}");
+                (String::new(), String::new(), vec![])
+            }
         }
     };
     let conversation_history = crate::runtime::cap_conversation_history(&conversation_history);
@@ -1405,8 +1650,13 @@ async fn build_reply_with_session_inner_impl(
 
     // ── Instruction Pinning: load + accumulate ──
     // Pinned instructions survive session compression (stored on sessions table).
+    // A routed turn stores pins in its local bucket, but the trusted DM
+    // attestation names the provider conversation matched at admission.
+    let pin_is_private = explicit_route.as_ref().map_or(is_private, |route| {
+        crate::ccr_runtime::attests_one_to_one(route.conversation(), user_id)
+    });
     let pin_enabled = crate::runtime_config::pinned_task_enabled(&ctx.home_dir, agent_dir.as_deref());
-    let mut pinned = if pin_enabled && is_private {
+    let mut pinned = if pin_enabled && pin_is_private {
         session_mgr.load_pinned_task(session_id).await
     } else {
         Ok((String::new(), false))
@@ -1420,7 +1670,7 @@ async fn build_reply_with_session_inner_impl(
     // Clarification accumulation: if agent asked a question last turn and user
     // is now answering, append the answer to pinned instructions.
     // v1.83.0: private sessions only — in a group any member could append.
-    if should_append_clarification(is_private, has_history, !pinned.is_empty()) {
+    if should_append_clarification(pin_is_private, has_history, !pinned.is_empty()) {
         if let Some(last_assistant) = conversation_history
             .iter()
             .rev()
@@ -1837,7 +2087,7 @@ async fn build_reply_with_session_inner_impl(
             warn!(session_id, error = %e, "redaction of system prompt failed — turn stopped");
             super::health::receive(ctx, &agent_id, session_id).await;
             super::health::mark(&agent_id, Some("gate_refused"));
-            super::persist_failure_notice(ctx, session_id, &agent_id, &turn_id, TurnFailureReason::SafetyGate, turn_generation.as_deref()).await;
+            super::persist_failure_notice(ctx, session_id, &agent_id, &turn_id, TurnFailureReason::SafetyGate, Some(turn_generation.as_str())).await;
             return REDACTION_FAILED_REPLY.to_string();
         }
     };
@@ -1920,7 +2170,7 @@ async fn build_reply_with_session_inner_impl(
     if let Some(direct) = turn_knowledge.direct_reply.clone() {
         if !super::webchat_commit_allowed(&agent_id).await { return String::new(); }
         match super::append_turn_assistant(
-            session_mgr, session_id, &direct, estimate_tokens(&direct), turn_generation.as_deref(),
+            session_mgr, session_id, &direct, estimate_tokens(&direct), Some(turn_generation.as_str()),
         )
         .await
         {
@@ -2005,7 +2255,7 @@ async fn build_reply_with_session_inner_impl(
         Some(dir) if non_claude.is_some() => Some(crate::native_sessions::chat::prepare(
             crate::native_sessions::chat::ChatTurn {
                 home: &ctx.home_dir, agent_dir: dir, agent_id: &agent_id, session: session_id,
-                generation: turn_generation.as_deref(), user_message_id,
+                generation: Some(turn_generation.as_str()), user_message_id,
                 runtime: runtime_settings.provider, model: &model, system: &full_system_prompt,
                 current: &effective_message, layout: prompt_layout.as_deref(), compressed: compression_info.compressed,
             }, session_mgr, &native_thread).await),
@@ -2336,7 +2586,8 @@ async fn build_reply_with_session_inner_impl(
         None if is_channel_session => {
             // The delivery address is the conversation, never the employee
             // bucket (`#agent:`); an own-bot turn also names its bot (B11).
-            let reply_channel = duduclaw_core::session_conversation(session_id).to_string();
+            let reply_channel = explicit_route.as_ref().map(|route| route.conversation())
+                .unwrap_or_else(|| duduclaw_core::session_conversation(session_id)).to_owned();
             if own_bot {
                 crate::claude_runner::REPLY_CHANNEL
                     .scope(
@@ -2372,12 +2623,11 @@ async fn build_reply_with_session_inner_impl(
         }
         Err(error) => {
             let diagnostic=error.audit();
-            let log_line=format!("[{}] reply runtime failure: {diagnostic}\n",chrono::Utc::now());
-            let _ = tokio::fs::OpenOptions::new().create(true).append(true)
-                .open(ctx.home_dir.join("debug.log")).await.map(|mut file| {
-                    use tokio::io::AsyncWriteExt;
-                    tokio::spawn(async move { let _=file.write_all(duduclaw_security::credential_detect::mask(&log_line).as_bytes()).await; });
-                });
+            let log_line = format!("[{}] reply runtime failure: {diagnostic}", chrono::Utc::now());
+            tokio::spawn(write_reply_log(
+                ctx.home_dir.join("debug.log"),
+                duduclaw_security::credential_detect::mask(&log_line),
+            ));
             warn!(diagnostic=%diagnostic,"Reply runtime unavailable");
             last_cli_error=Some(error);
             None
@@ -2518,18 +2768,11 @@ async fn build_reply_with_session_inner_impl(
                     }
                     Err(e) => {
                         let diagnostic = ReplyFailure::simple(ReplyOrigin::AnthropicApi,e.clone()).audit();
-                        let log_line = format!("[{}] direct API failure: {diagnostic}\n", chrono::Utc::now());
-                        let _ = tokio::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(ctx.home_dir.join("debug.log"))
-                            .await
-                            .map(|mut f| {
-                                use tokio::io::AsyncWriteExt;
-                                tokio::spawn(async move {
-                                    let _ = f.write_all(duduclaw_security::credential_detect::mask(&log_line).as_bytes()).await;
-                                });
-                            });
+                        let log_line = format!("[{}] direct API failure: {diagnostic}", chrono::Utc::now());
+                        tokio::spawn(write_reply_log(
+                            ctx.home_dir.join("debug.log"),
+                            duduclaw_security::credential_detect::mask(&log_line),
+                        ));
                         warn!(diagnostic=%diagnostic,"Direct API unavailable");
                         // Only overwrite if we don't already have a more specific CLI error.
                         if let Some(primary)=last_cli_error.as_mut() {
@@ -2556,7 +2799,7 @@ async fn build_reply_with_session_inner_impl(
     crate::pending_items::finish_turn(&ctx.home_dir, session_id, user_id, &agent_id, &turn_id);
 
     match crate::owner_ask::chat::finish_turn(ctx, session_id, &agent_id, &turn_id,
-        turn_generation.as_deref(), super::WEBCHAT_TURN_DELIVERY.try_with(|_| ()).is_ok()
+        Some(turn_generation.as_str()), super::WEBCHAT_TURN_DELIVERY.try_with(|_| ()).is_ok()
             || crate::owner_ask::chat::rpc_turn()).await {
         Ok(Some((id, question))) => {
             super::record_turn_assistant_message(session_id, id);
@@ -2700,7 +2943,7 @@ async fn build_reply_with_session_inner_impl(
         // it tombstoned until final publication; refusal scrubs its content,
         // and even a failed scrub cannot expose it in history.
         match super::append_turn_assistant(
-            session_mgr, session_id, &reply, reply_tokens, turn_generation.as_deref(),
+            session_mgr, session_id, &reply, reply_tokens, Some(turn_generation.as_str()),
         )
         .await
         {
@@ -3076,7 +3319,7 @@ async fn build_reply_with_session_inner_impl(
         // utility runtime (same as compression).
         // Pinned instructions persist across turns and survive compression.
         // v1.83.0: only in a 1:1 private session; existing group pins are left as-is (no migration).
-        if pin_enabled && should_extract_first_turn_pin(is_private, !pin_extraction_due) {
+        if pin_enabled && should_extract_first_turn_pin(pin_is_private, !pin_extraction_due) {
             let sm = ctx.session_manager.clone();
             let sid = session_id.to_string();
             let user_text = duduclaw_security::credential_detect::mask(&sanitized_text);
@@ -3085,8 +3328,7 @@ async fn build_reply_with_session_inner_impl(
             let agent_for_pin = agent_id.clone();
             // v1.83.0: bind the write to the incarnation this turn ran in
             // (`created_at`); a `/new` meanwhile makes the result stale.
-            // No generation (`None`) ⇒ "" never matches ⇒ not written.
-            let pin_generation = turn_generation.clone().unwrap_or_default();
+            let pin_generation = turn_generation.clone();
             tokio::spawn(async move {
                 let memory_language = crate::prompt_identity::resolve_memory_language_for_id(&home, &agent_for_pin).await;
                 let language_rule = crate::prompt_identity::memory_prompt_language(memory_language.as_deref(), &user_text);
@@ -3629,26 +3871,11 @@ async fn build_reply_with_session_inner_impl(
                                     "channel": "skill_synthesis",
                                     "timestamp": chrono::Utc::now().to_rfc3339(),
                                 });
-                                let feedback_path = home_for_pred.join("feedback.jsonl");
-                                let feedback_clone = feedback_path.clone();
                                 duduclaw_security::credential_detect::mask_json(&mut signal);
-                                let signal_str = signal.to_string();
-                                // Non-blocking write to avoid stalling async runtime
-                                tokio::task::spawn_blocking(move || {
-                                    use std::io::Write;
-                                    if let Err(e) = std::fs::OpenOptions::new()
-                                        .create(true)
-                                        .append(true)
-                                        .open(&feedback_clone)
-                                        .and_then(|mut f| writeln!(f, "{}", signal_str))
-                                    {
-                                        tracing::warn!(
-                                            path = %feedback_clone.display(),
-                                            error = %e,
-                                            "Failed to write synthesis trigger to feedback.jsonl"
-                                        );
-                                    }
-                                });
+                                tokio::spawn(write_reply_log(
+                                    home_for_pred.join("feedback.jsonl"),
+                                    signal.to_string(),
+                                ));
 
                                 // Mark topic as pending to prevent re-triggering during
                                 // async synthesis. The follow-through below calls
@@ -4445,7 +4672,7 @@ async fn build_reply_with_session_inner_impl(
     let partial_saved = if !super::assembly::public_session(session_id) {
         if let Some(outcome) = crate::work_outcome::WorkOutcome::decode(&failure) {
             let partial = duduclaw_core::think_tags::strip_reasoning_prefix(outcome.partial());
-            super::failure_notice::persist_work_partial(ctx, session_id, &agent_id, &partial, turn_generation.as_deref()).await
+            super::failure_notice::persist_work_partial(ctx, session_id, &agent_id, &partial, Some(turn_generation.as_str())).await
         } else { false }
     } else { false };
     let reason_code = failure.reason_code();
@@ -4460,7 +4687,7 @@ async fn build_reply_with_session_inner_impl(
             })))
         .flatten();
     let persist = super::failure_notice::FAILURE_DETAILS.scope((reason_code, crate::work_outcome::WorkOutcome::decode(&failure)),
-        super::persist_failure_notice(ctx, session_id, &agent_id, &turn_id, notice_reason, turn_generation.as_deref()));
+        super::persist_failure_notice(ctx, session_id, &agent_id, &turn_id, notice_reason, Some(turn_generation.as_str())));
     match shown_gate_text {
         Some(text) => super::failure_notice::FAILURE_SHOWN_TEXT.scope(text, persist).await,
         None => persist.await,
@@ -4993,7 +5220,13 @@ pub(crate) async fn resolve_fallback_agent_in<'r>(
         timestamp: chrono::Utc::now(),
         agent_id: None,
     };
-    if let Some(resolved) = AgentResolver::new(reg).resolve(&msg) {
+    let resolver = AgentResolver::new(reg);
+    let resolved = if crate::channel_settings::VALID_CHANNEL_TYPES.contains(&msg.channel.as_str()) {
+        resolver.resolve_messaging_default(&msg).ok()?
+    } else {
+        resolver.resolve(&msg)
+    };
+    if let Some(resolved) = resolved {
         return Some(resolved);
     }
     // Fallback: config.toml default_agent → main_agent()
@@ -5152,7 +5385,7 @@ mod released_repro_source_tests {
     #[test]
     fn rm182_group_sessions_never_read_pinned_tasks() {
         let source = shipped_source();
-        assert!(source.contains("let mut pinned = if pin_enabled && is_private {"),
+        assert!(source.contains("let mut pinned = if pin_enabled && pin_is_private {"),
             "pin loading must be gated by the same one-to-one predicate as extraction");
         assert!(!source.contains("let mut pinned = session_mgr.get_pinned(session_id)"));
     }
@@ -5174,8 +5407,8 @@ mod released_repro_source_tests {
     #[test]
     fn rm182_off_guards_both_loading_and_first_message_extraction() {
         let source = shipped_source();
-        assert!(source.contains("let mut pinned = if pin_enabled && is_private {"));
-        assert!(source.contains("if pin_enabled && should_extract_first_turn_pin(is_private, !pin_extraction_due)"));
+        assert!(source.contains("let mut pinned = if pin_enabled && pin_is_private {"));
+        assert!(source.contains("if pin_enabled && should_extract_first_turn_pin(pin_is_private, !pin_extraction_due)"));
         assert!(source.contains("if !crate::runtime_config::pinned_task_enabled(&home, agent_dir_for_pin.as_deref())"));
     }
 
@@ -5222,7 +5455,7 @@ mod released_repro_source_tests {
         assert!(!allow(true, false, true));
         assert!(!allow(true, true, false));
         let source = shipped_source();
-        assert!(source.contains("if should_append_clarification(is_private, has_history, !pinned.is_empty())"));
+        assert!(source.contains("if should_append_clarification(pin_is_private, has_history, !pinned.is_empty())"));
         assert!(source.contains("- [confirmation] {answer_snippet}"));
     }
 
@@ -5253,7 +5486,7 @@ mod released_repro_source_tests {
         // Exactly one detached pin extraction, and it sits under the predicate.
         assert_eq!(source.matches("Extract the core task instructions from this user message.").count(), 1);
         assert_eq!(source.matches("sm.set_pinned_if_unchanged(").count(), 1);
-        assert!(source.contains("if pin_enabled && should_extract_first_turn_pin(is_private, !pin_extraction_due)"));
+        assert!(source.contains("if pin_enabled && should_extract_first_turn_pin(pin_is_private, !pin_extraction_due)"));
         assert!(source.contains("crate::memory_reference::validate_pinned_task(&extracted).is_none()"));
         assert!(source.contains("sm.set_pinned_if_unchanged(&sid, &extracted, &pin_generation)"));
     }
@@ -5298,12 +5531,42 @@ mod turn_snapshot_tests {
                 let hook = Box::new(move |snapshot: &crate::entry_gate::ResolvedTurnConfig| {
                     assert_eq!(snapshot.runtime_settings.provider, RuntimeType::Codex);
                     assert_eq!(snapshot.model, "gpt-5.4");
-                    std::fs::write(&snapshot.config_path, replacement).unwrap();
+                    if replacement == "[runtime" {
+                        std::fs::write(&snapshot.config_path, replacement).unwrap();
+                    } else {
+                        let raw = std::fs::read_to_string(&snapshot.config_path).unwrap();
+                        let mut profile: toml::Table = toml::from_str(&raw).unwrap();
+                        let mut changes: toml::Table = toml::from_str(replacement).unwrap();
+                        let preferred = changes["model"]["preferred"].clone();
+                        profile.get_mut("model").unwrap().as_table_mut().unwrap()
+                            .insert("preferred".into(), preferred);
+                        match changes.remove("runtime") {
+                            Some(runtime) => {
+                                profile.get_mut("runtime").unwrap().as_table_mut().unwrap()
+                                    .insert("provider".into(), runtime["provider"].clone());
+                            }
+                            None => { profile.remove("runtime"); }
+                        }
+                        std::fs::write(&snapshot.config_path, toml::to_string(&profile).unwrap())
+                            .unwrap();
+                    }
                     observed.store(true, std::sync::atomic::Ordering::SeqCst);
                 });
-                let reply = AFTER_ENTRY_SNAPSHOT.scope(hook,
-                    build_reply_for_agent("hello", &ctx, "worker", "discord:snapshot", "owned-user", None),
+                let sid = "discord:4100";
+                let route = super::super::entry_gate_test_helpers::bind_and_require_fixture_route(
+                    &ctx, "discord", "snapshot-app", sid, "owned-user", "worker",
                 ).await;
+                let guarded = AFTER_ENTRY_SNAPSHOT.scope(hook,
+                    crate::channel_routes::scope(Some(route),
+                        super::super::build_guarded_reply_for_agent("hello", &ctx, "worker", sid, "owned-user", None),
+                    ),
+                ).await;
+                if replacement == "[runtime" {
+                    assert!(!guarded.still_valid().await, "unreadable live profile revoked delivery");
+                } else {
+                    assert!(guarded.still_valid().await);
+                }
+                let reply = &guarded.text;
                 assert!(mutated.load(std::sync::atomic::Ordering::SeqCst));
                 assert_eq!(spy.counts(), [0, 0]);
                 let calls = calls.lock().unwrap();

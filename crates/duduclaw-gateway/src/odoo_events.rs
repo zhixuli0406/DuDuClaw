@@ -11,7 +11,10 @@
 //! Operators could configure event synchronisation and get nothing. This
 //! module is the missing half.
 //!
-//! ## Two transports, one event
+//! The separate assignment route /webhook/odoo/assignee and its private
+//! poll scanner never publish ordinary events or read the broadcast bus.
+//!
+//! ## Ordinary events
 //!
 //! - **Polling** (`config.toml [odoo] poll_enabled`, default **off**): one
 //!   background task per gateway. Every `poll_interval_seconds` it asks Odoo
@@ -55,6 +58,7 @@ use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use duduclaw_odoo::connector::IoAuthority;
 use duduclaw_odoo::{OdooConfig, OdooConnector};
 use duduclaw_odoo::events::{OdooEvent, PollTracker, WebhookPayload, classify_event, dedup_events};
 use serde_json::{Value, json};
@@ -63,6 +67,8 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::autopilot_engine::AutopilotEvent;
+pub mod assignee;
+mod assignment_webhook;
 
 /// Largest webhook body accepted. Odoo automated actions post a single record;
 /// 256 KiB is generous and bounds the JSON parse.
@@ -84,11 +90,8 @@ const POLL_FIELDS: &[&str] = &[
     "partner_id",
 ];
 
-/// How long a `(event_type, model, record_id)` stays de-duplicated. The
-/// poll cutoff is deliberately sampled *before* the query (see
-/// `PollTracker::poll_model`), so the same record legitimately re-appears in
-/// the next window; this window is what keeps that overlap from becoming a
-/// duplicate event.
+/// How long a `(event_type, model, record_id)` stays de-duplicated.
+/// Distinct writes to one record can classify as the same business event.
 const DEDUP_HOURS: u32 = 1;
 
 /// Floor on the polling interval, mirroring the dashboard's own clamp
@@ -105,52 +108,50 @@ const POLL_MODELS_MAX: usize = 50;
 /// Read `config.toml [odoo]` from `home_dir`. Missing / malformed ⇒ default
 /// (which is *not* configured, so every caller below no-ops).
 pub fn load_odoo_config(home_dir: &Path) -> OdooConfig {
-    let Ok(raw) = std::fs::read_to_string(home_dir.join("config.toml")) else {
-        return OdooConfig::default();
-    };
-    let Ok(table) = raw.parse::<toml::Table>() else {
-        return OdooConfig::default();
-    };
-    OdooConfig::from_toml(&table)
+    read_config_table(home_dir)
+        .as_ref()
+        .map(OdooConfig::from_toml)
+        .unwrap_or_default()
 }
 
-/// Resolve the Odoo credential (api key or password, per `auth_method`) the
-/// same way `handlers::resolve_odoo_credential` does, but as a free function
-/// over `home_dir` so the poll task needs no handler.
-///
-/// Returns `None` rather than the ciphertext when decryption fails — a
-/// `secret://` reference or an undecryptable blob must never be sent to Odoo
-/// as if it were the credential.
+fn read_config_table(home_dir: &Path) -> Option<toml::Table> {
+    std::fs::read_to_string(home_dir.join("config.toml"))
+        .ok()?
+        .parse()
+        .ok()
+}
+
+/// Resolve the Odoo credential (API key or password, per auth_method).
+/// A missing or undecryptable credential is never used on the network.
 pub(crate) async fn resolve_credential(home_dir: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(home_dir.join("config.toml")).ok()?;
-    let table = raw.parse::<toml::Table>().ok()?;
-    let auth_method = table
-        .get("odoo")
-        .and_then(|v| v.as_table())
-        .and_then(|t| t.get("auth_method"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("api_key");
-    let field_base = if auth_method == "password" {
-        "password"
-    } else {
-        "api_key"
-    };
-    crate::config_crypto::decrypt_config_field_async(&table, "odoo", field_base, home_dir)
+    let table = read_config_table(home_dir)?;
+    let config = OdooConfig::from_toml(&table);
+    resolve_snapshot_credential(home_dir, &table, &config).await
+}
+
+async fn resolve_snapshot_credential(
+    home_dir: &Path,
+    table: &toml::Table,
+    config: &OdooConfig,
+) -> Option<String> {
+    let (field_base, _) = config.credential_fields().ok()?;
+    crate::config_crypto::decrypt_config_field_async(table, "odoo", field_base, home_dir)
         .await
-        .map(|s| s.expose().to_string())
-        .filter(|s| !s.is_empty())
+        .map(|secret| secret.expose().to_string())
+        .filter(|secret| !secret.is_empty())
+}
+
+fn poll_io_authority(home_dir: PathBuf, section: toml::Value) -> IoAuthority {
+    Arc::new(move || {
+        read_config_table(&home_dir)
+            .is_some_and(|table| table.get("odoo") == Some(&section))
+    })
 }
 
 /// Resolve the webhook shared secret (`[odoo] webhook_secret_enc`, falling
 /// back to the plaintext twin). Empty ⇒ the webhook must refuse everything.
-async fn resolve_webhook_secret(home_dir: &Path) -> String {
-    let Ok(raw) = std::fs::read_to_string(home_dir.join("config.toml")) else {
-        return String::new();
-    };
-    let Ok(table) = raw.parse::<toml::Table>() else {
-        return String::new();
-    };
-    crate::config_crypto::decrypt_config_field_async(&table, "odoo", "webhook_secret", home_dir)
+async fn resolve_webhook_secret(home_dir: &Path, table: &toml::Table) -> String {
+    crate::config_crypto::decrypt_config_field_async(table, "odoo", "webhook_secret", home_dir)
         .await
         .map(|s| s.expose().to_string())
         .unwrap_or_default()
@@ -220,7 +221,8 @@ struct OdooWebhookState {
     tx: broadcast::Sender<AutopilotEvent>,
 }
 
-/// Mount `POST /webhook/odoo`.
+/// Separate HTTP obligations. Only the assignment sender retries private
+/// admission. The ordinary sender never waits for or republishes on its behalf.
 ///
 /// Always mounted; the handler self-gates on `[odoo] webhook_enabled` and
 /// 404s while off, so a stock install exposes nothing and leaks no evidence
@@ -228,6 +230,7 @@ struct OdooWebhookState {
 pub fn router(home_dir: PathBuf, tx: broadcast::Sender<AutopilotEvent>) -> Router {
     Router::new()
         .route("/webhook/odoo", post(webhook_handler))
+        .route("/webhook/odoo/assignee", post(assignment_webhook::handle))
         .layer(DefaultBodyLimit::max(WEBHOOK_MAX_BYTES))
         .with_state(OdooWebhookState { home_dir, tx })
 }
@@ -272,46 +275,56 @@ pub fn decide_webhook(enabled: bool, expected_secret: &str, body: &str) -> Webho
     }
 }
 
-async fn webhook_handler(State(state): State<OdooWebhookState>, body: String) -> Response {
-    let enabled = webhook_enabled(&state.home_dir);
-    // Resolving the secret is skipped entirely while disabled — no decryption
-    // work, no keyfile touch, for a route that is 404 anyway.
+// Both routes use the same secret and revalidate the exact configuration
+// snapshot. Authentication does not confer assignment authority.
+async fn verified_webhook(home: &Path, body: &str) -> Result<(Box<OdooEvent>, toml::Table), Response> {
+    let table = read_config_table(home).unwrap_or_default();
+    let enabled = OdooConfig::from_toml(&table).webhook_enabled;
     let expected = if enabled {
-        resolve_webhook_secret(&state.home_dir).await
+        resolve_webhook_secret(home, &table).await
     } else {
         String::new()
     };
-    match decide_webhook(enabled, &expected, &body) {
-        WebhookOutcome::Disabled => StatusCode::NOT_FOUND.into_response(),
-        WebhookOutcome::Malformed => (
+    match decide_webhook(enabled, &expected, body) {
+        WebhookOutcome::Disabled => Err(StatusCode::NOT_FOUND.into_response()),
+        WebhookOutcome::Malformed => Err((
             StatusCode::BAD_REQUEST,
             axum::Json(json!({ "ok": false, "error": "malformed payload" })),
-        )
-            .into_response(),
+        ).into_response()),
         WebhookOutcome::Unauthorized(reason) => {
             warn!(reason = %reason, "odoo webhook rejected");
-            (
+            Err((
                 StatusCode::UNAUTHORIZED,
                 axum::Json(json!({ "ok": false, "error": "unauthorized" })),
-            )
-                .into_response()
+            ).into_response())
         }
         WebhookOutcome::Accepted(event) => {
-            let delivered = publish(&state.tx, &event);
-            info!(
-                event_type = %event.event_type,
-                model = %event.model,
-                record_id = event.record_id,
-                delivered,
-                "odoo webhook accepted"
-            );
-            (
-                StatusCode::OK,
-                axum::Json(json!({ "ok": true, "delivered": delivered })),
-            )
-                .into_response()
+            let Some(section) = table.get("odoo") else { return Err(StatusCode::FORBIDDEN.into_response()); };
+            if !poll_io_authority(home.to_owned(), section.clone())() {
+                return Err(StatusCode::FORBIDDEN.into_response());
+            }
+            Ok((event, table))
         }
     }
+}
+
+async fn webhook_handler(State(state): State<OdooWebhookState>, body: String) -> Response {
+    let event = match verified_webhook(&state.home_dir, &body).await {
+        Ok((event, _)) => event,
+        Err(response) => return response,
+    };
+    let delivered = publish(&state.tx, &event);
+    info!(
+        event_type = %event.event_type,
+        model = %event.model,
+        record_id = event.record_id,
+        delivered,
+        "odoo webhook accepted"
+    );
+    (
+        StatusCode::OK,
+        axum::Json(json!({ "ok": true, "delivered": delivered })),
+    ).into_response()
 }
 
 // ── Polling task ────────────────────────────────────────────────
@@ -362,41 +375,65 @@ pub fn spawn_odoo_poller(
 async fn run_poll_loop(home_dir: PathBuf, tx: broadcast::Sender<AutopilotEvent>) {
     let mut tracker = PollTracker::new();
     let mut seen: HashMap<String, String> = HashMap::new();
-    let mut connector: Option<Arc<OdooConnector>> = None;
+    let mut event_source = None;
+    let mut connector: Option<(toml::Value, Arc<OdooConnector>)> = None;
+    let mut reconnect = false;
 
     loop {
-        // Re-read config every tick: the dashboard can flip `poll_enabled` or
-        // edit `poll_models` without a gateway restart, and a poller that
-        // cached its config at spawn would silently ignore both.
-        let cfg = load_odoo_config(&home_dir);
+        let table = read_config_table(&home_dir).unwrap_or_default();
+        let cfg = OdooConfig::from_toml(&table);
         let interval = effective_poll_interval(&cfg);
-        if !polling_active(&cfg) {
-            // Turned off under us — drop the connection and idle. We keep the
-            // task alive rather than exiting so turning it back on does not
-            // need a restart either.
+        let section = table.get("odoo").filter(|_| polling_active(&cfg));
+        let credential = if section.is_some() {
+            resolve_snapshot_credential(&home_dir, &table, &cfg).await
+        } else {
+            None
+        };
+        let (Some(section), Some(credential)) = (section, credential) else {
             connector = None;
             tokio::time::sleep(interval).await;
             continue;
-        }
-
-        let conn = match connector.clone() {
-            Some(c) => c,
-            None => match connect(&home_dir, &cfg).await {
-                Some(c) => {
-                    connector = Some(c.clone());
-                    c
-                }
-                None => {
-                    tokio::time::sleep(interval).await;
-                    continue;
-                }
-            },
         };
 
+        let matching = connector.as_ref()
+            .filter(|(previous, conn)| {
+                previous == section && conn.matches_connection(&cfg, &credential, &[])
+            })
+            .map(|(_, conn)| Arc::clone(conn));
+        if matching.is_none() {
+            connector = None;
+        }
+
+        let conn = match matching.filter(|_| !reconnect) {
+            Some(conn) => conn,
+            None => {
+                let authority = poll_io_authority(home_dir.clone(), section.clone());
+                match OdooConnector::connect_checked(&cfg, &credential, authority).await {
+                    Ok(conn) => {
+                        let conn = Arc::new(conn);
+                        connector = Some((section.clone(), Arc::clone(&conn)));
+                        conn
+                    }
+                    Err(_) => {
+                        warn!("Odoo poll: connection failed — retrying next tick");
+                        tokio::time::sleep(interval).await;
+                        continue;
+                    }
+                }
+            }
+        };
+
+        let source = (conn.url.clone(), conn.db.clone(), cfg.transport().ok(), conn.uid);
+        let same_source = event_source.as_ref() == Some(&source);
+        let mut next_tracker = if same_source {
+            tracker.clone()
+        } else {
+            PollTracker::new()
+        };
         let mut events = Vec::new();
         let mut failed = false;
         for model in effective_poll_models(&cfg) {
-            match tracker.poll_model(&conn, &model, POLL_FIELDS).await {
+            match next_tracker.poll_model(&conn, &model, POLL_FIELDS).await {
                 Ok(records) => {
                     for record in &records {
                         if let Some(ev) = classify_event(&model, record, None) {
@@ -410,10 +447,18 @@ async fn run_poll_loop(home_dir: PathBuf, tx: broadcast::Sender<AutopilotEvent>)
                 }
             }
         }
-        if failed {
-            // Force a reconnect on the next tick: an expired session is the
-            // most common cause and a cached connector would keep failing.
+        // A request can finish after settings were edited. Drop the batch
+        // and its cursors rather than publishing records from the former source.
+        if conn.verify_io().is_err() {
             connector = None;
+            tokio::time::sleep(interval).await;
+            continue;
+        }
+        reconnect = failed;
+        tracker = next_tracker;
+        if !same_source {
+            event_source = Some(source);
+            seen.clear();
         }
 
         let fresh = dedup_events(&events, &mut seen, DEDUP_HOURS);
@@ -425,25 +470,6 @@ async fn run_poll_loop(home_dir: PathBuf, tx: broadcast::Sender<AutopilotEvent>)
         }
 
         tokio::time::sleep(interval).await;
-    }
-}
-
-/// Build a connector from the global `[odoo]` block. `None` on any missing
-/// credential or failed authentication — the caller retries next tick.
-async fn connect(home_dir: &Path, cfg: &OdooConfig) -> Option<Arc<OdooConnector>> {
-    let Some(credential) = resolve_credential(home_dir).await else {
-        warn!("Odoo poll: no usable credential in [odoo] — skipping this tick");
-        return None;
-    };
-    match OdooConnector::connect(cfg, &credential).await {
-        Ok(c) => {
-            let conn = Arc::new(c);
-            Some(conn)
-        },
-        Err(_) => {
-            warn!("Odoo poll: connection failed — retrying next tick");
-            None
-        }
     }
 }
 
@@ -468,6 +494,35 @@ mod tests {
             poll_models: models.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn poll_connection_uses_one_snapshot_and_revokes_it_on_configuration_change() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        let old = "[odoo]\nurl = \"http://localhost:18081\"\ndb = \"old_db\"\napi_key = \"synthetic-old\"\npoll_enabled = true\n";
+        let new = "[odoo]\nurl = \"http://localhost:18082\"\ndb = \"new_db\"\napi_key = \"synthetic-new\"\npoll_enabled = true\n";
+        std::fs::write(&path, old).unwrap();
+        let snapshot = read_config_table(home.path()).unwrap();
+        let cfg = OdooConfig::from_toml(&snapshot);
+        let authority = poll_io_authority(home.path().to_path_buf(), snapshot["odoo"].clone());
+        assert!(authority());
+
+        std::fs::write(&path, format!("[dashboard]\nlocal_auto_login = false\n{old}")).unwrap();
+        assert!(authority(), "an unrelated configuration section changed");
+
+        std::fs::write(&path, new).unwrap();
+        assert!(!authority(), "the old endpoint is no longer authorized");
+        assert_eq!(
+            resolve_snapshot_credential(home.path(), &snapshot, &cfg).await.as_deref(),
+            Some("synthetic-old"),
+        );
+        assert_eq!(resolve_credential(home.path()).await.as_deref(), Some("synthetic-new"));
+
+        std::fs::write(&path, "[odoo").unwrap();
+        assert!(!authority(), "an invalid config cannot authorize a poll");
+        std::fs::remove_file(&path).unwrap();
+        assert!(!authority(), "a missing config cannot authorize a poll");
     }
 
     #[test]

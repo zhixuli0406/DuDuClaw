@@ -810,12 +810,12 @@ where
 {
     let snapshot = crate::autonomous_runtime::capture();
     let owners = crate::model_tier::owner_subjects();
-    let tier = duduclaw_core::model_handoff::capture();
+    let transport = duduclaw_core::autonomy_handoff::capture();
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         handle.block_on(crate::model_tier::restore_owners(owners,
-            duduclaw_core::model_handoff::restore(tier,
-                crate::autonomous_runtime::restore(snapshot, make_future()))))
+            duduclaw_core::autonomy_handoff::restore(transport,
+                crate::autonomous_runtime::restore(snapshot, async move { make_future().await }))))
     }).await
 }
 
@@ -989,6 +989,42 @@ mod tests {
             assert_eq!(resolve_provider_api_key(home.path(), "openai", &[]).await.unwrap_err(),
                 crate::credential_fingerprint::ACCOUNT_CONFIG_UNAVAILABLE);
         }
+    }
+
+    #[tokio::test]
+    async fn moa_blocking_worker_preserves_foreground_model_route_check() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let permitted = Arc::new(AtomicBool::new(true));
+        let route = permitted.clone();
+        duduclaw_core::autonomy_handoff::scope_foreground_model_check(
+            move || {
+                let route = route.clone();
+                Box::pin(async move {
+                    if route.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err("foreground route revoked".into())
+                    }
+                })
+            },
+            async {
+                // A direct human turn does not have a background admission snapshot.
+                assert!(crate::autonomous_runtime::capture().is_none());
+                run_moa_blocking(duduclaw_core::autonomy_handoff::check_foreground_model)
+                    .await.unwrap().unwrap();
+
+                permitted.store(false, Ordering::SeqCst);
+                let result =
+                    run_moa_blocking(duduclaw_core::autonomy_handoff::check_foreground_model)
+                        .await.unwrap();
+                assert_eq!(result, Err("foreground route revoked".into()));
+            },
+        ).await;
+        duduclaw_core::autonomy_handoff::check_foreground_model().await.unwrap();
     }
 
     #[tokio::test]

@@ -630,7 +630,7 @@ pub async fn handle_command(
     }
 
     match cmd {
-        ChatCommand::Status => handle_status(ctx, session_id, agent_id).await,
+        ChatCommand::Status => handle_status(ctx, session_id, agent_id, channel_user_id).await,
         ChatCommand::New => handle_new(ctx, session_id).await,
         ChatCommand::Usage => handle_usage(ctx, agent_id).await,
         ChatCommand::Help => handle_help(),
@@ -695,7 +695,9 @@ pub async fn handle_command(
 
 // ── Individual handlers ─────────────────────────────────────────
 
-async fn handle_status(ctx: &ReplyContext, session_id: &str, agent_id: &str) -> String {
+async fn handle_status(
+    ctx: &ReplyContext, session_id: &str, agent_id: &str, sender: &str,
+) -> String {
     let reg = ctx.registry.read().await;
     let agent = reg.get(agent_id).or_else(|| reg.main_agent());
 
@@ -716,18 +718,26 @@ async fn handle_status(ctx: &ReplyContext, session_id: &str, agent_id: &str) -> 
     drop(reg);
 
     // Session info
-    let session_info = match crate::session_origin::ensure_turn_session(
-        &ctx.session_manager,
-        session_id,
-        agent_id,
-    )
-    .await
-    {
-        Ok(session) => format!(
+    let (channel, _) = source_from_session(session_id);
+    let row = if crate::session::routed_takeover::is_routed_channel(&channel) {
+        if let Some(route) = crate::channel_routes::scoped_route().flatten()
+            .filter(|route| route.matches_reply_session(session_id, sender) && route.agent() == agent_id)
+            && route.current(ctx).await
+        {
+            let conn = ctx.session_manager.acquire().await;
+            crate::session_origin::store::select_session(&conn, &route.session_id()).ok()
+        } else {
+            None
+        }
+    } else {
+        crate::session_origin::ensure_turn_session(&ctx.session_manager, session_id, agent_id).await.ok()
+    };
+    let session_info = match row {
+        Some(session) => format!(
             "Session: #{}\nTokens: {}\nLast active: {}",
             session.lineage, session.total_tokens, session.last_active
         ),
-        Err(_) => "Session: N/A".to_string(),
+        None => "Session: N/A".to_string(),
     };
 
     // Channel status
@@ -759,12 +769,40 @@ async fn handle_status(ctx: &ReplyContext, session_id: &str, agent_id: &str) -> 
     )
 }
 
+/// Google Chat runs the same session mutation with its public-history
+/// reset while holding the current route's local authorization fence.
+pub(crate) async fn clear_conversation(
+    ctx: &ReplyContext, session_id: &str, compact: bool,
+) -> duduclaw_core::Result<String> {
+    let (channel, _) = source_from_session(session_id);
+    if crate::session::routed_takeover::is_routed_channel(&channel) {
+        let route = crate::channel_routes::scoped_route().flatten()
+            .filter(|route| route.covers_session(session_id))
+            .ok_or_else(|| duduclaw_core::DuDuClawError::Gateway("channel route unavailable".into()))?;
+        let change = ctx.session_manager.clear_routed_history(
+            &ctx.home_dir, &route, session_id, compact, false, || Ok(()),
+        ).await.and_then(|result| result).map_err(duduclaw_core::DuDuClawError::Gateway)?;
+        return Ok(match change {
+            crate::session::RoutedHistoryChange::Compressed(tokens) =>
+                format!("🗜️ Session compressed. Saved ~{tokens} tokens."),
+            _ => {
+                ctx.voice_failure_notices.lock().await.remove(session_id);
+                "✅ Session cleared. Starting fresh!".into()
+            }
+        });
+    }
+    if compact {
+        let saved = ctx.session_manager.force_compress(session_id).await?;
+        return Ok(format!("🗜️ Session compressed. Saved ~{saved} tokens."));
+    }
+    ctx.session_manager.delete_session(session_id).await?;
+    ctx.voice_failure_notices.lock().await.remove(session_id);
+    Ok("✅ Session cleared. Starting fresh!".to_string())
+}
+
 async fn handle_new(ctx: &ReplyContext, session_id: &str) -> String {
-    match ctx.session_manager.delete_session(session_id).await {
-        Ok(()) => {
-            ctx.voice_failure_notices.lock().await.remove(session_id);
-            "✅ Session cleared. Starting fresh!".to_string()
-        }
+    match clear_conversation(ctx, session_id, false).await {
+        Ok(message) => message,
         Err(e) => {
             warn!(session_id, error = %e, "Failed to clear session");
             format!("⚠️ Failed to clear session: {e}")
@@ -804,8 +842,8 @@ fn handle_help() -> String {
 }
 
 async fn handle_compact(ctx: &ReplyContext, session_id: &str) -> String {
-    match ctx.session_manager.force_compress(session_id).await {
-        Ok(saved) => format!("🗜️ Session compressed. Saved ~{saved} tokens."),
+    match clear_conversation(ctx, session_id, true).await {
+        Ok(message) => message,
         Err(e) => {
             warn!("Failed to compress session: {e}");
             format!("⚠️ Compression failed: {e}")
@@ -1263,7 +1301,10 @@ pub(crate) async fn create_goal(
             return Err(format!("⚠️ 無法建立目標任務：{e}"));
         }
     };
-    let (channel, chat_id) = source_from_session(session_id);
+    let discord_source = crate::goal_intent::discord_confirmation_source();
+    let (channel, chat_id) = discord_source.as_ref().map_or_else(
+        || source_from_session(session_id), |(chat, _)| ("discord".to_owned(), chat.clone()),
+    );
     // No explicit criteria → the goal text itself is the acceptance basis.
     let criteria = acceptance_criteria
         .map(str::to_string)
@@ -1361,9 +1402,12 @@ pub(crate) async fn create_goal(
     // creation time — see `discord::guild_id_for_channel` module docs for
     // why this is captured now rather than looked up live at list time.
     // Borrow before the two moves below consume `channel`/`chat_id`.
-    let source_discord_guild_id = (channel == "discord")
-        .then(|| crate::discord::guild_id_for_channel(&ctx.home_dir, &chat_id))
-        .flatten();
+    let source_discord_guild_id = match discord_source {
+        Some((_, guild)) => guild,
+        None => (channel == "discord")
+            .then(|| crate::discord::guild_id_for_channel(&ctx.home_dir, &chat_id))
+            .flatten(),
+    };
     if !channel.is_empty() {
         task.source_channel = Some(channel);
     }
@@ -1404,7 +1448,7 @@ pub(crate) async fn create_goal(
         crate::goal_plan::apply_plan_first_result(&mut task, plan_result);
         task.plan_review = plan_review;
 
-        if let Err(e) = store.insert_task(&task).await {
+        if let Err(e) = crate::goal_intent::persist_confirmed_tasks(&store, std::slice::from_ref(&task)).await {
             warn!(error = %e, "goal: insert plan-first task failed");
             return Err(format!("⚠️ 無法建立目標任務：{e}"));
         }
@@ -1424,7 +1468,7 @@ pub(crate) async fn create_goal(
         });
     }
 
-    if let Err(e) = store.insert_task(&task).await {
+    if let Err(e) = crate::goal_intent::persist_confirmed_tasks(&store, std::slice::from_ref(&task)).await {
         warn!(error = %e, "goal: insert task failed");
         return Err(format!("⚠️ 無法建立目標任務：{e}"));
     }
@@ -1523,11 +1567,14 @@ async fn try_decompose_goal(
     // W2-7: same snapshot-at-creation-time coordinate as the single-task
     // path (`handle_goal_create`) — every sub-task of a decomposed goal
     // shares the same source Discord channel/guild.
-    if channel == "discord" {
-        if let Some(guild) = crate::discord::guild_id_for_channel(home_dir, chat_id) {
-            for row in &mut rows {
-                row.source_discord_guild_id = Some(guild.clone());
-            }
+    let guild = match crate::goal_intent::discord_confirmation_source() {
+        Some((_, guild)) => guild,
+        None if channel == "discord" => crate::discord::guild_id_for_channel(home_dir, chat_id),
+        None => None,
+    };
+    if let Some(guild) = guild {
+        for row in &mut rows {
+            row.source_discord_guild_id = Some(guild.clone());
         }
     }
     if let Some((who, via)) = goal_principal_for_session(&format!("{channel}:{chat_id}")) {
@@ -1536,11 +1583,9 @@ async fn try_decompose_goal(
             row.created_via = Some(via.clone());
         }
     }
-    for row in &rows {
-        if let Err(e) = store.insert_task(row).await {
-            warn!(error = %e, task = %row.id, "goal planner: subtask insert failed — single-task fallback");
-            return None;
-        }
+    if let Err(e) = crate::goal_intent::persist_confirmed_tasks(store, &rows).await {
+        warn!(error = %e, "goal planner: subtask insert failed — single-task fallback");
+        return None;
     }
 
     let enabled = crate::dispatch_engine::dispatch_engine_enabled(home_dir);
@@ -1817,6 +1862,16 @@ pub async fn handle_takeover(
     user_id: &str,
     cmd: &TakeoverCommand,
 ) -> String {
+    if crate::channel_reply::is_messaging_session(session_id) {
+        let Some(route) = crate::channel_routes::scoped_route().flatten()
+            .filter(|route| route.matches_reply_session(session_id, user_id)) else {
+            return String::new();
+        };
+        return crate::session::routed_takeover::command(
+            ctx, &route, crate::session::routed_takeover::provider_event(), cmd,
+        ).await;
+    }
+
     use duduclaw_core::takeover_state::{self, TakeoverConfig};
 
     let home = ctx.home_dir.as_path();

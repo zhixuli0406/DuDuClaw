@@ -33,6 +33,28 @@ pub trait StatusSurface: Send + Sync {
     async fn delete(&self, id: &str);
 }
 
+/// Creating or editing a status uses the admitted turn. Cleanup can only
+/// remove the existing ID that this presenter recorded for its own turn.
+pub(crate) struct RoutedStatusSurface<S> {
+    pub(crate) inner: S,
+    pub(crate) turn: std::sync::Arc<crate::channel_routes::TurnStatus>,
+}
+
+#[async_trait]
+impl<S: StatusSurface> StatusSurface for RoutedStatusSurface<S> {
+    async fn post(&self, view: &StatusView) -> PostOutcome {
+        self.turn.transport(self.inner.post(view)).await
+    }
+
+    async fn edit(&self, id: &str, view: &StatusView) {
+        self.turn.transport(self.inner.edit(id, view)).await;
+    }
+
+    async fn delete(&self, id: &str) {
+        self.turn.cleanup(self.inner.delete(id)).await;
+    }
+}
+
 /// The posted message of one turn.
 #[derive(Debug, Default)]
 pub struct StatusSlot {

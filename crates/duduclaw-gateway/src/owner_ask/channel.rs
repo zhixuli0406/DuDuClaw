@@ -34,27 +34,28 @@ pub(crate) async fn send(home: &Path, ask: &Ask, target: &Target, text: &str, ca
         if card { return crate::scheduled_webchat::deliver_owner_question(home, &ask.agent_id, &target.chat, ask, text).await; }
         return crate::scheduled_webchat::deliver_reminder(home, &ask.agent_id, &target.chat, text).await;
     }
-    crate::product_policy::require_channel(home, &target.channel)?;
-    let token = crate::goal_notify::channel_token_for_target(home, &ask.agent_id, &target.channel, &target.chat)
-        .await.ok_or(REFUSED)?;
+    let routed = if crate::session::routed_takeover::is_routed_channel(&target.channel) {
+        Some(super::routed::Transport::prepare(home, ask, target).await?)
+    } else { None };
+    let token = if routed.is_none() {
+        crate::product_policy::require_channel(home, &target.channel)?;
+        crate::goal_notify::channel_token_for_target(home, &ask.agent_id, &target.channel, &target.chat)
+            .await.ok_or(REFUSED)?
+    } else { String::new() };
     let language = Language::load(home).await;
     let receipt = format!("q{}", uuid::Uuid::new_v4().simple());
     if card {
-        let account_owner = if target.channel == "googlechat" {
-            if crate::agent_channels::store::agent_has_googlechat_section(home, &ask.agent_id) { Some(ask.agent_id.clone()) }
-            else { match crate::agent_channels::gchat_spaces::app_for_space(home, &target.chat) {
-                Some(crate::agent_channels::gchat_spaces::SpaceApp::Agent(agent)) => Some(agent), _ => None,
-            } }
+        let account = if let Some(routed) = &routed {
+            routed.label()
         } else {
-            crate::config_crypto::resolve_agent_channel_token_owner_via_reports_to(home, &ask.agent_id, &target.channel).await
-                .and_then(|(owner, secret)| (secret.expose_owned() == token).then_some(owner))
+            let owner = crate::config_crypto::resolve_agent_channel_token_owner_via_reports_to(home, &ask.agent_id, &target.channel).await
+                .and_then(|(owner, secret)| (secret.expose_owned() == token).then_some(owner));
+            crate::chat_link_intercept::account_label(&target.channel, owner.as_deref())
         };
         let revision = revision(home, ask).await?;
         Store::existing(home)?.connection()?.execute("INSERT INTO owner_ask_cards(token,ask_id,revision,target_json,account)
             VALUES (?1,?2,?3,?4,?5)", params![receipt, ask.id, revision,
-                serde_json::to_string(target).map_err(|e| e.to_string())?,
-                crate::chat_link_intercept::account_label(&target.channel,
-                    account_owner.as_deref())])
+                serde_json::to_string(target).map_err(|e| e.to_string())?, account])
             .map_err(|e| e.to_string())?;
     }
     let markup = card.then(|| crate::goal_notify::reply::render_question_markup_for(
@@ -62,15 +63,11 @@ pub(crate) async fn send(home: &Path, ask: &Ask, target: &Target, text: &str, ca
     // Recheck after config/token reads, at the external write boundary.
     super::surface::validate(home, ask, target)?;
     let http = reqwest::Client::new();
-    let pushed = if target.channel == "googlechat" {
-        let markup = if crate::decision_notify::card_shows_buttons(home, "googlechat", &target.chat,
-            Some(&ask.agent_id), DecisionSource::Goal, &receipt).await { markup } else { None };
-        crate::googlechat::send_owner_question(home, &ask.agent_id, &target.chat, target.thread.as_deref(), text, markup)
-            .await.map_err(|e| e.to_string())?.map(|message_id|
-                crate::decision_card::PushedMessage { edit_chat_id: target.chat.clone(), message_id })
-    } else if matches!(target.channel.as_str(), "telegram" | "discord" | "slack" | "line") {
-        crate::channel_sender::send_owner_question(&http, &target.channel, &token, &target.chat, text,
-            markup, target.thread.as_deref(), target.private_turn).await?
+    let pushed = if let Some(routed) = routed {
+        let markup = if target.channel != "googlechat"
+            || crate::decision_notify::card_shows_buttons(home, "googlechat", &target.chat,
+                Some(&ask.agent_id), DecisionSource::Goal, &receipt).await { markup } else { None };
+        routed.send(text, markup).await?
     } else {
         if !crate::channel_sender::send_plain_text(home, &http, &target.channel, &token, &target.chat, text).await {
             return Err("owner question delivery failed".into());
@@ -89,8 +86,8 @@ pub(crate) async fn send(home: &Path, ask: &Ask, target: &Target, text: &str, ca
 
 pub(crate) async fn deliver(home: &Path, ask: &Ask) -> Result<Target, String> {
     let store = Store::existing(home)?;
-    if let Some(target) = super::surface::delivered(home, &ask.id)? {
-        if ask.delivered_surface.is_some() { return Ok(target); }
+    if store.get(&ask.id)?.ok_or(REFUSED)?.delivered_surface.is_some() {
+        return super::surface::delivered(home, &ask.id)?.ok_or_else(|| REFUSED.to_string());
     }
     let targets = super::surface::candidates(home, ask, Utc::now()).await?;
     if targets.is_empty() { return Err("owner question destination unavailable".into()); }
@@ -286,15 +283,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn stale_revision_rejected() {
-        let f = Fixture::new(Kind::Schedule).await;
+        let (f, _provider, _ctx, _route, target) = crate::owner_ask::routed::tests::setup().await;
         f.store.connection().unwrap().execute("UPDATE owner_asks SET expires_at=?2 WHERE id=?1",
             params![f.ask.id, (Utc::now() + chrono::Duration::minutes(5)).timestamp_millis()]).unwrap();
         let ask = f.store.get(&f.ask.id).unwrap().unwrap();
-        let target = Target { channel: "telegram".into(), chat: "123".into(), thread: None, account_id: None,
-            session: None, generation: None, principal: Some("123".into()), proof: None, private_turn: false };
         let mut row = Receipt { revision: revision(f.home.path(), &ask).await.unwrap(), ask, target,
             account: "telegram:global".into(), message: Some("100".into()), actual_chat: "123".into() };
-        let context = DecisionContext { channel: "telegram".into(), account_id: "bot".into(),
+        let context = DecisionContext { channel: "telegram".into(), account_id: "telegram|7".into(),
             conversation_id: "123".into(), principal_id: "123".into() };
         let origin = PressOrigin { message_id: Some("100".into()), private: true, account: row.account.clone(), dm: "123".into() };
         assert!(validate(f.home.path(), &row, &context, &origin).await.is_ok());

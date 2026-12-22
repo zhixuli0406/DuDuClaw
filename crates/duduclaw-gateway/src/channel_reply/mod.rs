@@ -312,6 +312,7 @@ pub(crate) mod failure_notice;
 mod failure_message;
 pub(crate) mod outage_reply_gate;
 mod guarded;
+pub(crate) mod route_request;
 pub(crate) mod history;
 mod health;
 mod inner;

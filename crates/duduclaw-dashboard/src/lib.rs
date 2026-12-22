@@ -64,6 +64,8 @@ pub fn dashboard_router_at(base_path: String) -> Router {
 fn router_with_assets(base_path: String, assets: AssetTable) -> Router {
     Router::new()
         .route("/assets/{*path}", get(static_handler))
+        .route("/web-push-sw.js", get(push_worker))
+        .route("/web-push.webmanifest", get(push_manifest))
         .fallback(get(index_handler))
         .layer(Extension(base_path))
         .layer(Extension(assets))
@@ -90,6 +92,7 @@ async fn index_handler(Extension(base): Extension<String>, Extension(assets): Ex
                 .to_string();
             let escaped=base.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
             let html=html.replace("/assets/", &format!("{escaped}/assets/"))
+                .replace("href=\"/web-push.webmanifest\"", &format!("href=\"{escaped}/web-push.webmanifest\""))
                 .replace("<head>", &format!("<head><meta name=\"duduclaw-base\" content=\"{escaped}\">"));
             security_headers(Response::builder())
                 .status(StatusCode::OK)
@@ -111,16 +114,30 @@ async fn static_handler(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let path = format!("assets/{}", path);
-    match asset(assets, &path) {
+    asset_response(assets, &path, &headers, "public, max-age=31536000, immutable", None)
+}
+
+async fn push_worker(Extension(assets): Extension<AssetTable>, headers: HeaderMap) -> Response {
+    asset_response(assets, "web-push-sw.js", &headers, "no-cache", Some("text/javascript"))
+}
+
+async fn push_manifest(Extension(assets): Extension<AssetTable>, headers: HeaderMap) -> Response {
+    asset_response(assets, "web-push.webmanifest", &headers, "no-cache", Some("application/manifest+json"))
+}
+
+fn asset_response(
+    assets: AssetTable, path: &str, headers: &HeaderMap, cache: &str, content_type: Option<&str>,
+) -> Response {
+    match asset(assets, path) {
         Some((encoding, content)) => {
-            let mime = mime_guess::from_path(&path).first_or_octet_stream();
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
             let mut builder = security_headers(Response::builder())
                 .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, mime.as_ref())
-                .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+                .header(header::CONTENT_TYPE, content_type.unwrap_or(mime.as_ref()))
+                .header(header::CACHE_CONTROL, cache)
                 .header(header::VARY, "Accept-Encoding");
             let body = match encoding {
-                Encoding::Gzip if accepts_gzip(&headers) => {
+                Encoding::Gzip if accepts_gzip(headers) => {
                     builder = builder.header(header::CONTENT_ENCODING, "gzip");
                     content.to_vec()
                 }
@@ -150,7 +167,7 @@ mod tests {
     use std::sync::OnceLock;
 
     const SCRIPT: &str = "console.log('dashboard');\n";
-    const HTML: &[u8] = b"<head></head><script src=\"/assets/app.js\"></script>";
+    const HTML: &[u8] = b"<head><link rel=\"manifest\" href=\"/web-push.webmanifest\"></head><script src=\"/assets/app.js\"></script>";
 
     fn fixture() -> AssetTable {
         static TABLE: OnceLock<AssetTable> = OnceLock::new();
@@ -160,6 +177,8 @@ mod tests {
                 ("assets/app.js", Encoding::Gzip, &*Box::leak(gzip.into_boxed_slice())),
                 ("assets/font.woff2", Encoding::Identity, &b"font bytes"[..]),
                 ("index.html", Encoding::Identity, HTML),
+                ("web-push-sw.js", Encoding::Identity, &b"// service worker"[..]),
+                ("web-push.webmanifest", Encoding::Identity, &b"{}"[..]),
             ]))
         })
     }
@@ -241,8 +260,27 @@ mod tests {
             assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
             let html = String::from_utf8(bytes(response).await).unwrap();
             assert!(html.contains("src=\"/team&amp;&quot;/assets/app.js\""));
+            assert!(html.contains("href=\"/team&amp;&quot;/web-push.webmanifest\""));
             assert!(html.contains("<meta name=\"duduclaw-base\" content=\"/team&amp;&quot;\">"));
         }
+    }
+
+    #[tokio::test]
+    async fn web_push_assets_have_their_own_content_type_and_revalidate() {
+        for (path, mime) in [
+            ("/web-push-sw.js", "text/javascript"),
+            ("/web-push.webmanifest", "application/manifest+json"),
+        ] {
+            let response = request(path, None, Method::GET).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+            assert!(!response.headers().contains_key("Service-Worker-Allowed"));
+        }
+        let missing = router_with_assets(String::new(), &[]).oneshot(
+            Request::builder().uri("/web-push-sw.js").body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

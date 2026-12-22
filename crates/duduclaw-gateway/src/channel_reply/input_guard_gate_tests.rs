@@ -83,15 +83,15 @@ async fn trust_truth_table() {
 fn no_requester_scope_is_strict() {
     // Outside a guarded reply nothing is scoped: requester Unknown, no
     // WebChat principal.
-    assert_eq!(inbound_guard_trust_for_turn("line:U1", "U1", "dudu"), Strict);
+    assert_eq!(inbound_guard_trust_for_turn("line:U1", "U1", "dudu", None), Strict);
     let sid = format!("webchat:webchat:{}:c1", crate::webchat::webchat_owner_tag("u-1"));
-    assert_eq!(inbound_guard_trust_for_turn(&sid, "u-1", "dudu"), Strict);
+    assert_eq!(inbound_guard_trust_for_turn(&sid, "u-1", "dudu", None), Strict);
 }
 
 async fn scoped(principal: Option<&str>, requester: RequesterIdentity, sid: &str, user: &str) -> ScanTrust {
     let (sid, user) = (sid.to_string(), user.to_string());
     let turn = crate::knowledge::turn_requesters::CURRENT_REQUESTER
-        .scope(requester, async move { inbound_guard_trust_for_turn(&sid, &user, "dudu") });
+        .scope(requester, async move { inbound_guard_trust_for_turn(&sid, &user, "dudu", None) });
     match principal {
         Some(p) => crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL.scope(p.to_string(), turn).await,
         None => turn.await,
@@ -123,6 +123,83 @@ async fn bound_messaging_sender_is_relaxed_only_one_to_one() {
     assert_eq!(scoped(None, channel("U1", "U1", None), "line:U1", "U1").await, Strict);
     // The bound requester must be the sender of this message.
     assert_eq!(scoped(None, channel("U1", "U2", Some("u-1")), "line:U1", "U1").await, Strict);
+}
+
+#[tokio::test]
+async fn admitted_private_route_rechecks_exact_identity_and_revocation_before_scan() {
+    const SENDER: &str = "U-input-guard";
+    const SOURCE: &str = "line:U-input-guard";
+    const AGENT: &str = "dudu";
+    let home = tempfile::tempdir().unwrap();
+    crate::trigger_route::tests::write_agent(
+        &home.path().join("agents"), AGENT, "Fixture", "@dudu", "main", "",
+    );
+    let ctx = crate::agent_channels::e2e_tests::reply_ctx(home.path()).await;
+    let route = crate::channel_reply::entry_gate_test_helpers::bind_and_require_fixture_route(
+        &ctx, "line", "input-guard-app", SOURCE, SENDER, AGENT,
+    ).await;
+    let storage = route.session_id();
+    assert_ne!(storage, SOURCE);
+    let member = route.scoped_takeover_person();
+    crate::knowledge::turn_requesters::CURRENT_REQUESTER.scope(
+        channel(SENDER, SENDER, Some(member)),
+        async {
+            for (session, sender, agent, source, expected) in [
+                (storage.as_str(), SENDER, AGENT, SOURCE, Relaxed),
+                (SOURCE, SENDER, AGENT, SOURCE, Strict),
+                (storage.as_str(), "U-other", AGENT, SOURCE, Strict),
+                (storage.as_str(), SENDER, "other", SOURCE, Strict),
+                (storage.as_str(), SENDER, AGENT, "line:U-other", Strict),
+            ] {
+                assert_eq!(
+                    live_inbound_guard_trust_for_turn(&ctx, session, sender, agent, Some((&route, source))).await,
+                    expected, "{session} {sender} {agent} {source}",
+                );
+            }
+            let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "input-guard-revoke", &[]);
+            crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+            // The in-flight requester facts stay scoped. Only the final live
+            // authorization read observes the removed exact route.
+            assert_eq!(inbound_guard_trust_for_turn(&storage, SENDER, AGENT, Some((&route, SOURCE))), Relaxed);
+            assert_eq!(
+                live_inbound_guard_trust_for_turn(&ctx, &storage, SENDER, AGENT, Some((&route, SOURCE))).await,
+                Strict,
+            );
+        },
+    ).await;
+    crate::knowledge::turn_requesters::CURRENT_REQUESTER.scope(
+        channel(SENDER, SENDER, Some("different-member")),
+        async {
+            assert_eq!(inbound_guard_trust_for_turn(&storage, SENDER, AGENT, Some((&route, SOURCE))), Strict);
+        },
+    ).await;
+}
+
+#[tokio::test]
+async fn provider_attestation_must_match_direct_conversation_and_sender() {
+    use crate::ccr_runtime::{ATTESTED_ONE_TO_ONE, OneToOneAttestation};
+    for (provider, chat, sender, other_chat, other_sender, attest) in [
+        ("googlechat", "spaces/DM1", "users/123", "spaces/DM2", "users/124",
+            OneToOneAttestation::googlechat_dm as fn(&str, &str) -> Option<OneToOneAttestation>),
+        ("discord", "9101", "9301", "9102", "9302", OneToOneAttestation::discord_dm),
+    ] {
+        let requester = RequesterIdentity::ChannelUser {
+            channel: provider.into(), chat: chat.into(), sender: sender.into(),
+            user_id: Some("verified-member".into()), attested_private: false,
+        };
+        let session = format!("{provider}:{chat}");
+        for (attestation, expected) in [
+            (Some(attest(chat, sender).unwrap()), Relaxed),
+            (None, Strict),
+            (Some(attest(other_chat, sender).unwrap()), Strict),
+            (Some(attest(chat, other_sender).unwrap()), Strict),
+        ] {
+            let trust = ATTESTED_ONE_TO_ONE.scope(
+                attestation, scoped(None, requester.clone(), &session, sender),
+            ).await;
+            assert_eq!(trust, expected, "{provider}");
+        }
+    }
 }
 
 #[test]

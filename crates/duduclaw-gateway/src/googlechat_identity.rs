@@ -176,22 +176,62 @@ fn chat_user_of(metadata: &crate::person_credentials::Metadata) -> Option<String
 /// malformed derivation setting — is an error (fail closed). Empty — without
 /// reading the store — while derivation is turned off ([`derivation_enabled`]).
 fn google_account_owners(home: &Path, db: &UserDb, chat_user: &str) -> Result<Vec<String>, String> {
-    if !derivation_enabled(home)? {
-        return Ok(Vec::new());
+    LinkedChatAccounts::load(home)?.owners(db, chat_user)
+}
+
+/// The optional consistency evidence. Preview can reuse a single read for
+/// the whole plan. Ordinary routing still requires a separate manual binding.
+pub(crate) struct LinkedChatAccounts(Vec<crate::person_credentials::Metadata>);
+
+impl LinkedChatAccounts {
+    pub(crate) fn load(home: &Path) -> Result<Self, String> {
+        if !derivation_enabled(home)? {
+            return Ok(Self(Vec::new()));
+        }
+        crate::person_credentials::all_metadata(home).map(Self)
     }
-    let mut owners: Vec<String> = Vec::new();
-    for metadata in crate::person_credentials::all_metadata(home)? {
-        if !usable(&metadata) || !google_sub_matches(&metadata.google_sub, chat_user) {
-            continue;
+
+    fn owners(&self, db: &UserDb, chat_user: &str) -> Result<Vec<String>, String> {
+        let mut owners = Vec::new();
+        for metadata in &self.0 {
+            if usable(metadata)
+                && google_sub_matches(&metadata.google_sub, chat_user)
+                && db.get_user(&metadata.owner_id)?.is_some()
+                && !owners.contains(&metadata.owner_id)
+            {
+                owners.push(metadata.owner_id.clone());
+            }
         }
-        if db.get_user(&metadata.owner_id)?.is_none() {
-            continue;
-        }
-        if !owners.contains(&metadata.owner_id) {
-            owners.push(metadata.owner_id);
-        }
+        Ok(owners)
     }
-    Ok(owners)
+
+    /// Call only after verifying the actual manual binding. Linked accounts
+    /// can veto that binding and cannot supply a replacement.
+    pub(crate) fn confirm_manual(
+        &self,
+        db: &UserDb,
+        chat_user: &str,
+        manual_user: &str,
+    ) -> Result<(), String> {
+        resolve(Some(manual_user.to_owned()), self.owners(db, chat_user)?).map(|_| ())
+    }
+}
+
+/// Serialize durable route publications with credential-store writers. The
+/// caller holds the home authority lease (which also fences the opt-in setting)
+/// and takes this lock before opening its users.db write transaction.
+pub(crate) fn lock_route_evidence(
+    home: &Path,
+) -> Result<Option<duduclaw_core::fs_lock::FileLockGuard>, String> {
+    if !derivation_enabled(home).map_err(|_| "cannot read Google Chat identity policy")? {
+        return Ok(None);
+    }
+    duduclaw_core::fs_lock::lock_exclusive_within(
+        &crate::person_credentials::path(home),
+        std::time::Duration::from_secs(2),
+    )
+    .map(Some)
+    .map_err(|_| "cannot lock Google Chat identity evidence".into())
 }
 
 /// Combine the two sources. More than one Google owner, or an administrator

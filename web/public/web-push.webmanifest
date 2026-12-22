@@ -1,0 +1,14 @@
+{
+  "id": "./",
+  "name": "DuDuClaw Dashboard",
+  "short_name": "DuDuClaw",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F5F4F0",
+  "theme_color": "#102B48",
+  "icons": [
+    { "src": "./assets/web-push-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "./assets/web-push-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

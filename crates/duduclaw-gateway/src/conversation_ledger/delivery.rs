@@ -112,6 +112,57 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn line_fixture_records_only_successful_eligible_notice_content() {
+        for (kind, text, excluded) in [
+            (NoticeKind::EmployeeNotice, "工作進度", Some("健康告警")),
+            (NoticeKind::Reminder, "記得開會🙂", None),
+        ] {
+            for mode in ["success", "failure", "disabled"] {
+                let home = tempfile::tempdir().unwrap();
+                seed(home.path(), "agnes", "line:U42").await;
+                let landing = super::super::resolve_landing(
+                    home.path(), "line", "U42", None, None, "agnes", None,
+                ).await.unwrap();
+                if mode == "disabled" {
+                    std::fs::write(
+                        home.path().join("config.toml"),
+                        "[channels]\nrecord_outbound_notices=false\n",
+                    ).unwrap();
+                }
+                let result = record_delivery(
+                    home.path(), Some(&landing), "line", kind, "fixture", "", async {
+                        if mode == "failure" { Err("send failed") } else { Ok(text.to_owned()) }
+                    },
+                ).await;
+                assert_eq!(result.is_ok(), mode != "failure");
+
+                if let Some(health) = excluded {
+                    assert!(!employee_notice_allowed("auth.outage"));
+                    assert!(employee_notice_allowed("responsibility.notice"));
+                    // The caller skips the landing when the notification kind is ineligible.
+                    record_delivery(
+                        home.path(), None, "line", NoticeKind::EmployeeNotice, "fixture", "",
+                        async { Ok::<_, ()>(health.to_owned()) },
+                    ).await.unwrap();
+                }
+
+                let rows = notices(home.path());
+                if mode != "success" {
+                    assert!(rows.is_empty(), "{mode}");
+                    continue;
+                }
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].0, "line:U42");
+                assert_eq!(rows[0].1, kind.as_str());
+                assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), text);
+                if let Some(health) = excluded {
+                    assert!(!rows[0].2.contains(health));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn delivery_error_and_disabled_recording_leave_no_notice() {
         let home = tempfile::tempdir().unwrap();
         seed(home.path(), "agnes", "line:U42").await;

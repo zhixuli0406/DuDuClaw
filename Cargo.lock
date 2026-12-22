@@ -1534,6 +1534,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "708b509edf7889e53d7efb0ffadd994cc6c2345ccb62f55cfd6b0682165e4fa6"
 dependencies = [
  "dbus",
+ "openssl",
  "zeroize",
 ]
 
@@ -2115,6 +2116,7 @@ dependencies = [
  "duduclaw-spawnd",
  "duduclaw-sysd",
  "duduclaw-updated",
+ "ece",
  "ed25519-dalek",
  "flate2",
  "fs2",
@@ -2122,6 +2124,10 @@ dependencies = [
  "hex",
  "hmac",
  "hostname",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
  "image",
  "jieba-rs",
  "jsonwebtoken",
@@ -2130,6 +2136,7 @@ dependencies = [
  "mdns-sd",
  "minisign-verify",
  "nix 0.29.0",
+ "openssl",
  "openssl-sys",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2154,6 +2161,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "toml",
@@ -2169,6 +2177,7 @@ dependencies = [
  "url",
  "uuid",
  "vt100",
+ "webpki-roots 1.0.10",
  "windows-sys 0.59.0",
  "zbus",
  "zeroize",
@@ -2771,6 +2780,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a8bfa975b1aec2145850fcaa1c6fe269a16578c44705a532ae3edc92b8881c7"
 dependencies = [
  "cipher",
+]
+
+[[package]]
+name = "ece"
+version = "2.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2467bac73e5a36d75e16cab0fa8d40676f075db6afde7d78b35f033e1f66e37"
+dependencies = [
+ "base64 0.22.1",
+ "byteorder",
+ "hex",
+ "hkdf",
+ "lazy_static",
+ "once_cell",
+ "openssl",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4146,6 +4172,7 @@ dependencies = [
  "byteorder",
  "dbus-secret-service",
  "log",
+ "openssl",
  "security-framework 2.11.1",
  "security-framework 3.7.0",
  "windows-sys 0.60.2",
@@ -4240,9 +4267,8 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 [[package]]
 name = "libdbus-sys"
 version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "328c4789d42200f1eeec05bd86c9c13c7f091d2ba9a6ea35acdf51f31bc0f043"
 dependencies = [
+ "cc",
  "pkg-config",
 ]
 

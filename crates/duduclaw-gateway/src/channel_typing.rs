@@ -66,15 +66,43 @@ pub fn telegram_typing(
     chat_id: i64,
     message_thread_id: Option<i64>,
 ) -> TypingGuard {
+    telegram_typing_with_status(client, api_base, chat_id, message_thread_id, None)
+}
+
+pub(crate) fn routed_telegram_typing(
+    client: reqwest::Client,
+    api_base: String,
+    chat_id: i64,
+    message_thread_id: Option<i64>,
+    status: Arc<crate::channel_routes::TurnStatus>,
+) -> TypingGuard {
+    telegram_typing_with_status(client, api_base, chat_id, message_thread_id, Some(status))
+}
+
+fn telegram_typing_with_status(
+    client: reqwest::Client,
+    api_base: String,
+    chat_id: i64,
+    message_thread_id: Option<i64>,
+    status: Option<Arc<crate::channel_routes::TurnStatus>>,
+) -> TypingGuard {
     TypingGuard::start(Duration::from_secs(4), move || {
         let client = client.clone();
+        let status = status.clone();
         let url = format!("{api_base}/sendChatAction");
         async move {
             let mut body = serde_json::json!({ "chat_id": chat_id, "action": "typing" });
             if let Some(tid) = message_thread_id {
                 body["message_thread_id"] = serde_json::json!(tid);
             }
-            let _ = client.post(&url).json(&body).send_authorized().await;
+            let request = client.post(&url).json(&body);
+            if let Some(status) = status {
+                if status.wait_until_bound().await {
+                    let _ = status.transport(async { request.send_authorized().await }).await;
+                }
+            } else {
+                let _ = request.send_authorized().await;
+            }
         }
     })
 }
@@ -128,34 +156,47 @@ pub async fn whatsapp_typing_once(
 /// Slack: AI-app status under the composer (auto-clears when the app
 /// replies; 2-min timeout → refresh every 100 s). Requires the thread's
 /// `thread_ts`; fails soft on workspaces/apps without the feature.
-pub fn slack_status(
+pub(crate) fn routed_slack_status(
     client: reqwest::Client,
     bot_token: String,
     channel_id: String,
     thread_ts: String,
+    status: Arc<crate::channel_routes::TurnStatus>,
 ) -> TypingGuard {
     TypingGuard::start(Duration::from_secs(100), move || {
         let client = client.clone();
         let token = bot_token.clone();
         let channel = channel_id.clone();
         let ts = thread_ts.clone();
+        let status = status.clone();
         async move {
-            let url = "https://slack.com/api/assistant.threads.setStatus";
-            // Tests route this to the local channel provider (P0-B F4).
-            #[cfg(test)]
-            let url = crate::test_channel_provider::url(&token, url);
-            let _ = client
-                .post(url)
-                .header("Authorization", format!("Bearer {token}"))
-                .json(&serde_json::json!({
-                    "channel_id": channel,
-                    "thread_ts": ts,
-                    "status": "正在思考…"
-                }))
-                .send_authorized()
-                .await;
+            refresh_slack_status(&client, &token, &channel, &ts, &status).await;
         }
     })
+}
+
+async fn refresh_slack_status(
+    client: &reqwest::Client,
+    token: &str,
+    channel: &str,
+    thread: &str,
+    status: &Arc<crate::channel_routes::TurnStatus>,
+) {
+    if !status.wait_until_bound().await {
+        return;
+    }
+    let url = "https://slack.com/api/assistant.threads.setStatus";
+    #[cfg(test)]
+    let url = crate::test_channel_provider::url(token, url);
+    let request = client
+        .post(url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({
+            "channel_id": channel,
+            "thread_ts": thread,
+            "status": "正在思考…"
+        }));
+    let _ = status.transport(async { request.send_authorized().await }).await;
 }
 
 /// Build a typing/loading indicator guard for an already-resolved
@@ -233,6 +274,63 @@ mod tests {
             at_drop,
             "loop kept running after drop"
         );
+    }
+
+    #[tokio::test]
+    async fn slack_composer_refresh_requires_current_turn_authority() {
+        use crate::channel_routes::{self, TurnStatus};
+        use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+
+        let (dir, ctx, _, _) = crate::channel_reply::entry_gate_test_helpers::owned_channel(
+            duduclaw_core::types::RuntimeType::Codex,
+        )
+        .await;
+        let ctx = Arc::new(ctx);
+        let home = dir.path();
+        let sender = "U42";
+        let account = "slack|T1|UBOT|A1";
+        let conversation = "slack:U42";
+        let db = UserDb::new(&home.join("users.db")).unwrap();
+        let user = db.create_user(
+            "slack-composer@example.test", "Slack composer", "Synthetic-234567",
+            UserRole::Employee,
+        ).unwrap();
+        db.bind_channel_identity(&user.id, "slack", sender, true).unwrap();
+        db.bind_agent(&user.id, "worker", AccessLevel::Operator).unwrap();
+        let (plan, digest) = channel_routes::fixture_plan(home, "slack-composer", &[
+            ("slack", account, conversation, sender, user.id.as_str(), "worker"),
+        ]);
+        channel_routes::apply(home, &plan, &digest).unwrap();
+        let route = channel_routes::admit(&ctx, "slack", account, conversation, sender)
+            .await.unwrap();
+        let session = route.session_id();
+        let turn = TurnStatus::new(ctx.clone(), Some(route.clone()), conversation, sender, None).await;
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        let http = reqwest::Client::new();
+        let refresh = || refresh_slack_status(&http, &provider.token, "D42", "123.45", &turn);
+
+        tokio::select! {
+            biased;
+            _ = refresh() => panic!("refresh completed before binding a turn"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(provider.requests().is_empty());
+
+        let generation = route.open_turn_session(&ctx, conversation).await.unwrap();
+        turn.scope(async {
+            channel_routes::bind_turn_status(&route, &session, &generation.created_at);
+        }).await;
+        refresh().await;
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/assistant.threads.setStatus");
+        assert_eq!(requests[0].body["channel_id"], "D42");
+        assert_eq!(requests[0].body["thread_ts"], "123.45");
+
+        db.unbind_channel_identity("slack", sender).unwrap();
+        refresh().await;
+        assert_eq!(provider.requests().len(), 1);
     }
 
     #[tokio::test]

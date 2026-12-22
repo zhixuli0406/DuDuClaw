@@ -13,11 +13,14 @@ use super::*;
 /// Both origin columns must agree. Scoped cards need a surviving detail row;
 /// missing detail rows never grant decision authority.
 pub(super) const LIVE_ORIGIN_SQL: &str = "(
-    (origin_session_id IS NULL AND origin_turn_id IS NULL)
-    OR (origin_session_id IS NOT NULL AND origin_turn_id IS NOT NULL
-        AND EXISTS (SELECT 1 FROM approval_turn_origins o WHERE o.approval_id=approvals.id
+    (lifecycle_generation IS NULL OR EXISTS (
+        SELECT 1 FROM approval_rule_receipts r WHERE r.generation=approvals.lifecycle_generation
+            AND r.phase='created' AND r.status='pending' AND r.approval_id=approvals.id AND r.agent_id=approvals.agent_id))
+    AND ((origin_session_id IS NULL AND origin_turn_id IS NULL)
+      OR (origin_session_id IS NOT NULL AND origin_turn_id IS NOT NULL
+        AND EXISTS (SELECT 1 FROM approval_authorized_turn_origins o WHERE o.approval_id=approvals.id
             AND NOT EXISTS (SELECT 1 FROM cancelled_approval_turns c
-                WHERE c.session_id=o.session_id AND c.turn_id=o.turn_id))))";
+                WHERE c.session_id=o.session_id AND c.turn_id=o.turn_id)))))";
 
 tokio::task_local! {
     static TURN_ORIGIN: (String, String);
@@ -180,7 +183,7 @@ impl ApprovalBroker {
             let tx = conn.transaction().map_err(|e| format!("begin turn approval read: {e}"))?;
             let ids = {
                 let mut stmt = tx.prepare(
-                    "SELECT a.id FROM approval_turn_origins o JOIN approvals a ON a.id=o.approval_id
+                    "SELECT a.id FROM approval_authorized_turn_origins o JOIN approvals a ON a.id=o.approval_id
                      WHERE o.session_id=?1 AND o.turn_id=?2
                      AND NOT EXISTS (SELECT 1 FROM cancelled_approval_turns c
                          WHERE c.session_id=o.session_id AND c.turn_id=o.turn_id)
@@ -210,7 +213,7 @@ impl ApprovalBroker {
         tokio::task::spawn_blocking(move || {
             let conn = store.conn.blocking_lock();
             let mut stmt = conn.prepare(
-                "SELECT o.turn_id, a.id FROM approval_turn_origins o JOIN approvals a ON a.id=o.approval_id
+                "SELECT o.turn_id, a.id FROM approval_authorized_turn_origins o JOIN approvals a ON a.id=o.approval_id
                  WHERE o.session_id=?1 AND NOT EXISTS (
                      SELECT 1 FROM cancelled_approval_turns c
                      WHERE c.session_id=o.session_id AND c.turn_id=o.turn_id)
@@ -269,37 +272,39 @@ impl ApprovalBroker {
         ).map_err(|e| format!("fence approval turn: {e}"))?;
         let approved_before_cancel = {
             let mut stmt = tx.prepare(
-                "SELECT a.id FROM approvals a JOIN approval_turn_origins o ON a.id=o.approval_id
+                "SELECT a.id FROM approvals a JOIN approval_authorized_turn_origins o ON a.id=o.approval_id
                  WHERE o.session_id=?1 AND o.turn_id=?2 AND a.status='approved' ORDER BY a.id",
             ).map_err(|e| e.to_string())?;
             stmt.query_map(params![session_id, turn_id], |r| r.get::<_, String>(0))
                 .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?
         };
-        let withdrawn = tx.execute(
+        let withdrawn_ids = {
+            let mut stmt = tx.prepare(
             "UPDATE approvals SET status='denied', decided_by='system:cancel:webchat_turn', decided_at=?3
              WHERE status='pending' AND origin_session_id IS NOT NULL
-             AND EXISTS (SELECT 1 FROM approval_turn_origins o WHERE o.approval_id=approvals.id
+             AND EXISTS (SELECT 1 FROM approval_authorized_turn_origins o WHERE o.approval_id=approvals.id
                          AND o.session_id=?1 AND o.turn_id=?2)
-             AND NOT EXISTS (SELECT 1 FROM approval_turn_origins o WHERE o.approval_id=approvals.id
+             AND NOT EXISTS (SELECT 1 FROM approval_authorized_turn_origins o WHERE o.approval_id=approvals.id
                  AND NOT EXISTS (SELECT 1 FROM cancelled_approval_turns c
-                                 WHERE c.session_id=o.session_id AND c.turn_id=o.turn_id))",
-            params![session_id, turn_id, Utc::now().to_rfc3339()],
-        ).map_err(|e| format!("withdraw turn approvals: {e}"))?;
+                                 WHERE c.session_id=o.session_id AND c.turn_id=o.turn_id))
+             RETURNING id",
+            ).map_err(|e| format!("prepare turn withdrawal: {e}"))?;
+            stmt.query_map(params![session_id, turn_id, Utc::now().to_rfc3339()], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("withdraw turn approvals: {e}"))?.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("read withdrawn approval identities: {e}"))?
+        };
+        for id in &withdrawn_ids {
+            super::lifecycle::record_turn_cancellation(&tx, id)?;
+        }
+        let withdrawn = withdrawn_ids.len();
         tx.commit().map_err(|e| format!("commit approval cancellation: {e}"))?;
         if withdrawn > 0 && let Some(home) = self.home_dir() {
             // Cosmetic snapshots are read only AFTER the withdrawal commits.
             // Failure must never turn a durable cancellation into an error.
             let snapshots = (|| -> Result<Vec<ApprovalRecord>, String> {
                 super::verify_live_io()?;
-                let mut stmt = conn.prepare(
-                    "SELECT a.id FROM approvals a JOIN approval_turn_origins o ON a.id=o.approval_id
-                     WHERE o.session_id=?1 AND o.turn_id=?2 AND a.status='denied'
-                     AND a.decided_by='system:cancel:webchat_turn'",
-                ).map_err(|e| e.to_string())?;
-                let ids = stmt.query_map(params![session_id, turn_id], |r| r.get::<_, String>(0))
-                    .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-                ids.into_iter().filter_map(|id| {
+                withdrawn_ids.into_iter().filter_map(|id| {
                     super::store::record_in_connection(&conn, &ApprovalId::from(id)).transpose()
                 }).collect()
             })();
@@ -415,11 +420,15 @@ mod tests {
 
     #[tokio::test]
     async fn decide_requires_complete_origin_and_live_detail() {
-        for case in ["missing", "session_null", "turn_null", "cancelled", "unscoped", "live"] {
+        for case in ["missing", "session_null", "turn_null", "cancelled", "unscoped",
+            "unbound", "generation_without_receipt", "legacy", "live"] {
             let broker = ApprovalBroker::new(std::sync::Arc::new(ApprovalStore::open_in_memory().unwrap()));
             let id = request(&broker, "session", "turn").await;
+            let record = broker.get(&id).await.unwrap().unwrap();
             {
                 let conn = broker.store.conn.lock().await;
+                super::super::lifecycle::record_creation(&conn, &record).unwrap();
+                super::super::lifecycle::record_turn_origin(&conn, &id, "session", "turn").unwrap();
                 match case {
                     "missing" => { conn.execute("DELETE FROM approval_turn_origins WHERE approval_id=?1", [id.as_str()]).unwrap(); }
                     "session_null" => { conn.execute("UPDATE approvals SET origin_session_id=NULL WHERE id=?1", [id.as_str()]).unwrap(); }
@@ -429,14 +438,23 @@ mod tests {
                         conn.execute("DELETE FROM approval_turn_origins WHERE approval_id=?1", [id.as_str()]).unwrap();
                     }
                     _ => {
-                        conn.execute("INSERT INTO cancelled_approval_turns(session_id,turn_id,cancelled_at) VALUES ('session','turn',datetime('now'))", []).unwrap();
-                        if case == "live" {
+                        conn.execute("INSERT INTO cancelled_approval_turns(session_id,turn_id,cancelled_at) VALUES ('session','turn',?1)",
+                            [Utc::now().to_rfc3339()]).unwrap();
+                        if matches!(case, "unbound" | "generation_without_receipt" | "legacy" | "live") {
                             conn.execute("INSERT INTO approval_turn_origins VALUES (?1,'session','live')", [id.as_str()]).unwrap();
+                        }
+                        if case == "live" {
+                            super::super::lifecycle::record_turn_origin(&conn, &id, "session", "live").unwrap();
+                        } else if case == "generation_without_receipt" {
+                            conn.execute("UPDATE approvals SET lifecycle_generation=?2 WHERE id=?1",
+                                params![id.as_str(), uuid::Uuid::new_v4().to_string()]).unwrap();
+                        } else if case == "legacy" {
+                            conn.execute("UPDATE approvals SET lifecycle_generation=NULL WHERE id=?1", [id.as_str()]).unwrap();
                         }
                     }
                 }
             }
-            let allowed = matches!(case, "unscoped" | "live");
+            let allowed = matches!(case, "unscoped" | "legacy" | "live");
             assert_eq!(broker.decide(&id, true, "human:test").await.is_ok(), allowed, "{case}");
             assert_eq!(broker.get(&id).await.unwrap().unwrap().status,
                 if allowed { ApprovalStatus::Approved } else { ApprovalStatus::Pending }, "{case}");

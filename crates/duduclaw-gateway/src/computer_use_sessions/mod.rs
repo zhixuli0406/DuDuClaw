@@ -1113,6 +1113,13 @@ impl ComputerUseSessions {
     }
 
     pub async fn start(&self, agent_id: &str, req: StartRequest) -> Result<Value, OpError> {
+        let check_routed_attendance = || -> Result<(), OpError> {
+            if let Some(check) = attended_call::browser_start_check(agent_id) {
+                check().map_err(|_| OpError::new(ErrorCode::Forbidden, attended_call::BROWSER_ROUTE_REVOKED))?;
+            }
+            Ok(())
+        };
+        check_routed_attendance()?;
         let origin = oversight::SessionOrigin::capture_live_turn(agent_id, req.turn_id.as_deref());
         if crate::ephemeral::is_ephemeral_id(agent_id) {
             return Err(OpError::new(
@@ -1129,6 +1136,7 @@ impl ComputerUseSessions {
         });
         self.admit(agent_id, gates::TOOL_START, "", &start_args).await?;
         // Re-checked after a possible approval wait.
+        check_routed_attendance()?;
         let caps = self.start_allowed(agent_id).await?;
         // An existing live session is reported, never replaced.
         if let Some(existing) = self.lookup(agent_id) {
@@ -1236,9 +1244,13 @@ impl ComputerUseSessions {
             }
             return Err(capacity());
         }
-        let started = match verify_service_authority() {
-            Ok(()) => backend.start().await,
-            Err(_) => Err(ComputerUseError::Unavailable("isolation authority revoked".into())),
+        let started = if check_routed_attendance().is_err() {
+            Err(ComputerUseError::Unavailable(attended_call::BROWSER_ROUTE_REVOKED.into()))
+        } else {
+            match verify_service_authority() {
+                Ok(()) => backend.start().await,
+                Err(_) => Err(ComputerUseError::Unavailable("isolation authority revoked".into())),
+            }
         };
         if let Err(e) = started {
             Self::stop_detached(backend).await;

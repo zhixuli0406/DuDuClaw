@@ -66,7 +66,8 @@ pub(super) fn append_inner(
     #[cfg(test)] before_commit: impl FnOnce(),
 ) -> Result<(i64, bool), OutboundSkip> {
     if !super::config::record_outbound_notices(home) { return Err(OutboundSkip::Disabled); }
-    if home.canonicalize().map_err(|_| OutboundSkip::Db)? != landing.home
+    if landing.channel == "telegram"
+        || home.canonicalize().map_err(|_| OutboundSkip::Db)? != landing.home
         || crate::takeover::is_target_paused(home, &landing.channel, &landing.chat_id)
         || matches!(notice.kind, NoticeKind::ContinuedFrom)
     { return Err(OutboundSkip::NoLanding); }

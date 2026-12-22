@@ -604,6 +604,10 @@ impl MethodHandler {
     /// Returns immediately; the outcome lands in the task's run history, which
     /// the dashboard picks up on its next `cron.list` refresh.
     pub(crate) async fn handle_cron_run_now(&self, params: Value) -> WsFrame {
+        self.handle_cron_run_now_as(params, None).await
+    }
+
+    pub(crate) async fn handle_cron_run_now_as(&self, params: Value, actor: Option<&UserContext>) -> WsFrame {
         if params.get("trial").is_some_and(|v| v != &Value::Bool(false)) {
             return WsFrame::error_response("", "Mail trial requires a scoped dashboard user");
         }
@@ -628,6 +632,13 @@ impl MethodHandler {
         };
         // E-H4: a workflow routine requires the caller's request id, so a
         // retry of the same click reconnects to the same run.
+        let routed = match scheduler.requires_routed_request(&id).await {
+            Ok(routed) => routed,
+            Err(error) => return WsFrame::error_response("", &error),
+        };
+        if routed && actor.is_none() {
+            return WsFrame::error_response("", "routed Cron requires an authenticated dashboard user");
+        }
         let request_id = match params.get("request_id").and_then(Value::as_str) {
             Some(r) if !r.is_empty() => r.to_owned(),
             _ if typed => {
@@ -636,9 +647,14 @@ impl MethodHandler {
                     crate::cron_scheduler::WORKFLOW_MANUAL_REQUEST_ID_REQUIRED,
                 );
             }
+            _ if routed => return WsFrame::error_response("", "routed Cron requires a stable request_id"),
             _ => uuid::Uuid::new_v4().to_string(),
         };
-        match scheduler.run_now_with_request_id(&id, &request_id).await {
+        let result = match actor.filter(|_| routed) {
+            Some(actor) => scheduler.run_now_as(&id, &request_id, actor).await,
+            None => scheduler.run_now_with_request_id(&id, &request_id).await,
+        };
+        match result {
             Ok(result) => {
                 let run_id = typed.then_some(result);
                 // The run's actual state (a reconnect may find it finished).

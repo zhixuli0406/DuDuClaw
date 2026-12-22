@@ -123,8 +123,8 @@ jobs:
         if: matrix.variant != 'linux-x64-release'
         shell: python {0}
         env:
-          WINDOWS_FEATURES: duduclaw-gateway/dashboard,duduclaw-gateway/desktop,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl
-          LINUX_FEATURES: duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl,duduclaw-parse-worker/engine,duduclaw-api-worker/native-tls
+          WINDOWS_FEATURES: duduclaw-gateway/dashboard,duduclaw-gateway/desktop,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl,duduclaw-gateway/managed-webhook-keychain
+          LINUX_FEATURES: duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl,duduclaw-gateway/managed-webhook-keychain,duduclaw-parse-worker/engine,duduclaw-api-worker/native-tls
         run: |
           import json
           import os

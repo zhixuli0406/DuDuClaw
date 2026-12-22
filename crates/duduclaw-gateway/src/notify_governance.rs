@@ -71,6 +71,7 @@ use tracing::{debug, warn};
 
 /// Queue file, relative to the DuDuClaw home directory.
 const QUEUE_FILE: &str = "notify_queue.jsonl";
+const LEGACY_REVIEW_DIR: &str = "notify-review-v189";
 
 /// Hard cap on queued notices. A deployment that generates more than this in
 /// one quiet window has a noise problem the digest/action-rate tooling is
@@ -541,38 +542,90 @@ fn queue_path(home_dir: &Path) -> PathBuf {
     home_dir.join(QUEUE_FILE)
 }
 
-/// Read every parseable queue row. Unparseable rows are dropped with a
-/// `debug` (a corrupt line must not wedge the drainer); a missing file is an
-/// empty queue, not an error.
-fn read_queue(path: &Path) -> Vec<DeferredNotice> {
-    let Ok(body) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    body.lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| match serde_json::from_str::<DeferredNotice>(l) {
-            Ok(n) => Some(n),
-            Err(e) => {
-                debug!(error = %e, "notify-governance: 略過無法解析的排隊行");
-                None
-            }
-        })
-        .collect()
+#[derive(Default)]
+struct QueueRows {
+    notices: Vec<DeferredNotice>,
+    unreadable: Vec<u8>,
 }
 
-/// Atomically replace the queue file with `notices` (temp + rename). Called
-/// only while holding the advisory lock.
-fn write_queue(path: &Path, notices: &[DeferredNotice]) -> std::io::Result<()> {
-    let mut body = String::new();
-    for n in notices {
-        if let Ok(line) = serde_json::to_string(n) {
-            body.push_str(&line);
-            body.push('\n');
+/// Missing files represent an empty queue. Other I/O errors abort the rewrite.
+/// Keep malformed rows byte-for-byte, but never return them for delivery.
+fn read_queue(path: &Path) -> std::io::Result<QueueRows> {
+    let body = match std::fs::read(path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(QueueRows::default());
+        }
+        Err(error) => return Err(error),
+    };
+    let mut queue = QueueRows::default();
+    for row in body.split_inclusive(|byte| *byte == b'\n') {
+        if row.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice::<DeferredNotice>(row) {
+            Ok(notice) => queue.notices.push(notice),
+            Err(_) => queue.unreadable.extend_from_slice(row),
         }
     }
+    if !queue.unreadable.is_empty() {
+        debug!("notify-governance: 已保留無法解析的排隊行，本輪不投遞此內容");
+    }
+    Ok(queue)
+}
+
+/// Atomically replace the queue file. Called only under the advisory lock.
+fn write_queue(
+    path: &Path,
+    notices: &[DeferredNotice],
+    unreadable: &[u8],
+) -> std::io::Result<()> {
+    let mut body = Vec::new();
+    for notice in notices {
+        serde_json::to_writer(&mut body, notice).map_err(std::io::Error::other)?;
+        body.push(b'\n');
+    }
+    body.extend_from_slice(unreadable);
     let tmp = path.with_extension("jsonl.tmp");
-    std::fs::write(&tmp, body.as_bytes())?;
+    std::fs::write(&tmp, body)?;
     std::fs::rename(&tmp, path)
+}
+
+/// Separate legacy rows before they can be pruned or returned for delivery.
+fn retain_legacy_goal_notices(
+    home: &Path,
+    notices: Vec<DeferredNotice>,
+) -> std::io::Result<Vec<DeferredNotice>> {
+    let mut active = Vec::with_capacity(notices.len());
+    for notice in notices {
+        if notice.channel != "discord"
+            || notice.kind != NoticeKind::Plain
+            || !notice.notify_type.starts_with("goal.")
+            || notice.origin_proof.is_some()
+        {
+            active.push(notice);
+            continue;
+        }
+
+        let payload = serde_json::to_string(&notice).map_err(std::io::Error::other)?;
+        let source = crate::channel_ingress::digest(&["legacy-deferred-goal-v1", &payload]);
+        let name = format!("{source}.json");
+        let dir = crate::fs_safe::SafeDir::open_root(home)?
+            .private_child_dir(LEGACY_REVIEW_DIR, true)?
+            .ok_or_else(|| std::io::Error::other("missing private notification review directory"))?;
+        match dir.read_bytes_checked(&name, payload.len() as u64, true)? {
+            Some(existing) if existing == payload.as_bytes() => {}
+            Some(_) => return Err(std::io::Error::other("notification review receipt mismatch")),
+            None => dir.write_file_atomic(&name, &payload)?,
+        }
+
+        // A retry after either write uses the same archive name and index key.
+        crate::session::routed_takeover::record_background_review(
+            home, "goal.deferred", &notice.channel, &notice.chat_id, &source,
+        )
+        .map_err(std::io::Error::other)?;
+    }
+    Ok(active)
 }
 
 /// Drop rows past [`MAX_QUEUE_AGE_HOURS`], then keep only the newest
@@ -601,7 +654,7 @@ pub fn prune(
 }
 
 /// Append one notice to the queue, pruning in the same locked read-modify-write
-/// so the file can never grow without bound.
+/// so valid notifications stay bounded. Unreadable rows await operator review.
 ///
 /// Best-effort by contract: an I/O failure is logged and reported as `false`,
 /// letting the caller decide (every current caller treats it as "the push did
@@ -610,16 +663,17 @@ pub fn enqueue(home_dir: &Path, notice: DeferredNotice) -> bool {
     let path = queue_path(home_dir);
     let now = Utc::now();
     let result = duduclaw_core::with_file_lock(&path, || {
-        let mut notices = read_queue(&path);
-        notices.push(notice.clone());
-        let (kept, stale, overflow) = prune(notices, now);
+        let mut queue = read_queue(&path)?;
+        queue.notices.push(notice);
+        let active = retain_legacy_goal_notices(home_dir, queue.notices)?;
+        let (kept, stale, overflow) = prune(active, now);
         if stale > 0 || overflow > 0 {
             warn!(
                 stale,
                 overflow, "notify-governance: 排隊中的通知已達上限或過期，已丟棄（未送出）"
             );
         }
-        write_queue(&path, &kept)
+        write_queue(&path, &kept, &queue.unreadable)
     });
     match result {
         Ok(()) => true,
@@ -639,8 +693,9 @@ pub fn take_due(home_dir: &Path, now: DateTime<Utc>) -> Vec<DeferredNotice> {
         return Vec::new();
     }
     let result = duduclaw_core::with_file_lock(&path, || {
-        let notices = read_queue(&path);
-        let (kept, stale, overflow) = prune(notices, now);
+        let queue = read_queue(&path)?;
+        let active = retain_legacy_goal_notices(home_dir, queue.notices)?;
+        let (kept, stale, overflow) = prune(active, now);
         if stale > 0 || overflow > 0 {
             warn!(
                 stale,
@@ -650,7 +705,7 @@ pub fn take_due(home_dir: &Path, now: DateTime<Utc>) -> Vec<DeferredNotice> {
         let (due, pending): (Vec<_>, Vec<_>) = kept
             .into_iter()
             .partition(|n| n.deliver_after_dt().map(|t| t <= now).unwrap_or(true));
-        write_queue(&path, &pending)?;
+        write_queue(&path, &pending, &queue.unreadable)?;
         Ok(due)
     });
     match result {
@@ -671,6 +726,7 @@ pub struct MergedBatch {
     pub channel: String,
     pub chat_id: String,
     pub text: String,
+    pub origin_proof: Option<String>,
     /// The `(stats bucket, level)` of every notice this one message stands in
     /// for. Recorded per-notice in the action-rate stats so a merged delivery
     /// is not undercounted, and at each notice's ORIGINAL level so a merged
@@ -684,18 +740,19 @@ pub struct MergedBatch {
 /// A single queued notice is rendered as itself with a short quiet-hours
 /// preface, not as a one-item numbered list.
 pub fn merge_plain(notices: &[DeferredNotice]) -> Vec<MergedBatch> {
-    let mut groups: BTreeMap<(String, String, String, bool), Vec<&DeferredNotice>> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, String, String, bool, Option<String>), Vec<&DeferredNotice>> = BTreeMap::new();
     for n in notices.iter().filter(|n| n.kind == NoticeKind::Plain) {
         groups
             .entry((n.agent_id.clone(), n.channel.clone(), n.chat_id.clone(),
-                crate::conversation_ledger::delivery::employee_notice_allowed(&n.notify_type)))
+                crate::conversation_ledger::delivery::employee_notice_allowed(&n.notify_type),
+                n.origin_proof.as_ref().filter(|_| n.channel == "discord").cloned()))
             .or_default()
             .push(n);
     }
 
     groups
         .into_iter()
-        .map(|((agent_id, channel, chat_id, _record), items)| {
+        .map(|((agent_id, channel, chat_id, _record, origin_proof), items)| {
             let text = render_merged(&items);
             let notify_types = items
                 .iter()
@@ -713,6 +770,7 @@ pub fn merge_plain(notices: &[DeferredNotice]) -> Vec<MergedBatch> {
                 channel,
                 chat_id,
                 text,
+                origin_proof,
                 notify_types,
             }
         })
@@ -811,7 +869,7 @@ impl DeferredNotifyDrainer {
             }
             let mut ok = false;
             for token in tokens {
-                let sent = if !batch.agent_id.is_empty() {
+                let notice = async { if !batch.agent_id.is_empty() {
                     Box::pin(crate::goal_notify::send_employee_notice(&self.home_dir, &http, &batch.agent_id,
                         &batch.channel, &token, &batch.chat_id, &batch.text,
                         batch.notify_types.iter().all(|(kind, _)|
@@ -823,7 +881,15 @@ impl DeferredNotifyDrainer {
                     &token,
                     &batch.chat_id,
                     &batch.text,
-                ).await };
+                ).await } };
+                let sent = if batch.notify_types.iter().any(|(kind, _)| kind.starts_with("goal.")) {
+                    crate::goal_notify::with_goal_transport(
+                        &self.home_dir, &http, &batch.agent_id, &batch.channel, &token, &batch.chat_id,
+                        batch.origin_proof.as_deref(), notice,
+                    ).await
+                } else {
+                    notice.await
+                };
                 if sent {
                     ok = true;
                     break;
@@ -896,7 +962,7 @@ impl DeferredNotifyDrainer {
             link: n.link.as_deref(),
             no_button_hint: n.no_button_hint.as_deref().unwrap_or("請至儀表板處理。"),
         };
-        crate::decision_notify::deliver_now_as(
+        crate::decision_notify::deliver_now_with_origin(
             &self.home_dir,
             http,
             &n.channel,
@@ -904,6 +970,7 @@ impl DeferredNotifyDrainer {
             &n.chat_id,
             &card,
             (!n.agent_id.is_empty()).then_some(n.agent_id.as_str()),
+            n.origin_proof.as_deref(),
         )
         .await
     }
@@ -1384,12 +1451,58 @@ pub(crate) mod tests {
         assert!(enqueue(home.path(), health));
         assert!(notices(home.path()).is_empty());
         assert_eq!(DeferredNotifyDrainer::new(home.path().to_owned()).tick().await, 2);
-        let rows = notices(home.path());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, "employee_notice");
-        assert!(rows[0].2.contains("工作進度"));
-        assert!(!rows[0].2.contains("健康告警"));
+        assert!(notices(home.path()).is_empty(), "deferred Telegram notice has no exact history proof");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        for text in ["工作進度", "不應存入的健康告警"] {
+            let rendered = format!("🌙 勿擾時段收到 1 則通知：\n{text}");
+            assert_eq!(requests.iter().filter(|r| r.body["text"].as_str() == Some(rendered.as_str())).count(), 1);
+        }
+        assert_eq!(DeferredNotifyDrainer::new(home.path().to_owned()).tick().await, 0);
         assert_eq!(provider.requests().len(), 2);
+        assert!(notices(home.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn rm246_legacy_discord_notice_is_retained_before_queue_pruning() {
+        let home = crate::fs_safe::private_test_home().unwrap();
+        let home = home.path();
+        let now = Utc::now();
+        let stale = now - chrono::Duration::hours(MAX_QUEUE_AGE_HOURS + 1);
+        let mut old = notice("legacy", stale, stale, "synthetic review text");
+        old.channel = "discord".into();
+        old.notify_type = "goal.progress".into();
+        let ordinary = notice("ordinary", now, now, "still deliverable");
+        let queue = queue_path(home);
+        write_queue(&queue, &[old.clone(), ordinary.clone()], &[]).unwrap();
+        let original = std::fs::read(&queue).unwrap();
+
+        assert!(take_due(home, now).is_empty());
+        assert_eq!(std::fs::read(&queue).unwrap(), original);
+        let sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+
+        let due = take_due(home, now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, "ordinary");
+        write_queue(&queue, &[old], &[]).unwrap();
+        assert!(take_due(home, now).is_empty());
+        let entries: Vec<_> = std::fs::read_dir(home.join(LEGACY_REVIEW_DIR))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let saved: DeferredNotice =
+            serde_json::from_slice(&std::fs::read(entries[0].path()).unwrap()).unwrap();
+        assert_eq!(saved.text, "synthetic review text");
+        let conn = sessions.acquire().await;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='goal.deferred'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -1439,10 +1552,15 @@ pub(crate) mod tests {
         enqueue(dir.path(), notice("a", now, now, "x"));
         // Append junk the way a partial write would.
         let path = queue_path(dir.path());
-        let mut body = std::fs::read_to_string(&path).unwrap();
-        body.push_str("{not json\n\n");
+        let malformed = b"{not json\n\xff";
+        let mut body = std::fs::read(&path).unwrap();
+        body.extend_from_slice(malformed);
         std::fs::write(&path, body).unwrap();
         assert_eq!(take_due(dir.path(), now).len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
+        assert!(enqueue(dir.path(), notice("b", now, now, "valid again")));
+        assert_eq!(take_due(dir.path(), now).len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
     }
 
     #[test]

@@ -462,8 +462,15 @@ async fn cancellation_during_acl_recheck_records_cancelled_and_never_runs_model(
     assert_eq!(recorded, ticket.id);
 }
 
-#[tokio::test]
-async fn persistent_cancel_quota_refuses_admission_but_inflight_cancel_still_fences() {
+#[test]
+fn persistent_cancel_quota_refuses_admission_but_inflight_cancel_still_fences() {
+    crate::test_support::run_on_big_stack(
+        persistent_cancel_quota_refuses_admission_but_inflight_cancel_still_fences_body,
+        false,
+    );
+}
+
+async fn persistent_cancel_quota_refuses_admission_but_inflight_cancel_still_fences_body() {
     let home = tempfile::tempdir().unwrap();
     let registry = Arc::new(Registry::default());
     let broker = crate::approval::ApprovalBroker::open(home.path()).unwrap();
@@ -689,8 +696,15 @@ async fn credential_fixture(home: &std::path::Path) -> Arc<WebChatState> {
     ))
 }
 
-#[tokio::test(start_paused = true)]
-async fn credential_revocation_drops_work_and_fences_even_without_socket() {
+#[test]
+fn credential_revocation_drops_work_and_fences_even_without_socket() {
+    crate::test_support::run_on_big_stack(
+        credential_revocation_drops_work_and_fences_even_without_socket_body,
+        true,
+    );
+}
+
+async fn credential_revocation_drops_work_and_fences_even_without_socket_body() {
     for disconnected in [false, true] {
         let home = tempfile::tempdir().unwrap();
         let state = credential_fixture(home.path()).await;

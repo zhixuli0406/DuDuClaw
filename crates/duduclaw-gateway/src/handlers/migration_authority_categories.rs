@@ -240,7 +240,10 @@ impl ProfilePlan {
         let home=tempfile::tempdir().unwrap();let _store=crate::task_store::TaskStore::open(home.path()).unwrap();
         let actual=rusqlite::Connection::open(home.path().join("tasks.db")).unwrap();let expected=rusqlite::Connection::open_in_memory().unwrap();
         // Fresh wave-5 stores place the live question before plan_pending.
-        expected.execute_batch(include_str!("../../../duduclaw-import/src/tasks-v187.sql")).unwrap();
+        expected.execute_batch(concat!(
+            include_str!("../../../duduclaw-import/src/tasks-v187.sql"),
+            include_str!("../../../duduclaw-import/src/tasks-autopilot-receipts-v189.sql"),
+        )).unwrap();
         fn schema(c:&rusqlite::Connection)->Vec<(String,String,String,Option<String>)> {c.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name,sql").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap().map(Result::unwrap).collect()}
         assert_eq!(schema(&actual),schema(&expected));
     }

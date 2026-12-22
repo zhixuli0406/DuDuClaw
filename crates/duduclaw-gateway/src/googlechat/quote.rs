@@ -61,7 +61,7 @@ async fn remote_since(home: &Path, session: &str, key: &str, name: &str) -> Opti
     }).await.ok().flatten()
 }
 
-async fn fetch(creds: &GoogleChatCreds, name: &str) -> Option<Value> {
+pub(super) async fn fetch(creds: &GoogleChatCreds, name: &str) -> Option<Value> {
     // Bound token refresh, headers and the streamed body together.
     tokio::time::timeout(TIMEOUT, async {
         let configured = creds.current_service_account_json().await?;
@@ -173,7 +173,11 @@ mod tests {
         std::fs::write(dir.join("agent.toml"), format!(
             "[agent]\nid='{agent}'\n[channels.googlechat]\nproject_number='123456'\nservice_account_json='{account}'\n")).unwrap();
         let creds = crate::googlechat_agents::agent_creds(home.path(), &agent).await.unwrap();
-        *creds.token.write().await = ("test-token".into(), std::time::Instant::now());
+        *creds.token.write().await = (
+            "test-token".into(),
+            std::time::Instant::now(),
+            creds.client_email().to_owned(),
+        );
         let hits = Arc::new(AtomicUsize::new(0));
         let count = hits.clone();
         let app = Router::new().route("/spaces/A/messages", post(move |headers: axum::http::HeaderMap| {
@@ -334,7 +338,11 @@ mod tests {
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         super::super::test_routes::set(creds.client_email(), &format!("http://{}", listener.local_addr().unwrap()), "unused");
-        *creds.token.write().await = ("test-token".into(), std::time::Instant::now());
+        *creds.token.write().await = (
+            "test-token".into(),
+            std::time::Instant::now(),
+            creds.client_email().to_owned(),
+        );
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
         (task, hits)
     }

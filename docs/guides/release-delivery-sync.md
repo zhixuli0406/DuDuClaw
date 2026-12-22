@@ -222,7 +222,7 @@ optional output cannot satisfy either mandatory full-manual item.
 
 The preflight also runs the private checkout's `check_embedded_paths.py` against the Pro gateway Dockerfile and the `build-image.sh` context list; a missing embedded file stops the run before any build, upload, allowlist update or tag. This check was added after the v1.88.0 enterprise image build failed because an embedded file was missing, after the allowlist had already been updated.
 
-After the tag is created, the Pro image and offline tar, the darwin and linux-x64 Pro binaries, the control-plane allowlist and delivery manifest (checked on the serving revision in every configured region) must all succeed. The script commits the re-resolved enterprise `Cargo.lock` and (minor/major only) the distributor brief on the enterprise checkout's branch and prints the push command; only a failed commit is a gap. The darwin binary is taken from cargo's actual target directory, so a shared `CARGO_TARGET_DIR` works. Any failure, or any `DUDUCLAW_SKIP_PRO_*` opt-out, is listed at the end and the script exits non-zero without the success banner. `release.sh verify VERSION` also checks each region's serving control-plane revision for the offered version (`pro-offer`) and delivery manifest (`delivery-manifest`) and fails, instead of staying silent, when it runs without the enterprise checkout.
+After the tag is created, the Pro image and offline tar, the darwin and linux-x64 Pro binaries, the control-plane allowlist and delivery manifest (checked on the serving revision in every configured region) must all succeed. The script commits the re-resolved enterprise `Cargo.lock` and (minor/major only) the distributor brief on the enterprise checkout's branch and prints the push command; only a failed commit is a gap. The darwin binary is taken from cargo's actual target directory, so a shared `CARGO_TARGET_DIR` works. Any failure, or any `DUDUCLAW_SKIP_PRO_*` opt-out, is listed at the end and the script exits non-zero without the success banner. `release.sh verify VERSION` also checks each region's serving control-plane revision for the offered version (`pro-offer`) and delivery manifest (`delivery-manifest`) and fails, instead of staying silent, when it runs without the enterprise checkout. When gcloud authentication is unavailable, enterprise verification reports that condition and exits nonzero. Cloud artifact checks run after authentication succeeds.
 
 ### Distributor console manuals
 
@@ -302,6 +302,10 @@ commit, including manual dispatch from a different workflow branch. Manual input
 must be exact version tags; core and desktop tag families are distinct.
 
 After publication, verify registries with `scripts/release.sh verify VERSION`.
+For versions with both images, the command checks both versioned GHCR indexes for unique Linux amd64 and arm64 images and reads the config by architecture digest. It needs Docker Buildx but downloads no layers. Beginning with v1.89.0, the local release tag is required and each published image's source revision must match the tag commit.
+For the guarded PyPI release, CI compares any existing wheel or source archive with the CI build before upload, then downloads both files from PyPI and checks their hashes before reporting success.
+For guarded npm releases, CI checks the exact tarball integrity for each existing platform package or reads it back after upload before publishing the wrapper. CI also reads back the wrapper before reporting publication success.
+
 For minor/major, deploy reviewed website builds through each site's existing deployment procedure
 and verify live pages, headers, assets and browser behavior. Keep private manuals
 in the private delivery channel. A build passing does not prove deployment.

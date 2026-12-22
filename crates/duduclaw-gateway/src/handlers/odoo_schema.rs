@@ -42,26 +42,19 @@ impl MethodHandler {
                 else { self.read_agent_toml_table(&id).await };
             let result: Result<OdooScanTarget, String> = async {
                 let agent = agent?;
-                let mut cfg = duduclaw_odoo::OdooConfig::from_toml(&global);
-                let over = duduclaw_odoo::AgentOdooConfig::from_table(&agent)?;
-                if let Some(over) = &over { over.apply_to(&mut cfg)?; }
+                let (cfg, over, source) = super::odoo_config::agent_connection_source(&global, &agent, None)?;
+                let source = source.table();
                 if !cfg.is_configured() { return Err("Odoo not configured — save the connection settings first".into()); }
-                // Resolve the effective encrypted value or secret reference in
-                // the same way as the runtime pool. A broken override denies.
-                let (enc_key, plain_key, encrypted) = if cfg.auth_method == "password" {
-                    ("password_enc", "password", &cfg.password_enc)
-                } else { ("api_key_enc", "api_key", &cfg.api_key_enc) };
-                let plain = |table: &toml::Table| table.get("odoo").and_then(|v| v.get(plain_key))
-                    .and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned);
-                let agent_has_credential = agent.get("odoo").and_then(|v| v.as_table())
-                    .is_some_and(|s| s.contains_key(enc_key) || s.contains_key(plain_key));
-                let credential = if !encrypted.is_empty() {
+                let fields = cfg.credential_fields()?;
+                let credential = if let Some(reference) = source.get("odoo").and_then(|section| section.get(fields.1))
+                    .and_then(toml::Value::as_str).filter(|value| value.starts_with("secret://"))
+                {
                     use duduclaw_security::secret_ref::{Secret, SecretRef};
                     let config = duduclaw_security::secret_manager::SecretManagerConfig::load_from_home(&self.home_dir).await;
-                    SecretRef::from_single(encrypted).resolve(&config, &self.home_dir).await
-                        .map(Secret::expose_owned)
-                } else if agent_has_credential { plain(&agent) } else { plain(&global) }
-                    .filter(|s| !s.is_empty()).ok_or("Odoo credential unavailable")?;
+                    SecretRef::from_single(reference).resolve(&config, &self.home_dir).await.map(Secret::expose_owned)
+                } else {
+                    self.resolve_odoo_credential_fields(source, fields)
+                }.ok_or("Odoo credential unavailable")?;
                 Ok(OdooScanTarget {
                     employee: id.clone(), cfg, credential,
                     profile: over.as_ref().map(|o| o.profile_or_default()).unwrap_or("default").to_string(),
@@ -178,87 +171,31 @@ impl MethodHandler {
             "results":results})
     }
 
-    /// Test the Odoo connection.
-    ///
-    /// Two modes:
-    /// - **Inline (recommended for the dashboard "Test connection" button):** when
-    ///   `params.url` is non-empty, build a transient config from `params`
-    ///   (url / db / protocol / auth_method / username + api_key|password).
-    ///   The config is **never written to disk** — this lets the user verify
-    ///   credentials before persisting them.
-    /// - **Stored:** when no `url` in params, fall back to `config.toml`
-    ///   (original behaviour).
-    ///
-    /// Hybrid: in inline mode without an explicit credential, the saved
-    /// credential is used so you can re-test after a small URL tweak without
-    /// retyping the API key.
+    /// An empty request tests the saved connection. A form can reuse its
+    /// selected credential only while the credential scope remains unchanged.
     pub(crate) async fn handle_odoo_test(&self, params: Value) -> WsFrame {
-        let inline_url = params
-            .get("url")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        // Always read config.toml once — needed for stored-credential fallback in inline mode.
         let config_path = self.home_dir.join("config.toml");
         let table = self.read_config_table(&config_path).await;
-
-        let (odoo_cfg, credential) = if inline_url.is_some() {
-            match Self::build_test_config_from_params(
-                &params,
-                super::odoo_config::read_allow_private_network(&self.home_dir),
-            ) {
-                Ok((cfg, Some(cred))) => (cfg, cred),
-                Ok((cfg, None)) => {
-                    // No credential in params — fall back to saved one so the user
-                    // can re-test a tweaked URL without retyping the API key.
-                    match self.resolve_odoo_credential(&table) {
-                        Some(c) if !c.is_empty() => (cfg, c),
-                        _ => {
-                            return WsFrame::ok_response(
-                                "",
-                                json!({
-                                    "success": false,
-                                    "message": "No credential — enter API key/password, or save once first",
-                                }),
-                            );
-                        }
-                    }
+        let test_input = || -> Result<_, String> {
+            let saved = duduclaw_odoo::OdooConfig::from_toml(&table);
+            let inline = params.as_object().ok_or("Invalid Odoo connection parameters")?;
+            if inline.is_empty() {
+                if !saved.is_configured() {
+                    return Err("Odoo not configured. Fill in the URL and database first".into());
                 }
-                Err(msg) => {
-                    return WsFrame::ok_response(
-                        "",
-                        json!({
-                            "success": false,
-                            "message": msg,
-                        }),
-                    );
-                }
+                let credential = self.resolve_odoo_credential(&table).ok_or("No Odoo credential configured")?;
+                return Ok((saved, credential));
             }
-        } else {
-            let cfg = duduclaw_odoo::OdooConfig::from_toml(&table);
-            if !cfg.is_configured() {
-                return WsFrame::ok_response(
-                    "",
-                    json!({
-                        "success": false,
-                        "message": "Odoo not configured — fill URL and database, or save first",
-                    }),
-                );
-            }
-            let credential = match self.resolve_odoo_credential(&table) {
-                Some(c) if !c.is_empty() => c,
-                _ => {
-                    return WsFrame::ok_response(
-                        "",
-                        json!({
-                            "success": false,
-                            "message": "No API key or password configured",
-                        }),
-                    );
-                }
-            };
-            (cfg, credential)
+            let (config, supplied) = super::odoo_config::connection_input(&params, &saved)?;
+            let reuse = super::odoo_config::credential_admission(&table, &saved, &config, supplied)?;
+            let credential = supplied.map(str::to_owned)
+                .or_else(|| if reuse { self.resolve_odoo_credential(&table) } else { None })
+                .ok_or("No Odoo credential configured. Enter the selected credential to test")?;
+            Ok((config, credential))
+        };
+        let (odoo_cfg, credential) = match test_input() {
+            Ok(input) => input,
+            Err(message) => return WsFrame::ok_response("", json!({"success": false, "message": message})),
         };
 
         match duduclaw_odoo::OdooConnector::connect(&odoo_cfg, &credential).await {
@@ -458,85 +395,14 @@ impl MethodHandler {
     /// Returns `(config, Some(credential))` when params include an api_key /
     /// password, or `(config, None)` when the caller wants the handler to fall
     /// back to the stored credential.
+    #[cfg(test)]
     pub(crate) fn build_test_config_from_params(
         params: &Value,
         stored_allow_private: bool,
     ) -> Result<(duduclaw_odoo::OdooConfig, Option<String>), String> {
-        // The form's switch value wins (test-before-save); otherwise the stored one.
-        let allow_private = params
-            .get("allow_private_network")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(stored_allow_private);
-        // URL — reuse the same SSRF-safe validator as `configure`.
-        let url = match params.get("url").and_then(|v| v.as_str()).map(str::trim) {
-            Some(u) => {
-                duduclaw_odoo::url_guard::check_url(u, allow_private)?;
-                u
-            }
-            _ => return Err("Missing 'url' parameter".into()),
-        };
-
-        // Database — alphanumeric + `_` + `-`, max 63 chars.
-        let db = match params.get("db").and_then(|v| v.as_str()).map(str::trim) {
-            Some(d)
-                if !d.is_empty()
-                    && d.len() < 64
-                    && d.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') =>
-            {
-                d
-            }
-            Some(_) => {
-                return Err("Invalid database name (alphanumeric, _, - only, max 63 chars)".into());
-            }
-            _ => return Err("Missing 'db' parameter".into()),
-        };
-
-        // v1.68.0: JSON-RPC only, same rule as `odoo.configure`.
-        let protocol = match params.get("protocol").and_then(|v| v.as_str()) {
-            Some("jsonrpc") | None => "jsonrpc",
-            Some("xmlrpc") => {
-                return Err("XML-RPC is not supported: DuDuClaw connects to Odoo over JSON-RPC only".into());
-            }
-            _ => return Err("Invalid protocol: must be 'jsonrpc'".into()),
-        };
-
-        let auth_method = match params.get("auth_method").and_then(|v| v.as_str()) {
-            Some("password") => "password",
-            Some("api_key") | None => "api_key",
-            _ => return Err("Invalid auth_method: must be 'api_key' or 'password'".into()),
-        };
-
-        let username = params
-            .get("username")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        if username.len() > 256 {
-            return Err("Username too long (max 256 chars)".into());
-        }
-
-        let credential_field = if auth_method == "password" {
-            "password"
-        } else {
-            "api_key"
-        };
-        let credential = params
-            .get(credential_field)
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .filter(|s| !s.is_empty());
-
-        let cfg = duduclaw_odoo::OdooConfig {
-            url: url.into(),
-            db: db.into(),
-            protocol: protocol.into(),
-            auth_method: auth_method.into(),
-            username: username.into(),
-            allow_private_network: allow_private,
-            ..Default::default()
-        };
-        Ok((cfg, credential))
+        let saved = duduclaw_odoo::OdooConfig { allow_private_network: stored_allow_private, ..Default::default() };
+        let (config, credential) = super::odoo_config::connection_input(params, &saved)?;
+        Ok((config, credential.map(str::to_owned)))
     }
 
     /// Strip identifiers that an attacker could weaponize from a connector
@@ -565,28 +431,24 @@ impl MethodHandler {
     ///
     /// Returns `None` if decryption fails — never returns raw ciphertext (CRIT-2).
     pub(crate) fn resolve_odoo_credential(&self, table: &toml::Table) -> Option<String> {
+        let cfg = duduclaw_odoo::OdooConfig::from_toml(table);
+        self.resolve_odoo_credential_fields(table, cfg.credential_fields().ok()?)
+    }
+
+    pub(super) fn resolve_odoo_credential_fields(&self, table: &toml::Table,
+        (plain_field, enc_field): (&str, &str)) -> Option<String>
+    {
         let odoo_section = table.get("odoo")?.as_table()?;
-        let auth_method = odoo_section
-            .get("auth_method")
-            .and_then(|v| v.as_str())
-            .unwrap_or("api_key");
-
-        let (enc_field, plain_field) = if auth_method == "password" {
-            ("password_enc", "password")
-        } else {
-            ("api_key_enc", "api_key")
-        };
-
         // Try encrypted first
-        if let Some(enc_val) = odoo_section
-            .get(enc_field)
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
+        let encrypted = match odoo_section.get(enc_field) {
+            Some(value) => Some(value.as_str()?),
+            None => None,
+        };
+        if let Some(enc_val) = encrypted.filter(|value| !value.is_empty()) {
             if let Some(key) = crate::config_crypto::load_keyfile_public(&self.home_dir) {
                 if let Ok(engine) = duduclaw_security::crypto::CryptoEngine::new(&key) {
                     if let Ok(decrypted) = engine.decrypt_string(enc_val) {
-                        return Some(decrypted);
+                        return if decrypted.is_empty() { None } else { Some(decrypted) };
                     }
                 }
             }

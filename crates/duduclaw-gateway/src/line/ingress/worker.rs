@@ -250,7 +250,13 @@ async fn process_claimed(
         quarantine(state, store, &row, "payload_invalid", "payload_invalid").await;
         return;
     };
-    let Some((revision, authorization, resolved)) = admit(state, store, &row, &event).await else {
+    let Ok(admission) = super::stamped_route(state, &event, &payload).await else {
+        quarantine(state, store, &row, "channel_route_changed", "channel_route_changed").await;
+        return;
+    };
+    let Some((revision, authorization, resolved)) = crate::channel_routes::scope(
+        admission.clone(), admit(state, store, &row, &event),
+    ).await else {
         return;
     };
     let Some(token) = read_line_config(&state.home_dir)
@@ -314,7 +320,7 @@ async fn process_claimed(
     {
         return;
     }
-    let outcome = dispatch(
+    let outcome = crate::channel_routes::scope(admission, dispatch(
         state,
         store,
         &row,
@@ -330,7 +336,7 @@ async fn process_claimed(
             row: row.clone(),
         },
         RunReceipt::new(token_deadline, cfg.late_reply, rerun),
-    )
+    ))
     .await;
     let (status, reason, receipt) = outcome;
     if store
@@ -368,7 +374,12 @@ async fn fold_waiting(
     if row.decision_fastlane || !super::merge::mergeable(&event) {
         return (event, payload, row.received_at, Vec::new());
     }
-    let merged = match store.absorb_followers(row, &super::merge::mergeable_json).await {
+    let sender = super::super::trigger::sender_of(&event);
+    let accept = |candidate: &serde_json::Value| {
+        candidate.pointer("/source/userId").and_then(serde_json::Value::as_str) == Some(sender)
+            && super::merge::mergeable_json(candidate)
+    };
+    let merged = match store.absorb_followers(row, &accept).await {
         Ok(m) => m,
         Err(_) => {
             warn!(ingress_id = %row.id, "LINE ingress: waiting messages could not be folded; answering one by one");

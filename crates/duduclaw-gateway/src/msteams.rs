@@ -34,7 +34,6 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
 use axum::routing::post;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
@@ -76,7 +75,7 @@ pub struct TeamsCreds {
     /// Entra tenant ID; empty for multi-tenant bots.
     tenant_id: String,
     /// Cached connector token (access_token, fetched_at).
-    token: RwLock<(String, std::time::Instant)>,
+    token: RwLock<(String, std::time::Instant, String, String)>,
     http: reqwest::Client,
 }
 
@@ -96,7 +95,7 @@ impl TeamsCreds {
             app_id,
             app_password,
             tenant_id,
-            token: RwLock::new((String::new(), std::time::Instant::now())),
+            token: RwLock::new((String::new(), std::time::Instant::now(), String::new(), String::new())),
             // 30s request timeout like every other channel client. A bare
             // `Client::new()` has NO request timeout, and `get_token()` is
             // awaited directly on the gateway boot path — an unresponsive
@@ -104,8 +103,9 @@ impl TeamsCreds {
             // (heartbeat/cron/tick never start) with zero diagnostics.
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .unwrap_or_default(),
+                .ok()?,
         })
     }
 
@@ -134,15 +134,25 @@ impl TeamsCreds {
 
     /// Get (or refresh) the outbound Bot Connector token.
     async fn get_token(&self) -> Result<String, String> {
+        self.get_token_for_account(None).await
+    }
+
+    async fn get_token_for_account(&self, account: Option<&str>) -> Result<String, String> {
+        let (app_id, app_password, tenant_id) = if let Some(account) = account {
+            let (app, tenant) = inbound_teams_account(&self.home_dir).await.ok_or("Teams account unavailable")?;
+            if !teams_account_matches(account, &app, &tenant) { return Err("Teams account changed".into()); }
+            let password = read_config(&self.home_dir, "teams_app_password").await
+                .filter(|value| !value.is_empty()).ok_or("Teams account credentials unavailable")?;
+            (app, password, tenant)
+        } else {
+            self.resolve_fresh().await
+        };
         {
             let cached = self.token.read().await;
-            if !cached.0.is_empty() && cached.1.elapsed().as_secs() < 3300 {
+            if !cached.0.is_empty() && cached.1.elapsed().as_secs() < 3300 && cached.2 == app_id && cached.3 == tenant_id {
                 return Ok(cached.0.clone());
             }
         }
-        // WP-8A: re-read fresh at refresh time rather than trust the values
-        // captured at construction.
-        let (app_id, app_password, tenant_id) = self.resolve_fresh().await;
         let tenant_segment = if tenant_id.trim().is_empty() {
             "botframework.com"
         } else {
@@ -175,7 +185,7 @@ impl TeamsCreds {
             .and_then(|v| v.as_str())
             .ok_or("no access_token in response")?
             .to_string();
-        *self.token.write().await = (token.clone(), std::time::Instant::now());
+        *self.token.write().await = (token.clone(), std::time::Instant::now(), app_id, tenant_id);
         Ok(token)
     }
 }
@@ -335,11 +345,13 @@ pub(crate) async fn send_text_to_conversation_with_id(
     let conv = lookup_conversation_ref(home_dir, conversation_id).ok_or_else(|| {
         format!("no stored conversation reference for {conversation_id} (bot must receive a message there first)")
     })?;
+    let service_url = TeamsConnectorUrl::parse(&conv.service_url)
+        .ok_or("Stored Teams Connector URL is invalid; receive a new activity")?;
     let creds = TeamsCreds::from_config(home_dir)
         .await
         .ok_or("Teams channel not configured")?;
     let target = TeamsTarget {
-        service_url: conv.service_url,
+        service_url,
         conversation_id: conversation_id.to_string(),
         reply_to_id: String::new(),
         bot_account: conv.bot_account,
@@ -413,18 +425,14 @@ async fn read_config(home_dir: &Path, field: &str) -> Option<String> {
 /// this is the inbound security gate, so unlike the outbound token refresh
 /// it fails closed (rejects) if the current config can't be read, instead of
 /// silently falling back to a possibly-stale App ID.
-async fn verify_inbound_jwt(state: &TeamsState, token: &str) -> Result<serde_json::Value, String> {
+async fn verify_inbound_jwt(state: &TeamsState, token: &str) -> Result<(serde_json::Value, String, String), String> {
     let creds = &state.creds;
-    let app_id = read_config(&state.ctx.home_dir, "teams_app_id")
+    let (app_id, tenant_id) = inbound_teams_account(&state.ctx.home_dir)
         .await
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "teams_app_id not configured".to_string())?;
-    let tenant_id = read_config(&state.ctx.home_dir, "teams_tenant_id")
-        .await
-        .unwrap_or_default();
+        .ok_or("Teams inbound account configuration unavailable")?;
     let bf =
         crate::webhook_jwt::verify_rs256(&creds.http, token, BF_JWKS_URL, BF_ISSUER, &app_id).await;
-    match bf {
+    let claims = match bf {
         Ok(claims) => Ok(claims),
         Err(bf_err) => {
             let tid = tenant_id.trim();
@@ -438,14 +446,28 @@ async fn verify_inbound_jwt(state: &TeamsState, token: &str) -> Result<serde_jso
                 .await
                 .map_err(|e| format!("botframework: {bf_err}; entra: {e}"))
         }
-    }
+    }?;
+    Ok((claims, app_id, tenant_id))
 }
 
 async fn webhook_handler(
+    state: State<Arc<TeamsState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        webhook_handler_inner(state, headers, body),
+    )
+    .await
+    .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn webhook_handler_inner(
     State(state): State<Arc<TeamsState>>,
     headers: HeaderMap,
     body: Bytes,
-) -> impl IntoResponse {
+) -> StatusCode {
     let auth = headers
         .get("authorization")
         .and_then(|h| h.to_str().ok())
@@ -454,7 +476,7 @@ async fn webhook_handler(
         warn!("Teams webhook: missing bearer token");
         return StatusCode::UNAUTHORIZED;
     };
-    let claims = match verify_inbound_jwt(&state, token).await {
+    let (claims, app, tenant) = match verify_inbound_jwt(&state, token).await {
         Ok(c) => c,
         Err(e) => {
             warn!("Teams webhook: JWT verification failed: {e}");
@@ -470,30 +492,102 @@ async fn webhook_handler(
         }
     };
 
-    // serviceUrl claim must match the activity's serviceUrl (fail closed).
-    let activity_service_url = activity
-        .get("serviceUrl")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if let Some(claim_url) = claims
-        .get("serviceurl")
-        .or_else(|| claims.get("serviceUrl"))
-        .and_then(|v| v.as_str())
-    {
-        // Compare ignoring a single trailing slash.
-        if claim_url.trim_end_matches('/') != activity_service_url.trim_end_matches('/') {
-            warn!("Teams webhook: serviceUrl claim mismatch");
-            return StatusCode::UNAUTHORIZED;
-        }
-    }
-    if !activity_service_url.starts_with("https://") {
-        warn!("Teams webhook: non-HTTPS serviceUrl rejected");
+    let Some(service_url) = TeamsConnectorUrl::from_verified_claims(&claims, &activity) else {
+        warn!("Teams webhook: Connector URL missing, invalid or not bound to the token");
         return StatusCode::UNAUTHORIZED;
-    }
+    };
 
     if activity.get("type").and_then(|v| v.as_str()) == Some("message") {
-        let st = state.clone();
-        tokio::spawn(async move { handle_message(&st, &activity).await });
+        let Some(context) = teams_source(&activity, &app, &tenant) else { return StatusCode::UNAUTHORIZED; };
+        let text = strip_mention_tags(activity["text"].as_str().unwrap_or(""));
+        let quoted = teams_quoted_reply_id(&activity).filter(|quoted| crate::decision_text::parse_decision_verb(&text).is_some()
+            && [context.conversation_id.as_str(), context.conversation_id.split(';').next().unwrap_or("")]
+                .into_iter().any(|conversation| crate::decision_message_store::lookup_decision_by_message(
+                    &state.ctx.home_dir, "teams", conversation, quoted,
+                ).is_some()));
+        let recipient = activity.pointer("/recipient/id").and_then(serde_json::Value::as_str);
+        let mentioned = activity["entities"].as_array().is_some_and(|entities| entities.iter().any(|entity| {
+            entity["type"] == "mention" && recipient.is_some()
+                && entity.pointer("/mentioned/id").and_then(serde_json::Value::as_str) == recipient
+        }));
+        if crate::channel_routes::control(&text) || quoted.is_some() {
+            let Some(event) = activity["id"].as_str().filter(|id| !id.is_empty()) else { return StatusCode::BAD_REQUEST; };
+            let st = state.clone();
+            let reply = context.clone();
+        let preflight_home = state.ctx.home_dir.clone();
+        let preflight_account = context.account_id.clone();
+            let target = TeamsTarget {
+                service_url,
+                conversation_id: reply.conversation_id.clone(), reply_to_id: event.into(),
+                bot_account: activity["recipient"].clone(), user_account: activity["from"].clone(),
+            };
+            let shared = activity.pointer("/conversation/conversationType").and_then(serde_json::Value::as_str) != Some("personal");
+            if crate::channel_routes::run_verified_callback(&state.ctx.home_dir, "teams", &context.account_id,
+                &context.conversation_id, &context.principal_id, event, if quoted.is_some() { "decision" } else { crate::channel_routes::callback_control_kind(&text) }, async move {
+                    use crate::channel_routes::CallbackAuthority;
+                    match inbound_teams_account(&preflight_home).await {
+                        Some((app, tenant)) if teams_account_matches(&preflight_account, &app, &tenant) => CallbackAuthority::Current,
+                        Some(_) => CallbackAuthority::Stale,
+                        None => CallbackAuthority::Unavailable,
+                    }
+                }, async move {
+                    use crate::channel_routes::ControlOutcome;
+
+                    let session = format!("teams:{}", reply.conversation_id);
+                    let scope = crate::decision_notify::DecisionAccessScope {
+                        channel_id: shared.then_some(reply.conversation_id.as_str()), guild_id: None, session_id: Some(&session),
+                    };
+                    if !teams_account_current(&st.ctx.home_dir, &reply.account_id).await
+                        || crate::product_policy::require_channel(&st.ctx.home_dir, "teams").is_err()
+                        || (shared && !teams_control_group_policy(&st.ctx, &reply.conversation_id, mentioned).await)
+                    { return ControlOutcome::NotApplied; }
+                    let answer = if let Some(quoted) = quoted {
+                        let origin = crate::approval::chat_admin::press::PressOrigin { message_id: Some(quoted), private: !shared,
+                            account: reply.account_id.clone(), dm: reply.conversation_id.clone() };
+                        crate::decision_text::route_verified_text_reply(&st.ctx, &reply, &origin, scope, &text).await
+                            .map(|result| result.unwrap_or_else(|error| format!("⚠ {error}")))
+                    } else {
+                        crate::channel_routes::run_verified_text_control(&st.ctx, &reply, &session, scope, &text).await
+                    };
+                    if let Some(answer) = answer.filter(|answer| !answer.is_empty()) {
+                        let body = message_activity(&target, &answer, true);
+                        if send_activity_for_account(
+                            &st.creds,
+                            &target,
+                            &body,
+                            Some(&reply.account_id),
+                        )
+                        .await
+                        .is_none()
+                        {
+                            return ControlOutcome::NotificationUnconfirmed;
+                        }
+                    }
+                    ControlOutcome::Finished
+                }).await.is_err()
+            { return StatusCode::SERVICE_UNAVAILABLE; }
+        } else {
+            let session = format!("teams:{}", context.conversation_id);
+            let admission = crate::channel_routes::admit(&state.ctx, "teams", &context.account_id, &session, &context.principal_id).await;
+            if let Some(admission) = admission {
+                let Some(event) = activity["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+                else { return StatusCode::BAD_REQUEST; };
+                let st = state.clone();
+                let source = context.clone();
+                if crate::channel_routes::run_verified_callback(
+                    &state.ctx.home_dir, "teams", &context.account_id, &context.conversation_id, &context.principal_id,
+                    &event, "message", async { crate::channel_routes::CallbackAuthority::Current },
+                    async move {
+                        if !admission.current(&st.ctx).await { return crate::channel_routes::ControlOutcome::NotApplied; }
+                        let admission = admission.with_provider_event(activity["id"].as_str().map(str::to_owned));
+                        handle_message(&st, &activity, &source, service_url, Some(admission)).await;
+                        crate::channel_routes::ControlOutcome::Finished
+                    },
+                ).await.is_err() { return StatusCode::SERVICE_UNAVAILABLE; }
+            } else {
+                handle_message(&state, &activity, &context, service_url, None).await;
+            }
+        }
     }
     StatusCode::OK
 }
@@ -607,7 +701,142 @@ fn teams_quoted_reply_id(activity: &serde_json::Value) -> Option<String> {
     None
 }
 
-async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
+fn teams_source(activity: &serde_json::Value, app: &str, configured_tenant: &str) -> Option<crate::approval::DecisionContext> {
+    let conversation = activity.pointer("/conversation/id")?.as_str()?;
+    let tenant = activity.pointer("/channelData/tenant/id")?.as_str()?;
+    let sender = activity.pointer("/from/id")?.as_str()?;
+    let recipient = activity.pointer("/recipient/id")?.as_str()?;
+    if tenant.is_empty() || app.is_empty() || (!configured_tenant.is_empty() && tenant != configured_tenant)
+        || activity["channelId"] != "msteams" || recipient.strip_prefix("28:").unwrap_or(recipient) != app
+        || activity.pointer("/from/aadObjectId")?.as_str()?.is_empty() { return None; }
+    let context = crate::approval::DecisionContext { channel: "teams".into(), account_id: format!("{app}:{tenant}"),
+        conversation_id: conversation.into(), principal_id: sender.into() };
+    context.validate().ok()?;
+    Some(context)
+}
+
+#[cfg(test)]
+#[test]
+fn rm246_teams_verified_audience_also_requires_exact_recipient_tenant_and_human() {
+    let mut activity = serde_json::json!({"channelId":"msteams","conversation":{"id":"chat"},
+        "channelData":{"tenant":{"id":"tenant"}},"recipient":{"id":"28:app"},
+        "from":{"id":"human","aadObjectId":"directory-user"}});
+    assert_eq!(teams_source(&activity, "app", "tenant").unwrap().account_id, "app:tenant");
+    assert!(teams_source(&activity, "app-other", "tenant").is_none());
+    assert!(teams_source(&activity, "app", "tenant-other").is_none());
+    activity["from"]["aadObjectId"] = serde_json::Value::Null;
+    assert!(teams_source(&activity, "app", "tenant").is_none());
+}
+
+async fn inbound_teams_account(home: &Path) -> Option<(String, String)> {
+    let path = home.to_path_buf();
+    let table: toml::Table = tokio::task::spawn_blocking(move || {
+        let directory = crate::fs_safe::SafeDir::open_nofollow(&path, false).ok()?;
+        let source = directory
+            .read_bytes_checked("config.toml", 1024 * 1024, true)
+            .ok()??;
+        std::str::from_utf8(&source).ok()?.parse().ok()
+    })
+    .await
+    .ok()
+    .flatten()?;
+    let channels = table.get("channels")?.as_table()?;
+    let app =
+        crate::config_crypto::decrypt_config_field_async(&table, "channels", "teams_app_id", home)
+            .await?
+            .expose_owned();
+    // The settings writer removes both keys for an intentional legacy
+    // multi-tenant configuration. Only a successful snapshot can prove that.
+    let tenant = match (
+        channels.get("teams_tenant_id"),
+        channels.get("teams_tenant_id_enc"),
+    ) {
+        (None | Some(toml::Value::String(_)), None)
+            if channels
+                .get("teams_tenant_id")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default()
+                .is_empty() =>
+        {
+            String::new()
+        }
+        _ => crate::config_crypto::decrypt_config_field_async(
+            &table,
+            "channels",
+            "teams_tenant_id",
+            home,
+        )
+        .await?
+        .expose_owned(),
+    };
+    (!app.is_empty() && app.trim() == app && tenant.trim() == tenant).then_some((app, tenant))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rm246_teams_distinguishes_multi_tenant_from_unavailable_configuration() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    assert!(inbound_teams_account(directory.path()).await.is_none());
+    tokio::fs::write(&config, "[channels]\nteams_app_id='app'\n")
+        .await
+        .unwrap();
+    assert!(teams_account_current(directory.path(), "app:tenant").await);
+    assert!(!teams_account_current(directory.path(), "other:tenant").await);
+    tokio::fs::write(
+        &config,
+        "[channels]\nteams_app_id='app'\nteams_tenant_id='one'\n",
+    )
+    .await
+    .unwrap();
+    assert!(teams_account_current(directory.path(), "app:one").await);
+    assert!(!teams_account_current(directory.path(), "app:two").await);
+    tokio::fs::write(
+        &config,
+        "[channels]\nteams_app_id='app'\nteams_tenant_id_enc='unreadable'\n",
+    )
+    .await
+    .unwrap();
+    assert!(inbound_teams_account(directory.path()).await.is_none());
+    tokio::fs::write(&config, "[channels\n").await.unwrap();
+    assert!(inbound_teams_account(directory.path()).await.is_none());
+}
+
+async fn teams_control_group_policy(ctx: &ReplyContext, conversation: &str, mentioned: bool) -> bool {
+    let Ok(rows) = ctx.channel_settings.refresh_channel_snapshot("teams", conversation).await
+    else { return false; };
+    let value = |scope, key| rows.iter().find(|(row_scope, row_key, _)| row_scope == scope && row_key == key)
+        .map(|(_, _, value)| value.as_str());
+    if let Some(raw) = value("global", "allowed_channels") {
+        let Ok(allowed) = serde_json::from_str::<Vec<String>>(raw) else { return false; };
+        if !allowed.is_empty() && !allowed.iter().any(|id| id == conversation) { return false; }
+    }
+    match value(conversation, "mention_only").or_else(|| value("global", "mention_only")) {
+        None | Some("false") => true,
+        Some("true") => mentioned,
+        _ => false,
+    }
+}
+
+fn teams_account_matches(account: &str, app: &str, configured_tenant: &str) -> bool {
+    account.split_once(':').is_some_and(|(actual_app, tenant)| {
+        app == actual_app && !tenant.is_empty() && (configured_tenant.is_empty() || configured_tenant == tenant)
+    })
+}
+
+async fn teams_account_current(home: &Path, account: &str) -> bool {
+    inbound_teams_account(home).await.is_some_and(|(app, configured)| {
+        teams_account_matches(account, &app, &configured)
+    })
+}
+
+async fn handle_message(
+    state: &Arc<TeamsState>,
+    activity: &serde_json::Value,
+    verified: &crate::approval::DecisionContext,
+    service_url: TeamsConnectorUrl,
+    admission: Option<crate::channel_routes::InboundRoute>,
+) {
     let raw_text = activity.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let text = strip_mention_tags(raw_text);
     // WP1.3: collect Teams file attachments (file.download.info carries a
@@ -634,19 +863,13 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
         return;
     }
 
-    let service_url = activity
-        .get("serviceUrl")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim_end_matches('/')
-        .to_string();
     let conversation_id = activity
         .pointer("/conversation/id")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if service_url.is_empty() || conversation_id.is_empty() {
-        warn!("Teams: message activity missing serviceUrl/conversation.id");
+    if conversation_id.is_empty() {
+        warn!("Teams: message activity missing conversation.id");
         return;
     }
     let activity_id = activity
@@ -664,11 +887,13 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
         .and_then(|v| v.as_str())
         .unwrap_or("unknown")
         .to_string();
+    let session_id = format!("teams:{conversation_id}");
+    if !teams_account_current(&state.ctx.home_dir, &verified.account_id).await { return; }
+    let admission = admission.filter(|route| route.matches("teams", &verified.account_id, &session_id, &sender_id));
+    let admission = if crate::channel_routes::current(&state.ctx, admission.as_ref()).await { admission } else { None };
     // Swap from/recipient for outbound activities.
     let bot_account = activity.get("recipient").cloned().unwrap_or_default();
     let user_account = activity.get("from").cloned().unwrap_or_default();
-
-    info!("📩 Teams [{sender_name}]: {}", truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 80));
 
     // `personal` is a 1:1 chat; `groupChat` / `channel` (or anything else)
     // count as group conversations for thinking display.
@@ -676,7 +901,6 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
         .pointer("/conversation/conversationType")
         .and_then(|v| v.as_str())
         != Some("personal");
-    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, teams_context_group(activity), "teams", "global", &conversation_id, None, &activity_id, &sender_id, &sender_name, if text.is_empty() { "[附件]" } else { &text }).await;
     let target = TeamsTarget {
         service_url,
         conversation_id,
@@ -685,158 +909,26 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
         user_account,
     };
 
-    // W2-7: best-effort deep-link coordinates from this activity's
-    // `channelData`. Merged against whatever was already stored so a later
-    // activity that doesn't carry `channelData` (a bare follow-up message,
-    // or Teams simply not sending it that time) never regresses an
-    // already-known coordinate back to `None`.
-    let (mut teams_group_id, mut teams_channel_name, mut teams_tenant_id) =
-        extract_teams_coords(activity);
-    if let Some(existing) = lookup_conversation_ref(&state.ctx.home_dir, &target.conversation_id) {
-        teams_group_id = teams_group_id.or(existing.teams_group_id);
-        teams_channel_name = teams_channel_name.or(existing.teams_channel_name);
-        teams_tenant_id = teams_tenant_id.or(existing.teams_tenant_id);
-    }
-
-    // Persist the conversation reference so proactive sends (delegation
-    // forwarding, Computer Use) can reach this conversation later.
-    save_conversation_ref(
-        &state.ctx.home_dir,
-        &target.conversation_id,
-        ConversationRef {
-            service_url: target.service_url.clone(),
-            bot_account: target.bot_account.clone(),
-            user_account: target.user_account.clone(),
-            updated_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-            teams_group_id,
-            teams_channel_name,
-            teams_tenant_id,
-        },
-    );
-
-    // WP1.6 (ecosystem): quoted-replying to a decision card with a bare
-    // verdict（「同意」／「拒絕」…）counts as pressing its button — watch and
-    // mobile surfaces render the card text but not always the buttons. Same
-    // dispatch (auth + idempotency + accounting) as a physical press;
-    // anything that isn't a whole-message verdict on a live card falls
-    // through to normal chat. Channel-thread replies carry `;messageid=…` on
-    // `conversation.id` while the card was recorded under the base id, so
-    // both forms are tried (the quoted activity id pins the exact card).
-    if !text.is_empty() {
-        if let Some(quoted_id) = teams_quoted_reply_id(activity) {
-            let base_conv = target
-                .conversation_id
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let mut outcome = crate::decision_text::route_text_reply(
-                &state.ctx.home_dir,
-                "teams",
-                &sender_id,
-                &target.conversation_id,
-                &quoted_id,
-                &text,
-            )
-            .await;
-            if outcome.is_none() && base_conv != target.conversation_id {
-                outcome = crate::decision_text::route_text_reply(
-                    &state.ctx.home_dir,
-                    "teams",
-                    &sender_id,
-                    &base_conv,
-                    &quoted_id,
-                    &text,
-                )
-                .await;
-            }
-            if let Some(result) = outcome {
-                let ack = match result {
-                    Ok(m) => m,
-                    Err(e) => format!("⚠ {e}"),
-                };
-                let body = message_activity(&target, &ack, true);
-                let _ = send_activity(&state.creds, &target, &body).await;
-                return;
-            }
-        }
-    }
-
-    // ── Typing indicator (Teams renders ~3s; refresh every 3s) ──
-    let typing_state = state.clone();
-    let typing_target = target.clone();
-    let typing_guard =
-        crate::channel_typing::TypingGuard::start(std::time::Duration::from_secs(3), move || {
-            let st = typing_state.clone();
-            let tg = typing_target.clone();
-            async move {
-                let body = serde_json::json!({
-                    "type": "typing",
-                    "from": tg.bot_account,
-                    "recipient": tg.user_account,
-                    "conversation": { "id": tg.conversation_id },
-                });
-                let _ = send_activity(&st.creds, &tg, &body).await;
-            }
-        });
-
-    // ── Progress: post one status activity, then edit it in place ──
-    let progress_state = state.clone();
-    let progress_target = target.clone();
-    let progress_activity_id: Arc<tokio::sync::Mutex<Option<String>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
-    let progress_cleanup = progress_activity_id.clone();
-    let last_progress = Arc::new(std::sync::Mutex::new(
-        std::time::Instant::now()
-            .checked_sub(std::time::Duration::from_secs(120))
-            .unwrap_or_else(std::time::Instant::now),
-    ));
-    let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
-        // Allowlist: dashboard-only events (Step / ModelInfo / Thinking) never
-        // reach the channel — and never consume the progress throttle.
-        if !forwards_progress(&event) {
-            return;
-        }
-        let is_todo = matches!(
-            event,
-            crate::channel_reply::ProgressEvent::TodoUpdate { .. }
-        );
+    if admission.is_none() {
+        if !is_group_conversation
+            && activity.pointer("/from/aadObjectId").and_then(serde_json::Value::as_str).is_some_and(|id| !id.is_empty())
+            && crate::channel_routes::setup_notice(&state.ctx, &session_id, &sender_id).await
         {
-            let mut last = last_progress.lock().unwrap_or_else(|e| e.into_inner());
-            let throttle =
-                crate::channel_capabilities::progress_throttle_secs("teams").unwrap_or(30);
-            if !is_todo && last.elapsed().as_secs() < throttle {
-                return;
-            }
-            *last = std::time::Instant::now();
+            let body = message_activity(&target, crate::channel_routes::SETUP_NOTICE, true);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send_activity(&state.creds, &target, &body)).await;
         }
-        let st = progress_state.clone();
-        let tg = progress_target.clone();
-        let aid = progress_activity_id.clone();
-        let msg_text = event.to_display();
-        tokio::spawn(async move {
-            let mut guard = aid.lock().await;
-            let body = message_activity(&tg, &msg_text, false);
-            match guard.as_deref() {
-                Some(existing) => update_activity(&st.creds, &tg, existing, &body).await,
-                None => *guard = send_activity(&st.creds, &tg, &body).await,
-            }
-        });
-    });
+        return;
+    }
+
+    info!("📩 Teams [{sender_name}]: {}", truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 80));
 
     // ── Chat commands ──
-    let session_id = format!("teams:{}", target.conversation_id);
     if crate::chat_commands::is_command(&text) {
         if let Some(cmd) = crate::chat_commands::parse_command(&text, None) {
-            let agent_id = {
-                let reg = state.ctx.registry.read().await;
-                reg.main_agent()
-                    .map(|a| a.config.agent.name.clone())
-                    .unwrap_or_default()
-            };
+            let agent_id = admission.as_ref().map(|route| route.agent()).unwrap_or_default();
+            if let Some(route) = admission.as_ref() {
+                if !route.current(&state.ctx).await || !route.allows_session(&state.ctx, &session_id).await { return; }
+            }
             // Same access gate as the reply path; a group chat or channel
             // conversation is cleared only by a verified Admin/Manager.
             let origin = crate::chat_commands::CommandOrigin {
@@ -848,38 +940,101 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
                 shared: is_group_conversation,
             };
             let reply =
-                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, &agent_id)
+                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, agent_id)
                     .await;
-            drop(typing_guard);
             if !reply.trim().is_empty() {
-                deliver_reply(&state.creds, &target, &reply, None).await;
+                deliver_reply(&state.creds, &target, &reply, None, None).await;
             }
             return;
         }
     }
 
-    let drop_files = if !file_attachments.is_empty() {
-        match crate::channel_reply::attachment_gate::check(
+    let drop_files = if admission.is_none() { true } else if !file_attachments.is_empty() {
+        match crate::channel_reply::attachment_gate::check_with_route(
             &state.ctx, &session_id, &session_id,
-            crate::ccr_runtime::reply_principal_for_sender(&sender_id), &text, None, None,
+            crate::ccr_runtime::reply_principal_for_sender(&sender_id), &text, admission.as_ref().map(|route| route.agent()), None, admission.as_ref(),
         ).await {
-            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => false,
+            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {
+                let Some(route) = &admission else { return; };
+                if !route.prepare_session(&state.ctx, &session_id).await { return; }
+                false
+            },
             crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles
             | crate::channel_reply::attachment_gate::AttachmentEntry::DropFilesAndContinue(_) => true,
             crate::channel_reply::attachment_gate::AttachmentEntry::Refuse(reply) => {
-                drop(typing_guard);
-                deliver_reply(&state.creds, &target, &reply, None).await;
+                    deliver_reply(&state.creds, &target, &reply, None, None).await;
                 return;
             }
         }
     } else { false };
 
     // WP1.3: download inbound file attachments to the resolved agent's dir.
+    let side_effects_allowed = crate::channel_routes::allows_adapter_effect(
+        &state.ctx, admission.as_ref(), &session_id, &sender_id, None,
+    ).await;
+    if side_effects_allowed {
+        // W2-7: best-effort deep-link coordinates from this activity's
+        // `channelData`. Merged against whatever was already stored so a later
+        // activity that doesn't carry `channelData` (a bare follow-up message,
+        // or Teams simply not sending it that time) never regresses an
+        // already-known coordinate back to `None`.
+        let (mut teams_group_id, mut teams_channel_name, mut teams_tenant_id) =
+            extract_teams_coords(activity);
+        if let Some(existing) = lookup_conversation_ref(&state.ctx.home_dir, &target.conversation_id) {
+            teams_group_id = teams_group_id.or(existing.teams_group_id);
+            teams_channel_name = teams_channel_name.or(existing.teams_channel_name);
+            teams_tenant_id = teams_tenant_id.or(existing.teams_tenant_id);
+        }
+
+        // Persist the conversation reference so proactive sends (delegation
+        // forwarding, Computer Use) can reach this conversation later.
+        save_conversation_ref(
+            &state.ctx.home_dir,
+            &target.conversation_id,
+            ConversationRef {
+                service_url: target.service_url.0.to_string(),
+                bot_account: target.bot_account.clone(),
+                user_account: target.user_account.clone(),
+                updated_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                teams_group_id,
+                teams_channel_name,
+                teams_tenant_id,
+            },
+        );
+
+    }
+
+    let typing_route = admission.clone();
+    let typing_target = target.clone();
+    let typing_state = state.clone();
+    let typing_account = verified.account_id.clone();
+    let typing_guard = side_effects_allowed.then(|| {
+        crate::channel_typing::TypingGuard::start(std::time::Duration::from_secs(3), move || {
+            let st = typing_state.clone();
+            let target = typing_target.clone();
+            let route = typing_route.clone();
+            let account = typing_account.clone();
+            async move {
+                if !crate::channel_routes::current(&st.ctx, route.as_ref()).await { return; }
+                let body = serde_json::json!({
+                    "type": "typing",
+                    "from": target.bot_account,
+                    "recipient": target.user_account,
+                    "conversation": { "id": target.conversation_id },
+                });
+                let _ = send_activity_for_account(&st.creds, &target, &body, Some(&account)).await;
+            }
+        })
+    });
+
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, side_effects_allowed && teams_context_group(activity), "teams", "global", &target.conversation_id, None, &target.reply_to_id, &sender_id, &sender_name, if text.is_empty() { "[附件]" } else { &text }).await;
     let mut attachment_lines: Vec<String> = Vec::new();
     if !drop_files && !file_attachments.is_empty() {
-        let attach_base =
-            crate::channel_reply::resolve_attachment_base(state.ctx.as_ref(), None).await;
         for (name, url) in &file_attachments {
+            if !crate::channel_routes::current(&state.ctx, admission.as_ref()).await { return; }
             match crate::media::download_url(
                 url,
                 None,
@@ -888,7 +1043,8 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
             .await
             {
                 Ok(bytes) => {
-                    match crate::media::save_attachment_in_base(&attach_base, &bytes, name).await {
+
+                    match crate::media::save_routed_attachment(&state.ctx, admission.as_ref(), &bytes, name).await {
                         Ok(path) => attachment_lines.push(crate::media::format_attachment_ref(
                             &crate::media::MediaType::File,
                             name,
@@ -925,35 +1081,89 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
     // it must never become the CCR principal — every unidentified sender would
     // hash to one shared retrieval scope. `reply_principal_for_sender` yields
     // "" there, which turns CCR off for the turn (fail-closed).
+    let status = admission
+        .as_ref()
+        .filter(|_| side_effects_allowed)
+        .map(|route| {
+            Arc::new(TeamsThinkingStatus {
+                state: Arc::clone(state),
+                target: target.clone(),
+                route: route.clone(),
+                session_id: session_id.clone(),
+                sender_id: sender_id.clone(),
+            })
+        });
+    // Keep the interim activity separate from the presenter's thinking status.
+    let progress_cleanup = Arc::new(tokio::sync::Mutex::new(TeamsProgressActivity::default()));
+    let progress_activity = Arc::clone(&progress_cleanup);
+    let progress_status = status.clone();
+    let last_progress = std::sync::Mutex::new(
+        std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(120))
+            .unwrap_or_else(std::time::Instant::now),
+    );
+    let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
+        let Some(status) = progress_status.clone() else {
+            return;
+        };
+        if !forwards_progress(&event) {
+            return;
+        }
+        let is_todo = matches!(event, crate::channel_reply::ProgressEvent::TodoUpdate { .. });
+        {
+            let mut last = last_progress
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let throttle = crate::channel_capabilities::progress_throttle_secs("teams").unwrap_or(30);
+            if !is_todo && last.elapsed().as_secs() < throttle {
+                return;
+            }
+            *last = std::time::Instant::now();
+        }
+        let activity = Arc::clone(&progress_activity);
+        let body = message_activity(&status.target, &event.to_display(), false);
+        tokio::spawn(async move {
+            let mut activity = activity.lock().await;
+            if activity.closed {
+                return;
+            }
+            if let Some(id) = activity.id.as_deref() {
+                status.edit_body(id, &body).await;
+            } else {
+                activity.id = status.post_body(&body).await;
+            }
+        });
+    });
+
     // Thinking display: one editable status activity.
     let thinking = crate::thinking::channel_presenter::ChannelThinking::new(
         "teams",
         is_group_conversation,
         crate::trigger_route::texts::lang_for(&state.ctx.home_dir),
-        Some(Arc::new(TeamsThinkingStatus {
-            state: Arc::clone(state),
-            target: target.clone(),
-        })),
+        status.clone().map(|status| {
+            status as Arc<dyn crate::thinking::channel_presenter::StatusSurface>
+        }),
     );
     let on_progress = thinking.wrap(on_progress);
     let guarded = group_turn.scope(thinking
-        .scope(build_guarded_reply_with_session(
+        .scope(crate::channel_routes::guarded(&state.ctx, admission.as_ref(), &verified.account_id, build_guarded_reply_with_session(
             &input_text,
             &state.ctx,
             &session_id,
             crate::ccr_runtime::reply_principal_for_sender(&sender_id),
             Some(on_progress),
-        )))
+        ))))
         .await;
     drop(typing_guard);
 
     if !guarded.still_valid().await {
+        close_progress_activity(&progress_cleanup, status.as_deref()).await;
         thinking.abandon().await;
         deliver_reply(
             &state.creds,
             &target,
             crate::channel_reply::CCR_DELIVERY_REFUSED_TEXT,
-            None,
+            None, None,
         )
         .await;
         return;
@@ -979,9 +1189,7 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
     };
 
     // Remove the interim progress activity — the final reply supersedes it.
-    if let Some(aid) = progress_cleanup.lock().await.take() {
-        delete_activity(&state.creds, &target, &aid).await;
-    }
+    close_progress_activity(&progress_cleanup, status.as_deref()).await;
 
     if reply.trim().is_empty() {
         warn!("Teams: reply is empty — skipping send");
@@ -991,17 +1199,80 @@ async fn handle_message(state: &Arc<TeamsState>, activity: &serde_json::Value) {
     // The thinking status becomes "思考了 N 秒" (+ summary) above the answer.
     let _ = thinking.finish().await;
     group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), None)
-        .scope(deliver_reply(&state.creds, &target, &reply, Some(&guarded))).await;
+        .scope(deliver_reply(&state.creds, &target, &reply, Some(&guarded), admission.as_ref().map(|route| route.account()))).await;
+}
+
+/// A Connector endpoint on the public Bot Framework's supported Teams origins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TeamsConnectorUrl(reqwest::Url);
+
+impl TeamsConnectorUrl {
+    fn parse(value: &str) -> Option<Self> {
+        if value.trim() != value || value.contains('\\') || value.chars().any(char::is_control) {
+            return None;
+        }
+        let authority = value.split_once("://")?.1.split(['/', '?', '#']).next()?;
+        if authority.is_empty() || authority.starts_with('@') {
+            return None;
+        }
+        let mut url = reqwest::Url::parse(value).ok()?;
+        if url.scheme() != "https"
+            || !matches!(
+                url.host_str(),
+                Some("smba.trafficmanager.net" | "smba.infra.gcc.teams.microsoft.com")
+            )
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        url.path_segments_mut().ok()?.pop_if_empty();
+        Some(Self(url))
+    }
+
+    fn from_verified_claims(claims: &serde_json::Value, activity: &serde_json::Value) -> Option<Self> {
+        let destination = Self::parse(activity.get("serviceUrl")?.as_str()?)?;
+        let service_claims = [claims.get("serviceUrl"), claims.get("serviceurl")];
+        if service_claims.iter().all(|claim| claim.is_none())
+            || service_claims.into_iter().flatten()
+                .any(|claim| claim.as_str().and_then(Self::parse).as_ref() != Some(&destination))
+        {
+            return None;
+        }
+        Some(destination)
+    }
 }
 
 /// Outbound delivery coordinates for one conversation.
 #[derive(Clone)]
 struct TeamsTarget {
-    service_url: String,
+    service_url: TeamsConnectorUrl,
     conversation_id: String,
     reply_to_id: String,
     bot_account: serde_json::Value,
     user_account: serde_json::Value,
+}
+
+impl TeamsTarget {
+    fn activity_url(&self, activity_id: Option<&str>) -> Option<reqwest::Url> {
+        if matches!(self.conversation_id.as_str(), "" | "." | "..")
+            || activity_id.is_some_and(|id| matches!(id, "" | "." | ".."))
+        {
+            return None;
+        }
+        let mut url = self.service_url.0.clone();
+        {
+            let mut path = url.path_segments_mut().ok()?;
+            path.pop_if_empty().extend(["v3", "conversations", &self.conversation_id, "activities"]);
+            if let Some(id) = activity_id {
+                path.push(id);
+            }
+        }
+        Some(url)
+    }
 }
 
 /// Build a markdown message activity.
@@ -1026,6 +1297,7 @@ async fn deliver_reply(
     target: &TeamsTarget,
     reply_markdown: &str,
     guarded: Option<&crate::channel_reply::GuardedReply>,
+    account: Option<&str>,
 ) -> bool {
     let formatted = crate::markdown_render::to_teams_markdown(reply_markdown);
     for (i, chunk) in crate::channel_format::split_text(&formatted, TEAMS_TEXT_CHUNK)
@@ -1042,10 +1314,30 @@ async fn deliver_reply(
             return false;
         }
         let body = message_activity(target, chunk, i == 0);
-        let Some(id) = send_activity(creds, target, &body).await else { return false; };
+        let Some(id) = crate::channel_routes::transport(guarded, send_activity_for_account(creds, target, &body, account)).await else { return false; };
         crate::channel_reply::group_buffer::delivered(chunk, Some(&id)).await;
     }
     true
+}
+
+#[derive(Default)]
+struct TeamsProgressActivity {
+    id: Option<String>,
+    closed: bool,
+}
+
+async fn close_progress_activity(
+    progress: &tokio::sync::Mutex<TeamsProgressActivity>,
+    status: Option<&TeamsThinkingStatus>,
+) {
+    let id = {
+        let mut activity = progress.lock().await;
+        activity.closed = true;
+        activity.id.take()
+    };
+    if let (Some(id), Some(status)) = (id, status) {
+        crate::thinking::channel_presenter::StatusSurface::delete(status, &id).await;
+    }
 }
 
 /// POST an activity; returns the created activity id.
@@ -1054,21 +1346,37 @@ async fn send_activity(
     target: &TeamsTarget,
     body: &serde_json::Value,
 ) -> Option<String> {
-    let token = match creds.get_token().await {
+    send_activity_for_account(creds, target, body, None).await
+}
+
+async fn send_activity_for_account(
+    creds: &TeamsCreds,
+    target: &TeamsTarget,
+    body: &serde_json::Value,
+    account: Option<&str>,
+) -> Option<String> {
+    let token = match creds.get_token_for_account(account).await {
         Ok(t) => t,
         Err(e) => {
             error!("Teams token error: {e}");
             return None;
         }
     };
-    let url = format!(
-        "{}/v3/conversations/{}/activities",
-        target.service_url, target.conversation_id
-    );
+    if let Some(account) = account && !teams_account_current(&creds.home_dir, account).await { return None; }
+    post_activity(creds, target, body, &token).await
+}
+
+async fn post_activity(
+    creds: &TeamsCreds,
+    target: &TeamsTarget,
+    body: &serde_json::Value,
+    token: &str,
+) -> Option<String> {
+    let url = target.activity_url(None)?;
     match creds
         .http
-        .post(&url)
-        .bearer_auth(&token)
+        .post(url)
+        .bearer_auth(token)
         .json(body)
         .send_authorized()
         .await
@@ -1100,22 +1408,13 @@ async fn update_activity(
     target: &TeamsTarget,
     activity_id: &str,
     body: &serde_json::Value,
+    token: &str,
 ) {
-    let token = match creds.get_token().await {
-        Ok(t) => t,
-        Err(e) => {
-            error!("Teams token error: {e}");
-            return;
-        }
-    };
-    let url = format!(
-        "{}/v3/conversations/{}/activities/{}",
-        target.service_url, target.conversation_id, activity_id
-    );
+    let Some(url) = target.activity_url(Some(activity_id)) else { return; };
     if let Err(e) = creds
         .http
-        .put(&url)
-        .bearer_auth(&token)
+        .put(url)
+        .bearer_auth(token)
         .json(body)
         .send_authorized()
         .await
@@ -1125,21 +1424,15 @@ async fn update_activity(
 }
 
 /// DELETE an activity (used to clean up the progress message).
-async fn delete_activity(creds: &TeamsCreds, target: &TeamsTarget, activity_id: &str) {
-    let token = match creds.get_token().await {
-        Ok(t) => t,
-        Err(e) => {
-            error!("Teams token error: {e}");
-            return;
-        }
-    };
-    let url = format!(
-        "{}/v3/conversations/{}/activities/{}",
-        target.service_url, target.conversation_id, activity_id
-    );
-    let _ = creds.http.delete(&url).bearer_auth(&token).send_authorized().await;
+async fn delete_activity(creds: &TeamsCreds, target: &TeamsTarget, activity_id: &str, token: &str) {
+    let Some(url) = target.activity_url(Some(activity_id)) else { return; };
+    let _ = creds
+        .http
+        .delete(url)
+        .bearer_auth(token)
+        .send_authorized()
+        .await;
 }
-
 
 /// Progress-callback filter: only events a text channel can render
 /// (allowlist — Step / ModelInfo / Thinking are dashboard-only and would
@@ -1154,6 +1447,9 @@ pub(crate) fn forwards_progress(event: &crate::channel_reply::ProgressEvent) -> 
 struct TeamsThinkingStatus {
     state: Arc<TeamsState>,
     target: TeamsTarget,
+    route: crate::channel_routes::InboundRoute,
+    session_id: String,
+    sender_id: String,
 }
 
 /// The status activity body (pure, for tests).
@@ -1173,8 +1469,40 @@ fn thinking_status_activity(
 }
 
 impl TeamsThinkingStatus {
-    fn body(&self, view: &crate::thinking::channel_format::StatusView) -> serde_json::Value {
-        thinking_status_activity(&self.target, view)
+    async fn allows_effect(&self) -> bool {
+        crate::product_policy::require_channel(&self.state.ctx.home_dir, "teams").is_ok()
+            && crate::channel_routes::allows_adapter_effect(
+                &self.state.ctx,
+                Some(&self.route),
+                &self.session_id,
+                &self.sender_id,
+                None,
+            )
+            .await
+    }
+
+    async fn token(&self) -> Option<String> {
+        if !self.allows_effect().await {
+            return None;
+        }
+        let creds = &self.state.creds;
+        let account = self.route.account();
+        let token = creds.get_token_for_account(Some(account)).await.ok()?;
+        if !teams_account_current(&creds.home_dir, account).await || !self.allows_effect().await {
+            return None;
+        }
+        Some(token)
+    }
+
+    async fn post_body(&self, body: &serde_json::Value) -> Option<String> {
+        let token = self.token().await?;
+        post_activity(&self.state.creds, &self.target, body, &token).await
+    }
+
+    async fn edit_body(&self, id: &str, body: &serde_json::Value) {
+        if let Some(token) = self.token().await {
+            update_activity(&self.state.creds, &self.target, id, body, &token).await;
+        }
     }
 }
 
@@ -1184,21 +1512,20 @@ impl crate::thinking::channel_presenter::StatusSurface for TeamsThinkingStatus {
         &self,
         view: &crate::thinking::channel_format::StatusView,
     ) -> crate::thinking::channel_presenter::PostOutcome {
-        // `send_activity` returns no id both when the post failed and when
-        // the response was unreadable; treat it as a failure (the give-up
-        // rule then stops after a few attempts).
-        match send_activity(&self.state.creds, &self.target, &self.body(view)).await {
+        match self.post_body(&thinking_status_activity(&self.target, view)).await {
             Some(id) => crate::thinking::channel_presenter::PostOutcome::Posted(id),
             None => crate::thinking::channel_presenter::PostOutcome::Failed,
         }
     }
 
     async fn edit(&self, id: &str, view: &crate::thinking::channel_format::StatusView) {
-        update_activity(&self.state.creds, &self.target, id, &self.body(view)).await;
+        self.edit_body(id, &thinking_status_activity(&self.target, view)).await;
     }
 
     async fn delete(&self, id: &str) {
-        delete_activity(&self.state.creds, &self.target, id).await;
+        if let Some(token) = self.token().await {
+            delete_activity(&self.state.creds, &self.target, id, &token).await;
+        }
     }
 }
 
@@ -1339,6 +1666,68 @@ mod tests {
     }
 
     #[test]
+    fn connector_requires_a_signed_matching_activity_url() {
+        let activity = serde_json::json!({"serviceUrl": "https://smba.trafficmanager.net/amer/"});
+        let signed = serde_json::json!({"serviceurl": "https://smba.trafficmanager.net:443/amer"});
+        assert!(TeamsConnectorUrl::from_verified_claims(&signed, &activity).is_some());
+        let camel_case = serde_json::json!({"serviceUrl": "https://smba.trafficmanager.net/amer"});
+        assert!(TeamsConnectorUrl::from_verified_claims(&camel_case, &activity).is_some());
+        let conflict = serde_json::json!({
+            "serviceurl": "https://smba.trafficmanager.net/amer",
+            "serviceUrl": "https://smba.trafficmanager.net/emea",
+        });
+        for claims in [
+            serde_json::json!({}),
+            serde_json::json!({"serviceUrl": 42}),
+            serde_json::json!({"serviceUrl": "https://smba.trafficmanager.net/emea"}),
+            conflict,
+        ] {
+            assert!(TeamsConnectorUrl::from_verified_claims(&claims, &activity).is_none());
+        }
+        assert!(TeamsConnectorUrl::from_verified_claims(&signed, &serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn connector_requires_the_approved_https_authority() {
+        for value in [
+            "https://smba.trafficmanager.net/amer",
+            "https://smba.infra.gcc.teams.microsoft.com/teams",
+        ] {
+            assert!(TeamsConnectorUrl::parse(value).is_some());
+        }
+        for value in [
+            "http://smba.trafficmanager.net/amer",
+            "https://connector.example.invalid/amer",
+            "https://user@smba.trafficmanager.net/amer",
+            "https://@smba.trafficmanager.net/amer",
+            "https://smba.trafficmanager.net:8443/amer",
+            "https://smba.trafficmanager.net/amer?extra=1",
+            "https://smba.trafficmanager.net/amer#fragment",
+            " https://smba.trafficmanager.net/amer",
+        ] {
+            assert!(TeamsConnectorUrl::parse(value).is_none(), "{value}");
+        }
+    }
+
+    #[test]
+    fn connector_encodes_activity_identifiers_as_path_segments() {
+        let mut target = TeamsTarget {
+            service_url: TeamsConnectorUrl::parse("https://smba.trafficmanager.net/amer/").unwrap(),
+            conversation_id: "thread:1/2".into(),
+            reply_to_id: String::new(),
+            bot_account: serde_json::Value::Null,
+            user_account: serde_json::Value::Null,
+        };
+        let url = target.activity_url(None).unwrap();
+        assert_eq!(url.as_str(), "https://smba.trafficmanager.net/amer/v3/conversations/thread:1%2F2/activities");
+        assert_eq!(target.activity_url(Some("reply/1")).unwrap().path(),
+            "/amer/v3/conversations/thread:1%2F2/activities/reply%2F1");
+        assert!(target.activity_url(Some("..")).is_none());
+        target.conversation_id = ".".into();
+        assert!(target.activity_url(None).is_none());
+    }
+
+    #[test]
     fn mention_tags_stripped() {
         assert_eq!(strip_mention_tags("<at>DuDu</at> 你好"), "你好");
         assert_eq!(strip_mention_tags("hello"), "hello");
@@ -1348,7 +1737,7 @@ mod tests {
     #[test]
     fn thinking_status_is_plain_text_with_markup_neutralised() {
         let target = TeamsTarget {
-            service_url: "https://smba.example".into(),
+            service_url: TeamsConnectorUrl::parse("https://smba.trafficmanager.net/amer").unwrap(),
             conversation_id: "c1".into(),
             reply_to_id: "r1".into(),
             bot_account: serde_json::json!({"id": "bot"}),
@@ -1373,7 +1762,7 @@ mod tests {
     #[test]
     fn message_activity_shape() {
         let target = TeamsTarget {
-            service_url: "https://smba.trafficmanager.net/amer".into(),
+            service_url: TeamsConnectorUrl::parse("https://smba.trafficmanager.net/amer").unwrap(),
             conversation_id: "a:1".into(),
             reply_to_id: "42".into(),
             bot_account: serde_json::json!({"id": "28:bot"}),

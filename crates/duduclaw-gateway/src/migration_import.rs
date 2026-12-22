@@ -707,6 +707,38 @@ mod tests {
         assert!(!target.path().join("protected/approval_step_up.db").exists());
     }
 
+    // Keep source-local lifecycle records recognizable without treating them as authority.
+    const APPROVALS_V189_CATALOG: &str = concat!(
+        include_str!("../../duduclaw-import/src/approvals-v186.sql"),
+        "ALTER TABLE approvals ADD COLUMN execution_result TEXT;\n",
+        include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql"),
+        include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql"),
+        include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql"),
+        include_str!("../../duduclaw-import/src/approvals-owner-edit-replies-v187.sql"),
+        include_str!("../../duduclaw-import/src/approvals-standing-send-b5-v187.sql"),
+        "ALTER TABLE approvals ADD COLUMN lifecycle_generation TEXT;\n",
+        include_str!("../../duduclaw-import/src/approvals-lifecycle-authority-v189.sql"),
+        include_str!("../../duduclaw-import/src/approvals-lifecycle-strict-v189.sql"),
+    );
+    const AUTOPILOT_V189_CATALOG: &str = concat!(
+        include_str!("../../duduclaw-import/src/autopilot-v186.sql"),
+        include_str!("../../duduclaw-import/src/autopilot-approval-queue-v189.sql"),
+        include_str!("../../duduclaw-import/src/autopilot-approval-handoff-v189.sql"),
+        include_str!("../../duduclaw-import/src/autopilot-budget-events-v189.sql"),
+        include_str!("../../duduclaw-import/src/autopilot-delivery-failures-v189.sql"),
+        include_str!("../../duduclaw-import/src/autopilot-odoo-v189.sql"),
+        include_str!("../../duduclaw-import/src/autopilot-odoo-replay-v189.sql"),
+        include_str!("../../duduclaw-import/src/autopilot-odoo-cutover-v189.sql"),
+    );
+    const SESSION_ROUTE_WITNESS: &str = "ALTER TABLE sessions ADD COLUMN inbound_route_owner TEXT;";
+    const SESSION_ROUTED_CATALOG: &str = concat!(
+        include_str!("../../duduclaw-import/src/session-routed-takeover-v189.sql"),
+        include_str!("../../duduclaw-import/src/session-routed-delivery-v189.sql"),
+        include_str!("../../duduclaw-import/src/session-routed-cron-v189.sql"),
+        include_str!("../../duduclaw-import/src/session-routed-origin-proofs-v189.sql"),
+        include_str!("../../duduclaw-import/src/session-routed-reminder-callback-v189.sql"),
+    );
+
     #[test]
     fn migration_import_schema_catalog_matches_approval_channel_and_cron_stores() {
         fn schema(conn:&Connection)->Vec<(String,String,String,Option<String>)> {
@@ -717,15 +749,7 @@ mod tests {
         drop(crate::approval::ApprovalStore::open(home.path()).unwrap());
         let actual=Connection::open(duduclaw_core::private_sqlite::approvals_db_path(home.path())).unwrap();
         let expected=Connection::open_in_memory().unwrap();
-        // Fresh v1.87 stores add standing-send authority; recognize but never import it.
-        // Older pins remain accepted; decisions and source execution results are never imported.
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-v186.sql")).unwrap();
-        expected.execute_batch("ALTER TABLE approvals ADD COLUMN execution_result TEXT;").unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-edit-replies-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-b5-v187.sql")).unwrap();
+        expected.execute_batch(APPROVALS_V189_CATALOG).unwrap();
         assert_eq!(schema(&actual),schema(&expected));
 
         let path=home.path().join("sessions.db");
@@ -744,10 +768,13 @@ mod tests {
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-goal-receipts-v187.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-member-threads-v188.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/session-member-notifications-v189.sql")).unwrap();
+        expected.execute_batch(SESSION_ROUTE_WITNESS).unwrap();
+        expected.execute_batch(SESSION_ROUTED_CATALOG).unwrap();
         // The pinned text is the gateway's own schema.
-        assert!(include_str!("../../duduclaw-import/src/session-origin-proofs-v182.sql")
-            .replace("\r\n", "\n")
-            .contains(crate::recipient_guard::origin::SCHEMA));
+        assert_eq!(concat!(
+            include_str!("../../duduclaw-import/src/session-origin-proofs-v182.sql"),
+            include_str!("../../duduclaw-import/src/session-routed-origin-proofs-v189.sql"),
+        ), crate::recipient_guard::origin::SCHEMA);
         assert_eq!(schema(&actual),schema(&expected));
 
         // M87-U1 / chat-link: exact recognition adds no transferable grants.
@@ -771,15 +798,21 @@ mod tests {
         drop(crate::cron_store::CronStore::open(home.path()).unwrap());
         let actual=Connection::open(home.path().join("cron_tasks.db")).unwrap();
         let expected=Connection::open_in_memory().unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/cron-v182.sql")).unwrap();
+        const CRON_V182_SQL: &str = include_str!("../../duduclaw-import/src/cron-v182.sql");
+        expected.execute_batch(CRON_V182_SQL).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/cron-routed-sources-v189.sql")).unwrap();
         assert_eq!(schema(&actual),schema(&expected));
+        let upgraded_home = tempfile::tempdir().unwrap();
+        let upgraded_path = upgraded_home.path().join("cron_tasks.db");
+        Connection::open(&upgraded_path).unwrap().execute_batch(CRON_V182_SQL).unwrap();
+        drop(crate::cron_store::CronStore::open(upgraded_home.path()).unwrap());
+        assert_eq!(schema(&Connection::open(upgraded_path).unwrap()), schema(&expected));
 
         drop(crate::autopilot_store::AutopilotStore::open(home.path()).unwrap());
         let actual=Connection::open(duduclaw_core::private_sqlite::private_db_path(home.path(), "autopilot.db")).unwrap();
         let expected=Connection::open_in_memory().unwrap();
-        // Fresh stores use v1.86: v1.82 plus rule extensions and durable runs.
-        // v1793 and v182 remain pinned for older imports.
-        expected.execute_batch(include_str!("../../duduclaw-import/src/autopilot-v186.sql")).unwrap();
+        // The v1.89 catalog also pins the source-local approval handoff receipts.
+        expected.execute_batch(AUTOPILOT_V189_CATALOG).unwrap();
         assert!(include_str!("../../duduclaw-import/src/autopilot-v186.sql")
             .replace("\r\n", "\n").contains(crate::autopilot_store::RUNS_SCHEMA_SQL));
         assert!(include_str!("../../duduclaw-import/src/autopilot-v186.sql")
@@ -804,13 +837,7 @@ mod tests {
         drop(crate::approval::ApprovalStore::open(fresh_home.path()).unwrap());
         let fresh = Connection::open(duduclaw_core::private_sqlite::approvals_db_path(fresh_home.path())).unwrap();
         let expected = Connection::open_in_memory().unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-v186.sql")).unwrap();
-        expected.execute_batch("ALTER TABLE approvals ADD COLUMN execution_result TEXT;").unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-decisions-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-turn-origins-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-owner-edit-replies-v187.sql")).unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/approvals-standing-send-b5-v187.sql")).unwrap();
+        expected.execute_batch(APPROVALS_V189_CATALOG).unwrap();
         assert_eq!(schema(&fresh), schema(&expected));
         for catalog in [include_str!("../../duduclaw-import/src/approvals-v1793.sql"),
             include_str!("../../duduclaw-import/src/approvals-v180.sql"),
@@ -840,7 +867,7 @@ mod tests {
                 .map(Result::unwrap).collect()
         }
         let expected = Connection::open_in_memory().unwrap();
-        expected.execute_batch(include_str!("../../duduclaw-import/src/autopilot-v186.sql")).unwrap();
+        expected.execute_batch(AUTOPILOT_V189_CATALOG).unwrap();
         let fresh_home = tempfile::tempdir().unwrap();
         drop(crate::autopilot_store::AutopilotStore::open(fresh_home.path()).unwrap());
         let fresh = Connection::open(duduclaw_core::private_sqlite::private_db_path(fresh_home.path(), "autopilot.db")).unwrap();
@@ -890,12 +917,12 @@ mod tests {
         let threads=include_str!("../../duduclaw-import/src/session-member-threads-v188.sql");
         let notifications=include_str!("../../duduclaw-import/src/session-member-notifications-v189.sql");
         let continued="ALTER TABLE sessions ADD COLUMN continued_from TEXT;";
-        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),continued,proofs,refs,channel,receipts,live,goals,threads,notifications]);
+        let upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v185-upgraded.sql"),continued,proofs,refs,channel,receipts,live,goals,threads,notifications,SESSION_ROUTE_WITNESS,SESSION_ROUTED_CATALOG]);
         let from_v181=catalog(&[include_str!("../../duduclaw-import/src/session-v181.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads,notifications]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads,notifications,SESSION_ROUTE_WITNESS,SESSION_ROUTED_CATALOG]);
         let from_v181_upgraded=catalog(&[include_str!("../../duduclaw-import/src/session-v181-upgraded.sql"),
-            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads,notifications]);
-        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v187.sql"),proofs,refs,channel,receipts,live,goals,threads,notifications]);
+            "ALTER TABLE sessions ADD COLUMN pinned_updated_at INTEGER;",continued,proofs,refs,channel,receipts,live,goals,threads,notifications,SESSION_ROUTE_WITNESS,SESSION_ROUTED_CATALOG]);
+        let fresh=catalog(&[include_str!("../../duduclaw-import/src/session-v187.sql"),proofs,refs,channel,receipts,live,goals,threads,notifications,SESSION_ROUTE_WITNESS,SESSION_ROUTED_CATALOG]);
         for (release,start,expected) in [("v1.80.x",include_str!("../../duduclaw-import/src/session-v180.sql"),&upgraded),
             ("v1.79.3",include_str!("../../duduclaw-import/src/session-v1793.sql"),&upgraded),
             ("v1.81 fresh",include_str!("../../duduclaw-import/src/session-v181.sql"),&from_v181),

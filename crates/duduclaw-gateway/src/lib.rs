@@ -38,6 +38,32 @@ mod source_fingerprints {
 #[path = "source_fingerprints.rs"]
 mod source_fingerprint_inputs;
 
+#[cfg(test)]
+mod test_support {
+    pub(crate) fn run_on_big_stack<F>(
+        test: impl FnOnce() -> F + Send + 'static,
+        start_paused: bool,
+    ) where
+        F: std::future::Future<Output = ()>,
+    {
+        // Match the CLI's test stack size. Construct and poll the future on
+        // this thread so its debug stack frames never reach the libtest stack.
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .start_paused(start_paused)
+                    .build()
+                    .unwrap()
+                    .block_on(test());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
 pub mod company_timezone_init;
 pub mod isolation_mcp;
 pub mod isolation_background;
@@ -166,6 +192,7 @@ mod a2a;
 pub mod access_control;
 pub mod group_context;
 pub mod agent_binding;
+pub mod channel_routes;
 pub mod agent_hook_installer;
 pub mod auth;
 pub mod review_evidence;
@@ -296,6 +323,7 @@ pub mod autopilot_scope;
 pub mod autopilot_store;
 pub mod autopilot_template;
 pub mod autopilot_window;
+mod autopilot_webhook;
 pub mod cep_matcher;
 pub mod cron_scheduler;
 pub mod cron_store;

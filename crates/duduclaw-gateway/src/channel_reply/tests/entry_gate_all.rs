@@ -67,9 +67,14 @@ struct Fixture {
     admin: UserContext,
     token: String,
     expected_code: Option<&'static str>,
+    channel_route: Option<crate::channel_routes::InboundRoute>,
 }
 impl Fixture {
     async fn new(config: Config) -> Self {
+        Self::new_for_entry(config, false).await
+    }
+
+    async fn new_for_entry(config: Config, channel_row: bool) -> Self {
         let (home, ctx, runtime, calls) = owned_channel(RuntimeType::Codex).await;
         crate::team_edition::record(home.path(), duduclaw_core::EditionProfile::Enterprise);
         let skills = home.path().join("agents/worker/SKILLS");
@@ -94,11 +99,22 @@ impl Fixture {
         handler.set_task_store(store.clone()).await;
         handler.set_user_db(users.clone(), jwt.clone()).await;
         let ctx = Arc::new(ctx);
-        let chat = Arc::new(crate::webchat::WebChatState::new(ctx.clone(), jwt, users));
+        let chat = Arc::new(crate::webchat::WebChatState::new(ctx.clone(), jwt, users.clone()));
         let path = {
             let registry = ctx.registry.read().await;
             crate::entry_gate::resolve_and_check(home.path(), &*registry, "worker").unwrap().config_path
         };
+        let channel_route = if channel_row {
+            let account = "matrix-telegram-app";
+            users.bind_agent(&user.id, "worker", duduclaw_auth::AccessLevel::Operator).unwrap();
+            let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "entry-matrix-channel", &[
+                ("telegram", account, "telegram:42", "42", &user.id, "worker"),
+            ]);
+            crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+            Some(crate::channel_reply::entry_gate_test_helpers::require_fixture_route(
+                &ctx, "telegram", account, "telegram:42", "42", "worker",
+            ).await)
+        } else { None };
         config.apply(&path);
         let result = crate::entry_gate::check_task_assignee(home.path(), "worker");
         let expected_code = match (config, result) {
@@ -107,7 +123,7 @@ impl Fixture {
             (_, Err(error)) => Some(error.code()),
             (_, Ok(())) => panic!("broken fixture passed: {config:?}"),
         };
-        Self { _home: home, ctx, _runtime: runtime, calls, store, handler, chat, admin, token, expected_code }
+        Self { _home: home, ctx, _runtime: runtime, calls, store, handler, chat, admin, token, expected_code, channel_route }
     }
     fn home(&self) -> &std::path::Path { &self.ctx.home_dir }
     async fn counts(&self) -> (usize, i64) {
@@ -167,10 +183,10 @@ async fn observe(f: &Fixture, case: Case, entry: Entry) -> Outcome {
 }
 
 type Driver = for<'a> fn(&'a Fixture, Case) -> Pin<Box<dyn Future<Output = Outcome> + 'a>>;
-struct Row { name: &'static str, sessions: bool, driver: Driver }
+struct Row { name: &'static str, sessions: bool, entry: Entry, driver: Driver }
 macro_rules! row {
     ($name:literal, $sessions:expr, $kind:expr) => {
-        Row { name: $name, sessions: $sessions, driver: |f, c| Box::pin(observe(f, c, $kind)) }
+        Row { name: $name, sessions: $sessions, entry: $kind, driver: |f, c| Box::pin(observe(f, c, $kind)) }
     };
 }
 #[derive(Clone, Copy)]
@@ -255,7 +271,23 @@ async fn drive(f: &Fixture, case: Case, entry: Entry) -> EntryResult {
         }
         Entry::Channel => {
             let spy = crate::channel_reply::reply_origin::testing::NoImplicitCloud::at(f.home());
-            let text = build_reply_for_agent("整理報表", &f.ctx, "worker", case.session, "42", None).await;
+            if let Some(route) = &f.channel_route {
+                assert_eq!(route.current(&f.ctx).await, case.config != Config::Malformed);
+            }
+            let guarded = crate::channel_routes::guarded(
+                &f.ctx, f.channel_route.as_ref(), "matrix-telegram-app",
+                build_guarded_reply_for_agent("整理報表", &f.ctx, "worker", case.session, "42", None),
+            ).await;
+            if let Some(route) = &f.channel_route {
+                if case.config == Config::Malformed {
+                    assert!(!guarded.still_valid().await);
+                    assert!(guarded.text.is_empty());
+                    assert!(f.ctx.session_manager.session_agent(&route.session_id()).await.unwrap().is_none());
+                } else {
+                    assert!(guarded.still_valid().await);
+                }
+            }
+            let text = guarded.text.clone();
             assert_eq!(spy.counts(), [0, 0]);
             if case.healthy() {
                 assert_eq!(f.calls.load(Ordering::SeqCst), 1);
@@ -268,7 +300,35 @@ async fn drive(f: &Fixture, case: Case, entry: Entry) -> EntryResult {
                 EntryResult::result(Ok(()))
             } else { EntryResult::result(Err(text)) }
         }
-        Entry::TriggerPending | Entry::TriggerMention | Entry::TriggerReply | Entry::AssignArm(_) => {
+        Entry::TriggerPending | Entry::TriggerMention => {
+            use crate::trigger_route::pending;
+            let topic = uuid::Uuid::new_v4().as_u128() as u64;
+            let session = format!("telegram:42:{topic}");
+            let key = pending::PendingKey::new("telegram", &session, "42");
+            let spy = crate::channel_reply::reply_origin::testing::NoImplicitCloud::at(f.home());
+            let was_pending = matches!(entry, Entry::TriggerPending);
+            let before = crate::model_call_probe::calls();
+            let text = if was_pending {
+                pending::arm_kind(&key, "worker", pending::PendingKind::Assign, "prior", pending::next_seq());
+                "整理報表"
+            } else {
+                "@worker"
+            };
+            let reply = crate::channel_reply::inner::build_reply_with_session_inner(
+                text, &f.ctx, None, &session, "42", None,
+            ).await;
+            let slot = pending::peek_kind(&key, pending::next_seq());
+            if was_pending {
+                assert_eq!(slot, Some(("worker".into(), pending::PendingKind::Assign)));
+                pending::cancel(&key, "test-cleanup", pending::next_seq());
+            } else {
+                assert!(slot.is_none(), "unbound mentions cannot create a pending assignment");
+            }
+            assert_refused_before_any_side_effect(&f.ctx, &session, &f.calls, before).await;
+            assert_eq!(spy.counts(), [0, 0]);
+            EntryResult::result(Err(reply))
+        }
+        Entry::TriggerReply | Entry::AssignArm(_) => {
             use crate::trigger_route::{assign, pending};
             let session = format!("{}:trigger:{}", case.session, uuid::Uuid::new_v4());
             let key = pending::PendingKey::new("telegram", &session, "42");
@@ -279,16 +339,6 @@ async fn drive(f: &Fixture, case: Case, entry: Entry) -> EntryResult {
             };
             let spy = crate::channel_reply::reply_origin::testing::NoImplicitCloud::at(f.home());
             let reply = match entry {
-                Entry::TriggerPending => {
-                    // Represents an assignment armed while the target was healthy.
-                    pending::arm_kind(&key, "worker", pending::PendingKind::Assign, "prior", caller.seq);
-                    crate::channel_reply::inner::build_reply_with_session_inner(
-                        "整理報表", &f.ctx, None, &session, "42", None,
-                    ).await
-                }
-                Entry::TriggerMention => crate::channel_reply::inner::build_reply_with_session_inner(
-                    "@worker", &f.ctx, None, &session, "42", None,
-                ).await,
                 Entry::TriggerReply => crate::channel_reply::inner::run_trigger_assignment(
                     &f.ctx, "worker", "整理報表", &caller,
                 ).await,
@@ -304,14 +354,12 @@ async fn drive(f: &Fixture, case: Case, entry: Entry) -> EntryResult {
             };
             assert_eq!(spy.counts(), [0, 0]);
             assert_eq!(f.calls.load(Ordering::SeqCst), 0);
-            let arms = matches!(entry, Entry::TriggerMention | Entry::AssignArm(_));
+            let arms = matches!(entry, Entry::AssignArm(_));
             let waiting = pending::peek_kind(&key, pending::next_seq());
             assert_eq!(waiting.is_some(), case.healthy() && arms, "{reply}");
             if let Some((id, kind)) = waiting {
                 assert_eq!(id, "worker");
-                assert_eq!(kind, if matches!(entry, Entry::TriggerMention) {
-                    pending::PendingKind::Chat
-                } else { pending::PendingKind::Assign });
+                assert_eq!(kind, pending::PendingKind::Assign);
                 pending::cancel(&key, "test-cleanup", pending::next_seq());
             }
             if case.healthy() {
@@ -404,16 +452,33 @@ async fn drive(f: &Fixture, case: Case, entry: Entry) -> EntryResult {
 }
 
 async fn entry_contract_for(config: Config) {
-    for row in ROWS {
+    entry_contract_for_rows(config, ROWS).await;
+}
+
+async fn entry_contract_for_rows(config: Config, rows: &[Row]) {
+    for row in rows {
         let audiences: &[&str] = if row.sessions {
             &["telegram:42", "widget-visitor:all-entry", "odoolivechat:all-entry:1"]
         } else { &["telegram:42"] };
         for &session in audiences {
-            let f = Fixture::new(config).await;
+            let f = Fixture::new_for_entry(config, matches!(row.entry, Entry::Channel) && session == "telegram:42").await;
             let case = Case { config, session };
             let before = crate::model_call_probe::calls();
             let Outcome { entry: outcome, probes } = (row.driver)(&f, case).await;
-            if case.healthy() {
+            let routing_refusal = match row.entry {
+                Entry::Channel if !case.public() && config == Config::Malformed => Some(""),
+                Entry::TriggerPending | Entry::TriggerMention => Some(crate::channel_routes::SETUP_NOTICE),
+                _ => None,
+            };
+            if let Some(expected) = routing_refusal {
+                assert!(!outcome.proceeded, "{} {case:?}", row.name);
+                assert_eq!(outcome.refusal.as_deref(), Some(expected), "{} {case:?}", row.name);
+                assert_eq!(probes.runtime_calls, 0, "{} {case:?}: no runtime calls", row.name);
+                assert_eq!(probes.model_calls, before, "{} {case:?}: no model entry points", row.name);
+                assert_eq!((probes.tasks, probes.schedules), (0, 0), "{} {case:?}", row.name);
+                assert_no_saved_attachments(f.home());
+                assert_refused_before_any_side_effect(&f.ctx, session, &f.calls, before).await;
+            } else if case.healthy() {
                 assert!(outcome.proceeded && outcome.refusal.is_none(), "{} {case:?}", row.name);
             } else {
                 assert!(!outcome.proceeded, "{} {case:?}", row.name);
@@ -437,6 +502,76 @@ async fn entry_contract_for(config: Config) {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rm246_admitted_channel_matrix_keeps_readable_config_contract() {
+    let channel = ROWS.iter().find(|row| row.name == "channel pipeline").unwrap();
+    let rows = std::slice::from_ref(channel);
+    for config in [Config::Healthy, Config::Mismatch, Config::MissingModel, Config::UnknownEngine] {
+        entry_contract_for_rows(config, rows).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rm246_malformed_profile_denies_channel_delivery_and_preserves_authenticated_diagnostics() {
+    let f = Fixture::new_for_entry(Config::Malformed, true).await;
+    let route = f.channel_route.as_ref().expect("healthy setup had a route");
+    let before = crate::model_call_probe::calls();
+    let spy = crate::channel_reply::reply_origin::testing::NoImplicitCloud::at(f.home());
+    let channel = "telegram:42";
+
+    assert!(route.matches("telegram", "matrix-telegram-app", channel, "42"));
+    assert_eq!(route.agent(), "worker");
+    assert!(!route.current(&f.ctx).await);
+    let reply = crate::channel_routes::guarded(
+        &f.ctx,
+        Some(route),
+        "matrix-telegram-app",
+        build_guarded_reply_for_agent(
+            "整理報表",
+            &f.ctx,
+            "worker",
+            channel,
+            "42",
+            Some(Box::new(|_| panic!("refused turn emitted progress"))),
+        ),
+    )
+    .await;
+    assert!(!reply.still_valid().await);
+    assert!(reply.text.is_empty(), "stale route reply must not be sent");
+
+    let code = f.expected_code.unwrap();
+    assert_eq!(code, "agent_config_unreadable");
+    let dashboard = "webchat:malformed-profile-matrix";
+    let diagnostic = web::arrival(&f.chat, &f.admin.user_id, dashboard, "整理報表", true)
+        .await
+        .unwrap_err();
+    assert!(diagnostic.contains(code), "{diagnostic}");
+    assert!(!diagnostic.contains("agent.toml"), "{diagnostic}");
+    assert!(
+        !diagnostic.contains(&f.home().display().to_string()),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("owned-not-a-real-key"), "{diagnostic}");
+
+    for public in [
+        "widget-visitor:malformed-profile-matrix",
+        "odoolivechat:all-entry:1",
+    ] {
+        let reply =
+            build_guarded_reply_for_agent("整理報表", &f.ctx, "worker", public, "42", None).await;
+        assert_eq!(reply.text, crate::odoo_livechat::VISITOR_FALLBACK_MESSAGE);
+        assert_refused_before_any_side_effect(&f.ctx, public, &f.calls, before).await;
+    }
+    for session in [channel, dashboard] {
+        assert_refused_before_any_side_effect(&f.ctx, session, &f.calls, before).await;
+    }
+    assert_eq!(spy.counts(), [0, 0]);
+    assert_eq!(f.counts().await, (0, 0));
+    assert_no_saved_attachments(f.home());
+    let profile = f.home().join("agents/worker/agent.toml");
+    assert_eq!(std::fs::read_to_string(profile).unwrap(), "[model");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -616,7 +751,7 @@ async fn broken_employees_keep_exempt_commands_available() {
                     assert!(crate::chat_commands::parse_command(text, None).is_none());
                     continue;
                 }
-                let f = Fixture::new(config).await;
+                let f = Fixture::new_for_entry(config, !webchat && text == "/takeover").await;
                 let case = Case { config, session: "telegram:42" };
                 let before = crate::model_call_probe::calls();
                 if webchat {
@@ -630,9 +765,30 @@ async fn broken_employees_keep_exempt_commands_available() {
                         // This separate parser never creates a ChatCommand.
                         let cmd = crate::chat_commands::parse_takeover(text).unwrap();
                         assert!(crate::entry_gate::takeover_is_exempt(&cmd));
-                        crate::chat_commands::handle_takeover(&f.ctx, case.session, "42", &cmd).await
+                        let config_path = f.home().join("config.toml");
+                        let settings = std::fs::read_to_string(&config_path).unwrap();
+                        std::fs::write(config_path, format!("{settings}\n[takeover]\nenabled = true\n")).unwrap();
+                        let route = f.channel_route.as_ref().unwrap();
+                        let session_id = route.session_id();
+                        assert!(crate::chat_commands::handle_takeover(&f.ctx, case.session, "42", &cmd).await.is_empty());
+                        let reply = crate::channel_routes::scope(
+                            Some(route.clone()),
+                            crate::chat_commands::handle_takeover(&f.ctx, case.session, "42", &cmd),
+                        ).await;
+                        assert!(f.ctx.session_manager.session_agent(&session_id).await.unwrap().is_none());
+                        assert!(f.ctx.session_manager.session_agent(case.session).await.unwrap().is_none());
+                        if config == Config::Malformed {
+                            assert!(!route.current(&f.ctx).await);
+                            assert!(reply.is_empty(), "{config:?} {text}: {reply}");
+                        } else {
+                            assert!(route.current(&f.ctx).await);
+                            assert_eq!(reply, "目前沒有人接手這個對話。");
+                        }
+                        reply
                     } else { command(&f, case, text).await };
-                    assert!(!reply.is_empty(), "{text}");
+                    if text != "/takeover" || config != Config::Malformed {
+                        assert!(!reply.is_empty(), "{text}");
+                    }
                     assert!(!reply.contains(f.expected_code.unwrap()), "{text}: {reply}");
                 }
                 f.no_models(before);
@@ -688,6 +844,30 @@ async fn a2a_send_preserves_its_protocol_refusal_and_creates_no_work() {
     }
 }
 
+async fn bind_inline_safety_route(
+    ctx: &crate::channel_reply::ReplyContext,
+    session: &str,
+) -> crate::channel_routes::InboundRoute {
+    use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+
+    let users = UserDb::new(&ctx.home_dir.join("users.db")).unwrap();
+    let user = users.create_user(
+        "safety-fixture@example.test",
+        "Safety fixture",
+        "Synthetic-234567",
+        UserRole::Employee,
+    ).unwrap();
+    users.bind_agent(&user.id, "worker", AccessLevel::Operator).unwrap();
+    users.bind_channel_identity(&user.id, "telegram", "42", true).unwrap();
+    let (plan, digest) = crate::channel_routes::fixture_plan(
+        &ctx.home_dir,
+        "inline-safety",
+        &[("telegram", "test-app", session, "42", &user.id, "worker")],
+    );
+    crate::channel_routes::apply(&ctx.home_dir, &plan, &digest).unwrap();
+    crate::channel_routes::admit(ctx, "telegram", "test-app", session, "42").await.unwrap()
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn inline_safety_commands_refuse_non_admins_and_public_visitors_without_mutation() {
     use crate::channel_reply::entry_gate_test_helpers::misaligned_worker;
@@ -701,6 +881,11 @@ async fn inline_safety_commands_refuse_non_admins_and_public_visitors_without_mu
         if crate::channel_reply::assembly::public_session(session) {
             ctx.channel_settings.set(channel, "global", crate::channel_settings::keys::ADMIN_USERS, r#"["42"]"#).await.unwrap();
         }
+        let route = if channel == "telegram" {
+            Some(bind_inline_safety_route(&ctx, session).await)
+        } else {
+            None
+        };
         let failsafe = ctx.failsafe.as_ref().unwrap();
         let before = crate::model_call_probe::calls();
         for text in ["!STOP", "!STOP ALL", "!RESUME"] {
@@ -709,7 +894,10 @@ async fn inline_safety_commands_refuse_non_admins_and_public_visitors_without_mu
             }
             let state_before = failsafe.get_state(session).await
                 .map(|s| (s.level, s.since, s.reason, s.auto_recover_at));
-            let reply = crate::channel_reply::inner::build_reply_with_session_inner(text, &ctx, Some("worker"), session, "42", None).await;
+            let reply = crate::channel_routes::scope(
+                route.clone(),
+                crate::channel_reply::inner::build_reply_with_session_inner(text, &ctx, Some("worker"), session, "42", None),
+            ).await;
             assert_eq!(reply, "只有管理員可以使用這個指令。", "{session}: {text}");
             let state_after = failsafe.get_state(session).await
                 .map(|s| (s.level, s.since, s.reason, s.auto_recover_at));
@@ -726,31 +914,76 @@ async fn inline_safety_commands_refuse_non_admins_and_public_visitors_without_mu
 async fn inline_safety_admins_can_control_broken_employees_but_stop_all_stays_scoped() {
     use crate::channel_reply::entry_gate_test_helpers::misaligned_worker;
     use duduclaw_security::failsafe::FailsafeLevel;
-    for malformed in [false, true] {
-        for admin in ["42", "telegram:42:7"] {
-            let (home, ctx, _runtime, calls) = misaligned_worker("").await;
-            if malformed {
-                std::fs::write(home.path().join("agents/worker/agent.toml"), "[model").unwrap();
-            }
-            let session = "telegram:42:7";
-            ctx.channel_settings.set("telegram", "global", crate::channel_settings::keys::ADMIN_USERS,
-                &serde_json::to_string(&[admin]).unwrap()).await.unwrap();
-            let failsafe = ctx.failsafe.as_ref().unwrap();
-            let before = crate::model_call_probe::calls();
-            for stop in ["!STOP", "!STOP ALL"] {
-                let reply = crate::channel_reply::inner::build_reply_with_session_inner(stop, &ctx, Some("worker"), session, "42", None).await;
-                assert!(reply.contains("stopped"), "{reply}");
-                assert_eq!(failsafe.get_level(session).await, FailsafeLevel::L4Halted);
-                let states = failsafe.active_states().await;
-                assert_eq!(states.len(), 1);
-                assert_eq!(states[0].0, session, "global halt must not be set");
-                let reply = crate::channel_reply::inner::build_reply_with_session_inner("!RESUME", &ctx, Some("worker"), session, "42", None).await;
-                assert!(reply.contains("resumed"), "{reply}");
-                assert!(failsafe.active_states().await.is_empty());
-            }
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
-            assert_eq!(crate::model_call_probe::calls(), before);
+    for admin in ["42", "telegram:42:7"] {
+        let (home, ctx, _runtime, calls) = misaligned_worker("").await;
+        let session = "telegram:42:7";
+        ctx.channel_settings.set("telegram", "global", crate::channel_settings::keys::ADMIN_USERS,
+            &serde_json::to_string(&[admin]).unwrap()).await.unwrap();
+        let failsafe = ctx.failsafe.as_ref().unwrap();
+        let before = crate::model_call_probe::calls();
+        // Calling inner directly exercises the inline handler, bypassing the adapter command interceptor.
+        let unbound = crate::channel_reply::inner::build_reply_with_session_inner(
+            "!STOP", &ctx, Some("worker"), session, "42", None,
+        ).await;
+        assert_eq!(unbound, crate::channel_routes::SETUP_NOTICE);
+        assert!(failsafe.active_states().await.is_empty());
+        let route = bind_inline_safety_route(&ctx, session).await;
+        for stop in ["!STOP", "!STOP ALL"] {
+            let reply = crate::channel_routes::scope(
+                Some(route.clone()),
+                crate::channel_reply::inner::build_reply_with_session_inner(stop, &ctx, Some("worker"), session, "42", None),
+            ).await;
+            assert!(reply.contains("stopped"), "{reply}");
+            assert_eq!(failsafe.get_level(session).await, FailsafeLevel::L4Halted);
+            let states = failsafe.active_states().await;
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0].0, session, "global halt must not be set");
+            let reply = crate::channel_routes::scope(
+                Some(route.clone()),
+                crate::channel_reply::inner::build_reply_with_session_inner("!RESUME", &ctx, Some("worker"), session, "42", None),
+            ).await;
+            assert!(reply.contains("resumed"), "{reply}");
+            assert!(failsafe.active_states().await.is_empty());
         }
+
+        // Inline resume clears this session without clearing a global halt
+        // or changing a different session. The Discord direct test covers
+        // the command interceptor that is allowed to clear the global halt.
+        let other_scope = "telegram:other-session";
+        for scope in [session, "__global__", other_scope] {
+            failsafe.force_halt(scope, "pre-existing halt").await;
+        }
+        let resume = crate::channel_routes::scope(
+            Some(route.clone()),
+            crate::channel_reply::inner::build_reply_with_session_inner(
+                "!RESUME", &ctx, Some("worker"), session, "42", None,
+            ),
+        ).await;
+        assert!(resume.contains("resumed"), "{resume}");
+        assert!(failsafe.get_state(session).await.is_none());
+        let states = failsafe.active_states().await;
+        assert_eq!(states.len(), 2);
+        for scope in ["__global__", other_scope] {
+            let state = failsafe.get_state(scope).await.unwrap();
+            assert_eq!(state.level, FailsafeLevel::L4Halted);
+            assert_eq!(state.reason, "pre-existing halt");
+            failsafe.resume(scope).await;
+        }
+
+        // An unparseable profile cannot attest an active employee. Both
+        // the cached turn and new control messages must refuse the route.
+        std::fs::write(home.path().join("agents/worker/agent.toml"), "[model").unwrap();
+        assert!(!route.current(&ctx).await);
+        for text in ["!STOP", "!STOP ALL", "!RESUME"] {
+            let reply = crate::channel_routes::scope(
+                Some(route.clone()),
+                crate::channel_reply::inner::build_reply_with_session_inner(text, &ctx, Some("worker"), session, "42", None),
+            ).await;
+            assert_eq!(reply, crate::channel_routes::SETUP_NOTICE);
+            assert!(failsafe.active_states().await.is_empty());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(crate::model_call_probe::calls(), before);
     }
 }
 
@@ -759,7 +992,11 @@ async fn inline_safety_status_remains_available_without_admin_on_a_broken_employ
     let (_home, ctx, _runtime, calls) = crate::channel_reply::entry_gate_test_helpers::misaligned_worker("").await;
     let session = "telegram:42:7";
     let before = crate::model_call_probe::calls();
-    let reply = crate::channel_reply::inner::build_reply_with_session_inner("!STATUS", &ctx, Some("worker"), session, "42", None).await;
+    let route = bind_inline_safety_route(&ctx, session).await;
+    let reply = crate::channel_routes::scope(
+        Some(route),
+        crate::channel_reply::inner::build_reply_with_session_inner("!STATUS", &ctx, Some("worker"), session, "42", None),
+    ).await;
     assert_eq!(reply, duduclaw_security::failsafe::format_status(session, None));
     assert_refused_before_any_side_effect(&ctx, session, &calls, before).await;
 }

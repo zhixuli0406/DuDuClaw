@@ -6,7 +6,7 @@
  * is untrusted DATA: a field of the wrong type makes the whole card
  * unrenderable (`null`), and the view then refuses to offer Approve.
  */
-export type AutopilotActionType = 'delegate' | 'run_skill' | 'notify' | 'proactive_notify';
+export type AutopilotActionType = 'delegate' | 'run_skill' | 'notify' | 'proactive_notify' | 'create_task' | 'draft_mail';
 
 export interface AutopilotActionCard {
   dispatchId: string;
@@ -61,7 +61,7 @@ export function parseAutopilotAction(payload: unknown): AutopilotActionCard | nu
   const action = obj(dispatch?.action);
   if (!root || !dispatch || !action) return null;
   const actionType = str(action.type);
-  if (actionType !== 'delegate' && actionType !== 'run_skill' && actionType !== 'notify' && actionType !== 'proactive_notify') {
+  if (actionType !== 'delegate' && actionType !== 'run_skill' && actionType !== 'notify' && actionType !== 'proactive_notify' && actionType !== 'create_task' && actionType !== 'draft_mail') {
     return null;
   }
   const required = {
@@ -97,6 +97,28 @@ export function parseAutopilotAction(payload: unknown): AutopilotActionCard | nu
     const skillName = actionType === 'run_skill' ? str(action.skill_name) : undefined;
     if (targetAgent === null || prompt === null || lane === null || skillName === null) return null;
     return { ...base, actionType, targetAgent, skillName, lane, content: prompt };
+  }
+  if (actionType === 'draft_mail') {
+    const draft = obj(action.draft);
+    const keys = ['provider', 'mailbox', 'to', 'target_agent', 'owner_user_id', 'subject', 'body', 'identity_digest', 'run_id'];
+    if (!draft || Object.keys(action).length !== 2 || Object.keys(draft).length !== keys.length + 1
+      || keys.some(k => !str(draft[k])?.trim()) || dispatch.single_use !== true
+      || !Number.isSafeInteger(draft.step_index) || Number(draft.step_index) < 0 || Number(draft.step_index) > 4
+      || !['codrive', 'gmail'].includes(String(draft.provider))
+      || !/^[a-f0-9]{64}$/u.test(String(draft.identity_digest))
+      || draft.owner_user_id === 'system' || keys.some(k => k !== 'body' && /\p{Cc}/u.test(String(draft[k])))
+      || /\p{Cc}/u.test(String(draft.body).replace(/[\n\t]/gu, ''))
+      || ['mailbox', 'to'].some(k => !/^[a-zA-Z0-9._+-]+@[a-zA-Z0-9_+-]+(?:\.[a-zA-Z0-9_+-]+)+$/u.test(String(draft[k])))) return null;
+    return { ...base, actionType, targetAgent: String(draft.target_agent), content: JSON.stringify(draft, null, 2) };
+  }
+  if (actionType === 'create_task') {
+    const targetAgent = str(action.target_agent);
+    const owner_user_id = str(action.owner_user_id);
+    const title = str(action.title);
+    const description = str(action.description);
+    if (!owner_user_id?.trim() || owner_user_id === 'system' || /\p{Cc}/u.test(owner_user_id)
+      || !targetAgent || !title?.trim() || /\p{Cc}/u.test(title) || description === null) return null;
+    return { ...base, actionType, targetAgent, content: JSON.stringify({ owner_user_id, title, description }, null, 2) };
   }
   const channel = str(action.channel);
   const chatId = str(action.chat_id);

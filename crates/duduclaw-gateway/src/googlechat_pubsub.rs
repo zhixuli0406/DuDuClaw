@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::{channel_reply::ReplyContext, googlechat::{GoogleChatCreds, GoogleChatState}};
 use crate::agent_channels::{googlechat_config, store};
 use crate::googlechat_inbox::{Inbox, Admission, MAX_MESSAGE_AGE_SECS, CLOCK_SKEW_SECS};
+use crate::isolation_http::LiveRequest;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Subscription {
@@ -164,7 +165,9 @@ async fn run(ctx: Arc<ReplyContext>, agent: Option<String>, config: Subscription
             last_prune = std::time::Instant::now();
         }
         let result = if !verified {
-            match googlechat_config::verify_subscription(&state.creds, &config.key, &config.name).await {
+            match googlechat_config::verify_subscription_before(
+                &state.creds, &config.key, &config.name, still_current(&ctx, agent.as_deref(), &config),
+            ).await {
                 Ok(()) => { verified = true; Ok(()) },
                 Err(e) => Err(e),
             }
@@ -208,12 +211,17 @@ async fn drain_verified(state: &Arc<GoogleChatState>, config: &Subscription, inb
     for row in inbox.pending(&stream)? {
         if !still_current(&state.ctx, state.agent.as_deref(), config).await { break; }
         let reference: Value = serde_json::from_str(&row.payload).map_err(|_| "Google Chat 收件匣事件格式錯誤")?;
+        let Some(route_revision) = reference.get("route_revision").and_then(Value::as_str) else {
+            inbox.discard_pending(&stream, &row.id)?;
+            continue;
+        };
         let fetched = match verified {
-            Some((id, event)) if id == row.id => Ok(event.clone()),
-            _ => authoritative_event(&state.creds, &reference).await,
+            Some((id, event)) if id == row.id => Ok(Some(event.clone())),
+            _ => fetch_current_event(state, config, &reference).await,
         };
         let event = match fetched {
-            Ok(event) => event,
+            Ok(Some(event)) => event,
+            Ok(None) => break,
             Err(reason) => {
                 tracing::warn!(agent = ?state.agent, reason, "Google Chat Pub/Sub notification dropped; no turn");
                 inbox.discard_pending(&stream, &row.id)?;
@@ -235,11 +243,22 @@ async fn drain_verified(state: &Arc<GoogleChatState>, config: &Subscription, inb
                 continue;
             }
         };
+        let Some(admission) = crate::googlechat::admit_message(state, &event, &verified_conversation)
+            .await.filter(|route| route.stamp() == route_revision) else {
+                inbox.discard_pending(&stream, &row.id)?;
+                continue;
+            };
         let (group, conversation) = verified_conversation.queue_keys(state.agent.as_deref());
         let queued_conversation = verified_conversation.clone();
         let notice_space = space.to_string();
         let bind = crate::agent_channels::binding_lock().await;
         if !still_current(&state.ctx, state.agent.as_deref(), config).await { break; }
+        if crate::googlechat::ordinary_access_refusal(state, &event, &verified_conversation).await.is_some()
+            || !admission.current(&state.ctx).await
+        {
+            inbox.discard_pending(&stream, &row.id)?;
+            continue;
+        }
         if !inbox.transition(&stream, &row.id, "pending", "queued")? { continue; }
         let (st, cfg, db, key, id) = (state.clone(), config.clone(), inbox.clone(), stream.clone(), row.id.clone());
         if state.ctx.googlechat_queue.submit_in(&group, &conversation, async move {
@@ -250,7 +269,7 @@ async fn drain_verified(state: &Arc<GoogleChatState>, config: &Subscription, inb
             }
             if !db.transition(&key, &id, "queued", "running").unwrap_or(false) { return; }
             drop(bind);
-            crate::googlechat::process_pubsub_conversation(&st, &event, &queued_conversation).await;
+            crate::googlechat::process_pubsub_conversation(&st, &event, &queued_conversation, admission).await;
             if let Err(e) = db.transition(&key, &id, "running", "done") {
                 tracing::error!(error = e, "Google Chat inbox completion failed");
             }
@@ -274,9 +293,11 @@ async fn pull_once_at(state: &Arc<GoogleChatState>, config: &Subscription, base:
     let stream = stream(state, config);
     drain(state, config, inbox).await?;
     if batch.is_empty() {
-        let token = state.creds.pubsub_token().await?;
+        let token = state.creds.pubsub_token().await;
+        if !still_current(&state.ctx, state.agent.as_deref(), config).await { return Ok(()); }
+        let token = token?;
         let mut response = state.creds.http.post(format!("{base}:pull")).bearer_auth(&token)
-            .json(&json!({"maxMessages": 10, "returnImmediately": false})).send().await
+            .json(&json!({"maxMessages": 10, "returnImmediately": false})).send_authorized().await
             .map_err(|_| "Pub/Sub 拉取連線失敗".to_string())?;
         if !response.status().is_success() { return Err(format!("Pub/Sub 拉取失敗：{}", response.status())); }
         let mut bytes = Vec::new();
@@ -302,15 +323,49 @@ async fn pull_once_at(state: &Arc<GoogleChatState>, config: &Subscription, base:
                 // Pub/Sub payloads are unverified: they cannot diagnose or
                 // change channel state. Do not log any payload content.
                 tracing::warn!(agent = ?state.agent, "Google Chat Pub/Sub unverified add-on notification: ACK and drop; no turn");
-            } else if let Some(reference) = notification_reference(&event) {
+            } else if let Some(mut reference) = notification_reference(&event) {
                 let key = event_key(&reference);
                 if !inbox.contains(&stream, &key)? {
-                    match authoritative_event(&state.creds, &reference).await {
-                        Ok(verified) => {
+                    match fetch_current_event(state, config, &reference).await {
+                        Ok(None) => return Ok(()),
+                        Ok(Some(verified)) => {
+                            let verified_conversation = match crate::googlechat::resolve_conversation(state, &verified).await {
+                                Ok(conversation) if !crate::googlechat::pubsub_control_message(&verified) => conversation,
+                                _ => {
+                                    acknowledgements.push(ack_id.to_string());
+                                    continue;
+                                }
+                            };
+                            let Some(route) = crate::googlechat::admit_message(state, &verified, &verified_conversation).await else {
+                                acknowledgements.push(ack_id.to_string());
+                                continue;
+                            };
+                            reference["route_revision"] = serde_json::json!(route.stamp());
                             let bind = crate::agent_channels::binding_lock().await;
                             if !still_current(&state.ctx, state.agent.as_deref(), config).await { return Ok(()); }
-                            let admission = inbox.persist(&stream, &key, &reference.to_string())?;
+                            if let Some(refusal) = crate::googlechat::ordinary_access_refusal(state, &verified, &verified_conversation).await {
+                                drop(bind);
+                                crate::googlechat::send_ordinary_access_hint(state, &verified, &verified_conversation, &route, &refusal).await;
+                                acknowledgements.push(ack_id.to_string());
+                                continue;
+                            }
+                            let payload = reference.to_string();
+                            let home = state.ctx.home_dir.clone();
+                            let db = inbox.clone();
+                            let stream_id = stream.clone();
+                            let event_id = key.clone();
+                            let admission = tokio::task::spawn_blocking(move || {
+                                crate::channel_routes::publish_if_current(&home, &route, || {
+                                    db.persist(&stream_id, &event_id, &payload)
+                                })
+                            })
+                            .await
+                            .map_err(|_| "Google Chat 收件匣寫入失敗；尚未 ACK")??;
                             drop(bind);
+                            let Some(admission) = admission else {
+                                acknowledgements.push(ack_id.to_string());
+                                continue;
+                            };
                             match admission {
                                 Admission::Inserted => drain_verified(state, config, inbox, Some((&key, &verified))).await?,
                                 Admission::Duplicate => {},
@@ -330,9 +385,11 @@ async fn pull_once_at(state: &Arc<GoogleChatState>, config: &Subscription, base:
     }
     if !still_current(&state.ctx, state.agent.as_deref(), config).await { return Ok(()); }
     if !acknowledgements.is_empty() {
-        let token = state.creds.pubsub_token().await?;
+        let token = state.creds.pubsub_token().await;
+        if !still_current(&state.ctx, state.agent.as_deref(), config).await { return Ok(()); }
+        let token = token?;
         let response = state.creds.http.post(format!("{base}:acknowledge")).bearer_auth(&token)
-            .json(&json!({"ackIds": acknowledgements})).send().await
+            .json(&json!({"ackIds": acknowledgements})).send_authorized().await
             .map_err(|_| "Pub/Sub 確認接收連線失敗")?;
         if response.status() == reqwest::StatusCode::BAD_REQUEST {
             // Expired ACK IDs cannot recover. Keep durable replay evidence and
@@ -393,13 +450,27 @@ fn creation_time_is_current(created: i64, now: i64) -> bool {
     created >= now - MAX_MESSAGE_AGE_SECS && created <= now + CLOCK_SKEW_SECS
 }
 
-async fn authoritative_event(creds: &GoogleChatCreds, reference: &Value) -> Result<Value, String> {
+async fn fetch_current_event(
+    state: &GoogleChatState, config: &Subscription, reference: &Value,
+) -> Result<Option<Value>, String> {
+    let current = || still_current(&state.ctx, state.agent.as_deref(), config);
+    let fetched = authoritative_event(&state.creds, reference, current()).await;
+    // Configuration loss must not discard a durable reference or ACK a batch.
+    if !current().await { return Ok(None); }
+    fetched
+}
+
+async fn authoritative_event(
+    creds: &GoogleChatCreds, reference: &Value, before_send: impl std::future::Future<Output = bool>,
+) -> Result<Option<Value>, String> {
     let reference = notification_reference(reference).ok_or("Chat resource 名稱不合法")?;
     let name = reference.pointer("/message/name").and_then(Value::as_str).ok_or("缺少 Chat resource 名稱")?;
     let space = message_space(name).ok_or("Chat resource 名稱不合法")?;
-    let token = creds.token().await.map_err(|_| "Google Chat 訊息回讀授權失敗；需要 chat.bot scope")?;
+    let token = creds.token().await;
+    if !before_send.await { return Ok(None); }
+    let token = token.map_err(|_| "Google Chat 訊息回讀授權失敗；需要 chat.bot scope")?;
     let mut response = creds.http.get(format!("{}/{name}", creds.api_base())).bearer_auth(token)
-        .send().await.map_err(|_| "Google Chat 訊息回讀連線失敗")?;
+        .send_authorized().await.map_err(|_| "Google Chat 訊息回讀連線失敗")?;
     if !response.status().is_success() {
         return Err(format!("Google Chat 訊息回讀失敗（{}）；請確認 Chat app 可讀此訊息且使用 chat.bot scope；403/404 不會建立對話", response.status()));
     }
@@ -433,7 +504,7 @@ async fn authoritative_event(creds: &GoogleChatCreds, reference: &Value) -> Resu
     if !creation_time_is_current(created, now) {
         return Err("Google Chat 訊息超出七天接收期限或建立時間無效".into());
     }
-    Ok(json!({"type":"MESSAGE", "space":message["space"], "message":message}))
+    Ok(Some(json!({"type":"MESSAGE", "space":message["space"], "message":message})))
 }
 
 #[cfg(all(test, unix))]
@@ -493,6 +564,7 @@ mod googlechat_pubsub_tests {
         config: Subscription,
         inbox: Arc<Inbox>,
         fake: Arc<Fake>,
+        token_provider: chat::Fake,
         base: String,
         server: tokio::task::JoinHandle<()>,
     }
@@ -519,13 +591,441 @@ mod googlechat_pubsub_tests {
         let router = Router::new().fallback(serve_fake).with_state(fake.clone());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
         let inbox = Inbox::shared(home.path()).unwrap();
-        Harness { home, state, config, inbox, fake, base: format!("{origin}/projects/test-project/subscriptions/chat-events"), server }
+        Harness { home, state, config, inbox, fake, token_provider: google,
+            base: format!("{origin}/projects/test-project/subscriptions/chat-events"), server }
     }
+    fn bind_api_sender(h: &Harness) {
+        chat::install_googlechat_routes(h.home.path(), &[
+            (h.state.creds.client_email(), "googlechat:spaces/AAA:thread:spaces/AAA/threads/THREAD", "dudu"),
+        ]);
+    }
+
     async fn pull(h: &Harness, batch: &mut VecDeque<Value>) -> Result<(), String> {
         pull_once_at(&h.state, &h.config, &h.base, &h.inbox, batch).await
     }
+    #[tokio::test]
+    async fn revoked_subscription_after_token_wait_keeps_batch_and_never_hands_off() {
+        for (initial, endpoint) in [
+            (None, ":pull"),
+            (Some(json!({"ackId":"ack-invalid","message":{"data":"not-base64"}})), ":acknowledge"),
+            (Some(delivery("needs-readback", &notification())), "/spaces/AAA/messages/BBB"),
+        ] {
+            let h = harness().await;
+            duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
+            let mut batch: VecDeque<Value> = initial.into_iter().collect();
+            let original = batch.clone();
+            let gate = chat::gate_chat_token(&h.token_provider);
+            let config_path = h.home.path().join("config.toml");
+            let configured = tokio::fs::read_to_string(&config_path).await.unwrap();
+            let revoke = async {
+                chat::chat_token_started(&h.token_provider).await;
+                let revoked = configured.replace("googlechat_connection = \"pubsub\"", "googlechat_connection = \"http\"");
+                tokio::fs::write(&config_path, revoked).await.unwrap();
+                assert!(!still_current(&h.state.ctx, None, &h.config).await);
+                gate.add_permits(1);
+            };
+            let (result, ()) = tokio::join!(pull(&h, &mut batch), revoke);
+            result.unwrap();
+            assert_eq!(batch, original);
+            assert!(h.fake.calls.lock().unwrap().is_empty(), "unexpected {endpoint} handoff");
+            assert!(h.inbox.pending(&stream(&h.state, &h.config)).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_subscription_keeps_durable_reference_during_token_wait() {
+        let h = harness().await;
+        duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
+        let mut reference = notification_reference(&notification()).unwrap();
+        reference["route_revision"] = json!("fixture-revision");
+        let key = event_key(&reference);
+        let stream = stream(&h.state, &h.config);
+        assert_eq!(h.inbox.persist(&stream, &key, &reference.to_string()).unwrap(), Admission::Inserted);
+        let gate = chat::gate_chat_token(&h.token_provider);
+        let path = h.home.path().join("config.toml");
+        let config = tokio::fs::read_to_string(&path).await.unwrap();
+        let revoke = async {
+            chat::chat_token_started(&h.token_provider).await;
+            tokio::fs::write(&path, config.replace("googlechat_connection = \"pubsub\"", "googlechat_connection = \"http\"")).await.unwrap();
+            gate.add_permits(1);
+        };
+        let (result, ()) = tokio::join!(drain(&h.state, &h.config, &h.inbox), revoke);
+        result.unwrap();
+        let pending = h.inbox.pending(&stream).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, key);
+        assert_eq!(serde_json::from_str::<Value>(&pending[0].payload).unwrap(), reference);
+        assert!(h.fake.calls.lock().unwrap().is_empty());
+    }
+
     fn acked(h: &Harness) -> Vec<Value> {
         h.fake.calls.lock().unwrap().iter().filter(|(_, path, _)| path.ends_with(":acknowledge")).map(|(_, _, body)| body.clone()).collect()
+    }
+
+    // A provider-shaped DM read back through the loopback Chat API. The
+    // notification carries only the resource locator, as in the steady state.
+    fn shared_dm_notification(h: &Harness) -> Value {
+        let mut message = api_message();
+        message["space"] = json!({
+            "name": "spaces/AAA", "spaceType": "DIRECT_MESSAGE", "singleUserBotDm": true,
+        });
+        *h.fake.message.lock().unwrap() = message;
+        let notice = json!({
+            "type": "MESSAGE", "space": {"name": "spaces/AAA"},
+            "message": {"name": "spaces/AAA/messages/BBB"},
+        });
+        *h.fake.delivery.lock().unwrap() = vec![delivery("shared-dm", &notice)];
+        notice
+    }
+
+    fn verified_dm_member(h: &Harness) -> (duduclaw_auth::UserDb, String) {
+        use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+        let db = UserDb::new(&h.home.path().join("users.db")).unwrap();
+        let user = db
+            .create_user(
+                "dm-member@rm246.test",
+                "DM member",
+                "Synthetic-Pass-12345",
+                UserRole::Employee,
+            )
+            .unwrap();
+        db.bind_channel_identity(&user.id, "googlechat", "users/42", true)
+            .unwrap();
+        db.bind_agent(&user.id, "dudu", AccessLevel::Operator)
+            .unwrap();
+        assert!(db.member_avatar_or_primary(&user.id).unwrap().is_none());
+        (db, user.id)
+    }
+
+    fn grant_dm(h: &Harness, account: &str, user: &str) {
+        let (plan, digest) = crate::channel_routes::fixture_plan(
+            h.home.path(),
+            "shared-dm",
+            &[(
+                "googlechat",
+                account,
+                "googlechat:spaces/AAA",
+                "users/42",
+                user,
+                "dudu",
+            )],
+        );
+        crate::channel_routes::apply(h.home.path(), &plan, &digest).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rm246_googlechat_shared_pubsub_dm_requires_the_current_exact_grant() {
+        let h = harness().await;
+        let notice = shared_dm_notification(&h);
+        let (_, user) = verified_dm_member(&h);
+        let account = h.state.creds.client_email();
+        grant_dm(&h, account, &user);
+        let session = "googlechat:spaces/AAA";
+        let route =
+            crate::channel_routes::admit(&h.state.ctx, "googlechat", account, session, "users/42")
+                .await
+                .unwrap();
+        assert!(route.matches("googlechat", account, session, "users/42"));
+        assert!(route.current(&h.state.ctx).await);
+        let local_session = route.session_id();
+
+        duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
+        let mut waiting = e2e_seam::arm_waiting(h.home.path());
+        tokio::time::timeout(Duration::from_secs(10), pull(&h, &mut VecDeque::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(acked(&h), vec![json!({"ackIds":["ack-shared-dm"]})]);
+        let key = event_key(&notice);
+        let stream = stream(&h.state, &h.config);
+        assert!(h.inbox.contains(&stream, &key).unwrap());
+        let turn = tokio::time::timeout(Duration::from_secs(5), waiting.entered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.session_id, local_session);
+        turn.release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !h.inbox.transition(&stream, &key, "done", "done").unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let runs = e2e_seam::take_attendance(h.home.path());
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0].agent, "dudu");
+        assert_eq!(runs[0].session, local_session);
+        assert!(waiting.entered.try_recv().is_err());
+        let calls = h.fake.calls.lock().unwrap();
+        let answers = calls.iter().filter(|(_, path, body)| {
+            path.starts_with("/spaces/AAA/messages")
+                && body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("OWN_BOT_REPLY"))
+        });
+        assert_eq!(answers.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn rm246_googlechat_shared_pubsub_dm_denies_space_policy_before_inbox() {
+        let h = harness().await;
+        e2e_seam::arm(h.home.path());
+        let notice = shared_dm_notification(&h);
+        let (_, user) = verified_dm_member(&h);
+        let account = h.state.creds.client_email();
+        let session = "googlechat:spaces/AAA";
+        grant_dm(&h, account, &user);
+        assert!(
+            crate::channel_routes::admit(&h.state.ctx, "googlechat", account, session, "users/42")
+                .await
+                .unwrap()
+                .current(&h.state.ctx)
+                .await
+        );
+        h.state
+            .ctx
+            .channel_settings
+            .set(
+                "googlechat",
+                "global",
+                crate::channel_settings::keys::BLOCKED_USERS,
+                &json!([session]).to_string(),
+            )
+            .await
+            .unwrap();
+
+        duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), pull(&h, &mut VecDeque::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(acked(&h), vec![json!({"ackIds":["ack-shared-dm"]})]);
+        assert!(
+            !h.inbox
+                .contains(&stream(&h.state, &h.config), &event_key(&notice))
+                .unwrap()
+        );
+        assert_eq!(h.state.ctx.googlechat_queue.active(), 0);
+        assert!(e2e_seam::take_attendance(h.home.path()).is_empty());
+        assert!(
+            h.state
+                .ctx
+                .session_manager
+                .list_sessions(None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!h.home.path().join("googlechat_space_apps.json").exists());
+        let calls = h.fake.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|(method, path, _)| *method == Method::GET
+                    && path == "/spaces/AAA/messages/BBB")
+        );
+        assert!(
+            calls
+                .iter()
+                .filter(|(_, path, _)| path.starts_with("/spaces/"))
+                .all(|(method, _, _)| *method == Method::GET)
+        );
+    }
+
+    #[tokio::test]
+    async fn rm246_googlechat_worker_rechecks_space_policy_with_a_current_route() {
+        let h = harness().await;
+        e2e_seam::arm(h.home.path());
+        duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
+        let notice = shared_dm_notification(&h);
+        let (_, user) = verified_dm_member(&h);
+        grant_dm(&h, h.state.creds.client_email(), &user);
+        let reference = notification_reference(&notice).unwrap();
+        let verified = authoritative_event(&h.state.creds, &reference, std::future::ready(true))
+            .await
+            .unwrap().unwrap();
+        let conversation = crate::googlechat::resolve_conversation(&h.state, &verified)
+            .await
+            .unwrap();
+        let route = crate::googlechat::admit_message(&h.state, &verified, &conversation)
+            .await
+            .unwrap();
+        assert!(
+            crate::googlechat::ordinary_access_refusal(&h.state, &verified, &conversation)
+                .await
+                .is_none()
+        );
+        h.state
+            .ctx
+            .channel_settings
+            .set(
+                "googlechat",
+                "global",
+                crate::channel_settings::keys::BLOCKED_USERS,
+                r#"["users/42"]"#,
+            )
+            .await
+            .unwrap();
+        assert!(route.current(&h.state.ctx).await);
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::googlechat::process_pubsub_conversation(
+                &h.state,
+                &verified,
+                &conversation,
+                route,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(e2e_seam::take_attendance(h.home.path()).is_empty());
+        assert!(
+            h.state
+                .ctx
+                .session_manager
+                .list_sessions(None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!h.home.path().join("googlechat_space_apps.json").exists());
+        assert!(
+            h.fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, path, _)| path.starts_with("/spaces/"))
+                .all(|(method, _, _)| *method == Method::GET)
+        );
+    }
+
+    #[tokio::test]
+    async fn rm246_googlechat_shared_pubsub_dm_acks_missing_wrong_app_and_revoked_grant() {
+        for variant in [
+            "missing",
+            "other-app",
+            "employee-revoked",
+            "identity-revoked",
+        ] {
+            let h = harness().await;
+            let notice = shared_dm_notification(&h);
+            let (db, user) = verified_dm_member(&h);
+            db.set_primary_agent(&user, Some("dudu")).unwrap();
+            assert_eq!(
+                db.member_avatar_or_primary(&user).unwrap().as_deref(),
+                Some("dudu")
+            );
+            h.state
+                .ctx
+                .channel_settings
+                .set(
+                    "googlechat",
+                    "global",
+                    crate::channel_settings::keys::SHARED_BOT_BINDING,
+                    "true",
+                )
+                .await
+                .unwrap();
+            h.fake.message.lock().unwrap()["attachment"] = json!([{
+                "contentName": "fixture.txt", "contentType": "text/plain",
+                "attachmentDataRef": {"resourceName": "spaces/AAA/messages/BBB/attachments/file"},
+            }]);
+            let account = h.state.creds.client_email();
+            let session = "googlechat:spaces/AAA";
+            if variant != "missing" {
+                let granted_account = if variant == "other-app" {
+                    "other@test-project.iam.gserviceaccount.com"
+                } else {
+                    account
+                };
+                grant_dm(&h, granted_account, &user);
+                let route = crate::channel_routes::admit(
+                    &h.state.ctx,
+                    "googlechat",
+                    granted_account,
+                    session,
+                    "users/42",
+                )
+                .await
+                .unwrap();
+                assert!(route.current(&h.state.ctx).await);
+                match variant {
+                    "employee-revoked" => {
+                        db.unbind_agent(&user, "dudu").unwrap();
+                        assert!(!route.current(&h.state.ctx).await);
+                    }
+                    "identity-revoked" => {
+                        db.unbind_channel_identity("googlechat", "users/42").unwrap();
+                        assert!(!route.current(&h.state.ctx).await);
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                crate::channel_routes::admit(
+                    &h.state.ctx,
+                    "googlechat",
+                    account,
+                    session,
+                    "users/42",
+                )
+                .await
+                .is_none(),
+                "{variant}"
+            );
+            duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
+            let mut waiting = e2e_seam::arm_waiting(h.home.path());
+            tokio::time::timeout(Duration::from_secs(10), pull(&h, &mut VecDeque::new()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                acked(&h),
+                vec![json!({"ackIds":["ack-shared-dm"]})],
+                "{variant}"
+            );
+            assert!(
+                !h.inbox
+                    .contains(&stream(&h.state, &h.config), &event_key(&notice))
+                    .unwrap(),
+                "{variant}"
+            );
+            assert!(waiting.entered.try_recv().is_err(), "{variant}");
+            assert!(
+                e2e_seam::take_attendance(h.home.path()).is_empty(),
+                "{variant}"
+            );
+            assert!(
+                h.state
+                    .ctx
+                    .session_manager
+                    .list_sessions(None, 10)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{variant}"
+            );
+            assert!(
+                !h.home.path().join("agents/dudu/attachments").exists(),
+                "{variant}"
+            );
+            let calls = h.fake.calls.lock().unwrap();
+            assert!(
+                calls.iter().any(|(method, path, _)| *method == Method::GET
+                    && path == "/spaces/AAA/messages/BBB"),
+                "{variant}"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .all(|(_, path, _)| !path.contains("/attachments/")
+                        && path != "/spaces/AAA/messages"),
+                "{variant}"
+            );
+        }
     }
 
     #[test]
@@ -543,6 +1043,7 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn unverified_addon_payloads_ack_without_channel_state_or_events() {
         let h = harness().await;
+        bind_api_sender(&h);
         duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
         let mut waiting = e2e_seam::arm_waiting(h.home.path());
         crate::channel_reply::set_channel_connected(&h.state.ctx.channel_status, "googlechat", true,
@@ -596,7 +1097,7 @@ mod googlechat_pubsub_tests {
         message["threadReply"] = json!(true);
         message["annotations"] = json!([{"type":"RICH_LINK","richLinkMetadata":{"uri":"https://docs.google.com/document/d/example"}}]);
         *h.fake.message.lock().unwrap() = message.clone();
-        let event = authoritative_event(&h.state.creds, &notification()).await.unwrap();
+        let event = authoritative_event(&h.state.creds, &notification(), std::future::ready(true)).await.unwrap().unwrap();
         assert_eq!(event["message"], message);
         assert_eq!(event["message"]["threadReply"], true);
         assert!(crate::googlechat::inbound_text(&event["message"]).contains("https://docs.google.com/document/d/example"));
@@ -610,6 +1111,7 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn api_failure_cross_space_and_stale_messages_ack_without_turn() {
         let h = harness().await;
+        bind_api_sender(&h);
         duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
         let mut waiting = e2e_seam::arm_waiting(h.home.path());
         let mut batch = VecDeque::new();
@@ -664,6 +1166,7 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn invalid_ack_drops_batch_and_repulls_new_id_without_repeating_turn() {
         let h = harness().await;
+        bind_api_sender(&h);
         duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
         let mut waiting = e2e_seam::arm_waiting(h.home.path());
         let mut batch = VecDeque::new();
@@ -686,6 +1189,7 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn new_pubsub_id_and_ack_retry_do_not_repeat_running_or_done_resource() {
         let h = harness().await;
+        bind_api_sender(&h);
         let mut batch = VecDeque::new();
         pull(&h, &mut batch).await.unwrap();
         assert!(h.fake.calls.lock().unwrap().is_empty(), "non-holder cannot pull");
@@ -717,6 +1221,7 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn rm182_cross_space_thread_readback_is_acked_and_dropped_before_turn() {
         let h = harness().await;
+        bind_api_sender(&h);
         duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
         let mut waiting = e2e_seam::arm_waiting(h.home.path());
         h.fake.message.lock().unwrap()["thread"] = json!({"name":"spaces/OTHER/threads/forged"});
@@ -728,9 +1233,176 @@ mod googlechat_pubsub_tests {
         assert!(h.state.ctx.session_manager.list_sessions(None, 20).await.unwrap().is_empty());
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn full_durable_stream_acks_one_authorized_delivery_without_a_turn() {
+        let h = harness().await;
+        bind_api_sender(&h);
+        duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
+        let stream = stream(&h.state, &h.config);
+        let message = api_message();
+        let verified = json!({"type":"MESSAGE", "space":message["space"], "message":message});
+        let conversation =
+            crate::googlechat_conversation::GoogleChatConversation::from_event(&verified, false, false)
+                .unwrap();
+        let route = crate::googlechat::admit_message(&h.state, &verified, &conversation)
+            .await
+            .expect("normal fixture sender has an active route");
+        assert!(route.matches(
+            "googlechat",
+            h.state.creds.client_email(),
+            "googlechat:spaces/AAA:thread:spaces/AAA/threads/THREAD",
+            "users/42",
+        ));
+        assert_eq!(route.agent(), "dudu");
+        assert!(route.current(&h.state.ctx).await);
+        let stamp = route.stamp();
+        *h.fake.message.lock().unwrap() = message;
+
+        // Existing admitted work lives entirely in the test inbox. There is
+        // no pending row for the pull's initial drain to read from the provider.
+        for i in 0..10 {
+            let name = format!("spaces/AAA/messages/admitted-{i}");
+            let reference = json!({
+                "type":"MESSAGE", "space":{"name":"spaces/AAA"}, "message":{"name":name},
+                "route_revision":stamp
+            });
+            let key = event_key(&reference);
+            assert_eq!(
+                h.inbox
+                    .persist(&stream, &key, &reference.to_string())
+                    .unwrap(),
+                Admission::Inserted
+            );
+            assert!(
+                h.inbox
+                    .transition(&stream, &key, "pending", "queued")
+                    .unwrap()
+            );
+            if i % 2 == 0 {
+                assert!(
+                    h.inbox
+                        .transition(&stream, &key, "queued", "running")
+                        .unwrap()
+                );
+            }
+        }
+        assert!(h.inbox.pending(&stream).unwrap().is_empty());
+        let snapshot = || {
+            let conn = rusqlite::Connection::open_with_flags(
+                h.home.path().join("googlechat_inbox.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let mut statement = conn.prepare(
+                "SELECT event_key,status,payload,received_at FROM notifications WHERE stream=?1 ORDER BY event_key"
+            ).unwrap();
+            statement
+                .query_map([&stream], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let original = snapshot();
+        assert_eq!(original.len(), 10);
+        for status in ["queued", "running"] {
+            assert_eq!(original.iter().filter(|row| row.1 == status).count(), 5);
+        }
+
+        let event = json!({
+            "type":"MESSAGE", "space":{"name":"spaces/AAA"},
+            "message":{"name":"spaces/AAA/messages/BBB"}
+        });
+        let mut reference = notification_reference(&event).unwrap();
+        reference["route_revision"] = json!(stamp);
+        let key = event_key(&reference);
+        assert_eq!(
+            h.inbox
+                .persist(&stream, &key, &reference.to_string())
+                .unwrap(),
+            Admission::Full
+        );
+        assert!(!h.inbox.contains(&stream, &key).unwrap());
+        *h.fake.delivery.lock().unwrap() = vec![delivery("local-capacity-check", &event)];
+        let mut turns = e2e_seam::arm_waiting(h.home.path());
+        let models = crate::model_call_probe::calls();
+        let workers = h.state.ctx.googlechat_queue.active();
+        assert_eq!(workers, 0);
+        let before = h
+            .state
+            .ctx
+            .session_manager
+            .list_sessions(None, 20)
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(before, 0);
+
+        let mut batch = VecDeque::new();
+        tokio::time::timeout(Duration::from_secs(10), pull(&h, &mut batch))
+            .await
+            .expect("single local delivery completes")
+            .unwrap();
+        assert!(batch.is_empty());
+        assert_eq!(
+            acked(&h),
+            vec![json!({"ackIds":["ack-local-capacity-check"]})]
+        );
+        assert_eq!(
+            snapshot(),
+            original,
+            "active rows and references must not change"
+        );
+        assert!(!h.inbox.contains(&stream, &key).unwrap());
+        assert_eq!(h.state.ctx.googlechat_queue.active(), workers);
+        assert_eq!(crate::model_call_probe::calls(), models);
+        assert!(matches!(
+            turns.entered.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            h.state
+                .ctx
+                .session_manager
+                .list_sessions(None, 20)
+                .await
+                .unwrap()
+                .len(),
+            before
+        );
+        assert!(h.inbox.stale_placeholders(i64::MAX).unwrap().is_empty());
+
+        let calls = h.fake.calls.lock().unwrap();
+        let readbacks: Vec<_> = calls
+            .iter()
+            .filter(|(method, path, _)| {
+                *method == Method::GET && path.starts_with("/spaces/AAA/messages/")
+            })
+            .collect();
+        assert_eq!(
+            readbacks.len(),
+            1,
+            "only the incoming resource is read back"
+        );
+        assert_eq!(readbacks[0].1, "/spaces/AAA/messages/BBB");
+        assert!(
+            !calls
+                .iter()
+                .any(|(method, path, _)| *method != Method::GET && path.starts_with("/spaces/")),
+            "no Chat reply or placeholder"
+        );
+    }
+
     #[tokio::test]
     async fn full_queue_acks_and_drops_without_later_turn() {
         let h = harness().await;
+        bind_api_sender(&h);
         duduclaw_core::gateway_instance::acquire(h.home.path()).unwrap();
         let mut waiting = e2e_seam::arm_waiting(h.home.path());
         let group = json!([Value::Null,"spaces/AAA"]).to_string();
@@ -765,7 +1437,12 @@ mod googlechat_pubsub_tests {
     #[tokio::test]
     async fn queued_reference_after_restart_reaches_real_processing_once() {
         let mut h = harness().await;
-        let reference = notification_reference(&notification()).unwrap();
+        bind_api_sender(&h);
+        let mut reference = notification_reference(&notification()).unwrap();
+        let verified = authoritative_event(&h.state.creds, &reference, std::future::ready(true)).await.unwrap().unwrap();
+        let conversation = crate::googlechat::resolve_conversation(&h.state, &verified).await.unwrap();
+        let route = crate::googlechat::admit_message(&h.state, &verified, &conversation).await.unwrap();
+        reference["route_revision"] = json!(route.stamp());
         let key = event_key(&reference);
         let stream = stream(&h.state, &h.config);
         h.inbox.persist(&stream, &key, &reference.to_string()).unwrap();
@@ -790,8 +1467,110 @@ mod googlechat_pubsub_tests {
     }
 
     #[tokio::test]
+    async fn rm246_googlechat_identity_rechecked_for_persisted_dm_before_dispatch() {
+        use crate::googlechat_identity::test_support::link_google;
+        use duduclaw_auth::{UserDb, UserRole};
+
+        let h = harness().await;
+        let home = h.home.path();
+        let config_path = home.join("config.toml");
+        let config = std::fs::read_to_string(&config_path).unwrap();
+        std::fs::write(
+            config_path,
+            format!("{config}\n[google]\nchat_identity_from_account = true\n"),
+        )
+        .unwrap();
+
+        let mut message = api_message();
+        message["space"] = json!({
+            "name": "spaces/AAA", "spaceType": "DIRECT_MESSAGE", "singleUserBotDm": true,
+        });
+        *h.fake.message.lock().unwrap() = message;
+        let notice = json!({
+            "type": "MESSAGE", "space": {"name": "spaces/AAA"},
+            "message": {"name": "spaces/AAA/messages/BBB"},
+        });
+        let session = "googlechat:spaces/AAA";
+        chat::install_googlechat_routes(home, &[(h.state.creds.client_email(), session, "dudu")]);
+        let db = UserDb::new(&home.join("users.db")).unwrap();
+        let member = db
+            .find_verified_user_id_by_channel("googlechat", "users/42")
+            .unwrap()
+            .unwrap();
+        let other = db
+            .create_user(
+                "other-chat@example.test",
+                "Other member",
+                "Synthetic-234567",
+                UserRole::Employee,
+            )
+            .unwrap()
+            .id;
+        link_google(home, &[(&member, "42", "connected")]);
+        let event = authoritative_event(&h.state.creds, &notice, std::future::ready(true)).await.unwrap().unwrap();
+        let conversation = crate::googlechat::resolve_conversation(&h.state, &event)
+            .await
+            .unwrap();
+        assert!(conversation.is_dm());
+        assert_eq!(conversation.session_key(), session);
+        let route = crate::googlechat::admit_message(&h.state, &event, &conversation)
+            .await
+            .unwrap();
+        let mut reference = notification_reference(&notice).unwrap();
+        reference["route_revision"] = json!(route.stamp());
+        let key = event_key(&reference);
+        let stream = stream(&h.state, &h.config);
+        assert!(matches!(
+            crate::channel_routes::publish_if_current(home, &route, || {
+                h.inbox.persist(&stream, &key, &reference.to_string())
+            })
+            .unwrap(),
+            Some(Admission::Inserted)
+        ));
+
+        // The previously admitted reference is now stale by identity, without
+        // changing its route stamp or revoking its manual binding.
+        link_google(home, &[(&other, "42", "connected")]);
+        assert!(!route.current(&h.state.ctx).await);
+        duduclaw_core::gateway_instance::acquire(home).unwrap();
+        let mut waiting = e2e_seam::arm_waiting(home);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            drain(&h.state, &h.config, &h.inbox),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!h.inbox.contains(&stream, &key).unwrap());
+        *h.fake.delivery.lock().unwrap() = vec![delivery("conflict-before-pull", &notice)];
+        tokio::time::timeout(Duration::from_secs(10), pull(&h, &mut VecDeque::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            acked(&h),
+            vec![json!({"ackIds":["ack-conflict-before-pull"]})]
+        );
+        assert!(!h.inbox.contains(&stream, &key).unwrap());
+        assert!(waiting.entered.try_recv().is_err());
+        assert!(
+            h.state
+                .ctx
+                .session_manager
+                .list_sessions(None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(h.fake.calls.lock().unwrap().iter().all(|(_, path, _)| {
+            path != "/spaces/AAA/messages" && !path.contains("/attachments/")
+        }));
+    }
+
+    #[tokio::test]
     async fn committed_reference_recovers_but_uncertain_replay_with_new_id_is_dropped() {
         let mut h = harness().await;
+        bind_api_sender(&h);
         let key = event_key(&notification_reference(&notification()).unwrap());
         let stream = stream(&h.state, &h.config);
         h.inbox.persist(&stream, &key, &notification_reference(&notification()).unwrap().to_string()).unwrap();

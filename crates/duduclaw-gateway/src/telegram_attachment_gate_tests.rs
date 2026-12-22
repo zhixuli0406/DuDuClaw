@@ -1,6 +1,6 @@
 use super::*;
 use crate::channel_reply::entry_gate_test_helpers::{
-    misaligned_worker, assert_no_saved_attachments, assert_refused_before_any_side_effect,
+    misaligned_worker, assert_no_saved_attachments, assert_refused_before_any_side_effect, bind_fixture_channel_route,
 };
 use crate::test_channel_provider::TestChannelProvider;
 
@@ -12,6 +12,7 @@ async fn bound_employee_refuses_document_and_voice_before_any_download() {
     ] {
         let provider = TestChannelProvider::start().await;
         let (home, ctx, _runtime, calls) = misaligned_worker("").await;
+        bind_fixture_channel_route(home.path(), "telegram", "telegram|7", "telegram:42", "42", "worker");
         let ctx = Arc::new(ctx);
         let before = crate::model_call_probe::calls();
         let mut message = serde_json::json!({
@@ -39,6 +40,7 @@ async fn blocked_sender_skips_document_and_voice_without_a_reply_or_saved_file()
         ] {
             let provider = TestChannelProvider::start().await;
             let (home, ctx, _runtime, calls) = misaligned_worker("").await;
+            bind_fixture_channel_route(home.path(), "telegram", "telegram|7", "telegram:42", "42", "worker");
             ctx.channel_settings.set("telegram", "global", crate::channel_settings::keys::BLOCKED_USERS,
                 r#"["42"]"#).await.unwrap();
             let ctx = Arc::new(ctx);

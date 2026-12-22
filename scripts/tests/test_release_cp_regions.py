@@ -31,6 +31,12 @@ args = sys.argv[1:]
 with open("cloud.log", "a") as log:
     log.write(json.dumps(args) + "\n")
 assert args[:1] != ["logging"], "logging.read is not available"
+if args == ["auth", "print-access-token", "--quiet"]:
+    print("mock-token-on-stdout")
+    if os.getenv("FAIL_AUTH"):
+        print("mock-credential-diagnostic", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
 if args[:1] in (["artifacts"], ["storage"]):
     sys.exit(0)
 region = args[args.index("--region") + 1]
@@ -203,6 +209,8 @@ class ReleaseControlPlaneRegionsTests(unittest.TestCase):
         build.write_text("#!/bin/sh\nexit 99\n")
         build.chmod(0o755)
         self.fake("curl", "echo '{\"version\":\"9.9.9\"}'")
+        image_verifier = self.root / "verify_release_images.py"
+        image_verifier.write_text("import sys\nassert sys.argv[1:] == ['9.9.9']\n")
         verify = block("run_verify() {", "# --- Arg parsing")
         body = ('PYPI_PKG=duduclaw\nNPM_PKG=duduclaw\n'
                 "SEMVER='[0-9]+\\.[0-9]+\\.[0-9]+'\n"
@@ -210,9 +218,20 @@ class ReleaseControlPlaneRegionsTests(unittest.TestCase):
         success = self.run_block(body)
         self.assertEqual(success.returncode, 0, success.stdout + success.stderr)
         self.assertIn("4/4 checks passed", success.stdout)
+        self.assertNotIn("mock-token-on-stdout", success.stdout)
         failure = self.run_block(body, MISMATCH_REGION="us-east4")
         self.assertNotEqual(failure.returncode, 0)
         self.assertIn("pro-offer [us-east4] v9.9.9 MISSING", failure.stdout)
+        cloud_log = self.root / "cloud.log"
+        cloud_log.unlink()
+        unavailable = self.run_block(body, FAIL_AUTH="1")
+        self.assertNotEqual(unavailable.returncode, 0)
+        self.assertIn("gcloud authentication unavailable", unavailable.stdout)
+        self.assertNotIn("MISSING", unavailable.stdout)
+        self.assertNotIn("mock-token-on-stdout", unavailable.stdout)
+        self.assertNotIn("mock-credential-diagnostic", unavailable.stderr)
+        self.assertEqual([json.loads(line) for line in cloud_log.read_text().splitlines()],
+                         [["auth", "print-access-token", "--quiet"]])
 
 
 if __name__ == "__main__":

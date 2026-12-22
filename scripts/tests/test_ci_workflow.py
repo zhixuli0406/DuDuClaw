@@ -98,7 +98,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(command[:command.index("2>&1")], [
             "cross", "rustc", "--locked", "--release", "--target", "TARGET",
             "-p", "duduclaw-cli", "--bin", "duduclaw", "--no-default-features", "--features",
-            "duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl",
+            "duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl,duduclaw-gateway/managed-webhook-keychain",
             "--", "--print", "link-args",
         ])
         self.assertEqual(command.count("-p"), 1)
@@ -213,6 +213,34 @@ class CiWorkflowTests(unittest.TestCase):
                 expected = ("${{ !cancelled() && needs.settle.outputs.dashboard != 'skip' }}"
                             if job == "dashboard" else "${{ !cancelled() }}")
                 self.assertEqual(self.jobs[job]["if"], expected)
+
+    def test_distributor_checks_webhook_and_release_guards_on_every_pr(self):
+        step, = [s for s in self.jobs["python"]["steps"]
+                 if s.get("name") == "Test distributor release tooling"]
+        self.assertNotIn("if", step)
+        self.assertNotIn("continue-on-error", step)
+        for pattern in (
+            "test_release_workflow_guards.py",
+            "test_managed_webhook_release.py",
+            "test_npm_pack_permissions.py",
+        ):
+            command = f"python3 -m unittest discover -s scripts/tests -p '{pattern}' -v"
+            self.assertEqual(step["run"].splitlines().count(command), 1)
+
+    def test_python_install_passes_minimum_versions_to_pip(self):
+        step = next(step for step in self.jobs["python"]["steps"]
+                    if step.get("name") == "Install dev dependencies")
+        fake_pip = """pip() { printf '%s\n' "$@"; }"""
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run(
+                ["bash", "-e", "-c", fake_pip + "\n" + step["run"]],
+                cwd=folder, capture_output=True, text=True, check=True,
+            )
+            self.assertCountEqual(result.stdout.splitlines(), [
+                "install", "pytest==8.3.4", "pytest-asyncio==0.24.0",
+                "ruff==0.8.6", "pyyaml>=6.0", "httpx>=0.27", "anthropic>=0.40",
+            ])
+            self.assertEqual(list(Path(folder).iterdir()), [])
 
     def test_python_checks_embedded_paths_on_every_pr(self):
         steps = self.jobs["python"]["steps"]
@@ -592,11 +620,13 @@ class CiWorkflowTests(unittest.TestCase):
         active = "needs.settle.outputs.rust_mode != 'skip'"
         setup = {
             "Add swap (Linux)",
+            "Bound Cargo build concurrency (Linux)",
             "Install Linux system deps (xcap screen-capture → wayland/xcb/gbm)",
             "Stub dashboard assets for compile",
         }
         platform = {
             "Add swap (Linux)": "runner.os == 'Linux'",
+            "Bound Cargo build concurrency (Linux)": "runner.os == 'Linux'",
             "Install Linux system deps (xcap screen-capture → wayland/xcb/gbm)": "runner.os == 'Linux'",
             "Run every required Windows case on the native host": "runner.os == 'Windows'",
             "Test workflow stdio checkpoints (CLI, workflow-test-checkpoints)": "matrix.os == 'ubuntu-latest'",
@@ -656,11 +686,16 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("runner.os == 'Linux'", swap["if"])
         for needle in ("swapoff -a", "16G", "/mnt/duduclaw-swap", "mkswap", "swapon", "free -h"):
             self.assertIn(needle, swap["run"])
+        cap = steps[names.index("Bound Cargo build concurrency (Linux)")]
+        self.assertEqual(cap["if"], swap["if"])
+        self.assertEqual(cap["shell"], "bash")
+        self.assertEqual(cap["run"], """printf '%s\\n' 'CARGO_BUILD_JOBS=2' >> "$GITHUB_ENV" """.strip())
         index = steps.index(swap)
         self.assertTrue(steps[index - 1].get("uses", "").startswith("actions/checkout@"))
-        for later in ("Build core crates (no dashboard)", "Build gateway (no dashboard)",
-                      "Test gateway"):
-            self.assertLess(index, names.index(later))
+        self.assertGreater(steps.index(cap), index)
+        for later in ("Check release version bump", "Build core crates (no dashboard)",
+                      "Build gateway (no dashboard)", "Test (no dashboard)", "Test gateway"):
+            self.assertLess(steps.index(cap), names.index(later))
         for step in steps[:index]:
             self.assertNotIn("cargo ", step.get("run", ""))
         gateway = steps[names.index("Test gateway")]

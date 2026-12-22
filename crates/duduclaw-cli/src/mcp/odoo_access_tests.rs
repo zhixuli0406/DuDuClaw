@@ -1,12 +1,12 @@
 //! RM-141 permission-mode contracts. Gateway decisions alone select the mode.
 use super::odoo_access::*;
 use super::odoo_identity_client::{IdentityKind, IdentityPermission, OdooIdentity};
-use duduclaw_odoo::access_policy::*;
+use duduclaw_odoo::{access_policy::*, rpc::Protocol};
 use serde_json::json;
 
 fn identity(permission: IdentityPermission) -> OdooIdentity {
     OdooIdentity { kind: IdentityKind::Personal, permission, user_id: Some("alice".into()),
-        url: None, db: None, server_fp: None, odoo_uid: Some(7), login: Some("alice".into()), rev: Some(1), secret: None }
+        url: None, db: None, server_fp: None, protocol: Some(duduclaw_odoo::rpc::Protocol::JsonRpc), odoo_uid: Some(7), login: Some("alice".into()), rev: Some(1), secret: None }
 }
 
 fn policy() -> ToolPolicy {
@@ -45,34 +45,37 @@ fn decision_engine_never_inherits_follow_and_read_only_refuses_write() {
 #[test]
 fn bound_preconnect_intersects_all_engine_gates_even_with_possible_follow() {
     let mut p = policy();
+    let bound = |p: &ToolPolicy, tool: &str, params: &serde_json::Value| {
+        p.data_preconnect_bound(tool, params, None, Protocol::JsonRpc)
+    };
     // Exercise the explicit bound API without relying on an isolation task local.
     let read = json!({"model":"crm.lead","method":"read"});
-    assert!(p.data_preconnect_engine("odoo_execute", &read).is_ok());
+    assert!(bound(&p, "odoo_execute", &read).is_ok());
     for (model, method) in [("crm.lead", "unlink"), ("res.partner", "read"),
         ("ir.model", "write"), ("res.users.apikeys", "create"), ("crm.lead", "message_post")] {
-        assert!(p.data_preconnect_engine("odoo_execute", &json!({"model":model,"method":method})).is_err());
+        assert!(bound(&p, "odoo_execute", &json!({"model":model,"method":method})).is_err());
     }
     p.agent.allowed_models = vec!["sale.order".into()];
     assert!(p.data_preconnect("odoo_execute", &read, None).is_ok());
-    assert!(p.data_preconnect_engine("odoo_execute", &read).is_err());
+    assert!(bound(&p, "odoo_execute", &read).is_err());
     p.agent.allowed_models.clear();
     p.agent.allowed_actions = vec!["write:crm.lead".into()];
-    assert!(p.data_preconnect_engine("odoo_execute", &read).is_err());
+    assert!(bound(&p, "odoo_execute", &read).is_err());
     p.agent.allowed_actions.clear();
     p.access.always_refuse = vec!["read:crm.lead".into()];
-    assert!(p.data_preconnect_engine("odoo_execute", &read).unwrap_err().contains("一律不允許"));
+    assert!(bound(&p, "odoo_execute", &read).unwrap_err().contains("一律不允許"));
     p.access.always_refuse.clear();
     p.global.features_crm = false;
-    assert!(p.data_preconnect_engine("odoo_crm_leads", &json!({})).is_err());
+    assert!(bound(&p, "odoo_crm_leads", &json!({})).is_err());
     p.global.features_crm = true;
     let attach = json!({"model":"crm.lead","res_id":9,"file":"x.pdf"});
     assert!(p.data_preconnect("odoo_attachment_add", &attach, None).is_ok());
-    assert!(p.data_preconnect_engine("odoo_attachment_add", &attach).is_err());
+    assert!(bound(&p, "odoo_attachment_add", &attach).is_err());
     p.agent.allowed_actions = vec!["attach:crm.lead".into(), "attach:res.partner".into()];
-    assert!(p.data_preconnect_engine("odoo_attachment_add", &attach).is_ok());
-    assert!(p.data_preconnect_engine("odoo_attachment_add",
+    assert!(bound(&p, "odoo_attachment_add", &attach).is_ok());
+    assert!(bound(&p, "odoo_attachment_add",
         &json!({"model":"res.partner","res_id":9,"file":"x.pdf"})).is_err());
-    assert!(p.data_preconnect_engine("odoo_unknown", &json!({})).is_err());
+    assert!(bound(&p, "odoo_unknown", &json!({})).is_err());
 }
 
 #[test]
@@ -89,7 +92,7 @@ fn listing_and_dispatch_share_possible_identity_matrix() {
                     for tool in ["odoo_search", "odoo_create", "odoo_write", "odoo_execute",
                         "odoo_activity_create", "odoo_note_post", "odoo_message_send", "odoo_attachment_add"] {
                         let params = json!({"model":"res.partner", "method":"write"});
-                        assert_eq!(p.listed(tool, Some(&params)), p.precheck(tool, &params).is_ok(),
+                        assert_eq!(p.listed(tool, Some(&params)), p.precheck(tool, &params, Some(Protocol::JsonRpc)).is_ok(),
                             "{tool}: personal={personal}, own={own}, company={company}, readonly={readonly}");
                     }
                     assert!(p.listed("odoo_search", None));
@@ -246,4 +249,46 @@ fn preconnect_distinguishes_member_credentials_off_from_missing_connection() {
     p.agent.act_as_requester = false;
     assert_eq!(p.data_preconnect("odoo_search", &params, None).unwrap_err(),
         format!("Odoo not connected. {}", not_connected_message(false)));
+}
+
+#[test]
+fn selected_transport_controls_list_precheck_and_execution() {
+    let write = json!({"model":"crm.lead"});
+    for global in ["JSONRPC", "JSON2"] {
+        let mut p = policy();
+        p.global.protocol = global.into();
+        p.identities.has_agent_credential = global == "JSONRPC";
+        assert_eq!(p.listed("odoo_crm_create_lead", Some(&write)), global == "JSONRPC");
+        p.identities.has_agent_credential = true;
+        assert!(p.listed("odoo_crm_create_lead", Some(&write)));
+        assert!(p.data_preconnect("odoo_crm_create_lead", &write, None).is_ok());
+        p.agent.allowed_actions = vec!["read".into()];
+        if global == "JSON2" {
+            assert!(!p.listed("odoo_crm_create_lead", Some(&write)));
+            assert!(p.data_preconnect("odoo_crm_create_lead", &write, None).is_err());
+        }
+        p.agent.allowed_actions.clear();
+        assert!(p.listed("odoo_crm_leads", Some(&write)));
+
+        for (kind, selected, allowed) in [
+            (IdentityKind::Agent, Some(Protocol::JsonRpc), true),
+            (IdentityKind::Company, Some(Protocol::Json2), false),
+            (IdentityKind::Company, None, false),
+            (IdentityKind::Personal, Some(Protocol::Json2), false),
+            (IdentityKind::Personal, Some(Protocol::JsonRpc), true),
+        ] {
+            let mut decision = identity(IdentityPermission::Engine);
+            decision.kind = kind;
+            decision.protocol = selected;
+            assert_eq!(p.listed_for("odoo_crm_create_lead", Some(&write), selected), allowed);
+            if selected.is_some() {
+                assert_eq!(p.precheck("odoo_crm_create_lead", &write, selected).is_ok(), allowed);
+            }
+            assert_eq!(p.check_call("odoo_crm_create_lead", &write, Some(&decision)).is_ok(), allowed);
+            assert_eq!(p.check_call("odoo_crm_leads", &write, Some(&decision)).is_ok(), selected.is_some());
+            assert_eq!(p.check_call("odoo_status", &json!({}), Some(&decision)).is_ok(), selected.is_some());
+        }
+        assert!(p.data_preconnect_bound("odoo_crm_create_lead", &write, None, Protocol::Json2).is_err());
+        assert!(p.data_preconnect_bound("odoo_crm_create_lead", &write, None, Protocol::JsonRpc).is_ok());
+    }
 }

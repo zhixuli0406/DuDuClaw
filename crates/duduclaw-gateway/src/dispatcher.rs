@@ -164,6 +164,17 @@ pub fn start_agent_dispatcher_with_crypto(
         // `dispatch.rs:600`), not ones it finds on disk.
         reconcile_orphan_responses(&home_dir).await;
 
+        // A slow final Odoo ACL check must not stall the ordinary dispatcher.
+        let assignments = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if let Some(mq)=&message_queue && duduclaw_core::gateway_instance::held(&home_dir)
+                    && let Err(error)=poll_sqlite_lane(mq,&home_dir,&registry,None,None,true).await {
+                    warn!(%error,"Odoo dispatch deferred");
+                }
+            }
+        };
+        let ordinary = async {
         let mut tick: u64 = 0;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -200,7 +211,7 @@ pub fn start_agent_dispatcher_with_crypto(
                 }
                 // Sweep stale messages every 12 ticks (~60 seconds)
                 if tick % 12 == 0 {
-                    if let Err(e) = sweep_stale_messages(mq).await {
+                    if let Err(e) = sweep_stale_messages(&home_dir, mq).await {
                         warn!("Stale message sweep error: {e}");
                     }
                 }
@@ -236,6 +247,8 @@ pub fn start_agent_dispatcher_with_crypto(
                 poll_pending_taskspecs(&home_dir, &registry).await;
             }
         }
+        };
+        tokio::select! { _ = ordinary => {}, _ = assignments => {} }
     })
 }
 
@@ -448,6 +461,19 @@ pub(crate) async fn poll_and_dispatch_sqlite(
     prediction_engine: Option<&Arc<crate::prediction::engine::PredictionEngine>>,
     gvu_ctx: Option<&Arc<crate::prediction::subagent_prediction::GvuTriggerCtx>>,
 ) -> Result<(), String> {
+    poll_sqlite_lane(queue,home_dir,registry,prediction_engine,gvu_ctx,false).await
+}
+
+async fn poll_sqlite_lane(
+    queue: &Arc<crate::message_queue::MessageQueue>,
+    home_dir: &Path,
+    registry: &Arc<RwLock<AgentRegistry>>,
+    prediction_engine: Option<&Arc<crate::prediction::engine::PredictionEngine>>,
+    gvu_ctx: Option<&Arc<crate::prediction::subagent_prediction::GvuTriggerCtx>>,
+    assignments:bool,
+) -> Result<(), String> {
+    use crate::autopilot_scope::{APPROVAL_QUEUE_PREFIX, QueueGate, approval_queue_gate};
+    use crate::autopilot_store::approval_queue::{HandoffResult, HandoffUpdate};
     Box::pin(async {
     let mut messages = Vec::new();
     let mut cursor: Option<(String, String)> = None;
@@ -461,6 +487,25 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         let Some(last) = page.last() else { break };
         cursor = Some((last.created_at.clone(), last.id.clone()));
         for msg in page {
+            // This is only a scheduling partition. Both lanes must still verify
+            // the exact private receipt, original message and current authority.
+            let assigned=msg.id.strip_prefix(APPROVAL_QUEUE_PREFIX)
+                .and_then(|rest|rest.split_once(':')).is_some_and(|(kind,_)|kind=="odoo-assignee");
+            if assigned!=assignments {continue;}
+            if msg.id.starts_with(APPROVAL_QUEUE_PREFIX) {
+                match Box::pin(approval_queue_gate(home_dir, &msg, None)).await? {
+                    QueueGate::Ready => {}
+                    QueueGate::Denied => {
+                        update_approval_queue(home_dir, queue, &msg, HandoffUpdate::Reject(AUTOPILOT_SCOPE_DENIED)).await?;
+                        continue;
+                    }
+                    QueueGate::Claimed => {
+                        update_approval_queue(home_dir, queue, &msg, HandoffUpdate::ReconcileQueue).await?;
+                        continue;
+                    }
+                    QueueGate::Wait | QueueGate::Dispatch(_) => continue,
+                }
+            }
             let allowed = if let Some(allowed) = eligibility.get(&msg.target) {
                 *allowed
             } else {
@@ -485,9 +530,9 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         "SQLite queue: dispatching pending messages"
     );
 
-    for msg in messages {
-        // Check tags before sender-specific routing or readiness can bypass them.
-        if refuse_department_message(home_dir, queue, &msg).await? { continue; }
+    for mut msg in messages {
+        let approval_work = msg.id.starts_with(APPROVAL_QUEUE_PREFIX);
+        if !approval_work && refuse_department_message(home_dir, queue, &msg).await? { continue; }
         // R-M1: workflow messages belong to the gateway holding this home's
         // instance lock; a second gateway leaves them untouched (not acked).
         if crate::workflow::queue_task::is_workflow_message(&msg)
@@ -501,8 +546,11 @@ pub(crate) async fn poll_and_dispatch_sqlite(
                 msg.origin_agent.as_deref()).await.is_err() {
             continue; // Do not claim it: resume can pick up the pending message.
         }
-        // ACK immediately to prevent double-pickup
-        if !queue.claim_pending(&msg.id).await? {
+        // ACK immediately to prevent double-pickup.
+        if approval_work {
+            let Some(current) = queue.claim_approval_pending(&msg).await? else { continue; };
+            msg = current;
+        } else if !queue.claim_pending(&msg.id).await? {
             continue;
         }
         // ── v1.81 P1g fire-time check ─────────────────────────────────────
@@ -512,6 +560,10 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         // runs, so rows queued before the upgrade or before an ownership
         // change cannot make another person's Personal employee work.
         if let Some(reason) = fire_time_personal_refusal(home_dir, &msg).await {
+            if approval_work {
+                update_approval_queue(home_dir, queue, &msg, HandoffUpdate::Reject(reason)).await?;
+                continue;
+            }
             warn!(msg_id = %msg.id, "SQLite queue: Personal employee job refused at fire time");
             queue.fail(&msg.id, reason).await?;
             forward_delegation_response(home_dir, &msg.id, reason, &msg.target).await;
@@ -591,6 +643,10 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         .await;
         if let crate::delegation_gate::GateOutcome::Deny(denied) = gate {
             let notice = crate::delegation_gate::denial_notice(&denied);
+            if approval_work {
+                update_approval_queue(home_dir, queue, &msg, HandoffUpdate::Reject(&notice)).await?;
+                continue;
+            }
             queue.fail(&msg.id, &notice).await?;
             // Consume any delegation callback so the requester sees the
             // refusal instead of waiting for a reply that will never come.
@@ -655,6 +711,10 @@ pub(crate) async fn poll_and_dispatch_sqlite(
             Ok(v) => v,
             Err(reason) => {
                 warn!(msg_id = %msg.id, agent = %msg.target, reason = %reason, "SQLite queue: explore-lane run refused");
+                if approval_work {
+                    update_approval_queue(home_dir, queue, &msg, HandoffUpdate::Reject(&reason)).await?;
+                    continue;
+                }
                 queue.fail(&msg.id, &reason).await?;
                 if msg.id.starts_with("goal:") {
                     crate::responsibility::return_unrun_round(home_dir, &msg.id).await;
@@ -669,7 +729,15 @@ pub(crate) async fn poll_and_dispatch_sqlite(
             || check_dispatch_sources(home_dir, registry,
                 msg.sender_agent.as_deref().or(Some(msg.sender.as_str())),
                 msg.origin_agent.as_deref()).await.is_err() {
-            queue.defer_to_pending(&msg.id).await?;
+            if approval_work {
+                queue.with_approval_row(&msg, |tx, current| {
+                    tx.execute("UPDATE message_queue SET status='pending',acked_at=NULL WHERE id=?1 AND status='acked'",
+                        [&current.id]).map_err(|e| e.to_string())?;
+                    Ok(())
+                }).await?;
+            } else {
+                queue.defer_to_pending(&msg.id).await?;
+            }
             continue;
         }
 
@@ -825,7 +893,23 @@ pub(crate) async fn poll_and_dispatch_sqlite(
             continue;
         }
         // Last check before the runtime future is polled (and can spawn).
-        if refuse_department_message(home_dir, queue, &msg).await? { continue; }
+        let approval_claim = if approval_work {
+            match Box::pin(approval_queue_gate(home_dir, &msg, Some(queue))).await? {
+                QueueGate::Dispatch(claim) => Some(claim),
+                QueueGate::Wait if assignments => {
+                    queue.defer_to_pending(&msg.id).await?;
+                    continue;
+                }
+                QueueGate::Ready | QueueGate::Wait | QueueGate::Claimed => continue,
+                QueueGate::Denied => {
+                    update_approval_queue(home_dir, queue, &msg, HandoffUpdate::Reject(AUTOPILOT_SCOPE_DENIED)).await?;
+                    continue;
+                }
+            }
+        } else {
+            if refuse_department_message(home_dir, queue, &msg).await? { continue; }
+            None
+        };
         let dispatch_fut = cancellable_dispatch(downstream.as_ref(), dispatch_fut);
         let class = if msg.sender == crate::responsibility::HEARTBEAT_SENDER {
             duduclaw_core::execution_gate::ExecutionClass::Heartbeat
@@ -871,6 +955,18 @@ pub(crate) async fn poll_and_dispatch_sqlite(
         };
         drop(typing_guard);
         if !matches!(&result, Err(DispatchError::OriginStopped)) { drop(downstream.take()); }
+        if let Some(claim) = approval_claim {
+            let (outcome, detail) = match result {
+                Ok(response) => (HandoffResult::Delivered, response),
+                Err(DispatchError::OriginStopped) => (HandoffResult::Unknown, crate::downstream_runs::STOPPED.into()),
+                Err(error) => (HandoffResult::Rejected, error.host_text()),
+            };
+            let detail=if assignments { "Odoo assignment settled" } else { &detail };
+            if !update_approval_queue(home_dir, queue, &msg, HandoffUpdate::Runtime(&claim, outcome, detail)).await? {
+                return Err("approval runtime result lost its handoff fence".into());
+            }
+            continue;
+        }
         if matches!(&result, Err(DispatchError::AutonomyPaused(_))) {
             queue.defer_to_pending(&msg.id).await?;
             continue;
@@ -1160,12 +1256,27 @@ fn short_failure_label(reason: crate::channel_reply::FailureReason) -> &'static 
     }
 }
 
-/// Reset stale acked messages back to pending, or fail them if retries exhausted.
+async fn update_approval_queue(
+    home: &Path, queue: &crate::message_queue::MessageQueue, msg: &crate::message_queue::QueueMessage,
+    update: crate::autopilot_store::approval_queue::HandoffUpdate<'_>,
+) -> Result<bool, String> {
+    if !duduclaw_core::gateway_instance::held(home) { return Ok(false); }
+    crate::autopilot_store::AutopilotStore::open(home)?
+        .update_approval_handoff(queue, msg, update, Utc::now()).await
+}
+
+/// Recover stale queue rows without repeating a previously claimed approval.
 async fn sweep_stale_messages(
+    home: &Path,
     queue: &Arc<crate::message_queue::MessageQueue>,
 ) -> Result<(), String> {
     let stale = queue.stale_messages(60).await?;
     for msg in stale {
+        if msg.id.starts_with(crate::autopilot_scope::APPROVAL_QUEUE_PREFIX) {
+            update_approval_queue(home, queue, &msg,
+                crate::autopilot_store::approval_queue::HandoffUpdate::ReconcileQueue).await?;
+            continue;
+        }
         if msg.retry_count < 3 {
             queue.reset_to_pending(&msg.id).await?;
             warn!(
@@ -1199,11 +1310,22 @@ async fn poll_and_dispatch(
     Box::pin(async {
     let queue_path = home_dir.join("bus_queue.jsonl");
 
+    // Match append_line's sidecar-first order. The data inode is replaced,
+    // so locking that inode would not protect the next writer's open.
+    let lock_path = queue_path.clone();
+    let queue_lock = tokio::task::spawn_blocking(move || duduclaw_core::fs_lock::lock_exclusive(&lock_path))
+        .await
+        .map_err(|e| format!("Bus queue lock task failed: {e}"))?
+        .map_err(|e| format!("Failed to lock bus_queue: {e}"))?;
+
     // Read all lines
     let content = match tokio::fs::read_to_string(&queue_path).await {
         Ok(c) if !c.trim().is_empty() => c,
         _ => return Ok(()), // no file or empty — nothing to do
     };
+
+    #[cfg(test)]
+    crate::responsibility::test_hooks::pause_point("jsonl_rewrite_after_read", &queue_path.to_string_lossy()).await;
 
     let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.is_empty() {
@@ -1232,7 +1354,16 @@ async fn poll_and_dispatch(
         // used to fall into the "unknown type" arm below and sit in the queue
         // as dead letters FOREVER — the whole proactive feature ended here.
         if let Some(send) = parse_proactive_line(line) {
-            if check_autonomous_dispatch(home_dir, registry, &send.agent_id).await.is_err() {
+            if crate::session::routed_takeover::is_routed_channel(&send.channel) {
+                // Unproven work stays in the original locked queue snapshot.
+                // No delete-and-move gap exists if a gateway stops here.
+                let reference = crate::channel_ingress::digest(&["legacy-proactive-row-v1", line]);
+                let destination = send.thread_id.as_deref().unwrap_or(&send.channel_id);
+                crate::session::routed_takeover::hold_unverified_background(
+                    home_dir, "dispatcher.proactive", &send.channel, destination, &reference,
+                );
+                remaining_lines.push(line.to_string());
+            } else if check_autonomous_dispatch(home_dir, registry, &send.agent_id).await.is_err() {
                 remaining_lines.push(line.to_string());
             } else {
                 proactive_sends.push((send, line.to_string()));
@@ -1427,13 +1558,23 @@ async fn poll_and_dispatch(
         s.push('\n');
         s
     };
-    let tmp_path = queue_path.with_extension("jsonl.tmp");
-    tokio::fs::write(&tmp_path, &new_content)
+    #[cfg(test)]
+    crate::responsibility::test_hooks::pause_point("jsonl_rewrite_before_publish", &queue_path.to_string_lossy()).await;
+
+    // The blocking job owns the guard so cancelling the poll cannot unlock
+    // while publication is still in progress. Release before any delivery
+    // or dispatch path can re-enter append_line.
+    let publish_path = queue_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let _queue_lock = queue_lock;
+        let tmp_path = publish_path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp_path, &new_content)
+            .map_err(|e| format!("Failed to write temp bus_queue: {e}"))?;
+        std::fs::rename(&tmp_path, &publish_path)
+            .map_err(|e| format!("Failed to rename temp bus_queue: {e}"))
+    })
         .await
-        .map_err(|e| format!("Failed to write temp bus_queue: {e}"))?;
-    tokio::fs::rename(&tmp_path, &queue_path)
-        .await
-        .map_err(|e| format!("Failed to rename temp bus_queue: {e}"))?;
+        .map_err(|e| format!("Bus queue rewrite task failed: {e}"))??;
 
     // ── WP21 C1: tell the requester why nothing will happen ──────────────
     // A refused delegation must not look like a hang. If the original
@@ -2796,8 +2937,11 @@ async fn cleanup_stale_delegation_callbacks(home_dir: &Path) {
     let result = tokio::task::spawn_blocking(move || {
         let conn = rusqlite::Connection::open(&db_path).ok()?;
         let _ = conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
+        // External legacy callbacks can contain the only recoverable link to
+        // a stored result. Do not expire unknown external outcomes.
         conn.execute(
-            "DELETE FROM delegation_callbacks WHERE created_at < ?1",
+            "DELETE FROM delegation_callbacks WHERE created_at < ?1
+             AND channel_type IN ('webchat', 'odoolivechat', 'odoo_livechat')",
             rusqlite::params![cutoff],
         )
         .ok()
@@ -3107,7 +3251,16 @@ where
     let chat = if send.channel == "discord" {
         send.thread_id.as_deref().unwrap_or(&send.channel_id)
     } else { &send.channel_id };
-    if crate::takeover::is_target_paused(home, &send.channel, chat) { return Ok(false); }
+    if crate::session::routed_takeover::hold_unverified_background(
+        home, "dispatcher.proactive", &send.channel, chat, &send.agent_id,
+    ) {
+        let held = queue.with_file_name("proactive_pending_route_review.jsonl");
+        if let Err(error) = append_line(&held, original).await {
+            append_line(queue, original).await?;
+            return Err(error);
+        }
+        return Ok(false);
+    }
     let cascade = matches!(send.channel.as_str(), "telegram" | "line" | "discord" | "slack")
         .then_some(send.agent_id.as_str());
     let sender = Box::pin(crate::conversation_ledger::delivery::sender_agent(home, &send.channel, chat,
@@ -3189,10 +3342,13 @@ pub(crate) async fn forward_delegation_response(
         return;
     }
 
-    // Atomically consume the callback (DELETE RETURNING — SQLite 3.35+)
+    // Preserve a legacy external callback and its original message queue row.
+    // Check before deleting, in the same transaction, so a process exit
+    // cannot discard the only addressing evidence for an undelivered result.
+    let home = home_dir.to_path_buf();
     let msg_id = original_message_id.to_string();
     let callback = tokio::task::spawn_blocking(move || {
-        let conn = match rusqlite::Connection::open(&db_path) {
+        let mut conn = match rusqlite::Connection::open(&db_path) {
             Ok(c) => c,
             Err(_) => return None,
         };
@@ -3202,7 +3358,21 @@ pub(crate) async fn forward_delegation_response(
         // column" is the expected error once it exists.
         let _ = conn.execute("ALTER TABLE delegation_callbacks ADD COLUMN sender_agent TEXT", []);
 
-        conn.query_row(
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).ok()?;
+        let (channel, destination, thread): (String, String, Option<String>) = tx.query_row(
+            "SELECT channel_type,channel_id,thread_id FROM delegation_callbacks WHERE message_id=?1",
+            [&msg_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).ok()?;
+        if crate::session::routed_takeover::is_routed_channel(&channel) {
+            // Record lookup metadata after releasing the queue writer. If
+            // this second database is down, the original callback is intact.
+            drop(tx);
+            crate::session::routed_takeover::hold_unverified_background(
+                &home, "dispatcher.callback", &channel, thread.as_deref().unwrap_or(&destination), &msg_id,
+            );
+            return None;
+        }
+        let callback = tx.query_row(
             "DELETE FROM delegation_callbacks WHERE message_id = ?1 \
              RETURNING message_id, agent_id, channel_type, channel_id, thread_id, retry_count, sender_agent",
             rusqlite::params![msg_id],
@@ -3220,8 +3390,9 @@ pub(crate) async fn forward_delegation_response(
                         .filter(|s| duduclaw_core::is_valid_agent_id(s)),
                 ))
             },
-        )
-        .ok()
+        ).ok()?;
+        tx.commit().ok()?;
+        Some(callback)
     })
     .await
     .ok()
@@ -3983,24 +4154,13 @@ async fn forward_to_channel_as(
         validate_channel_id(channel_type, tid)?;
     }
 
-    // W3-1 D5: a delegation callback is the classic "the AI's old message
-    // suddenly appears" case — a sub-agent finishes work started before the
-    // handover and reports back into a conversation a human is now running.
-    // Dropped, not queued: the report is already durable in `message_queue`
-    // (and re-forwardable via `duduclaw dispatcher reforward`), so a human who
-    // wants it can pull it; pushing it late would be exactly the ManyChat
-    // failure. Checked on both the thread and the parent chat id.
-    let takeover_target = thread_id.filter(|t| !t.is_empty()).unwrap_or(channel_id);
-    if crate::takeover::is_target_paused(home_dir, channel_type, takeover_target)
-        || crate::takeover::is_target_paused(home_dir, channel_type, channel_id)
-    {
-        crate::takeover::log_skip(
-            "dispatcher.forward",
-            channel_type,
-            takeover_target,
-            responder_agent,
-        );
-        return Ok(());
+    // The response stays in message_queue until a verified connector and
+    // original route/session proof can be provided.
+    let takeover_target = thread_id.filter(|id| !id.is_empty()).unwrap_or(channel_id);
+    if crate::session::routed_takeover::hold_unverified_background(
+        home_dir, "dispatcher.forward", channel_type, takeover_target, originating_agent,
+    ) {
+        return Err(crate::session::routed_takeover::BACKGROUND_REVIEW.into());
     }
 
     // Read config for channel token
@@ -6060,25 +6220,99 @@ bot_token = "{token}"
     }
 
     #[tokio::test]
+    async fn legacy_callback_and_result_survive_review_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let _sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+        setup_done_message(home, "old-callback", "worker", "responder", "saved result", None);
+        let conn = rusqlite::Connection::open(home.join("message_queue.db")).unwrap();
+        conn.execute(
+            "INSERT INTO delegation_callbacks (message_id,agent_id,channel_type,channel_id,created_at)
+             VALUES ('old-callback','worker','telegram','123','2026-01-01')", [],
+        ).unwrap();
+        drop(conn);
+        forward_delegation_response(home, "old-callback", "saved result", "responder").await;
+        cleanup_stale_delegation_callbacks(home).await;
+        forward_delegation_response(home, "old-callback", "saved result", "responder").await;
+        let conn = rusqlite::Connection::open(home.join("message_queue.db")).unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM delegation_callbacks WHERE message_id='old-callback'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
+        let response: String = conn.query_row(
+            "SELECT response FROM message_queue WHERE id='old-callback'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(response, "saved result");
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM routed_background_review_v1 WHERE source_ref='old-callback'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
     async fn partial_delegation_is_not_requeued_and_notifies_once() {
         let provider = crate::test_channel_provider::TestChannelProvider::start().await;
         provider.enqueue_response("sendMessage", serde_json::json!({"ok":true,"result":{}}));
         provider.enqueue_response("sendMessage", serde_json::json!({"__status":403,"ok":false,"description":"Forbidden"}));
         let home = tempfile::tempdir().unwrap();
-        std::fs::write(home.path().join("config.toml"),
+        let home = home.path();
+        std::fs::write(home.join("config.toml"),
             format!("[channels]\ntelegram_bot_token = {:?}\n", provider.token)).unwrap();
-        setup_done_message(home.path(), "partial-forward", "worker", "responder", "report", None);
-        let conn = rusqlite::Connection::open(home.path().join("message_queue.db")).unwrap();
-        conn.execute("INSERT INTO delegation_callbacks (message_id, agent_id, channel_type, channel_id, retry_count, created_at) VALUES ('partial-forward', 'worker', 'telegram', '12345', 0, '2026-11-17')", []).unwrap();
-        forward_delegation_response(home.path(), "partial-forward", &"a".repeat(6000), "responder").await;
-        let remaining: i64 = conn.query_row("SELECT COUNT(*) FROM delegation_callbacks WHERE message_id = 'partial-forward'", [], |r| r.get(0)).unwrap();
-        assert_eq!(remaining, 0, "partially delivered callback must not be requeued");
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests.iter().filter(|r| r.body["text"] == crate::telegram_send::delivery_notice(None, true)).count(), 1);
-        assert!(requests[2].body.get("parse_mode").is_none());
-        let record = std::fs::read_to_string(home.path().join("channel_failures.jsonl")).unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(record.trim()).unwrap()["delivered_chunks"], 1);
+        let sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+        let bucket = "telegram:12345#agent:worker";
+        sessions.get_or_create(bucket, "worker").await.unwrap();
+        sessions.append_message(bucket, "user", "Original parent history", 1).await.unwrap();
+
+        // Keep the historical selector and its would-be partial response script.
+        // A held result must never reach either response or produce a delivery notice.
+        let result = "a".repeat(6000);
+        setup_done_message(home, "partial-forward", "worker", "responder", &result, Some("telegram:12345"));
+        let queue = rusqlite::Connection::open(home.join("message_queue.db")).unwrap();
+        queue.execute(
+            "INSERT INTO delegation_callbacks (message_id, agent_id, channel_type, channel_id,
+             thread_id, retry_count, created_at, sender_agent)
+             VALUES ('partial-forward', 'worker', 'telegram', '12345', NULL, 0, '2026-11-17', 'worker')",
+            [],
+        ).unwrap();
+        drop(queue);
+
+        forward_delegation_response(home, "partial-forward", &result, "responder").await;
+        cleanup_stale_delegation_callbacks(home).await;
+        forward_delegation_response(home, "partial-forward", &result, "responder").await;
+        let queue = rusqlite::Connection::open(home.join("message_queue.db")).unwrap();
+        let counts: (i64, i64) = queue.query_row(
+            "SELECT (SELECT COUNT(*) FROM message_queue), (SELECT COUNT(*) FROM delegation_callbacks)",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(counts, (1, 1), "no duplicate callback or queued work");
+        let intact: i64 = queue.query_row(
+            "SELECT COUNT(*) FROM message_queue AS q JOIN delegation_callbacks AS c ON c.message_id=q.id
+             WHERE q.id='partial-forward' AND q.sender='worker' AND q.target='responder'
+               AND q.status='done' AND q.response=?1 AND q.reply_channel='telegram:12345'
+               AND q.retry_count=0 AND q.completed_at='2026-04-21T12:35:48'
+               AND c.agent_id='worker' AND c.channel_type='telegram' AND c.channel_id='12345'
+               AND c.thread_id IS NULL AND c.sender_agent='worker' AND c.retry_count=0
+               AND c.created_at='2026-11-17'",
+            [&result], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(intact, 1, "the original response and callback must survive intact");
+        let review = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let counts: (i64, i64, i64) = review.query_row(
+            "SELECT (SELECT COUNT(*) FROM routed_background_review_v1
+                     WHERE kind='dispatcher.callback' AND source_ref='partial-forward' AND length(destination_hash)>0),
+                    (SELECT COUNT(*) FROM routed_background_review_v1),
+                    (SELECT COUNT(*) FROM session_messages)",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(counts, (1, 1, 1), "one review reference and no new conversation history");
+        assert!(provider.requests().is_empty(), "held delivery must not send any fragment or notice");
+        assert!(!home.join("channel_failures.jsonl").exists(), "no partial-delivery receipt");
+        let history = sessions.get_messages(bucket).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].role, "user");
+        assert_eq!(history[0].content, "Original parent history");
     }
 
     #[tokio::test]
@@ -6456,25 +6690,36 @@ bot_token = "{token}"
         let mut registry = AgentRegistry::new(home.path().join("agents"));
         registry.scan().await.unwrap();
         let registry = Arc::new(RwLock::new(registry));
-        seed(home.path(), "main", "line:member").await;
-        let send = ProactiveSend { agent_id: "main".into(), channel: "line".into(), channel_id: "member".into(),
+        let home = home.path();
+        seed(home, "main", "discord:123").await;
+        let queue = home.join("bus_queue.jsonl");
+        let send = ProactiveSend { agent_id: "main".into(), channel: "webhook".into(), channel_id: "member".into(),
             thread_id: None, message: "主動檢查結果".into(), sender_agent: None };
-        let queue = home.path().join("bus_queue.jsonl");
-        assert!(deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
-            || async { Err("failed".into()) }).await.is_err());
-        assert!(notices(home.path()).is_empty());
-        assert!(deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
+        assert_eq!(deliver_proactive_if_allowed(home, &registry, &queue, "", &send,
+            || async { Err("failed".into()) }).await.unwrap_err(), "failed");
+        assert!(notices(home).is_empty());
+        assert!(deliver_proactive_if_allowed(home, &registry, &queue, "", &send,
             || async { Ok(()) }).await.unwrap());
-        let rows = notices(home.path());
+        assert!(notices(home).is_empty(), "a delivery without a landing must not create history");
+
+        let routed = ProactiveSend { channel: "discord".into(), channel_id: "123".into(), ..send };
+        let original = r#"{"type":"proactive_notification","agent_id":"main","channel":"discord","chat_id":"123","message":"主動檢查結果"}"#;
+        assert!(!deliver_proactive_if_allowed(home, &registry, &queue, original, &routed,
+            || async { panic!("unverified routed delivery must not run") }).await.unwrap());
+        assert_eq!(std::fs::read_to_string(home.join("proactive_pending_route_review.jsonl")).unwrap(),
+            format!("{original}\n"));
+        assert!(notices(home).is_empty());
+
+        // Test post-delivery history separately from the routed entry gate.
+        let landing = crate::conversation_ledger::resolve_landing(home, "discord", "123", None, None, "main", None)
+            .await.unwrap();
+        crate::conversation_ledger::delivery::record_delivery(home, Some(&landing), "discord",
+            crate::session_notice::NoticeKind::Proactive, "heartbeat", "",
+            async { Ok::<_, String>(routed.message.clone()) }).await.unwrap();
+        let rows = notices(home);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, "proactive");
-        duduclaw_core::takeover_state::begin(home.path(), &duduclaw_core::takeover_state::BeginRequest {
-            conversation: "line:member".into(), agent_id: "main".into(), holder_user_id: "owner".into(),
-            holder_display: "Owner".into(),
-        }, &duduclaw_core::takeover_state::TakeoverConfig::default(), chrono::Utc::now()).unwrap();
-        assert!(!deliver_proactive_if_allowed(home.path(), &registry, &queue, "", &send,
-            || async { panic!("takeover must skip the send") }).await.unwrap());
-        assert_eq!(notices(home.path()).len(), 1);
+        assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), routed.message);
     }
 
     // ── WP-OS: proactive_notification consumption ──
@@ -6544,59 +6789,43 @@ bot_token = "{token}"
     #[tokio::test]
     async fn forward_to_channel_is_skipped_while_a_human_holds_the_conversation() {
         let dir = tempfile::tempdir().unwrap();
-        // Control: with no config.toml the forward fails loudly, proving the
-        // test actually reaches the send path.
-        let control = forward_to_channel(
-            dir.path(),
-            "telegram",
-            "12345",
-            None,
-            "回報",
-            "bob",
-            "alice",
-            None,
-        )
-        .await;
-        assert!(control.is_err(), "control: unconfigured forward must error");
-
-        begin_takeover(dir.path(), "telegram", "12345");
-        assert!(
-            forward_to_channel(
-                dir.path(),
-                "telegram",
-                "12345",
-                None,
-                "回報",
-                "bob",
-                "alice",
-                None,
-            )
-            .await
-            .is_ok(),
-            "a held conversation short-circuits before any send attempt"
-        );
+        let home = dir.path();
+        let _sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        std::fs::write(home.join("config.toml"), format!("[channels]\ntelegram_bot_token={:?}\n", provider.token)).unwrap();
+        let deliver = || forward_to_channel(home, "telegram", "12345", None, "回報", "bob", "alice", None);
+        assert_eq!(deliver().await.unwrap_err(), crate::session::routed_takeover::BACKGROUND_REVIEW);
+        begin_takeover(home, "telegram", "12345");
+        assert_eq!(deliver().await.unwrap_err(), crate::session::routed_takeover::BACKGROUND_REVIEW);
+        assert!(provider.requests().is_empty());
+        assert!(crate::conversation_ledger::delivery::tests::notices(home).is_empty());
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='dispatcher.forward' AND source_ref='alice'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]
     async fn forward_to_channel_takeover_covers_the_thread_and_its_parent() {
         let dir = tempfile::tempdir().unwrap();
-        // Holding the parent chat also holds forwards addressed at a thread
-        // inside it — the safe direction is silence.
-        begin_takeover(dir.path(), "telegram", "12345");
-        assert!(
-            forward_to_channel(
-                dir.path(),
-                "telegram",
-                "12345",
-                Some("77"),
-                "回報",
-                "bob",
-                "alice",
-                None,
-            )
-            .await
-            .is_ok()
-        );
+        let home = dir.path();
+        let _sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        std::fs::write(home.join("config.toml"), format!("[channels]\ntelegram_bot_token={:?}\n", provider.token)).unwrap();
+        let deliver = || forward_to_channel(home, "telegram", "12345", Some("77"), "回報", "bob", "alice", None);
+        assert_eq!(deliver().await.unwrap_err(), crate::session::routed_takeover::BACKGROUND_REVIEW);
+        begin_takeover(home, "telegram", "12345");
+        assert_eq!(deliver().await.unwrap_err(), crate::session::routed_takeover::BACKGROUND_REVIEW);
+        assert!(provider.requests().is_empty());
+        assert!(crate::conversation_ledger::delivery::tests::notices(home).is_empty());
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='dispatcher.forward' AND source_ref='alice'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]

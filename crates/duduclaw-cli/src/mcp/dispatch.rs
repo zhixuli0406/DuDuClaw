@@ -15,6 +15,9 @@ pub(crate) async fn handle_tools_call(
 ) -> Value {
     let caller_client_id = principal.client_id.as_str();
     let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if crate::mcp_isolation_identity::routed_cron_context_tool(tool_name) {
+        return jsonrpc_response(id, tool_error("Scheduled route execution has no employee-wide memory access."));
+    }
     if let Some(message) = drive_write_refusal(home_dir,
         acting_agent_id(caller_client_id, default_agent), tool_name, principal,
         &crate::mcp_isolation::process_lane()) {
@@ -305,9 +308,18 @@ pub(crate) async fn handle_tools_call(
     // attribution requires the host proof bound to the verified worker.
     // Isolated calls are attributed to their connection-bound employee.
     if isolated && is_state_changing {
+        let mut audit = vec![("transport", serde_json::json!("isolated_mcp"))];
+        if let Some((session, run)) = duduclaw_gateway::isolation_egress::run_metadata()
+            .and_then(|metadata| metadata.dispatch_run)
+            .filter(|(session, _)| duduclaw_gateway::cron_scheduler::is_routed_run_session(session))
+        {
+            // The isolated worker has no gateway process environment. This
+            // evidence comes from its verified host registration.
+            audit.push(("routed_cron_execution", serde_json::json!({"session":session, "run":run})));
+        }
         duduclaw_security::audit::append_tool_call_with_extras(home_dir, default_agent, tool_name,
             "isolated resource tool", !result.get("isError").and_then(Value::as_bool).unwrap_or(false),
-            &[("transport", serde_json::json!("isolated_mcp"))]);
+            &audit);
     } else if is_state_changing {
         let success = !result
             .get("isError")

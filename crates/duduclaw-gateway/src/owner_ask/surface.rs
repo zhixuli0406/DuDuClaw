@@ -32,7 +32,8 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
         ask_id TEXT PRIMARY KEY, source_json TEXT, delivered_json TEXT);
         CREATE TRIGGER IF NOT EXISTS owner_ask_surfaces_delete AFTER DELETE ON owner_asks
             BEGIN DELETE FROM owner_ask_surfaces WHERE ask_id=OLD.id; END;")
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    super::routed::migrate(tx)
 }
 
 pub(super) fn bind_chat(home: &Path, ask: &Ask) -> Result<(), String> {
@@ -151,6 +152,14 @@ fn channel(home: &Path, ask: &Ask, channel: &str, chat: &str) -> Result<Target, 
 }
 
 pub(crate) fn validate(home: &Path, ask: &Ask, target: &Target) -> Result<(), String> {
+    let result = validate_inner(home, ask, target);
+    if result.is_err() && crate::session::routed_takeover::is_routed_channel(&target.channel) {
+        super::routed::review(home, ask, target);
+    }
+    result
+}
+
+fn validate_inner(home: &Path, ask: &Ask, target: &Target) -> Result<(), String> {
     let owner = ask.owner_user_id.as_deref().ok_or(REFUSED)?;
     let live = crate::review_evidence::audience::trusted_dashboard_principal(home, owner)?;
     if !live.has_agent_access(&ask.agent_id, duduclaw_auth::AccessLevel::Operator) { return Err(REFUSED.into()); }
@@ -178,6 +187,12 @@ pub(crate) fn validate(home: &Path, ask: &Ask, target: &Target) -> Result<(), St
     if ask.kind == "goal" && !crate::goal_notify_private::channel_may_carry(home, &ask.ref_id, &target.channel) {
         return Err(REFUSED.into());
     }
+    if crate::session::routed_takeover::is_routed_channel(&target.channel) {
+        let (proof, _) = super::routed::verify(home, ask, target)?;
+        return crate::recipient_guard::admit_owner_question(
+            home, &ask.agent_id, &proof.recipient, Some(&proof.recipient),
+        );
+    }
     let users = crate::decision_notify::open_user_db_read_only(home)?.ok_or(REFUSED)?;
     if crate::googlechat_identity::verified_user_id(home, &users, &target.channel,
         target.principal.as_deref().ok_or(REFUSED)?)?.as_deref() != Some(owner) { return Err(REFUSED.into()); }
@@ -196,7 +211,9 @@ pub(crate) fn validate(home: &Path, ask: &Ask, target: &Target) -> Result<(), St
             params![session, ask.agent_id], |r| r.get(0)).map_err(|_| REFUSED)?;
         if target.generation.as_deref() != Some(generation.as_str()) { return Err(REFUSED.into()); }
     }
-    if crate::takeover::is_target_paused(home, &target.channel, &target.chat) { return Err(REFUSED.into()); }
+    if crate::takeover::is_target_paused(home, &target.channel, &target.chat) {
+        return Err(REFUSED.into());
+    }
     let recipient = duduclaw_core::recipient_policy::channel_recipient(&target.channel, &target.chat).ok_or(REFUSED)?;
     let source = if let Some(proof) = &target.proof {
         crate::recipient_guard::origin::verify(home, &ask.agent_id, &recipient, Some(proof)).map_err(|_| REFUSED)?;
@@ -249,6 +266,8 @@ pub(crate) async fn candidates(home: &Path, ask: &Ask, now: DateTime<Utc>) -> Re
             }
         }
     }
+    let window = super::config::Config::load(home, &ask.agent_id).presence_window_mins;
+    targets.extend(super::routed::recent_targets(home, ask, now, window)?);
     match ask.kind.as_str() {
         "goal" => {
             if let Some(task) = crate::task_store::TaskStore::open(home)?.get_task(&ask.ref_id).await? {
@@ -292,6 +311,11 @@ pub(crate) async fn candidates(home: &Path, ask: &Ask, now: DateTime<Utc>) -> Re
     }
     let mut accepted = Vec::new();
     for target in targets {
+        if crate::session::routed_takeover::is_routed_channel(&target.channel)
+            && target.session.is_none()
+            && accepted.iter().any(|exact: &Target|
+                exact.channel == target.channel && exact.chat == target.chat && exact.thread == target.thread)
+        { continue; }
         if !accepted.contains(&target) && validate(home, ask, &target).is_ok() { accepted.push(target); }
     }
     Ok(accepted)
@@ -309,19 +333,19 @@ mod tests {
         let targets = candidates(f.home.path(), &f.ask, Utc::now()).await.unwrap();
         assert_eq!(targets[0].channel, "webchat");
         assert_eq!(targets[0].session.as_deref(), Some(f.session.as_str()));
-        assert_eq!(targets[1].chat, "123");
+        assert_eq!(targets.len(), 1, "a legacy channel hint is not a verified route");
     }
 
     #[tokio::test]
-    async fn surface_falls_back_to_source_then_control() {
+    async fn proofless_source_and_control_are_not_delivery_candidates() {
         let f = Fixture::new(Kind::Schedule).await;
         f.users.bind_channel_identity(&f.user, "telegram", "789", true).unwrap();
         f.control("789");
         let targets = candidates(f.home.path(), &f.ask, Utc::now()).await.unwrap();
-        assert_eq!(targets.iter().map(|t| t.chat.as_str()).collect::<Vec<_>>(), ["123", "789"]);
+        assert!(targets.is_empty());
         let cron = crate::cron_store::CronStore::open(f.home.path()).unwrap();
         cron.delete(&f.ask.ref_id).await.unwrap();
-        assert_eq!(candidates(f.home.path(), &f.ask, Utc::now()).await.unwrap()[0].chat, "789");
+        assert!(candidates(f.home.path(), &f.ask, Utc::now()).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -332,8 +356,7 @@ mod tests {
         f.sessions.acquire().await.execute("UPDATE sessions SET owner_user_id=?2 WHERE id=?1",
             params![f.session, f.other]).unwrap();
         let targets = candidates(f.home.path(), &f.ask, Utc::now()).await.unwrap();
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].chat, "123");
+        assert!(targets.is_empty(), "a foreign web session cannot fall back to an unproven route");
         f.users.unbind_channel_identity("telegram", "123").unwrap();
         assert!(candidates(f.home.path(), &f.ask, Utc::now()).await.unwrap().is_empty());
     }
@@ -342,7 +365,7 @@ mod tests {
     async fn presence_outside_window_ignored() {
         let f = Fixture::new(Kind::Schedule).await;
         f.presence(31).await;
-        assert_eq!(candidates(f.home.path(), &f.ask, Utc::now()).await.unwrap()[0].chat, "123");
+        assert!(candidates(f.home.path(), &f.ask, Utc::now()).await.unwrap().is_empty());
         assert!(!recent(&(Utc::now() + chrono::Duration::minutes(1)).to_rfc3339(), Utc::now(), 30));
     }
 

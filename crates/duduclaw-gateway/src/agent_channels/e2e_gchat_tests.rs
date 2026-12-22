@@ -2,6 +2,7 @@
 //! local fake (JWKS, OAuth token endpoint, Chat REST API) with locally signed
 //! request tokens. No real Google credential is involved.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -85,11 +86,17 @@ struct FakeGoogle {
     subscription_exactly_once: Mutex<Option<Value>>,
     jwks_requests: std::sync::atomic::AtomicUsize,
     token_scopes: Mutex<Vec<String>>,
+    token_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    token_started: tokio::sync::Notify,
     patch_status: Mutex<Option<StatusCode>>,
+    patch_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    patch_started: tokio::sync::Notify,
     post_status: Mutex<Option<StatusCode>>,
     delete_status: Mutex<Option<StatusCode>>,
     post_delay: Mutex<Option<Duration>>,
     unparseable_post: std::sync::atomic::AtomicBool,
+    history_messages: Mutex<HashMap<String, Value>>,
+    echo_confirmation_thread: std::sync::atomic::AtomicBool,
 }
 
 async fn fake_google(
@@ -109,6 +116,11 @@ async fn fake_google(
         ).into_response();
     }
     if path == "/token" {
+        let gate = f.token_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            f.token_started.notify_one();
+            gate.acquire().await.unwrap().forget();
+        }
         // The access token names the service account that asked for it, so
         // the test can tell which app's credentials a send used.
         let form = String::from_utf8_lossy(&body).to_string();
@@ -133,7 +145,7 @@ async fn fake_google(
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let n = {
         let mut calls = f.calls.lock().unwrap();
-        calls.push((method.to_string(), path.clone(), bearer, body));
+        calls.push((method.to_string(), path.clone(), bearer, body.clone()));
         calls.len()
     };
     if method == Method::GET && path.starts_with("/v1/projects/") && path.contains("/subscriptions/") {
@@ -145,7 +157,17 @@ async fn fake_google(
         }
         return axum::Json(subscription).into_response();
     }
+    if method == Method::GET {
+        if let Some(message) = f.history_messages.lock().unwrap().get(&path).cloned() {
+            return axum::Json(message).into_response();
+        }
+    }
     if method == Method::PATCH {
+        let gate = f.patch_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            f.patch_started.notify_one();
+            gate.acquire().await.unwrap().forget();
+        }
         if let Some(status) = *f.patch_status.lock().unwrap() { return status.into_response(); }
     }
     if method == Method::DELETE {
@@ -171,12 +193,20 @@ async fn fake_google(
         Some(id) => format!("{}/{id}", path.trim_start_matches('/')),
         None => format!("{}/messages/m{n}", path.trim_end_matches("/messages").trim_start_matches('/')),
     };
-    axum::Json(json!({"name": name})).into_response()
+    let mut response = json!({"name": name});
+    if f.echo_confirmation_thread.load(std::sync::atomic::Ordering::SeqCst) {
+        response["thread"] = body["thread"].clone();
+    }
+    axum::Json(response).into_response()
 }
 
 pub(crate) struct Fake {
     state: Arc<FakeGoogle>,
     origin: String,
+}
+
+pub(crate) fn echo_confirmation_thread(fake: &Fake) {
+    fake.state.echo_confirmation_thread.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 pub(crate) async fn start_fake() -> Fake {
@@ -221,6 +251,27 @@ pub(crate) fn message_event(space: &str, text: &str) -> Value {
         "text": text, "argumentText": text, "space": {"name": space, "type": "SPACE"},
         "thread": {"name": format!("{space}/threads/T")},
         "sender": {"name": "users/42", "type": "HUMAN", "displayName": "Human"}}})
+}
+
+// These fixtures exercise the real identity, ACL, and conversation route checks.
+pub(crate) fn install_googlechat_routes(home: &Path, routes: &[(&str, &str, &str)]) {
+    use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+
+    let users = UserDb::new(&home.join("users.db")).unwrap();
+    let sender = users.create_user(
+        "chat-member@example.test", "Chat member", "Synthetic-Pass-12345", UserRole::Employee,
+    ).unwrap();
+    users.bind_channel_identity(&sender.id, "googlechat", "users/42", true).unwrap();
+    let employees: std::collections::BTreeSet<_> =
+        routes.iter().map(|&(_, _, employee)| employee).collect();
+    for employee in employees {
+        users.bind_agent(&sender.id, employee, AccessLevel::Operator).unwrap();
+    }
+    let routes: Vec<_> = routes.iter().map(|&(account, conversation, employee)| {
+        ("googlechat", account, conversation, "users/42", sender.id.as_str(), employee)
+    }).collect();
+    let (plan, digest) = crate::channel_routes::fixture_plan(home, "gchat-fixture", &routes);
+    crate::channel_routes::apply(home, &plan, &digest).unwrap();
 }
 
 pub(crate) async fn post(app: &Router, agent: &str, bearer: Option<&str>, event: &Value) -> StatusCode {
@@ -272,6 +323,7 @@ async fn googlechat_full_queue_acks_without_creating_a_turn() {
     let sa = service_account(&fake, &email);
     crate::trigger_route::tests::write_agent(&home.path().join("agents"), "sales", "sales", "", "specialist",
         &googlechat_section(home.path(), "444444443", &sa));
+    install_googlechat_routes(home.path(), &[(&email, "googlechat:spaces/FULL:thread:spaces/FULL/threads/T", "sales")]);
     let mut ctx = super::e2e_tests::reply_ctx(home.path()).await;
     Arc::get_mut(&mut ctx).unwrap().googlechat_queue = crate::conversation_queue::ConversationQueue::with_caps(1, 1);
     let group = json!(["sales", "spaces/FULL"]).to_string();
@@ -324,6 +376,7 @@ async fn bot_sender_on_the_http_path_never_starts_a_turn() {
     let sa = service_account(&fake, &email);
     crate::trigger_route::tests::write_agent(&home.path().join("agents"), "sales", "sales", "", "specialist",
         &googlechat_section(home.path(), "444444445", &sa));
+    install_googlechat_routes(home.path(), &[(&email, "googlechat:spaces/BOTS:thread:spaces/BOTS/threads/T", "sales")]);
     let ctx = super::e2e_tests::reply_ctx(home.path()).await;
     super::e2e_seam::arm(home.path());
     let app = crate::googlechat_agents::router(ctx);
@@ -424,6 +477,11 @@ async fn own_app_requests_queue_in_order_while_other_apps_keep_running() {
         let sa = service_account(&fake, email);
         write_agent(&agents, agent, agent, "", "specialist", &googlechat_section(home.path(), project, &sa));
     }
+    let conversation = "googlechat:spaces/QUEUED:thread:spaces/QUEUED/threads/T";
+    install_googlechat_routes(home.path(), &[
+        (&email_a, conversation, "sales"),
+        (&email_b, conversation, "hr"),
+    ]);
     let ctx = super::e2e_tests::reply_ctx(home.path()).await;
     super::e2e_seam::arm(home.path());
     let app = crate::googlechat_agents::router(ctx);
@@ -454,6 +512,8 @@ async fn own_app_requests_queue_in_order_while_other_apps_keep_running() {
 
 #[tokio::test]
 async fn each_app_reaches_only_its_employee_and_wrong_audiences_are_refused() {
+    use crate::channel_reply::entry_gate_test_helpers::require_fixture_route;
+
     let home = tempfile::tempdir().unwrap();
     let agents = home.path().join("agents");
     let fake = start_fake().await;
@@ -480,6 +540,11 @@ async fn each_app_reaches_only_its_employee_and_wrong_audiences_are_refused() {
         "specialist",
         &googlechat_section(home.path(), "222222222", &sa_b),
     );
+    let conversation = "googlechat:spaces/SHARED:thread:spaces/SHARED/threads/T";
+    install_googlechat_routes(home.path(), &[
+        (&email_a, conversation, "sales"),
+        (&email_b, conversation, "hr"),
+    ]);
     let ctx = super::e2e_tests::reply_ctx(home.path()).await;
     super::e2e_seam::arm(home.path());
     let app = crate::googlechat_agents::router(ctx.clone());
@@ -525,6 +590,13 @@ async fn each_app_reaches_only_its_employee_and_wrong_audiences_are_refused() {
 
     // Both apps live in the same space; each answers as its own employee
     // with its own credentials.
+    let sales = require_fixture_route(&ctx, "googlechat", &email_a, conversation, "users/42", "sales")
+        .await
+        .session_id();
+    let hr = require_fixture_route(&ctx, "googlechat", &email_b, conversation, "users/42", "hr")
+        .await
+        .session_id();
+    assert_ne!(sales, hr, "the two apps must have separate local sessions");
     assert_eq!(
         post(&app, "sales", Some(&chat_jwt("111111111")), &event).await,
         StatusCode::OK
@@ -536,11 +608,11 @@ async fn each_app_reaches_only_its_employee_and_wrong_audiences_are_refused() {
     let as_a = wait_text(&fake, &format!("Bearer tok-{email_a}"), "OWN_BOT_REPLY").await;
     let as_b = wait_text(&fake, &format!("Bearer tok-{email_b}"), "OWN_BOT_REPLY").await;
     assert!(
-        as_a.contains("agent=sales session=googlechat:spaces/SHARED:thread:spaces/SHARED/threads/T#agent:sales"),
+        as_a.contains(&format!("agent=sales session={sales}")),
         "{as_a}"
     );
     assert!(
-        as_b.contains("agent=hr session=googlechat:spaces/SHARED:thread:spaces/SHARED/threads/T#agent:hr"),
+        as_b.contains(&format!("agent=hr session={hr}")),
         "{as_b}"
     );
     assert!(
@@ -700,6 +772,13 @@ async fn dm_reply_placement_uses_inbound_thread_reply_and_dashboard_setting() {
     let sa = service_account(&fake, &email);
     use crate::trigger_route::tests::write_agent;
     write_agent(&home.path().join("agents"), "sales", "業務", "", "specialist", &googlechat_section(home.path(), "987654321", &sa));
+    install_googlechat_routes(home.path(), &[
+        (&email, "googlechat:spaces/PLACEMENT0", "sales"),
+        (&email, "googlechat:spaces/PLACEMENT1:thread:spaces/PLACEMENT1/threads/t", "sales"),
+        (&email, "googlechat:spaces/PLACEMENT2:thread:spaces/PLACEMENT2/threads/t", "sales"),
+        (&email, "googlechat:spaces/PLACEMENT3:thread:spaces/PLACEMENT3/threads/t", "sales"),
+        (&email, "googlechat:spaces/PLACEMENT4", "sales"),
+    ]);
     let ctx = super::e2e_tests::reply_ctx(home.path()).await;
     super::e2e_seam::arm(home.path());
     let app = crate::googlechat_agents::router(ctx.clone());
@@ -732,7 +811,14 @@ async fn dm_reply_placement_uses_inbound_thread_reply_and_dashboard_setting() {
         assert!(!creates.is_empty());
         for (_, _, _, body) in creates { assert_eq!(body.get("thread").is_some(), expected); }
         for (_, query) in fake.state.queries.lock().unwrap().iter().filter(|(path, _)| path == &format!("/{space}/messages")) {
-            assert_eq!(query.split('&').any(|p| p == "messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"), expected);
+            let reply_options: Vec<_> = query.split('&')
+                .filter_map(|part| part.strip_prefix("messageReplyOption="))
+                .collect();
+            if expected {
+                assert_eq!(reply_options, ["REPLY_MESSAGE_OR_FAIL"], "space {space}");
+            } else {
+                assert!(reply_options.is_empty(), "space {space}");
+            }
         }
     }
     assert!(!crate::channel_settings::CONFIG_KEYS.contains(&"dm_reply_placement"));
@@ -749,6 +835,7 @@ async fn placeholder_registration_survives_inflight_and_retires_on_reply_exits()
         let sa = service_account(&fake, &email);
         crate::trigger_route::tests::write_agent(&home.path().join("agents"), "sales", "sales", "", "specialist",
             &googlechat_section(home.path(), "444444443", &sa));
+        install_googlechat_routes(home.path(), &[(&email, "googlechat:spaces/LIFECYCLE:thread:spaces/LIFECYCLE/threads/T", "sales")]);
         let ctx = super::e2e_tests::reply_ctx(home.path()).await;
         let mut waiting = super::e2e_seam::arm_waiting(home.path());
         waiting.bind_failure_sessions();
@@ -876,8 +963,37 @@ pub(crate) async fn placeholder_post_started(fake: &Fake) {
     tokio::time::timeout(Duration::from_secs(10), fake.state.first_message_started.notified()).await.unwrap();
 }
 
+pub(crate) fn gate_chat_token(fake: &Fake) -> Arc<tokio::sync::Semaphore> {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *fake.state.token_gate.lock().unwrap() = Some(gate.clone());
+    gate
+}
+
+pub(crate) async fn chat_token_started(fake: &Fake) {
+    tokio::time::timeout(Duration::from_secs(10), fake.state.token_started.notified())
+        .await
+        .unwrap();
+}
+
+pub(crate) fn gate_chat_patch(fake: &Fake) -> Arc<tokio::sync::Semaphore> {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *fake.state.patch_gate.lock().unwrap() = Some(gate.clone());
+    gate
+}
+
+pub(crate) async fn chat_patch_started(fake: &Fake) {
+    tokio::time::timeout(Duration::from_secs(10), fake.state.patch_started.notified())
+        .await
+        .unwrap();
+}
+
 pub(crate) fn chat_calls(fake: &Fake) -> Vec<(String, String, String, Value)> { fake.state.calls.lock().unwrap().clone() }
 pub(crate) fn chat_queries(fake: &Fake) -> Vec<(String, String)> { fake.state.queries.lock().unwrap().clone() }
+
+pub(crate) fn set_history_message(fake: &Fake, body: Value) {
+    let path = format!("/{}", body["name"].as_str().expect("fake Chat resource name"));
+    fake.state.history_messages.lock().unwrap().insert(path, body);
+}
 
 #[path = "e2e_gchat_shared_tests.rs"]
 mod shared_tests;

@@ -258,7 +258,7 @@ pub(crate) async fn handle_tasks_create(
         if args.get("schedule").is_some_and(|value| !value.is_null()) {
             return tool_error("discovery cannot be scheduled through ordinary task workers");
         }
-        return handle_discovery_create(args, home_dir, default_agent).await;
+        return Box::pin(handle_discovery_create(args, home_dir, default_agent)).await;
     }
     let schedule = match args.get("schedule") {
         None | Some(serde_json::Value::Null) => None,
@@ -504,9 +504,9 @@ pub(crate) async fn handle_tasks_create(
             };
             admit_background_caller(&admission_home, actor, "tasks_create").await
         });
-        return match duduclaw_gateway::goal_create_core::create_goal_task_with_admission(
+        return match Box::pin(duduclaw_gateway::goal_create_core::create_goal_task_with_admission(
             home_dir, &store, req, admission,
-        ).await
+        )).await
         {
             Ok(created) => {
                 // The goal already exists. A pause here suppresses only its
@@ -555,7 +555,7 @@ pub(crate) async fn handle_tasks_create(
                     "notify_thread_id": args.get("notify_thread_id"),
                     "cron_timezone": args.get("cron_timezone"),
                 });
-                handle_schedule_task_for_actor(&synth, home_dir, actor).await
+                Box::pin(handle_schedule_task_for_actor(&synth, home_dir, actor)).await
             }
             crate::mcp_alias::ScheduleSpec::Once(at) => {
                 // The one-shot rail needs somewhere to deliver the result —
@@ -600,7 +600,7 @@ pub(crate) async fn handle_tasks_create(
                     "channel": channel,
                     "chat_id": chat,
                 });
-                handle_create_reminder(&synth, home_dir, actor).await
+                Box::pin(handle_create_reminder(&synth, home_dir, actor)).await
             }
         };
     }

@@ -64,13 +64,28 @@ impl TargetPolicy {
     /// Never hold these guards while polling a socket or acquiring a session pool
     /// connection: writers may themselves await the registry or touch users.db.
     pub(crate) fn with_current<T>(&self, write: impl FnOnce() -> T) -> Result<T, String> {
+        self.with_current_observing_config(write, &mut None)
+    }
+
+    /// Reports the unlocked file descriptor only for config writer contention.
+    /// A caller may wait on it after dropping all of its existing guards, then retry
+    /// the whole authorization and operation. No lock is transferred to the caller.
+    pub(crate) fn with_current_observing_config<T>(
+        &self,
+        write: impl FnOnce() -> T,
+        contended_config: &mut Option<File>,
+    ) -> Result<T, String> {
         match &self.edition {
-            Some(edition) => edition.with_current(|| self.with_agent_current(write))?,
-            None => self.with_agent_current(write),
+            Some(edition) => edition.with_current(|| self.with_agent_current(write, contended_config))?,
+            None => self.with_agent_current(write, contended_config),
         }
     }
 
-    fn with_agent_current<T>(&self, write: impl FnOnce() -> T) -> Result<T, String> {
+    fn with_agent_current<T>(
+        &self,
+        write: impl FnOnce() -> T,
+        contended_config: &mut Option<File>,
+    ) -> Result<T, String> {
         // Preserve authorize_target's explicit Admin and anonymous-widget rules.
         let Some(sender) = &self.sender else { return Ok(write()); };
         if matches!(sender.sender, crate::trigger_route::Sender::Admin { .. })
@@ -84,7 +99,12 @@ impl TargetPolicy {
         // dashboard/raw-editor/CLI commits. Atomic rename does not replace it.
         let lock: File = OpenOptions::new().create(true).truncate(false).read(true).write(true)
             .open(self.home.join("config.toml.lock")).map_err(|e| e.to_string())?;
-        fs2::FileExt::try_lock_shared(&lock).map_err(|e| e.to_string())?;
+        if let Err(error) = fs2::FileExt::try_lock_shared(&lock) {
+            if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+                *contended_config = Some(lock);
+            }
+            return Err(error.to_string());
+        }
         let registry = self.registry.try_read().map_err(|e| e.to_string())?;
         let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let sender = sender.clone().for_webchat(Ok(parse_gateway_default(&raw)?));

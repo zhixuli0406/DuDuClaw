@@ -406,14 +406,19 @@ impl InferenceEngine {
         let engine = Arc::clone(self);
         let request_id = request_id.to_string();
         let request = request.clone();
-        let handle = tokio::spawn(duduclaw_core::autonomy_handoff::restore(Some(admission_scope), async move {
+        let model_checks = crate::openai_compat::capture_model_selection_checks();
+        let shadow = async move {
             // Held until the shadow generation finishes (success, error, or
             // panic-unwind) so the permit count always tracks reality.
             let _permit = permit;
             engine
                 .record_strong_shadow(&request_id, tier, &request)
                 .await;
-        }));
+        };
+        let handle = tokio::spawn(duduclaw_core::autonomy_handoff::restore(
+            Some(admission_scope),
+            crate::openai_compat::restore_model_selection_checks(model_checks, shadow),
+        ));
         let mut tasks = self.shadow_tasks.lock().await;
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle);

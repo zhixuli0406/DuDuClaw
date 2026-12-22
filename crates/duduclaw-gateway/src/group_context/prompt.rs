@@ -66,7 +66,16 @@ pub async fn prompt_context(ctx: &ReplyContext, channel: &str, group: &str, thre
 
 /// Bind prompt history to the triggering inbound row, excluding that row and
 /// anything received later while this reply waited in the conversation queue.
-pub async fn prompt_context_before(ctx: &ReplyContext, channel: &str, group: &str, thread: Option<&str>, message_id: &str) -> crate::session_notice::PreparedPrompt {
+pub async fn prompt_context_before(
+    ctx: &ReplyContext, channel: &str, group: &str, thread: Option<&str>, message_id: &str,
+) -> crate::session_notice::PreparedPrompt {
+    prompt_context_after_reset(ctx, channel, group, thread, message_id, None).await
+}
+
+pub(crate) async fn prompt_context_after_reset(
+    ctx: &ReplyContext, channel: &str, group: &str, thread: Option<&str>,
+    message_id: &str, reset_at_ms: Option<i64>,
+) -> crate::session_notice::PreparedPrompt {
     let home=ctx.home_dir.clone();
     let channel=channel.to_owned(); let group=group.to_owned(); let thread=thread.map(str::to_owned);
     let message_id=message_id.to_owned();
@@ -78,7 +87,11 @@ pub async fn prompt_context_before(ctx: &ReplyContext, channel: &str, group: &st
             params![channel,group,thread,message_id], |r| r.get(0),
         ).optional().map_err(|_| UNAVAILABLE)?;
         let anchor = anchor.ok_or(UNAVAILABLE)?;
-        let rows=rows.into_iter().filter(|row| row.id < anchor).collect::<Vec<_>>();
+        // Older stores use whole seconds. A row from the reset second
+        // cannot be positively ordered after the reset.
+        let rows = rows.into_iter().filter(|row| {
+            row.id < anchor && reset_at_ms.is_none_or(|reset| row.timestamp > reset.div_euclid(1000))
+        }).collect::<Vec<_>>();
         Ok(format_context(&rows,PROMPT_BUDGET))
     }).await.unwrap_or_default()
 }

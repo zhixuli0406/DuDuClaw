@@ -210,6 +210,7 @@ pub struct OdooConnector {
     pub db: String,
     pub uid: Option<i64>,
     credential: String,
+    json2: bool,
     pub edition_gate: EditionGate,
     http: reqwest::Client,
     /// Multi-company scope (RFC-21 §2). When non-empty, every RPC call is
@@ -344,6 +345,13 @@ impl OdooConnector {
             return Err("Odoo not configured: url and db are required".to_string());
         }
 
+        let json2 = config.transport()? == rpc::Protocol::Json2;
+        if json2 {
+            rpc::json2::validate_connection(&config.url, &config.db, &config.username, &config.auth_method)?;
+        }
+        // Only legacy connections use persisted authentication metadata.
+        let home = if json2 { None } else { home };
+
         // SSRF hardening (HS9): the SSRF validator only checks the initial
         // URL, so following redirects would let a validated public host 302
         // to cloud-metadata (169.254.169.254) or internal addresses. Odoo
@@ -372,6 +380,7 @@ impl OdooConnector {
             db: config.db.clone(),
             uid: None,
             credential: credential.to_string(),
+            json2,
             edition_gate: EditionGate::unknown(),
             http,
             company_ids,
@@ -393,18 +402,23 @@ impl OdooConnector {
             conn.edition_gate = entry.edition;
             return Ok(conn);
         }
-        let delays = [100, 500, 1000];
-        for (attempt, delay) in delays.iter().enumerate() {
-            conn.verify_io()?;
-            match rpc::authenticate_classified(&conn.http, &config.url, &config.db, &config.username, credential).await {
-                Ok(uid) => { conn.uid = Some(uid); break; }
-                Err(error) if error.retryable && attempt + 1 < delays.len() => {
-                    warn!(attempt = attempt + 1, "Odoo authentication transport failure; retrying");
-                    tokio::time::sleep(Duration::from_millis(*delay)).await;
+        let current = &conn;
+        let mut attempts = 0;
+        let uid = rpc::retry_authentication(|| {
+            attempts += 1;
+            async move {
+                current.verify_io().map_err(|message| rpc::RpcFailure { message, retryable: false })?;
+                if json2 {
+                    rpc::json2::identity(&current.http, &config.url, &config.db, &config.username,
+                        credential, || current.verify_io()).await.map(|(uid, _)| uid)
+                } else {
+                    rpc::authenticate_classified(&current.http, &config.url, &config.db, &config.username, credential).await
                 }
-                Err(error) => return Err(format!("Odoo authentication failed after {} attempt(s): {}", attempt + 1, error.message)),
             }
-        }
+        }).await.map_err(|error| {
+            format!("Odoo authentication failed after {attempts} attempt(s): {}", error.message)
+        })?;
+        conn.uid = Some(uid);
 
         // Detect edition
         conn.edition_gate = EditionGate::detect(&conn).await.unwrap_or_else(|_| {
@@ -451,6 +465,19 @@ impl OdooConnector {
         &self.company_ids
     }
 
+    pub fn transport(&self) -> rpc::Protocol {
+        if self.json2 { rpc::Protocol::Json2 } else { rpc::Protocol::JsonRpc }
+    }
+
+    pub fn uses_json2(&self) -> bool {
+        self.json2
+    }
+
+    async fn server_version(&self) -> Result<Value, String> {
+        if self.json2 { rpc::json2::version(&self.http, &self.url).await }
+        else { rpc::version(&self.http, &self.url).await }
+    }
+
     /// Get Odoo server version.
     pub async fn version(&self) -> Result<Value, String> {
         self.verify_io()?;
@@ -459,10 +486,10 @@ impl OdooConnector {
             mock.requests.lock().unwrap().push(("common".into(), "version".into(), Vec::new(), json!({})));
             mock.responses.lock().unwrap().pop_front().expect("mock version response")
         } else {
-            rpc::version(&self.http, &self.url).await
+            self.server_version().await
         };
         #[cfg(not(test))]
-        let result = rpc::version(&self.http, &self.url).await;
+        let result = self.server_version().await;
         let result = result?;
         if let Some(version) = result.get("server_version").and_then(Value::as_str) {
             let changed = {
@@ -553,6 +580,10 @@ impl OdooConnector {
         }
         let uid = self.uid.ok_or("Not authenticated")?;
         let kwargs = merge_company_context(&self.company_ids, kwargs);
+        if self.json2 {
+            return rpc::json2::execute(&self.http, &self.url, &self.db, &self.credential,
+                model, method, args, kwargs).await;
+        }
         rpc::execute_kw(&self.http, &self.url, &self.db, uid, &self.credential, model, method, args, kwargs).await
     }
 
@@ -662,17 +693,10 @@ impl OdooConnector {
         fields: &[&str],
         limit: usize,
     ) -> Result<Value, String> {
-        self.execute_kw(
-            model,
-            "search_read",
-            vec![json!(domain)],
-            json!({
-                "fields": fields,
-                "limit": limit,
-                "context": {"lang": "zh_TW"},
-            }),
-        )
-        .await
+        // Use the authenticated account's language. The requested language
+        // would otherwise have to be installed in every target database.
+        let kwargs = json!({"fields": fields, "limit": limit});
+        self.execute_kw(model, "search_read", vec![json!(domain)], kwargs).await
     }
 
     /// Convenience: create a record.
@@ -949,6 +973,7 @@ pub(crate) fn mocked_connector(responses: Vec<Result<Value, String>>) -> OdooCon
     OdooConnector {
         io_authority: std::sync::Arc::new(|| true),
         url: "http://mock-odoo".into(), db: "test".into(), uid: Some(1), credential: "test".into(),
+        json2: false,
         edition_gate: EditionGate::unknown(), http: reqwest::Client::new(), company_ids: Vec::new(),
         field_cache: Mutex::new(BTreeMap::new()), missing_fields: std::sync::Mutex::new(HashSet::new()),
         observed_server_version: std::sync::Mutex::new(None),
@@ -1229,6 +1254,8 @@ mod tests {
         assert_eq!(requests[0].3["attributes"], json!(["type"]));
         assert_eq!(requests[1].3["fields"], json!(["id", "name", "phone"]));
         assert_eq!(requests[2].3["fields"], requests[1].3["fields"]);
+        assert!(requests[1].3.get("context").is_none());
+        assert!(requests[2].3.get("context").is_none());
     }
 
     #[tokio::test]

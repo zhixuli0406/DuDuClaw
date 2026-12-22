@@ -44,14 +44,17 @@ beforeEach(() => {
     : {}));
 });
 
-it('offers only three triggers and usable agents of the selected department', async () => {
+it('offers only supported triggers and usable agents of the selected department', async () => {
   renderWithProviders(<DepartmentAutomationTab />);
   await userEvent.click(await screen.findByRole('button', { name: 'New department automation rule' }));
   const dialog = within(await screen.findByRole('dialog'));
   expect(dialog.getByText(/are still approved by an administrator/)).toBeInTheDocument();
   fireEvent.keyDown(dialog.getByRole('combobox', { name: 'Trigger event' }), { key: 'ArrowDown' });
   await screen.findByRole('listbox');
-  expect(screen.getAllByRole('option').map(o => o.textContent)).toEqual(['Task created', 'Task updated', 'Task status changed']);
+  expect(screen.getAllByRole('option').map(o => o.textContent)).toEqual([
+    'Task created', 'Task updated', 'Task status changed', 'Approval created', 'Approval resolved',
+    'Odoo salesperson assignment',
+  ]);
   await userEvent.click(screen.getByRole('option', { name: 'Task updated' }));
   fireEvent.keyDown(dialog.getByRole('combobox', { name: 'Action agent' }), { key: 'ArrowDown' });
   await screen.findByRole('listbox');

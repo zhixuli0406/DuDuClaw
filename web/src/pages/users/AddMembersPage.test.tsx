@@ -26,6 +26,17 @@ async function fillMember(number: number, email: string) {
 }
 
 describe('AddMembersPage', () => {
+  it('creates an account with an empty primary and no avatar or grants', async () => {
+    renderPage();
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText('Display name'), 'Member');
+    await user.type(screen.getByLabelText('Email address'), 'blank@example.test');
+    mockWsClient.call.mockResolvedValue({ results: [{ index: 0, user: { id: 'created' }, invite: { sent: true } }] });
+    await user.click(screen.getByRole('button', { name: 'Create accounts and invitations' }));
+    expect(mockWsClient.call).toHaveBeenCalledWith('users.create_members', expect.objectContaining({
+      members: [expect.objectContaining({ primary_agent_id: null, avatar_agent_id: null, bindings: [] })],
+    }), false, 330000);
+  });
   it('creates an account with staff bindings and no password, with invitation enabled by default', async () => {
     renderPage();
     const { user, region } = await fillMember(1, 'first@example.test');

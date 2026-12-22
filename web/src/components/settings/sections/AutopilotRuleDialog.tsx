@@ -15,17 +15,21 @@ import {
   DRIVE_EVENT_KINDS, driveSelection, driveConditionRows, type DriveWatchSummary,
   eventFieldLabel,
   paramPreview,
+  type WebhookDestination,
   type ActiveWindow,
   type ParamDraft,
   ACTION_REQUIRED_FIELDS,
+  PROTECTED_TRIGGER_ACTION_TYPES,
   CONDITION_OPS,
   FORM_ACTION_TYPES,
+  taskDescriptionLimit,
   FORM_TRIGGER_EVENTS,
   FREE_FORM_FIELD_TRIGGERS,
   NOTIFY_CHANNELS,
   TRIGGER_FIELD_SUGGESTIONS,
   buildCreatePayload,
   buildUpdatePayload,
+  isProtectedRuleTrigger,
   emptyRuleForm,
   emptyStep,
   formStateFromRule,
@@ -116,6 +120,9 @@ export function useActionLabel() {
 
 const MISSING_FIELD_LABEL: Record<string, string> = {
   name: 'autopilot.field.name',
+  provider: 'autopilot.field.provider', mailbox: 'autopilot.field.mailbox',
+  to: 'autopilot.field.to', subject: 'autopilot.field.subject', body: 'autopilot.field.body',
+  title: 'autopilot.field.taskTitle',
   target_agent: 'autopilot.field.actionAgent',
   prompt: 'autopilot.field.promptTemplate',
   skill_name: 'autopilot.field.skillName',
@@ -130,7 +137,8 @@ export interface DepartmentRuleMode {
   notifyDestinations: ReadonlyArray<AutopilotNotifyDestination>;
 }
 
-export const DEPARTMENT_TRIGGER_EVENTS = ['task_created', 'task_updated', 'task_status_changed'] as const;
+export const DEPARTMENT_TRIGGER_EVENTS = ['task_created', 'task_updated', 'task_status_changed',
+  'approval_created', 'approval_resolved', 'odoo_assignee'] as const;
 
 /**
  * Create / edit dialog for an autopilot rule. The payload is built by
@@ -139,18 +147,20 @@ export const DEPARTMENT_TRIGGER_EVENTS = ['task_created', 'task_updated', 'task_
  */
 export function AutopilotRuleDialog({
   rule,
+  webhooks = [],
   departmentMode,
   onClose,
   onSaved,
 }: {
   /** Rule to edit; omitted to create a new one. */
   rule?: AutopilotRule;
+  webhooks?: WebhookDestination[];
   departmentMode?: DepartmentRuleMode;
   onClose: () => void;
   onSaved: () => void;
 }) {
   const policy = useProductPolicy();
-  const canReadDriveWatches = useAuthStore(state => state.user?.role === 'admin');
+  const isAdmin = useAuthStore(state => state.user?.role === 'admin');
   const errorText = useErrorMessage();
   const intl = useIntl();
   const t = useCallback(
@@ -173,7 +183,7 @@ export function AutopilotRuleDialog({
   const [driveError, setDriveError] = useState<unknown>(null);
   const [driveRetry, setDriveRetry] = useState(0);
   useEffect(() => {
-    if (form.triggerEvent !== 'drive_file' || departmentMode || !canReadDriveWatches) return;
+    if (form.triggerEvent !== 'drive_file' || departmentMode || !isAdmin) return;
     let active = true;
     setDriveWatches(null);
     setDriveError(null);
@@ -183,7 +193,7 @@ export function AutopilotRuleDialog({
     })
       .catch(error => { if (active) setDriveError(error); });
     return () => { active = false; };
-  }, [form.triggerEvent, departmentMode, driveRetry, canReadDriveWatches]);
+  }, [form.triggerEvent, departmentMode, driveRetry, isAdmin]);
   const drive = driveSelection(form);
   const datalistId = useId();
   const company = useCompanyTimeZone();
@@ -261,15 +271,17 @@ export function AutopilotRuleDialog({
   }, []);
 
   const triggerOptions = useMemo(() => {
-    const ids: string[] = departmentMode ? [...DEPARTMENT_TRIGGER_EVENTS] : [...FORM_TRIGGER_EVENTS];
+    const ids: string[] = departmentMode ? [...DEPARTMENT_TRIGGER_EVENTS]
+      : FORM_TRIGGER_EVENTS.filter(trigger => trigger !== 'delivery_failed' || isAdmin);
     // Never silently swap out a saved trigger the form does not offer.
-    if (!departmentMode && !ids.includes(form.triggerEvent)) ids.push(form.triggerEvent);
+    if (!departmentMode && !ids.includes(form.triggerEvent)
+      && (form.triggerEvent !== 'delivery_failed' || isAdmin)) ids.push(form.triggerEvent);
     return ids.map((v) => ({ value: v, label: triggerLabel(v) }));
-  }, [form.triggerEvent, triggerLabel, departmentMode]);
+  }, [form.triggerEvent, triggerLabel, departmentMode, isAdmin]);
 
   const agentOptions = (step: StepDraft) => {
     const opts = agents.map(a => ({ value: a.name, label: `${glyphText(a.icon)} ${a.display_name}` }));
-    if (!departmentMode && step.targetAgent && !opts.some(o => o.value === step.targetAgent)) {
+    if (!departmentMode && step.targetAgent && step.targetAgent !== '$odoo_assignee' && !opts.some(o => o.value === step.targetAgent)) {
       opts.push({ value: step.targetAgent, label: step.targetAgent });
     }
     return opts;
@@ -278,10 +290,16 @@ export function AutopilotRuleDialog({
   const fieldSuggestions =
     TRIGGER_FIELD_SUGGESTIONS[form.triggerEvent as AutopilotTriggerEvent] ?? [];
   const conditionsEditable = !form.conditionsLocked && !form.sequenceRule;
+  const assignment = form.triggerEvent === 'odoo_assignee';
+  const protectedTrigger = isProtectedRuleTrigger(form.triggerEvent);
+  const approved = useMemo(() => !isAdmin || departmentMode || protectedTrigger || form.sequenceRule
+    ? [] : webhooks.filter(d => d.event === form.triggerEvent),
+  [isAdmin, departmentMode, protectedTrigger, form.sequenceRule, form.triggerEvent, webhooks]);
 
   const issueText = (issue: BuildIssue): string => {
     switch (issue.kind) {
       case 'driveWatch': case 'driveKinds': case 'driveMime':
+      case 'mailContent': case 'webhook': case 'approvalQueueStep': case 'budgetScreen': case 'deliveryScreen': case 'odooAssignment':
       case 'windowTime': case 'windowDays': case 'windowZone': case 'windowZoneInvalid':
       case 'paramCount': case 'paramName': case 'paramDuplicate': case 'paramSyntax': case 'paramLength': case 'paramFieldsUnavailable':
         return t(`autopilot.validation.${issue.kind}`);
@@ -291,6 +309,8 @@ export function AutopilotRuleDialog({
       case 'waitDuration':
       case 'waitOrder':
         return t(`autopilot.steps.error.${issue.kind}`);
+      case 'taskContent':
+        return t('autopilot.validation.taskContent', { limit: taskDescriptionLimit(form) });
       case 'missing':
         return t('autopilot.form.missing', {
           field: t(MISSING_FIELD_LABEL[issue.field] ?? 'autopilot.field.name'),
@@ -310,15 +330,15 @@ export function AutopilotRuleDialog({
       const restrictedIssues: BuildIssue[] = [];
       if (!DEPARTMENT_TRIGGER_EVENTS.some(event => event === form.triggerEvent) || form.sequenceRule) return;
       form.steps.forEach((step, index) => {
-        if ((step.actionType === 'delegate' || step.actionType === 'run_skill')
-          && !departmentMode.agents.some(a => a.id === step.targetAgent)) restrictedIssues.push({ kind: 'missing', field: 'target_agent', step: index });
+        if ((step.actionType === 'delegate' || step.actionType === 'run_skill' || step.actionType === 'create_task')
+          && !assignment && !departmentMode.agents.some(a => a.id === step.targetAgent)) restrictedIssues.push({ kind: 'missing', field: 'target_agent', step: index });
         if (step.actionType === 'notify' && !departmentMode.notifyDestinations.some(d => d.channel === step.channel && d.chat_id === step.chatId))
           restrictedIssues.push({ kind: 'missing', field: 'channel', step: index });
       });
       if (restrictedIssues.length) { setIssues(restrictedIssues); return; }
     }
     if (rule) {
-      const { fields, issues: found } = buildUpdatePayload(form, rule, { companyZone, templateFields: availableFields, driveWatchIds: driveWatches?.map(w => w.id) });
+      const { fields, issues: found } = buildUpdatePayload(form, rule, { webhooks: approved, companyZone, templateFields: availableFields, driveWatchIds: driveWatches?.map(w => w.id) });
       setIssues(found);
       if (!fields) return;
       if (Object.keys(fields).length === 0) {
@@ -336,7 +356,7 @@ export function AutopilotRuleDialog({
       }
       return;
     }
-    const { payload, issues: found } = buildCreatePayload(form, { companyZone, templateFields: availableFields, driveWatchIds: driveWatches?.map(w => w.id) });
+    const { payload, issues: found } = buildCreatePayload(form, { webhooks: approved, companyZone, templateFields: availableFields, driveWatchIds: driveWatches?.map(w => w.id) });
     setIssues(found);
     if (!payload) return;
     setSubmitting(true);
@@ -348,7 +368,7 @@ export function AutopilotRuleDialog({
     } finally {
       setSubmitting(false);
     }
-  }, [form, rule, onSaved, companyZone, availableFields, departmentMode, driveWatches]);
+  }, [form, rule, onSaved, companyZone, availableFields, departmentMode, driveWatches, approved]);
 
   return (
     <Dialog open onOpenChange={(o) => { if (!o) onClose(); }}>
@@ -406,8 +426,8 @@ export function AutopilotRuleDialog({
 
           {departmentMode && <p className="text-sm text-muted-foreground">{t('routines.departmentRules.approvalNote')}</p>}
 
-          {form.triggerEvent === 'drive_file' && !canReadDriveWatches && <p className="text-sm text-muted-foreground">{t('autopilot.drive.readOnly')}</p>}
-          {form.triggerEvent === 'drive_file' && canReadDriveWatches && !form.sequenceRule && drive && <fieldset className="space-y-3 rounded-lg border border-surface-border p-3">
+          {form.triggerEvent === 'drive_file' && !isAdmin && <p className="text-sm text-muted-foreground">{t('autopilot.drive.readOnly')}</p>}
+          {form.triggerEvent === 'drive_file' && isAdmin && !form.sequenceRule && drive && <fieldset className="space-y-3 rounded-lg border border-surface-border p-3">
             <legend className="text-sm font-medium">{t('autopilot.trigger.drive_file')}</legend>
             {driveError != null && <p role="alert" className="text-sm text-destructive">{t('autopilot.drive.loadFailed')} <Button variant="ghost" size="sm" onClick={() => setDriveRetry(n => n + 1)}>{t('autopilot.drive.retry')}</Button></p>}
             {driveWatches === null && driveError == null && <p role="status">{t('common.loading')}</p>}
@@ -489,6 +509,7 @@ export function AutopilotRuleDialog({
             <fieldset className="space-y-3">
               <legend className="text-sm font-medium">{t('autopilot.steps.title')}</legend>
               {form.steps.map((step, index) => {
+                const destination = approved.find(d => d.destination === step.destination && d.revision === step.revision);
                 const actionNeeds = (key: string) => step.actionType !== 'wait' && ACTION_REQUIRED_FIELDS[step.actionType].includes(key);
                 const invalid = issues.some(issue => ('steps' in issue && issue.steps.includes(index)) || ('step' in issue && issue.step === index));
                 return (
@@ -507,12 +528,37 @@ export function AutopilotRuleDialog({
                         <Input type="number" min={1} max={1440} step={1} aria-label={t('autopilot.steps.minutes')} value={Number.isNaN(step.minutes) ? '' : step.minutes}
                           onChange={e => patchStep(index, { minutes: e.target.valueAsNumber })} />
                       </FieldBlock>
+                    ) : step.actionType === 'webhook' ? (
+                      <div className="space-y-3">
+                        <DialogSelect label={t('autopilot.webhook.destination')} value={destination?.destination ?? '-'}
+                          options={[{ value: '-', label: t('autopilot.webhook.choose') }, ...approved.map(d => ({
+                            value: d.destination, label: d.destination + ' · ' + t(d.private ? 'autopilot.webhook.private' : 'autopilot.webhook.public'),
+                          }))]}
+                          onChange={value => {
+                            const next = approved.find(d => d.destination === value);
+                            patchStep(index, { destination: next?.destination, revision: next?.revision, fields: [] });
+                          }} />
+                        {step.revision && <p className="break-all text-xs text-muted-foreground">
+                          {t('autopilot.webhook.revision')} · {step.destination} · <code>{step.revision}</code>
+                        </p>}
+                        {destination ? <fieldset className="space-y-1">
+                          <legend className="text-sm font-medium">{t('autopilot.webhook.fields')}</legend>
+                          {destination.fields.map(field => <label key={field} className="flex items-center gap-2 text-sm">
+                            <input type="checkbox" checked={step.fields?.includes(field) ?? false}
+                              onChange={e => patchStep(index, { fields: e.target.checked
+                                ? [...(step.fields ?? []), field] : step.fields?.filter(f => f !== field) })} />
+                            {field}
+                          </label>)}
+                        </fieldset> : step.revision && <p role="alert">{t('autopilot.validation.webhook')}</p>}
+                        <p className="text-xs text-muted-foreground">{t('autopilot.webhook.notice')}</p>
+                      </div>
                     ) : (<>
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                        {actionNeeds('target_agent') && (
+                        {actionNeeds('target_agent') && assignment && <p className="text-sm">{t('autopilot.odooAssignment')}</p>}
+                        {actionNeeds('target_agent') && !assignment && (
                           <DialogSelect
                             label={t('autopilot.field.actionAgent')}
-                            value={departmentMode && !agents.some(a => a.name === step.targetAgent) ? '' : step.targetAgent}
+                            value={step.targetAgent === '$odoo_assignee' || (departmentMode && !agents.some(a => a.name === step.targetAgent)) ? '' : step.targetAgent}
                             onChange={(v) => patchStep(index, { targetAgent: v })}
                             options={agentOptions(step)}
                           />
@@ -535,6 +581,37 @@ export function AutopilotRuleDialog({
                           />
                         ))}
                       </div>
+
+                      {step.actionType === 'draft_mail' && (
+                        <>
+                          <DialogSelect label={t('autopilot.field.provider')} value={step.provider}
+                            onChange={provider => patchStep(index, { provider, mailbox: '' })}
+                            options={[{ value: 'codrive', label: 'CoDrive' }, { value: 'gmail', label: 'Gmail' }]} />
+                          {(['mailbox', 'to', 'subject'] as const).map(key => (
+                            <FieldBlock key={key} label={t(`autopilot.field.${key}`)}>
+                              <Input aria-label={t(`autopilot.field.${key}`)} value={step[key]}
+                                onChange={e => patchStep(index, { [key]: e.target.value })} />
+                            </FieldBlock>
+                          ))}
+                          <FieldBlock label={t('autopilot.field.body')} description={t('autopilot.field.draftHint')}>
+                            <Textarea aria-label={t('autopilot.field.body')} value={step.body}
+                              onChange={e => patchStep(index, { body: e.target.value })} />
+                          </FieldBlock>
+                        </>
+                      )}
+                      {step.actionType === 'create_task' && (
+                        <>
+                          <FieldBlock label={t('autopilot.field.taskTitle')}>
+                            <Input aria-label={t('autopilot.field.taskTitle')} value={step.taskTitle}
+                              onChange={(e) => patchStep(index, { taskTitle: e.target.value })} />
+                          </FieldBlock>
+                          <FieldBlock label={t('autopilot.field.taskDescription')}
+                            description={t('autopilot.validation.taskContent', { limit: taskDescriptionLimit(form) })}>
+                            <Textarea aria-label={t('autopilot.field.taskDescription')} value={step.taskDescription}
+                              onChange={(e) => patchStep(index, { taskDescription: e.target.value })} />
+                          </FieldBlock>
+                        </>
+                      )}
 
                       {actionNeeds('prompt') && (
                         <FieldBlock
@@ -609,7 +686,7 @@ export function AutopilotRuleDialog({
                         </FieldBlock>
                       )}
                       <label className="flex items-center gap-2 text-sm">
-                        <input type="checkbox" checked={step.requireApproval} onChange={e => patchStep(index, { requireApproval: e.target.checked })} />
+                        <input type="checkbox" checked={step.requireApproval} disabled={step.actionType === 'draft_mail' || (protectedTrigger && !assignment && !step.requireApproval)} onChange={e => patchStep(index, { requireApproval: e.target.checked })} />
                         {t('autopilot.steps.approval')}
                       </label>
                     </>)}
@@ -621,7 +698,7 @@ export function AutopilotRuleDialog({
                   {t('autopilot.steps.add')}
                 </DropdownMenuTrigger>
                 <DropdownMenuContent aria-label={t('autopilot.steps.add')}>
-                  {[...FORM_ACTION_TYPES, 'wait' as const].map(type => (
+                  {(protectedTrigger ? PROTECTED_TRIGGER_ACTION_TYPES : [...FORM_ACTION_TYPES, ...(approved.length ? ['webhook' as const] : []), 'wait' as const]).filter(type => type !== 'draft_mail' || (isAdmin && !departmentMode)).map(type => (
                     <DropdownMenuItem key={type} onClick={() => {
                       patch({ steps: [...form.steps, emptyStep(type, agents[0]?.name)] });
                     }}>{type === 'wait' ? t('autopilot.steps.waitMenu') : type === 'delegate' ? t('autopilot.steps.delegate') : actionLabel(type)}</DropdownMenuItem>
@@ -658,7 +735,7 @@ export function AutopilotRuleDialog({
           <Button variant="ghost" size="sm" onClick={onClose}>
             {t('common.cancel')}
           </Button>
-          <Button variant="brand" size="sm" onClick={handleSubmit} disabled={submitting}>
+          <Button variant="brand" size="sm" onClick={handleSubmit} disabled={submitting || (form.triggerEvent === 'delivery_failed' && (!isAdmin || !!departmentMode))}>
             {t(rule ? 'autopilot.save' : departmentMode ? 'routines.departmentRules.create' : 'autopilot.create')}
           </Button>
         </DialogFooter>

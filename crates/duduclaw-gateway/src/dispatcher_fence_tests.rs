@@ -814,6 +814,65 @@ async fn autonomy_pause_at_taskspec_handoff_preserves_retry_budget() {
 }
 
 #[tokio::test]
+async fn jsonl_rewrite_holds_sidecar_lock_across_read_and_rename() {
+    let home = crate::fs_safe::gateway_test_home();
+    let registry = Arc::new(RwLock::new(AgentRegistry::new(home.path().join("agents"))));
+    let queue = home.path().join("bus_queue.jsonl");
+    let consumed = serde_json::json!({
+        "type": "agent_message", "message_id": "consumed", "agent_id": "../invalid",
+        "payload": "work", "timestamp": "2026-01-01T00:00:00Z",
+    });
+    let retained = r#"{"type":"agent_response","message_id":"retained"}"#;
+    let appended = r#"{"type":"agent_response","message_id":"appended"}"#;
+    std::fs::write(&queue, format!("{consumed}\n{retained}\n")).unwrap();
+
+    // On Unix, keep a legacy lock on the old inode throughout publication
+    // and append. The writer must open the replacement after the sidecar.
+    #[cfg(unix)]
+    let _old_inode = {
+        let file = std::fs::File::open(&queue).unwrap();
+        duduclaw_core::platform::flock_exclusive(&file).unwrap();
+        file
+    };
+
+    let key = queue.to_string_lossy();
+    let after_read = test_hooks::install("jsonl_rewrite_after_read", &key);
+    let before_publish = test_hooks::install("jsonl_rewrite_before_publish", &key);
+
+    let writer = async {
+        use duduclaw_core::fs_lock::lock_exclusive_within;
+        use std::time::Duration;
+
+        after_read.arrived.wait().await;
+        let error = lock_exclusive_within(&queue, Duration::ZERO).err().expect("sidecar free after read");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+
+        after_read.release.wait().await;
+
+        before_publish.arrived.wait().await;
+        let error = lock_exclusive_within(&queue, Duration::ZERO).err().expect("sidecar free before publication");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+
+        let append = append_line(&queue, appended);
+        tokio::pin!(append);
+        tokio::select! {
+            biased;
+            result = &mut append => panic!("append completed before publication: {result:?}"),
+            _ = before_publish.release.wait() => {}
+        }
+        append.await.unwrap();
+    };
+
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(poll_and_dispatch(home.path(), &registry, None, None), writer)
+    })
+    .await
+    .expect("queue rewrite and append failed to finish");
+    result.unwrap();
+    assert_eq!(std::fs::read_to_string(&queue).unwrap(), format!("{retained}\n{appended}\n"));
+}
+
+#[tokio::test]
 async fn autonomy_pause_at_jsonl_handoff_restores_original_messages() {
     let rig = Rig::new().await;
     let agent = "jsonl-late-pause";
@@ -861,7 +920,7 @@ async fn autonomy_pause_proactive_delivery_preserves_queue_then_resumes() {
     let rig = Rig::new().await;
     let queue = rig.dir.path().join("bus_queue.jsonl");
     let original = serde_json::json!({
-        "type":"proactive_notification", "agent_id":"alice", "channel":"telegram",
+        "type":"proactive_notification", "agent_id":"alice", "channel":"webhook",
         "chat_id":"123456", "message":"scheduled update",
     }).to_string();
     std::fs::write(&queue, format!("{original}\n")).unwrap();
@@ -1121,7 +1180,7 @@ async fn downstream_sqlite_running_stop_is_terminal_and_callback_is_untouched() 
     assert!(row.response.is_none());
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM delegation_callbacks WHERE message_id=?1", [&key], |r| r.get::<_, i64>(0)).unwrap(), 1);
     rig.queue.reset_to_pending(&key).await.unwrap();
-    sweep_stale_messages(&rig.queue).await.unwrap();
+    sweep_stale_messages(rig.dir.path(), &rig.queue).await.unwrap();
     assert_eq!(rig.queue.get_by_id(&key).await.unwrap().unwrap().status, MessageStatus::Failed);
 }
 
@@ -1149,8 +1208,15 @@ async fn downstream_register_before_fence_closes_cancel_race() {
     assert_eq!(rig.queue.get_by_id(&key).await.unwrap().unwrap().status, MessageStatus::Failed);
 }
 
-#[tokio::test]
-async fn downstream_bus_stop_writes_no_response_or_retry_and_preserves_callback() {
+#[test]
+fn downstream_bus_stop_writes_no_response_or_retry_and_preserves_callback() {
+    crate::test_support::run_on_big_stack(
+        downstream_bus_stop_writes_no_response_or_retry_and_preserves_callback_body,
+        false,
+    );
+}
+
+async fn downstream_bus_stop_writes_no_response_or_retry_and_preserves_callback_body() {
     let rig = Rig::new().await;
     let key = uuid::Uuid::new_v4().to_string();
     let conn = rusqlite::Connection::open(rig.dir.path().join("message_queue.db")).unwrap();
@@ -1208,8 +1274,15 @@ async fn downstream_bus_fence_stops_foreign_principal_after_restart() {
     assert!(output.trim().is_empty());
 }
 
-#[tokio::test]
-async fn downstream_bus_admission_and_fence_errors_reply_instead_of_disappearing() {
+#[test]
+fn downstream_bus_admission_and_fence_errors_reply_instead_of_disappearing() {
+    crate::test_support::run_on_big_stack(
+        downstream_bus_admission_and_fence_errors_reply_instead_of_disappearing_body,
+        false,
+    );
+}
+
+async fn downstream_bus_admission_and_fence_errors_reply_instead_of_disappearing_body() {
     for registration_failure in [false, true] {
         let rig = Rig::new().await;
         let home = rig.dir.path();
@@ -1280,8 +1353,15 @@ async fn downstream_fence_and_pending_cleanup_ignore_unsigned_principals() {
     assert_eq!(rig.queue.get_by_id("pending-foreign").await.unwrap().unwrap().status, MessageStatus::Failed);
 }
 
-#[tokio::test]
-async fn downstream_real_two_hop_inherits_scopes_and_stops_both_rails() {
+#[test]
+fn downstream_real_two_hop_inherits_scopes_and_stops_both_rails() {
+    crate::test_support::run_on_big_stack(
+        downstream_real_two_hop_inherits_scopes_and_stops_both_rails_body,
+        false,
+    );
+}
+
+async fn downstream_real_two_hop_inherits_scopes_and_stops_both_rails_body() {
     let rig = Rig::new().await;
     let home = rig.dir.path();
     crate::trigger_route::tests::write_agent(&home.join("agents"), "alice", "Parent", "@alice", "main", "");
@@ -1376,8 +1456,15 @@ async fn downstream_sqlite_child_completion_keeps_queued_origin_tickets() {
     drop(origin_guard);
 }
 
-#[tokio::test]
-async fn downstream_ephemeral_child_completion_keeps_two_queued_owner_tickets_and_replay_fences_cancel() {
+#[test]
+fn downstream_ephemeral_child_completion_keeps_two_queued_owner_tickets_and_replay_fences_cancel() {
+    crate::test_support::run_on_big_stack(
+        downstream_ephemeral_child_completion_keeps_two_queued_owner_tickets_and_replay_fences_cancel_body,
+        false,
+    );
+}
+
+async fn downstream_ephemeral_child_completion_keeps_two_queued_owner_tickets_and_replay_fences_cancel_body() {
     use crate::ephemeral::{self, EphemeralSpawnSpec, EPHEMERAL_ADMISSION_CLASS as CLASS};
     use duduclaw_core::spawn_admission::{self, AdmissionConfig};
     let rig = Rig::new().await;

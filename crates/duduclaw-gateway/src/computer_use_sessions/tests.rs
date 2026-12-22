@@ -114,6 +114,7 @@ struct FakeState {
     executed: Mutex<Vec<ComputerAction>>,
     stops: AtomicU32,
     starts: AtomicU32,
+    on_register: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     title: Mutex<Option<Result<String, String>>>,
     fail_start: AtomicBool,
     /// How long `stop` takes, in milliseconds.
@@ -186,6 +187,8 @@ impl SessionBackend for FakeBackend {
         Ok(())
     }
     async fn register(&mut self, _session_id: &str) -> Result<(), ComputerUseError> {
+        let hook = self.state.on_register.lock().unwrap().take();
+        if let Some(hook) = hook { hook(); }
         Ok(())
     }
     async fn stop(&mut self) {

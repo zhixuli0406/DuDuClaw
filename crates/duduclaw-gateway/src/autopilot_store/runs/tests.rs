@@ -275,6 +275,129 @@ async fn claim_run_is_exclusive_and_waiting_runs_obey_next_at() {
 }
 
 #[tokio::test]
+async fn task_step_history_full_rolls_back_before_same_owner_reclaim() {
+    let home = tempfile::tempdir().unwrap();
+    let store = AutopilotStore::open(home.path()).unwrap();
+    let (row, mut steps) = run("r", "rule", 1);
+    steps[0].step_type = "create_task".into();
+    assert_eq!(store.insert_run(&row, &steps, now()).await.unwrap(), RunInsertOutcome::Inserted);
+    assert!(store.claim_run("r", "owner", now()).await.unwrap());
+    let before = store.get_run("r").await.unwrap().unwrap();
+    let binding = "synthetic-task-intent";
+    let (fence, _) = store.fence_rule("rule").await.unwrap();
+    assert!(fence.mark_step_running("r", 0, "owner", now()).unwrap());
+    fence.pin_task_intent(&before, binding).unwrap();
+    assert!(fence.matches_task_intent(&before, binding).unwrap());
+    fence.release().unwrap();
+    let before_steps = store.list_run_steps("r").await.unwrap();
+    let settle = || RunNext::Settle { outcome: "completed".into(), detail: None };
+
+    // Exhaust only this connection's page quota, after the history INSERT.
+    // Both the TEMP trigger and the quota disappear when the store closes.
+    {
+        let db = store.conn.lock().await;
+        let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        let size: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        let cap = pages + 2;
+        let limit: i64 = db.query_row(&format!("PRAGMA max_page_count={cap}"), [], |r| r.get(0)).unwrap();
+        assert_eq!(limit, cap);
+        let bytes = (cap + 1) * size;
+        assert!(bytes <= 16 * 1024 * 1024);
+        db.execute_batch(&format!("CREATE TEMP TRIGGER fill_task_history AFTER INSERT ON main.autopilot_history
+            WHEN NEW.result='step_done' BEGIN
+            UPDATE autopilot_history SET details=zeroblob({bytes}) WHERE id=NEW.id; END;")).unwrap();
+    }
+    let err = store.complete_step("r", "owner", 0, STEP_DONE, Some("task_id=t"), None,
+        settle(), now()).await.unwrap_err();
+    assert_eq!(err, "record task step history: database or disk is full");
+    assert!(store.conn.lock().await.is_autocommit());
+    assert_eq!(store.get_run("r").await.unwrap().unwrap(), before);
+    assert_eq!(store.list_run_steps("r").await.unwrap(), before_steps);
+    assert!(store.list_history(None, 10).await.unwrap().is_empty());
+    drop(store);
+
+    let store = AutopilotStore::open(home.path()).unwrap();
+    assert_eq!(store.get_run("r").await.unwrap().unwrap(), before);
+    assert_eq!(store.list_run_steps("r").await.unwrap(), before_steps);
+    assert!(store.list_history(None, 10).await.unwrap().is_empty());
+    let expiry = now() + Duration::seconds(RUN_LEASE_SECS);
+    assert_eq!(before.lease_until, Some(run_ts(expiry)));
+    assert!(!store.reclaim_expired_run("r", "owner", expiry).await.unwrap());
+    let later = expiry + Duration::milliseconds(1);
+    assert!(store.reclaim_expired_run("r", "owner", later).await.unwrap());
+    let renewed = store.get_run("r").await.unwrap().unwrap();
+    assert_eq!(renewed.lease_owner, before.lease_owner);
+    assert_eq!(renewed.lease_until, Some(run_ts(later + Duration::seconds(RUN_LEASE_SECS))));
+    // Only publication checks the original claim snapshot. Completion follows the new claim.
+    let (fence, _) = store.fence_rule("rule").await.unwrap();
+    assert!(!fence.matches_task_intent(&before, binding).unwrap());
+    assert!(fence.matches_task_intent(&renewed, binding).unwrap());
+    fence.release().unwrap();
+    assert!(store.complete_step("r", "owner", 0, STEP_DONE, Some("task_id=t"), None,
+        settle(), later).await.unwrap());
+    drop(store);
+
+    let store = AutopilotStore::open(home.path()).unwrap();
+    let settled = store.get_run("r").await.unwrap().unwrap();
+    assert_eq!(settled.state, RUN_SETTLED);
+    assert_eq!(settled.outcome.as_deref(), Some("completed"));
+    assert!(settled.notice_pending && settled.lease_owner.is_none() && settled.lease_until.is_none());
+    let steps = store.list_run_steps("r").await.unwrap();
+    assert_eq!(steps[0].state, STEP_DONE);
+    assert_eq!(steps[0].finished_at, Some(run_ts(later)));
+    assert_eq!(steps[0].detail.as_deref(), Some("task_id=t"));
+    let rows = store.list_history(None, 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "run:r:step:0");
+    assert_eq!(rows[0].result, "step_done");
+    assert_eq!(rows[0].triggered_at, run_ts(later));
+    assert_eq!(rows[0].details, steps[0].detail);
+}
+
+#[tokio::test]
+async fn task_step_history_accepts_only_an_exact_existing_row() {
+    for field in ["exact", "rule_id", "rule_name", "triggered_at", "result", "details", "null"] {
+        let home = tempfile::tempdir().unwrap();
+        let store = AutopilotStore::open(home.path()).unwrap();
+        let (row, mut steps) = run("r", "rule", 2);
+        steps[0].step_type = "create_task".into();
+        assert_eq!(store.insert_run(&row, &steps, now()).await.unwrap(), RunInsertOutcome::Inserted);
+        assert!(store.claim_run("r", "owner", now()).await.unwrap());
+        assert!(store.mark_step_running("r", 0, "owner", now()).await.unwrap());
+        let before = store.get_run("r").await.unwrap();
+        let before_steps = store.list_run_steps("r").await.unwrap();
+        let mut prior = AutopilotHistoryRow {
+            id: "run:r:step:0".into(), rule_id: row.rule_id, rule_name: row.rule_name,
+            triggered_at: run_ts(now()), result: "step_done".into(), details: Some("task_id=t".into()),
+        };
+        match field {
+            "rule_id" => prior.rule_id = "other".into(),
+            "rule_name" => prior.rule_name = "other".into(),
+            "triggered_at" => prior.triggered_at = run_ts(now() - Duration::seconds(1)),
+            "result" => prior.result = "step_failed".into(),
+            "details" => prior.details = Some("task_id=other".into()),
+            "null" => prior.details = None,
+            _ => {}
+        }
+        store.append_step_history(&prior).await.unwrap();
+        let result = store.complete_step("r", "owner", 0, STEP_DONE, Some("task_id=t"), None,
+            RunNext::Continue { step_index: 1 }, now()).await;
+        if field == "exact" {
+            assert!(result.unwrap());
+            assert_eq!(store.get_run("r").await.unwrap().unwrap().step_index, 1);
+            assert_eq!(store.list_run_steps("r").await.unwrap()[0].state, STEP_DONE);
+        } else {
+            assert_eq!(result.unwrap_err(), "task step history mismatch");
+            assert_eq!(store.get_run("r").await.unwrap(), before);
+            assert_eq!(store.list_run_steps("r").await.unwrap(), before_steps);
+        }
+        let history = store.list_history(None, 10).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(serde_json::to_value(&history[0]).unwrap(), serde_json::to_value(&prior).unwrap());
+    }
+}
+
+#[tokio::test]
 async fn complete_step_checks_owner_waits_and_settles_terminally() {
     let home = tempfile::tempdir().unwrap();
     let store = AutopilotStore::open(home.path()).unwrap();
@@ -422,27 +545,41 @@ fn run_states_are_closed_and_timestamps_have_fixed_precision() {
 }
 
 #[tokio::test]
-async fn reset_running_step_requires_current_live_lease() {
+async fn recovering_queue_keeps_first_start_across_repeated_reclaims() {
     let home = tempfile::tempdir().unwrap();
     let store = AutopilotStore::open(home.path()).unwrap();
-    insert(&store, "r", 2).await;
+    let (mut row, mut steps) = run("r", "rule", 2);
+    row.gateway_origin = true;
+    steps[0].detail = Some("delegate_unstarted_v1".into());
+    store.insert_run(&row, &steps, now()).await.unwrap();
     assert!(store.claim_run("r", "old", now()).await.unwrap());
-    assert!(!store.reset_running_step("r", 0, "old", now()).await.unwrap());
+    let active = store.get_run("r").await.unwrap().unwrap();
+    {
+        let fence = store.writer_fence().await.unwrap();
+        assert!(!fence.running_queue_step(&active, "old", now(), None).unwrap());
+    }
     assert!(store.mark_step_running("r", 0, "old", now()).await.unwrap());
-    assert!(!store.reset_running_step("r", 0, "other", now()).await.unwrap());
-    assert!(!store.reset_running_step("r", 1, "old", now()).await.unwrap());
-    let later = now() + Duration::seconds(RUN_LEASE_SECS + 1);
-    assert!(!store.reset_running_step("r", 0, "old", later).await.unwrap());
-    assert!(store.reclaim_expired_run("r", "new", later).await.unwrap());
-    assert!(!store.reset_running_step("r", 0, "old", later).await.unwrap());
-    assert!(store.reset_running_step("r", 0, "new", later).await.unwrap());
-    let steps = store.list_run_steps("r").await.unwrap();
-    assert_eq!(steps[0].state, STEP_PENDING);
-    assert!(steps[0].started_at.is_none());
-    assert!(store.mark_step_running("r", 0, "new", later).await.unwrap());
-    assert!(store.complete_step("r", "new", 0, STEP_DONE, None, None,
-        RunNext::Continue { step_index: 1 }, later).await.unwrap());
-    assert!(!store.reset_running_step("r", 0, "new", later).await.unwrap());
+    drop(store);
+    for (i, owner) in [(1, "second"), (2, "third")] {
+        let store = AutopilotStore::open(home.path()).unwrap();
+        let later = now() + Duration::seconds(i * (RUN_LEASE_SECS + 1));
+        assert!(store.reclaim_expired_run("r", owner, later).await.unwrap());
+        let current = store.get_run("r").await.unwrap().unwrap();
+        let fence = store.writer_fence().await.unwrap();
+        assert!(!fence.running_queue_step(&active, "old", later, None).unwrap());
+        assert!(!fence.running_queue_step(&current, "other", later, None).unwrap());
+        assert!(!fence.running_queue_step(&current, owner, later, Some("unexpected")).unwrap());
+        assert!(!fence.running_queue_step(&current, owner, later + Duration::seconds(61), None).unwrap());
+        assert!(fence.running_queue_step(&current, owner, later, None).unwrap());
+        fence.release().unwrap();
+        assert!(!store.defer_paused_step(&current, owner, later).await.unwrap());
+        assert!(!store.mark_step_running("r", 0, owner, later).await.unwrap());
+        let steps = store.list_run_steps("r").await.unwrap();
+        assert_eq!(steps[0].state, STEP_RUNNING);
+        assert_eq!(steps[0].started_at.as_deref(), Some(run_ts(now()).as_str()));
+        assert!(steps[0].detail.is_none());
+        assert!(store.list_paused_runs(later, 20).await.unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

@@ -285,6 +285,8 @@ impl ExecutionBackend for LocalBackend {
                 tokio::time::timeout(Duration::from_millis(policy.timeouts.startup_ms), input)
                     .await.map_err(|_| BackendError::Timeout)??
             };
+            // Run outside the registry mutex. No async preparation remains before native spawn.
+            if let Some(check) = crate::command::capture_native_spawn_check() { check()?; }
             let mut runs = self.runs.lock().map_err(|_| BackendError::Unavailable)?;
             let entry = runs.get_mut(&run.0).ok_or(BackendError::NotFound)?;
             if entry.outcome.borrow().is_some() || Instant::now() >= deadline {

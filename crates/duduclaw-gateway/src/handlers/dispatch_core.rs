@@ -571,6 +571,10 @@ impl MethodHandler {
                 require_admin!();
                 boxed_frame(|| self.handle_channels_config_get(params)).await
             }
+            "channels.route_upgrade_preview" => {
+                require_admin!();
+                boxed_frame(|| self.handle_route_upgrade_preview()).await
+            }
             "channels.config_set" => {
                 require_admin!();
                 boxed_frame(|| self.handle_channels_config_set(params, ctx)).await

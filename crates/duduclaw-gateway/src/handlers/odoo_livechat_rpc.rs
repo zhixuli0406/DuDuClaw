@@ -134,6 +134,9 @@ impl MethodHandler {
             None
         };
         table.insert(livechat::SECTION.into(), toml::Value::Table(section));
+        if cfg.enabled && let Err(reason) = crate::odoo_livechat::legacy_connection(&table) {
+            return WsFrame::error_response("", reason);
+        }
 
         if let Err(e) = commit_table_locked(&path, content_hash(&text), &table).await {
             return WsFrame::error_response("", &e);
@@ -142,7 +145,7 @@ impl MethodHandler {
             "odoo_livechat saved (enabled={}, rules={}, default_agent={})",
             cfg.enabled,
             cfg.audience_rules.len(),
-            if cfg.default_agent.is_empty() { "(main)" } else { &cfg.default_agent }
+            if cfg.default_agent.is_empty() { "(unrouted)" } else { &cfg.default_agent }
         )];
         changes.extend(key_change.map(String::from));
         duduclaw_security::audit::log_config_changed(
@@ -183,7 +186,10 @@ impl MethodHandler {
     /// internal users. Read-only: it never changes the bot's presence.
     pub(crate) async fn handle_odoo_livechat_test(&self, params: Value) -> WsFrame {
         let table = self.read_config_table(&self.home_dir.join("config.toml")).await;
-        let odoo_cfg = OdooConfig::from_toml(&table);
+        let (odoo_cfg, company_legacy) = match crate::odoo_livechat::legacy_connection(&table) {
+            Ok(config) => config,
+            Err(reason) => return WsFrame::error_response("", reason),
+        };
         if !odoo_cfg.is_configured() {
             return WsFrame::error_response("", "請先在上方完成 Odoo 連線設定");
         }
@@ -200,6 +206,9 @@ impl MethodHandler {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !super::config_commit::is_secret_placeholder(s))
             .map(String::from);
+        if !company_legacy && username != saved.bot_username.trim() {
+            return WsFrame::error_response("", "請使用已設定的舊版線上客服帳號。");
+        }
 
         let (cfg, credential) = if username.is_empty() {
             match crate::odoo_events::resolve_credential(&self.home_dir).await {

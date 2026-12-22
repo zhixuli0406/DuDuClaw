@@ -99,7 +99,9 @@ async fn an_unknown_sender_on_every_messaging_channel_gets_the_neutral_line() {
     ] {
         let session = format!("{channel}:chat-1");
         let reply = reply_as(&ctx, None, &session, "sender-1").await;
-        assert_eq!(reply, ZH_TW_PUBLIC, "{channel}");
+        assert_eq!(reply, crate::channel_routes::SETUP_NOTICE, "{channel}");
+        assert_ne!(reply, NO_RESPONDER_TEXT, "{channel}: no internal setup detail");
+        assert!(ctx.session_manager.session_agent(&session).await.unwrap().is_none());
     }
     assert_eq!(spy.counts(), [0, 0]);
 }
@@ -114,12 +116,21 @@ async fn only_a_verified_company_member_on_a_messaging_channel_gets_the_staff_se
     db.bind_channel_identity(&member.id, "telegram", "tg-unverified", false).unwrap();
     let ctx = test_ctx(dir.path());
     let spy = NoImplicitCloud::at(dir.path());
-    assert_eq!(reply_as(&ctx, None, "telegram:chat-2", "tg-staff").await, NO_RESPONDER_TEXT);
-    for sender in ["tg-unverified", "tg-stranger", ""] {
-        assert_eq!(reply_as(&ctx, None, "telegram:chat-2", sender).await, ZH_TW_PUBLIC, "{sender:?}");
+    // A verified company member still needs an account/conversation/employee
+    // route. Unverified senders and another channel get the same fixed line.
+    for (session, sender) in [
+        ("telegram:chat-2", "tg-staff"),
+        ("telegram:chat-2", "tg-unverified"),
+        ("telegram:chat-2", "tg-stranger"),
+        ("telegram:chat-2", ""),
+        ("line:chat-2", "tg-staff"),
+    ] {
+        let reply = reply_as(&ctx, None, session, sender).await;
+        assert_eq!(reply, crate::channel_routes::SETUP_NOTICE, "{session}, {sender:?}");
+        assert_ne!(reply, NO_RESPONDER_TEXT);
+        assert!(ctx.session_manager.session_agent(session).await.unwrap().is_none());
     }
-    // A verified identity on another channel does not carry over.
-    assert_eq!(reply_as(&ctx, None, "line:chat-2", "tg-staff").await, ZH_TW_PUBLIC);
+    super::super::entry_gate_test_helpers::assert_no_saved_attachments(dir.path());
     assert_eq!(spy.counts(), [0, 0]);
 }
 
@@ -131,6 +142,17 @@ async fn an_install_with_a_main_employee_still_reaches_the_model_turn() {
     );
     let ctx = test_ctx(dir.path());
     ctx.registry.write().await.scan().await.unwrap();
+    let session = "telegram:42";
+    let account = "main-fixture-bot";
+    assert_eq!(reply_as(&ctx, None, session, "42").await, crate::channel_routes::SETUP_NOTICE);
+    assert!(ctx.session_manager.session_agent(session).await.unwrap().is_none());
+    super::super::entry_gate_test_helpers::bind_fixture_channel_route(
+        dir.path(), "telegram", account, session, "42", "dudu",
+    );
+    let route = crate::channel_routes::admit(&ctx, "telegram", account, session, "42").await.unwrap();
+    assert!(route.matches("telegram", account, session, "42"));
+    assert!(route.current(&ctx).await);
+    assert_eq!(route.agent(), "dudu");
     // The e2e seam stands in for the model turn after the employee resolved.
     crate::agent_channels::e2e_seam::arm(dir.path());
     // (A signed-in dashboard account is left out: its own ACL check on the
@@ -139,7 +161,8 @@ async fn an_install_with_a_main_employee_still_reaches_the_model_turn() {
         (None, "telegram:42"),
         (Some("widget-visitor:abc"), "webchat:conn-5"),
     ] {
-        let reply = reply_as(&ctx, principal, session, "42").await;
+        let scope = principal.is_none().then(|| route.clone());
+        let reply = crate::channel_routes::scope(scope, reply_as(&ctx, principal, session, "42")).await;
         assert!(reply.starts_with("OWN_BOT_REPLY agent=dudu"), "{session}: {reply}");
     }
 }

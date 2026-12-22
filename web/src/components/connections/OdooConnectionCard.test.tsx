@@ -34,14 +34,20 @@ beforeEach(() => {
   });
 });
 
-it('shows only administrator configuration when the switch is off', async () => {
+it('hides personal credentials but keeps assignment consent when the switch is off', async () => {
   vi.spyOn(api.myOdoo, 'status').mockResolvedValue({ ...connected, member_credentials_enabled: false });
+  const list = vi.spyOn(api.myOdoo, 'assignmentList').mockResolvedValue([]);
   mount();
   expect(await screen.findByText('由管理員設定')).toBeInTheDocument();
   expect(screen.getByText('公司目前由管理員設定 AI 員工使用的 Odoo 帳號，同仁不需要自己填。')).toBeInTheDocument();
   expect(screen.queryByLabelText('API 金鑰')).not.toBeInTheDocument();
-  expect(screen.queryByRole('button')).not.toBeInTheDocument();
+  expect(screen.queryByLabelText('Odoo 登入名')).not.toBeInTheDocument();
   expect(screen.queryByText(connected.login!)).not.toBeInTheDocument();
+  const consent = screen.getByRole('button', { name: '指派授權' });
+  expect(screen.getAllByRole('button')).toEqual([consent]);
+  fireEvent.click(consent);
+  expect(await screen.findByText('目前沒有待確認或已授權的規則。')).toBeInTheDocument();
+  expect(list).toHaveBeenCalledOnce();
 });
 it('shows the form and company server without exposing the database', async () => {
   mount();

@@ -118,7 +118,7 @@ jobs:
         # usable system copy. openssl-src needs perl + make (macOS) or perl + nmake +
         # NASM (Windows MSVC); all are preinstalled on GitHub-hosted runners, and the
         # Windows build already vendored OpenSSL via duduclaw-auth, so no extra env.
-        run: cargo build --release --target ${{ matrix.target }} -p duduclaw-cli -p duduclaw-gateway --features duduclaw-gateway/dashboard,duduclaw-gateway/desktop,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl
+        run: cargo build --release --target ${{ matrix.target }} -p duduclaw-cli -p duduclaw-gateway --features duduclaw-gateway/dashboard,duduclaw-gateway/desktop,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl,duduclaw-gateway/managed-webhook-keychain
 
       - name: Check binary is portable (macOS)
         if: runner.os == 'macOS'
@@ -575,7 +575,7 @@ jobs:
             --pattern 'duduclaw-*.tar.gz*' --pattern 'duduclaw-*.zip*'
 
       - name: Prepare and publish npm packages
-        if: env.HAS_TOKEN == 'true'
+        if: env.HAS_TOKEN == 'true' || needs.delivery-gate.outputs.asset_guard_tag != ''
         env:
           HAS_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -606,6 +606,12 @@ jobs:
           pip install build
           python -m build
 
+      - name: Check existing PyPI distributions against the build
+        if: needs.delivery-gate.outputs.asset_guard_tag != ''
+        env:
+          RELEASE_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}
+        run: python3 -I -B scripts/verify_pypi_release.py "${RELEASE_TAG#v}" dist before
+
       - name: Publish to PyPI (Trusted Publisher)
         if: env.HAS_PYPI == 'true'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1
@@ -623,6 +629,12 @@ jobs:
           skip-existing: true
         env:
           HAS_TOKEN: ${{ secrets.PYPI_TOKEN != '' }}
+
+      - name: Verify the published PyPI distributions
+        if: needs.delivery-gate.outputs.asset_guard_tag != ''
+        env:
+          RELEASE_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}
+        run: python3 -I -B scripts/verify_pypi_release.py "${RELEASE_TAG#v}" dist after
 
     env:
       HAS_PYPI: ${{ vars.PYPI_TRUSTED_PUBLISHER == 'true' }}

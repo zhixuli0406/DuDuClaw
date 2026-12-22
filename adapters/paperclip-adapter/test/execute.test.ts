@@ -1,6 +1,7 @@
+import type { ExecFileException, ExecFileOptionsWithStringEncoding, SpawnOptions } from "node:child_process";
 import { chmodSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import { createServerAdapter } from "../src/server/index.js";
 import {
@@ -15,8 +16,45 @@ import type { AdapterExecutionContext } from "../src/types.js";
 
 const FAKE_BIN = fileURLToPath(new URL("./fixtures/fake-duduclaw.mjs", import.meta.url));
 
+vi.mock("node:child_process", async (importOriginal) => {
+  const childProcess = await importOriginal<typeof import("node:child_process")>();
+  if (process.platform !== "win32") {
+    return childProcess;
+  }
+
+  // Windows does not execute the fixture's shebang. Only launch that fixture
+  // through Node, keeping real subprocess I/O and missing-binary failures.
+  const { fileURLToPath } = await import("node:url");
+  const fixture = fileURLToPath(new URL("./fixtures/fake-duduclaw.mjs", import.meta.url));
+
+  function command(file: string, args: readonly string[]) {
+    return file === fixture
+      ? { file: process.execPath, args: [file, ...args] }
+      : { file, args };
+  }
+
+  return {
+    ...childProcess,
+    spawn(file: string, args: readonly string[], options: SpawnOptions) {
+      const target = command(file, args);
+      return childProcess.spawn(target.file, target.args, options);
+    },
+    execFile(
+      file: string,
+      args: readonly string[],
+      options: ExecFileOptionsWithStringEncoding,
+      callback: (error: ExecFileException | null, stdout: string, stderr: string) => void,
+    ) {
+      const target = command(file, args);
+      return childProcess.execFile(target.file, target.args, options, callback);
+    },
+  };
+});
+
 beforeAll(() => {
-  chmodSync(FAKE_BIN, 0o755);
+  if (process.platform !== "win32") {
+    chmodSync(FAKE_BIN, 0o755);
+  }
 });
 
 function makeCtx(

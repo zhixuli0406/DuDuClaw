@@ -92,9 +92,9 @@ async fn write(conn: &OdooConnector, call: &Writeback) -> std::result::Result<Va
     conn.call_kw(&call.model, call.method, vec![json!([call.res_id])], call.kwargs.clone()).await
 }
 
-pub(crate) fn odoo_writeback_precheck(home: &Path, agent: &str, tool: &str, params: &Value)
-    -> std::result::Result<(), String> {
-    ToolPolicy::load(home, agent)?.check_call(tool, params, None)?;
+pub(crate) fn odoo_writeback_precheck(home: &Path, agent: &str, tool: &str, params: &Value,
+    protocol: duduclaw_odoo::rpc::Protocol) -> std::result::Result<(), String> {
+    ToolPolicy::load(home, agent)?.check_call_for(tool, params, None, Some(protocol))?;
     parse(tool, params, false)?;
     Ok(())
 }
@@ -129,7 +129,7 @@ pub(super) async fn handle_actor(
         },
     };
     let result = async {
-        policy.check_call(tool, params, decision.as_ref())?;
+        policy.check_connected_call(tool, params, decision.as_ref(), &conn)?;
         let call = parse(tool, params, follows(decision.as_ref()))?;
         write(&conn, &call).await
     }.await;

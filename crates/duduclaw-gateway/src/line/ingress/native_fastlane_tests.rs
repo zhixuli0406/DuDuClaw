@@ -126,6 +126,14 @@ async fn signed_line_same_chat_confirmation_bypasses_waiting_cu_fifo_and_shares_
     for postback in [false, true] {
         let provider = TestChannelProvider::start().await;
         let (fixture, state) = line_fixture(&provider).await;
+        super::f2_tests::bind_ingress_fixture(fixture.home.path(), "line-bot-A", "human-1", "group-1", "alice");
+        // Keep the verified route and use an approver role for this approval case.
+        {
+            let users = duduclaw_auth::UserDb::new(&fixture.home.path().join("users.db")).unwrap();
+            let approver = users.find_verified_user_id_by_channel("line", "human-1")
+                .unwrap().unwrap();
+            users.update_user(&approver, None, Some(duduclaw_auth::UserRole::Manager), None).unwrap();
+        }
         let _cu = install_named_job(
             &provider.token,
             "run cu",
@@ -326,11 +334,19 @@ async fn signed_line_same_chat_confirmation_bypasses_waiting_cu_fifo_and_shares_
             assert!(row.payload.is_none());
             let handler =
                 crate::handlers::MethodHandler::new(fixture.home.path().to_path_buf()).await;
+            let users = duduclaw_auth::UserDb::new(&fixture.home.path().join("users.db")).unwrap();
+            let admin = users.create_user(
+                "line-inspect@example.test",
+                "Ingress operator",
+                "Synthetic-Inspect-23456",
+                duduclaw_auth::UserRole::Admin,
+            ).unwrap();
+            let admin_context = users.live_user_context(&admin.id).unwrap().unwrap();
             let frame = handler
                 .handle(
                     "channel_ingress.inspect",
                     serde_json::json!({"ingress_id":row.id}),
-                    &duduclaw_auth::UserContext::admin_fallback(),
+                    &admin_context,
                 )
                 .await;
             let crate::protocol::WsFrame::Response {
@@ -478,6 +494,7 @@ async fn signed_line_native_and_text_decisions_refuse_removed_group_or_blocked_u
         for native in [false, true] {
             let provider = TestChannelProvider::start().await;
             let (fixture, state) = line_fixture(&provider).await;
+            super::f2_tests::bind_ingress_fixture(fixture.home.path(), "line-bot-A", "human-1", "group-1", "alice");
             let _job = install_named_job(
                 &provider.token,
                 "run cu",

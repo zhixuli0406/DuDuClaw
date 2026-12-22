@@ -1,7 +1,7 @@
 //! Shared company destination validation and member credential fingerprint.
 use std::path::Path;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use duduclaw_odoo::rpc::{Protocol, json2};
 
 pub(crate) use duduclaw_odoo::access_policy::MEMBER_CREDENTIALS_OFF;
 
@@ -24,12 +24,22 @@ struct ServerFields {
     #[serde(default)] db: String,
     #[serde(default)] allow_private_network: bool,
 }
+pub(crate) fn protocol_from_document(doc: &toml::Value) -> Result<Protocol, String> {
+    match doc.get("odoo").and_then(|section| section.get("protocol")) {
+        None => Ok(Protocol::JsonRpc),
+        Some(value) => value.as_str().ok_or_else(|| CONFIG.to_owned())?
+            .parse::<Protocol>().map_err(|_| CONFIG.to_owned()),
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Server {
     pub(crate) url: String,
     pub(crate) db: String,
     pub(crate) destination: String,
     pub(crate) fp: String,
     pub(crate) allow_private: bool,
+    pub(crate) json2: bool,
 }
 pub(crate) fn company_server(home: &Path) -> Result<Option<Server>, String> {
     let text = std::fs::read_to_string(home.join("config.toml")).map_err(|_| CONFIG.to_owned())?;
@@ -42,6 +52,7 @@ pub(crate) fn company_server_from_document(doc: &toml::Value) -> Result<Option<S
     let Some(section) = doc.get("odoo") else { return Ok(None); };
     let fields: ServerFields = section.clone().try_into().map_err(|_| CONFIG.to_owned())?;
     if fields.url.is_empty() && fields.db.is_empty() { return Ok(None); }
+    let protocol = protocol_from_document(doc)?;
     if fields.url != fields.url.trim() || !duduclaw_odoo::url_guard::is_valid_odoo_db(&fields.db) {
         return Err(CONFIG.into());
     }
@@ -52,7 +63,9 @@ pub(crate) fn company_server_from_document(doc: &toml::Value) -> Result<Option<S
     // the effective port and base path so same-host changes remain visible.
     let destination = format!("{}://{}:{}{}", parsed.scheme(), parsed.host_str().ok_or(CONFIG)?,
         parsed.port_or_known_default().ok_or(CONFIG)?, parsed.path());
-    let fp = format!("{:x}", Sha256::digest(format!("{}|{}", fields.url, fields.db).as_bytes()));
-    Ok(Some(Server { url: fields.url, db: fields.db, destination, fp, allow_private: fields.allow_private_network }))
+    let json2 = protocol == Protocol::Json2;
+    let fp = json2::server_fingerprint(&fields.url, &fields.db, json2);
+    Ok(Some(Server { url: fields.url, db: fields.db, destination, fp,
+        allow_private: fields.allow_private_network, json2 }))
 }
 

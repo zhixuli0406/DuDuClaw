@@ -19,6 +19,7 @@ use crate::channel_reply::{
     set_channel_connected,
 };
 use crate::channel_settings::keys;
+use crate::isolation_http::LiveRequest;
 
 const SLACK_API: &str = "https://slack.com/api";
 
@@ -390,6 +391,23 @@ async fn run_socket_mode(
                         {
                             continue;
                         }
+                        let admission = event_admission(ctx, &payload, decision_account.as_ref(), agent_name).await;
+                        if admission.is_none() {
+                            let event = &payload["event"];
+                            let text = strip_bot_mention(event["text"].as_str().unwrap_or(""));
+                            if decision_account.as_ref().is_some_and(|account| account.matches(&payload))
+                                && (crate::channel_routes::control(&text) || (event["thread_ts"].is_string()
+                                    && crate::decision_text::parse_decision_verb(&text).is_some())
+                                    || event["channel_type"] == "im"
+                                    || (!bot_user_id.is_empty() && event["text"].as_str().is_some_and(|text| text.contains(&format!("<@{bot_user_id}>")))))
+                            {
+                                crate::channel_routes::scope(None, handle_event(
+                                    &payload, bot_token, &bot_user_id, &quote_team_id, ctx, &http,
+                                    agent_name, decision_account.as_ref(),
+                                )).await;
+                            }
+                            continue;
+                        }
                         let key = slack_execution_key(&payload, decision_account.as_ref());
                         let busy_payload = payload.clone();
                         let busy_http = http.clone();
@@ -405,7 +423,7 @@ async fn run_socket_mode(
                         let account = decision_account.clone();
                         if executor
                             .try_submit(key, async move {
-                                handle_event(
+                                crate::channel_routes::scope(admission, handle_event(
                                     &payload,
                                     &token,
                                     &bot_user,
@@ -414,8 +432,7 @@ async fn run_socket_mode(
                                     &http,
                                     agent.as_deref(),
                                     account.as_ref(),
-                                )
-                                .await;
+                                )).await;
                             })
                             .is_err()
                         {
@@ -436,6 +453,16 @@ async fn run_socket_mode(
                 }
                 "slash_commands" => {
                     if let Some(payload) = envelope.payload {
+                        let admission = if payload["command"] == "/ask" {
+                            let route = slash_admission(ctx, &payload, decision_account.as_ref(), agent_name).await;
+                            if route.is_none() {
+                                crate::channel_routes::scope(None, handle_slash_command_envelope(
+                                    payload, ctx, &http, agent_name, decision_account.as_ref(),
+                                )).await;
+                                continue;
+                            }
+                            route
+                        } else { None };
                         let key = slack_execution_key(&payload, decision_account.as_ref());
                         let busy_payload = payload.clone();
                         let busy_http = http.clone();
@@ -445,15 +472,16 @@ async fn run_socket_mode(
                         let ctx = ctx.clone();
                         let http = http.clone();
                         let agent = agent_name.map(str::to_owned);
+                        let slash_account = decision_account.clone();
                         if executor
                             .try_submit(key, async move {
-                                handle_slash_command_envelope(
+                                crate::channel_routes::scope(admission, handle_slash_command_envelope(
                                     payload,
                                     &ctx,
                                     &http,
                                     agent.as_deref(),
-                                )
-                                .await;
+                                    slash_account.as_ref(),
+                                )).await;
                             })
                             .is_err()
                         {
@@ -683,6 +711,30 @@ async fn slack_thread_quote(payload: &serde_json::Value, token: &str, bot_user: 
         receipt_id: serde_json::json!([team, channel, thread, thread]).to_string(), row: Some(row), unavailable: false })
 }
 
+async fn event_admission(
+    ctx: &ReplyContext,
+    payload: &serde_json::Value,
+    account: Option<&SlackDecisionAccount>,
+    agent: Option<&str>,
+) -> Option<crate::channel_routes::InboundRoute> {
+    let account = account.filter(|account| account.matches(payload))?;
+    let event = payload.get("event")?;
+    if event["type"] != "message" || event.get("bot_id").is_some() || event.get("subtype").is_some() {
+        return None;
+    }
+    let channel = event.get("channel")?.as_str()?;
+    let user = event.get("user")?.as_str()?;
+    let session = match event["thread_ts"].as_str() {
+        Some(thread) if slack_quote_ts(thread) => format!("slack:thread:{channel}:{thread}"),
+        Some(_) => return None,
+        None if event["channel_type"] == "im" => format!("slack:{user}"),
+        None => format!("slack:group:{channel}"),
+    };
+    crate::channel_routes::admit(ctx, "slack", &account.account_id, &session, user)
+        .await.filter(|route| agent.is_none_or(|selected| selected == route.agent()))
+        .map(|route| route.with_provider_event(event["ts"].as_str().map(str::to_owned)))
+}
+
 async fn handle_event(
     payload: &serde_json::Value,
     bot_token: &str,
@@ -758,7 +810,7 @@ async fn handle_event(
         return;
     }
 
-    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(ctx, slack_context_group(event), "slack", "global", channel, thread_ts.as_deref(), ts, user, user, if raw_text.is_empty() { "[附件]" } else { raw_text }).await;
+
 
     // WP1.6 (ecosystem): a threaded reply under a decision card carrying a
     // bare verb (「同意」/「拒絕」…) is a button press — the thread parent IS
@@ -767,37 +819,38 @@ async fn handle_event(
     // press; non-verb replies fall through to normal chat.
     if let Some(parent_ts) = thread_ts.as_deref() {
         if !text.is_empty() {
+            let decision_context = crate::approval::DecisionContext {
+                channel: "slack".into(),
+                account_id: decision_account.filter(|a| a.matches(payload))
+                    .map(|a| a.account_id.clone()).unwrap_or_default(),
+                conversation_id: channel.into(),
+                principal_id: user.into(),
+            };
+            let decision_session = if is_dm {
+                format!("slack:{user}")
+            } else {
+                format!("slack:group:{channel}")
+            };
+            let scope = crate::decision_notify::DecisionAccessScope {
+                channel_id: (!is_dm).then_some(channel),
+                guild_id: None,
+                session_id: Some(&decision_session),
+            };
             if let Some(outcome) = crate::decision_text::route_verified_text_reply(
                 ctx,
-                &crate::approval::DecisionContext {
-                    channel: "slack".into(),
-                    account_id: decision_account.filter(|a| a.matches(payload)).map(|a| a.account_id.clone()).unwrap_or_default(),
-                    conversation_id: channel.into(), principal_id: user.into(),
-                },
+                &decision_context,
                 &crate::approval::chat_admin::press::PressOrigin {
                     message_id: Some(parent_ts.into()), private: is_dm,
                     account: crate::chat_link_intercept::account_label("slack", agent_name), dm: channel.into(),
                 },
-                crate::decision_notify::DecisionAccessScope {
-                    channel_id: (!is_dm).then_some(channel), guild_id: None,
-                    session_id: Some(&if is_dm { format!("slack:{user}") } else { format!("slack:group:{channel}") }),
-                },
+                scope,
                 text,
             )
             .await
             {
-                let ack = match outcome {
-                    Ok(m) => m,
-                    Err(e) => format!("⚠ {e}"),
-                };
-                // `slack_inbound_url` is `{SLACK_API}/chat.postMessage` in a
-                // build; tests route it to the local provider (F4).
-                let _ = http
-                    .post(slack_inbound_url(bot_token, "chat.postMessage"))
-                    .header("Authorization", format!("Bearer {bot_token}"))
-                    .json(&json!({ "channel": channel, "thread_ts": parent_ts, "text": ack }))
-                    .send()
-                    .await;
+                send_slack_decision_thread_ack(
+                    ctx, &decision_context, scope, http, bot_token, parent_ts, outcome,
+                ).await;
                 return;
             }
         }
@@ -820,14 +873,37 @@ async fn handle_event(
         return;
     }
 
+    let base_session = if is_dm { format!("slack:{user}") } else { format!("slack:group:{channel}") };
+    let session_id = match thread_ts.as_deref() {
+        Some(thread) if slack_quote_ts(thread) => format!("slack:thread:{channel}:{thread}"),
+        Some(_) => return,
+        None => base_session.clone(),
+    };
+    let admission = match crate::channel_routes::scoped_route() {
+        Some(Some(route)) if decision_account.filter(|account| account.matches(payload)).is_some_and(|account| route.matches("slack", &account.account_id, &session_id, user)) && route.current(ctx).await => Some(route),
+        Some(_) => None,
+        None => event_admission(ctx, payload, decision_account, agent_name).await,
+    };
+    if admission.is_none() && !crate::channel_routes::control(text) {
+        if (is_dm || was_mentioned) && decision_account.is_some_and(|account| account.matches(payload))
+            && crate::channel_routes::setup_notice(ctx, &session_id, user).await
+        {
+            send_message(http, bot_token, channel, crate::channel_routes::SETUP_NOTICE, thread_ts.as_deref().or(Some(ts))).await;
+        }
+        return;
+    }
+
     info!("📩 Slack [{user}]: {}", truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 80));
 
-    let drop_files = if has_files {
-        let session = if is_dm { format!("slack:{user}") } else { format!("slack:group:{channel}") };
-        match crate::channel_reply::attachment_gate::check(
-            ctx, &session, &session, user, text, agent_name, None,
+    let drop_files = if admission.is_none() { true } else if has_files {
+        match crate::channel_reply::attachment_gate::check_with_route(
+            ctx, &base_session, &session_id, user, text, admission.as_ref().map(|route| route.agent()), None, admission.as_ref(),
         ).await {
-            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => false,
+            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {
+                let Some(route) = &admission else { return; };
+                if !route.prepare_session(ctx, &session_id).await { return; }
+                false
+            },
             crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles
             | crate::channel_reply::attachment_gate::AttachmentEntry::DropFilesAndContinue(_) => true,
             crate::channel_reply::attachment_gate::AttachmentEntry::Refuse(reply) => {
@@ -837,36 +913,27 @@ async fn handle_event(
         }
     } else { false };
 
-    // Add thinking emoji reaction
-    let _ = http
-        .post(slack_inbound_url(bot_token, "reactions.add"))
-        .header("Authorization", format!("Bearer {bot_token}"))
-        .json(&json!({ "channel": channel, "name": "hourglass_flowing_sand", "timestamp": ts }))
-        .send()
-        .await;
-
     // Chat commands
     if crate::chat_commands::is_command(text) {
         if let Some(cmd) = crate::chat_commands::parse_command(text, None) {
             // MUST be the same session id the AI reply path below computes —
             // `slack:{channel}` targeted a ghost session for DMs (reply path
             // uses `slack:{user}`) and for groups (`slack:group:{channel}`).
-            let session_id = if is_dm {
-                format!("slack:{user}")
-            } else {
-                format!("slack:group:{channel}")
-            };
             // Central access gate (pairing / allowlist / blocklist) — same
             // enforcement the AI path applies; commands must not bypass it.
-            if let Some(gate_reply) = crate::channel_reply::check_command_access_gate(
+            use crate::channel_reply::CommandAccessGateOutcome::*;
+            let principal = crate::ccr_runtime::reply_principal_for_sender(user);
+            match crate::channel_reply::check_command_access_gate_typed(
                 ctx,
                 &session_id,
-                crate::ccr_runtime::reply_principal_for_sender(user),
+                principal,
                 text,
             )
             .await
             {
-                if !gate_reply.is_empty() {
+                Allow => {}
+                Silent => return,
+                FixedPrompt(gate_reply) => {
                     send_message(
                         http,
                         bot_token,
@@ -875,16 +942,41 @@ async fn handle_event(
                         thread_ts.as_deref().or(Some(ts)),
                     )
                     .await;
+                    return;
                 }
-                remove_reaction_add_done(http, bot_token, channel, ts).await;
-                return; // blocked users are silently ignored (empty reply)
+                pairing @ (PairingApproved(_) | PairingRejected(_)) => {
+                    let Some(account) = decision_account.filter(|account| account.matches(payload))
+                    else {
+                        return;
+                    };
+                    let context = account.decision_context(channel, principal);
+                    let Some((access, reply)) = SlackPairingReplyAccess::for_outcome(
+                        ctx,
+                        admission,
+                        context,
+                        session_id,
+                        !is_dm,
+                        pairing,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    crate::channel_routes::check_transport(
+                        access,
+                        send_message(
+                            http,
+                            bot_token,
+                            channel,
+                            &reply,
+                            thread_ts.as_deref().or(Some(ts)),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
             }
-            let agent_id = {
-                let reg = ctx.registry.read().await;
-                reg.main_agent()
-                    .map(|a| a.config.agent.name.clone())
-                    .unwrap_or_default()
-            };
+            let agent_id = admission.as_ref().map(|route| route.agent()).unwrap_or_default().to_string();
             // Real per-channel admin status (fail-closed) — never hardcoded.
             let is_admin =
                 crate::channel_reply::is_channel_admin(ctx, "slack", &[user, &session_id]).await;
@@ -899,58 +991,85 @@ async fn handle_event(
                 if !refusal.is_empty() {
                     send_message(http, bot_token, channel, &refusal, thread_ts.as_deref().or(Some(ts))).await;
                 }
-                remove_reaction_add_done(http, bot_token, channel, ts).await;
                 return;
             }
             // A channel's session is shared by its members: only a verified
             // Admin/Manager may clear it (a DM resets its own as before).
-            let reply = match crate::chat_commands::shared_reset_refusal(
+            if let Some(refusal) = crate::chat_commands::shared_reset_refusal(
                 &ctx.home_dir,
                 "slack",
                 user,
                 !is_dm,
                 &cmd,
             ) {
-                Some(refusal) => refusal.to_string(),
-                None => {
-                    crate::chat_commands::handle_command_with_caller(
-                        &cmd,
-                        ctx,
-                        &session_id,
-                        &agent_id,
-                        is_admin,
-                        &caller,
-                    )
-                    .await
-                }
+                send_message(
+                    http,
+                    bot_token,
+                    channel,
+                    refusal,
+                    thread_ts.as_deref().or(Some(ts)),
+                )
+                .await;
+                return;
+            }
+            let Some(account) = decision_account.filter(|account| account.matches(payload)) else {
+                return;
             };
-            send_message(
-                http,
-                bot_token,
-                channel,
-                &reply,
-                thread_ts.as_deref().or(Some(ts)),
+            let reply = crate::chat_commands::handle_command_with_caller(
+                &cmd,
+                ctx,
+                &session_id,
+                &agent_id,
+                is_admin,
+                &caller,
             )
             .await;
-            remove_reaction_add_done(http, bot_token, channel, ts).await;
+            if reply.is_empty() {
+                return;
+            }
+            let access = Arc::new(SlackCommandReplyAccess {
+                ctx: ctx.clone(),
+                route: admission,
+                context: crate::approval::DecisionContext {
+                    channel: "slack".into(),
+                    account_id: account.account_id.clone(),
+                    conversation_id: channel.into(),
+                    principal_id: crate::ccr_runtime::reply_principal_for_sender(user).into(),
+                },
+                session: session_id,
+                sender: user.into(),
+                shared: !is_dm,
+                was_admin: is_admin,
+                clears_history: crate::chat_commands::clears_conversation(&cmd),
+            });
+            crate::channel_routes::check_transport(
+                access,
+                send_message(
+                    http,
+                    bot_token,
+                    channel,
+                    &reply,
+                    thread_ts.as_deref().or(Some(ts)),
+                ),
+            )
+            .await;
             return;
         }
     }
 
     // Build AI reply
-    let session_id = if is_dm {
-        format!("slack:{user}")
-    } else {
-        format!("slack:group:{channel}")
-    };
 
     // AI-app "is thinking…" status (auto-clears when the app replies;
     // fails soft on workspaces without the assistant feature).
-    let status_guard = crate::channel_typing::slack_status(
+    let turn_status = crate::channel_routes::TurnStatus::new(
+        ctx.clone(), admission.clone(), &session_id, user, None,
+    ).await;
+    let status_guard = crate::channel_typing::routed_slack_status(
         http.clone(),
         bot_token.to_string(),
         channel.to_string(),
         thread_ts.clone().unwrap_or_else(|| ts.to_string()),
+        turn_status.clone(),
     );
 
     // Progress callback — post interim status into the thread, edit-in-place
@@ -959,14 +1078,19 @@ async fn handle_event(
     let progress_token = bot_token.to_string();
     let progress_channel = channel.to_string();
     let progress_thread = thread_ts.clone().unwrap_or_else(|| ts.to_string());
-    let progress_msg_ts: Arc<tokio::sync::Mutex<Option<String>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
-    let progress_msg_cleanup = progress_msg_ts.clone();
+    #[derive(Default)]
+    struct ProgressMessage {
+        id: Option<String>,
+        finished: bool,
+    }
+    let progress_message = Arc::new(tokio::sync::Mutex::new(ProgressMessage::default()));
+    let progress_message_cleanup = progress_message.clone();
     let last_progress = Arc::new(std::sync::Mutex::new(
         std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(60))
             .unwrap_or_else(std::time::Instant::now),
     ));
+    let progress_turn = turn_status.clone();
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
         // Allowlist: dashboard-only events (Step / ModelInfo / Thinking) never
         // reach the channel — and never consume the progress throttle.
@@ -991,32 +1115,38 @@ async fn handle_event(
         let t = progress_token.clone();
         let ch = progress_channel.clone();
         let th = progress_thread.clone();
-        let msg_ts = progress_msg_ts.clone();
+        let message = progress_message.clone();
+        let turn = progress_turn.clone();
         // F6fb item 9: tracked in the bot's scope (stops with the bot).
         crate::isolation_label_bots::spawn_scoped(async move {
-            let mut guard = msg_ts.lock().await;
-            match guard.as_deref() {
-                Some(existing_ts) => {
-                    let _ = c
-                        .post(format!("{SLACK_API}/chat.update"))
-                        .header("Authorization", format!("Bearer {t}"))
-                        .json(&json!({ "channel": ch, "ts": existing_ts, "text": msg_text }))
-                        .send()
-                        .await;
-                }
-                None => {
-                    *guard = post_message_returning_ts(&c, &t, &ch, &msg_text, Some(&th)).await;
-                }
+            let mut message = message.lock().await;
+            if message.finished {
+                return;
             }
+            turn.transport(async {
+                match message.id.as_deref() {
+                    Some(existing_ts) => {
+                        let _ = c
+                            .post(slack_inbound_url(&t, "chat.update"))
+                            .header("Authorization", format!("Bearer {t}"))
+                            .json(&json!({ "channel": ch, "ts": existing_ts, "text": msg_text }))
+                            .send_authorized()
+                            .await;
+                    }
+                    None => {
+                            message.id =
+                            post_message_returning_ts(&c, &t, &ch, &msg_text, Some(&th)).await;
+                    }
+                }
+            }).await;
         });
     });
 
     // WP1.3: download Slack file attachments (url_private + Bearer bot token)
     // to the resolved agent's dir, then append markdown refs to the prompt.
     let mut attachment_lines: Vec<String> = Vec::new();
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(ctx, slack_context_group(event) && crate::channel_routes::allows_adapter_effect(ctx, admission.as_ref(), &session_id, user, None).await, "slack", "global", channel, thread_ts.as_deref(), ts, user, user, if raw_text.is_empty() { "[附件]" } else { raw_text }).await;
     if !drop_files && let Some(files) = event.get("files").and_then(|v| v.as_array()) {
-        let attach_base =
-            crate::channel_reply::resolve_attachment_base(ctx.as_ref(), agent_name).await;
         for f in files {
             let url = f
                 .get("url_private_download")
@@ -1029,6 +1159,7 @@ async fn handle_event(
                 .unwrap_or("application/octet-stream");
             let filename = f.get("name").and_then(|v| v.as_str()).unwrap_or("file");
             let mt = crate::media::media_type_from_mime(mime);
+            if !crate::channel_routes::current(ctx, admission.as_ref()).await { return; }
             match crate::media::download_url(
                 url,
                 Some(("Authorization", &format!("Bearer {bot_token}"))),
@@ -1037,7 +1168,8 @@ async fn handle_event(
             .await
             {
                 Ok(bytes) => {
-                    match crate::media::save_attachment_in_base(&attach_base, &bytes, filename)
+
+                    match crate::media::save_routed_attachment(ctx, admission.as_ref(), &bytes, filename)
                         .await
                     {
                         Ok(path) => attachment_lines
@@ -1106,19 +1238,21 @@ async fn handle_event(
         "slack",
         !is_dm,
         crate::trigger_route::texts::lang_for(&ctx.home_dir),
-        Some(Arc::new(crate::thinking::channel_surfaces::SlackStatus {
-            http: http.clone(),
-            token: bot_token.to_string(),
-            channel: channel.to_string(),
-            thread_ts: Some(thread_ts.clone().unwrap_or_else(|| ts.to_string())),
+        Some(Arc::new(crate::thinking::channel_status::RoutedStatusSurface {
+            inner: crate::thinking::channel_surfaces::SlackStatus::new(
+                http.clone(),
+                bot_token.to_string(),
+                channel.to_string(),
+                Some(thread_ts.clone().unwrap_or_else(|| ts.to_string())),
+            ),
+            turn: turn_status.clone(),
         })),
     );
     let on_progress = thinking.wrap(on_progress);
     let thread_quote = if drop_files { None } else {
         slack_thread_quote(payload, bot_token, bot_user_id, quote_team_id, &session_id).await
     };
-    let guarded = crate::conversation_ledger::quote::with_thread_receipt("slack", slack_thread_receipt(payload, quote_team_id),
-        crate::conversation_ledger::quote::THREAD_QUOTE.scope(thread_quote, group_turn.scope(scope_attended_slack_message(event, &session_id, thinking.scope(crate::approval::scope_trusted_reply(target, async {
+    let model_reply = crate::approval::scope_trusted_reply(target, async {
         if let Some(agent) = agent_name {
             build_guarded_reply_for_agent(
                 &input_text,
@@ -1133,9 +1267,38 @@ async fn handle_event(
             build_guarded_reply_with_session(&input_text, ctx, &session_id, user, Some(on_progress))
                 .await
         }
-    }))))))
-    .await;
+    });
+    let guarded = crate::channel_routes::guarded(
+        ctx, admission.as_ref(), decision_account.map_or("", |account| &account.account_id), model_reply,
+    );
+    let thinking_reply = thinking.scope(turn_status.scope(guarded));
+    let reply = crate::conversation_ledger::quote::with_thread_receipt(
+        "slack",
+        slack_thread_receipt(payload, quote_team_id),
+        crate::conversation_ledger::quote::THREAD_QUOTE.scope(
+            thread_quote,
+            group_turn.scope(scope_attended_slack_message(event, &session_id, thinking_reply)),
+        ),
+    );
+    let guarded = with_slack_thinking_reaction(http, bot_token, channel, ts, &turn_status, reply)
+        .await;
     drop(status_guard);
+
+    // Cleanup is limited to the message ID returned for this turn.
+    let progress_id = {
+        let mut message = progress_message_cleanup.lock().await;
+        message.finished = true;
+        message.id.take()
+    };
+    if let Some(pts) = progress_id {
+        let _ = turn_status.cleanup(async {
+            http.post(slack_inbound_url(bot_token, "chat.delete"))
+                .header("Authorization", format!("Bearer {bot_token}"))
+                .json(&json!({ "channel": channel, "ts": pts }))
+                .send_authorized()
+                .await
+        }).await;
+    }
 
     // WP1.3: 📎DELIVER: outbound — upload generated files via Slack, strip marker.
     let reply = {
@@ -1143,6 +1306,7 @@ async fn handle_event(
             bot_token: bot_token.to_string(),
             channel_id: channel.to_string(),
             user_id: user.to_string(),
+            thread: thread_ts.clone(),
             http: http.clone(),
         };
         if !guarded.still_valid().await {
@@ -1159,16 +1323,6 @@ async fn handle_event(
         .await
     };
 
-    // Remove the interim progress message — the final reply supersedes it.
-    if let Some(pts) = progress_msg_cleanup.lock().await.take() {
-        let _ = http
-            .post(format!("{SLACK_API}/chat.delete"))
-            .header("Authorization", format!("Bearer {bot_token}"))
-            .json(&json!({ "channel": channel, "ts": pts }))
-            .send()
-            .await;
-    }
-
     // Guard: don't send empty replies
     if reply.trim().is_empty() {
         warn!(channel, "Slack: reply is empty — skipping send");
@@ -1184,7 +1338,7 @@ async fn handle_event(
     // Split long messages (Slack limit: 4000 chars per section; the native
     // markdown block takes 12000)
     let reply_thread = thread_ts.as_deref().or(Some(ts));
-    group_turn.delivery(ctx, guarded.answered_by.as_ref(), reply_thread).scope(send_markdown_message(
+    let delivered = group_turn.delivery(ctx, guarded.answered_by.as_ref(), reply_thread).scope(send_markdown_message(
         &ctx.home_dir,
         http,
         bot_token,
@@ -1196,7 +1350,11 @@ async fn handle_event(
         Some(&guarded),
     )).await;
 
-    remove_reaction_add_done(http, bot_token, channel, ts).await;
+    if delivered {
+        crate::channel_routes::transport(Some(&guarded), turn_status.transport(slack_reaction(
+            http, bot_token, channel, ts, "reactions.add", "white_check_mark",
+        ))).await;
+    }
 }
 
 /// Validate a Slack response_url before POSTing to it (external data —
@@ -1241,6 +1399,7 @@ async fn respond_via_response_url(
         response_url.rsplit('/').next().unwrap_or(""),
         response_url,
     );
+    if !crate::channel_routes::before_transport().await { return; }
     if let Err(e) = http.post(response_url).json(&body).send().await {
         error!("Slack response_url post error: {e}");
     }
@@ -1252,25 +1411,37 @@ async fn respond_via_response_url(
 /// runtime registration API) — add `/ask` and `/duduclaw` to the app config
 /// with Socket Mode enabled and this handler serves them.
 /// Management subcommands respond ephemerally; AI queries post in-channel.
+async fn slash_admission(
+    ctx: &ReplyContext,
+    payload: &serde_json::Value,
+    account: Option<&SlackDecisionAccount>,
+    agent: Option<&str>,
+) -> Option<crate::channel_routes::InboundRoute> {
+    let account = account.filter(|account| account.matches(payload))?;
+    let user = payload.get("user_id")?.as_str()?;
+    let channel = payload.get("channel_id")?.as_str()?;
+    let session = format!("slack:group:{channel}");
+    crate::channel_routes::admit(ctx, "slack", &account.account_id, &session, user)
+        .await.filter(|route| agent.is_none_or(|selected| selected == route.agent()))
+        .map(|route| route.with_provider_event(payload["trigger_id"].as_str().map(str::to_owned)))
+}
+
 async fn handle_slash_command_envelope(
     payload: serde_json::Value,
     ctx: &Arc<ReplyContext>,
     http: &reqwest::Client,
     agent_name: Option<&str>,
+    account: Option<&SlackDecisionAccount>,
 ) {
     let command = payload["command"].as_str().unwrap_or("");
     let text = payload["text"].as_str().unwrap_or("").trim().to_string();
     let channel_id = payload["channel_id"].as_str().unwrap_or("");
     let user_id = payload["user_id"].as_str().unwrap_or("unknown");
     let response_url = payload["response_url"].as_str().unwrap_or("");
-    if response_url.is_empty() || channel_id.is_empty() {
+    if response_url.is_empty() || channel_id.is_empty() || !account.is_some_and(|account| account.matches(&payload)) {
         return;
     }
 
-    info!(
-        "📩 Slack slash {command} from [{user_id}]: {}",
-        truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 80)
-    );
 
     // ── Channel whitelist applies to slash commands too ──
     if !ctx
@@ -1298,11 +1469,18 @@ async fn handle_slash_command_envelope(
                     .await;
                 return;
             }
-            let guarded = if let Some(agent) = agent_name {
-                build_guarded_reply_for_agent(&text, ctx, agent, &session_id, user_id, None).await
-            } else {
-                build_guarded_reply_with_session(&text, ctx, &session_id, user_id, None).await
+                let Some(admission) = (match crate::channel_routes::scoped_route() {
+                Some(Some(route)) if account.filter(|account| account.matches(&payload)).is_some_and(|account| route.matches("slack", &account.account_id, &session_id, user_id)) && route.current(ctx).await => Some(route),
+                Some(_) => None,
+                None => slash_admission(ctx, &payload, account, agent_name).await,
+            })
+            else {
+                respond_via_response_url(http, response_url, "ephemeral", crate::channel_routes::SETUP_NOTICE).await;
+                return;
             };
+            let guarded = crate::channel_routes::guarded(ctx, Some(&admission), account.map_or("", |account| &account.account_id),
+                build_guarded_reply_for_agent(&text, ctx, admission.agent(), &session_id, user_id, None)
+            ).await;
             let reply = &guarded.text;
             if reply.trim().is_empty() {
                 respond_via_response_url(
@@ -1318,7 +1496,7 @@ async fn handle_slash_command_envelope(
             // otherwise only shown to the invoker).
             let visible = format!("*<@{user_id}>*: {text}\n\n{}", to_slack_mrkdwn(&reply));
             if guarded.still_valid().await {
-                respond_via_response_url(http, response_url, "in_channel", &visible).await;
+                crate::channel_routes::transport(Some(&guarded), respond_via_response_url(http, response_url, "in_channel", &visible)).await;
             }
         }
         "/duduclaw" => {
@@ -1352,42 +1530,73 @@ async fn handle_slash_command_envelope(
                 }
                 let reply =
                     crate::chat_commands::handle_takeover(ctx, &session_id, user_id, &tk).await;
-                respond_via_response_url(http, response_url, "ephemeral", &reply).await;
+                let route = crate::channel_routes::scoped_route().flatten();
+                if !reply.is_empty()
+                    && crate::channel_routes::current(ctx, route.as_ref()).await
+                {
+                    respond_via_response_url(http, response_url, "ephemeral", &reply).await;
+                }
                 return;
             }
             if let Some(cmd) = crate::chat_commands::parse_command(&cmd_text, None) {
-                // Central access gate — slash commands must not bypass the
-                // pairing/allowlist/blocklist enforcement the AI path applies.
-                if let Some(gate_reply) = crate::channel_reply::check_command_access_gate(
+                use crate::channel_reply::CommandAccessGateOutcome::*;
+                let principal = crate::ccr_runtime::reply_principal_for_sender(user_id);
+                // A direct-message channel starts with D; other channels share access.
+                let shared = !channel_id.starts_with('D');
+                match crate::channel_reply::check_command_access_gate_typed(
                     ctx,
                     &session_id,
-                    crate::ccr_runtime::reply_principal_for_sender(user_id),
+                    principal,
                     &cmd_text,
                 )
                 .await
                 {
-                    if !gate_reply.is_empty() {
-                        respond_via_response_url(http, response_url, "ephemeral", &gate_reply)
-                            .await;
+                    Allow => {}
+                    Silent => return,
+                    FixedPrompt(reply) => {
+                        if !reply.is_empty() {
+                            respond_via_response_url(http, response_url, "ephemeral", &reply).await;
+                        }
+                        return;
                     }
-                    return; // blocked users are silently ignored
+                    pairing @ (PairingApproved(_) | PairingRejected(_)) => {
+                        let Some(account) = account else {
+                            return;
+                        };
+                        let route = slash_admission(ctx, &payload, Some(account), agent_name).await;
+                        let context = account.decision_context(channel_id, principal);
+                        let Some((access, reply)) = SlackPairingReplyAccess::for_outcome(
+                            ctx, route, context, session_id, shared, pairing,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        crate::channel_routes::check_transport(
+                            access,
+                            respond_via_response_url(http, response_url, "ephemeral", &reply),
+                        )
+                        .await;
+                        return;
+                    }
                 }
-                let agent_id = {
-                    let reg = ctx.registry.read().await;
-                    agent_name
-                        .map(|s| s.to_string())
-                        .or_else(|| reg.main_agent().map(|a| a.config.agent.name.clone()))
-                        .unwrap_or_default()
-                };
+                let route = slash_admission(ctx, &payload, account, agent_name).await;
+                if !matches!(&cmd, crate::chat_commands::ChatCommand::Help | crate::chat_commands::ChatCommand::Pair(_))
+                    && !match route.as_ref() {
+                        Some(route) => route.allows_session(ctx, &session_id).await && route.current(ctx).await,
+                        None => false,
+                    }
+                {
+                    respond_via_response_url(http, response_url, "ephemeral", crate::channel_routes::SETUP_NOTICE).await;
+                    return;
+                }
+                let agent_id = route.as_ref().map(|route| route.agent()).unwrap_or_default().to_string();
                 // Real per-channel admin status (fail-closed) — never hardcoded.
                 let is_admin =
                     crate::channel_reply::is_channel_admin(ctx, "slack", &[user_id, &session_id])
                         .await;
                 let caller =
                     crate::chat_commands::CommandCaller::for_channel(&ctx.home_dir, "slack", user_id);
-                // `slack:group:<channel>` is shared by the channel's members
-                // (only a `D…` direct-message channel is one person's).
-                let shared = !channel_id.starts_with('D');
                 let origin = crate::chat_commands::CommandOrigin {
                     channel: "slack", gate_session: &session_id, command_session: &session_id,
                     sender: user_id, text: &cmd_text, shared,
@@ -1420,6 +1629,9 @@ async fn handle_slash_command_envelope(
                         .await
                     }
                 };
+                if reply.is_empty() {
+                    return;
+                }
                 respond_via_response_url(http, response_url, "ephemeral", &reply).await;
             } else {
                 respond_via_response_url(
@@ -1646,19 +1858,189 @@ async fn post_message_returning_ts(
         body["thread_ts"] = json!(th);
     }
     let resp = http
-        .post(format!("{SLACK_API}/chat.postMessage"))
+        .post(slack_inbound_url(token, "chat.postMessage"))
         .header("Authorization", format!("Bearer {token}"))
         .json(&body)
-        .send()
+        .send_authorized()
         .await
         .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
     let data: serde_json::Value = resp.json().await.ok()?;
     if data.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return None;
     }
     data.get("ts")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .filter(|ts| slack_quote_ts(ts))
+        .map(str::to_owned)
+}
+
+struct SlackPairingReplyAccess {
+    ctx: Arc<ReplyContext>,
+    route: Option<crate::channel_routes::InboundRoute>,
+    context: crate::approval::DecisionContext,
+    session: String,
+    shared: bool,
+    expected: crate::access_control::AccessDecision,
+}
+
+impl SlackPairingReplyAccess {
+    async fn for_outcome(
+        ctx: &Arc<ReplyContext>,
+        route: Option<crate::channel_routes::InboundRoute>,
+        context: crate::approval::DecisionContext,
+        session: String,
+        shared: bool,
+        outcome: crate::channel_reply::CommandAccessGateOutcome,
+    ) -> Option<(Arc<Self>, String)> {
+        use crate::access_control::AccessDecision::{Allowed, Blocked};
+        use crate::channel_reply::CommandAccessGateOutcome::{PairingApproved, PairingRejected};
+
+        let (reply, approved) = match outcome {
+            PairingApproved(reply) => (reply, true),
+            PairingRejected(reply) => (reply, false),
+            _ => return None,
+        };
+        if reply.is_empty() {
+            return None;
+        }
+        let expected = slack_pairing_access_state(ctx, &context, &session, shared).await?;
+        if expected == Blocked || (approved && expected != Allowed) {
+            return None;
+        }
+        let access = Arc::new(Self {
+            ctx: ctx.clone(),
+            route,
+            context,
+            session,
+            shared,
+            expected,
+        });
+        Some((access, reply))
+    }
+}
+
+async fn slack_pairing_access_state(
+    ctx: &ReplyContext,
+    context: &crate::approval::DecisionContext,
+    session: &str,
+    shared: bool,
+) -> Option<crate::access_control::AccessDecision> {
+    let scope = crate::decision_notify::DecisionAccessScope {
+        channel_id: shared.then_some(context.conversation_id.as_str()),
+        guild_id: None,
+        session_id: Some(session),
+    };
+    let policy = crate::decision_notify::read_trusted_channel_access(ctx, context, scope)
+        .await
+        .ok()?;
+    if !policy.is_open() && context.principal_id.trim().is_empty() {
+        return None;
+    }
+    // Re-read post-pairing access without re-running `/pair`: pairing stays
+    // available to unapproved users, while blocks or policy changes still deny.
+    ctx.access_control
+        .try_check_pairing_access(&context.principal_id, session, &policy.blocked)
+        .await
+        .ok()
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for SlackPairingReplyAccess {
+    async fn valid(&self) -> bool {
+        let Some(current) =
+            slack_pairing_access_state(&self.ctx, &self.context, &self.session, self.shared).await
+        else {
+            return false;
+        };
+        if current == crate::access_control::AccessDecision::Blocked || current != self.expected {
+            return false;
+        }
+        match &self.route {
+            Some(route) => route.current(&self.ctx).await,
+            // The pairing flow can respond before it has a route.
+            None => true,
+        }
+    }
+}
+
+struct SlackCommandReplyAccess {
+    ctx: Arc<ReplyContext>,
+    route: Option<crate::channel_routes::InboundRoute>,
+    context: crate::approval::DecisionContext,
+    session: String,
+    sender: String,
+    shared: bool,
+    was_admin: bool,
+    clears_history: bool,
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for SlackCommandReplyAccess {
+    async fn valid(&self) -> bool {
+        let scope = crate::decision_notify::DecisionAccessScope {
+            channel_id: self.shared.then_some(self.context.conversation_id.as_str()),
+            guild_id: None,
+            session_id: Some(&self.session),
+        };
+        let Ok(policy) =
+            crate::decision_notify::read_trusted_channel_access(&self.ctx, &self.context, scope)
+                .await
+        else {
+            return false;
+        };
+        if crate::channel_reply::check_command_access_with_policy(
+            &self.ctx,
+            &self.session,
+            &self.context.principal_id,
+            "",
+            &policy,
+        )
+        .await
+        .is_some()
+            || (self.was_admin
+                && !crate::channel_reply::is_channel_admin(
+                    &self.ctx,
+                    "slack",
+                    &[&self.sender, &self.session],
+                )
+                .await)
+            || (self.clears_history
+                && crate::chat_commands::shared_clear_refused(
+                    &self.ctx.home_dir,
+                    "slack",
+                    &self.sender,
+                    self.shared,
+                ))
+        {
+            return false;
+        }
+        match &self.route {
+            Some(route) => route.current(&self.ctx).await,
+            // The pairing flow can respond before it has a route.
+            None => true,
+        }
+    }
+}
+
+async fn slack_message_receipt(sent: Result<reqwest::Response, String>) -> Option<serde_json::Value> {
+    match sent {
+        Ok(response) if response.status().is_success() => {
+            let data: serde_json::Value = response.json().await.ok()?;
+            if data["ok"].as_bool() == Some(true) {
+                return Some(data);
+            }
+            error!(
+                "Slack send failed: {}",
+                data["error"].as_str().unwrap_or_default()
+            );
+        }
+        Ok(response) => error!(status = %response.status(), "Slack declined message delivery"),
+        Err(error) => error!("Slack send error: {error}"),
+    }
+    None
 }
 
 /// Send an AI reply using Slack's native `markdown` block (standard
@@ -1736,27 +2118,16 @@ async fn send_markdown_message(
         if crate::channel_reply::guard_lost(guarded).await {
             return false;
         }
-        let ok = match http
-            .post(format!("{SLACK_API}/chat.postMessage"))
-            .header("Authorization", format!("Bearer {token}"))
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(resp) => match resp.json::<serde_json::Value>().await {
-                Ok(data) if data.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                    crate::channel_reply::group_buffer::delivered(chunk, data.get("ts").and_then(|v| v.as_str())).await;
-                    true
-                }
-                _ => false,
-            },
-            Err(e) => {
-                error!("Slack send error: {e}");
-                false
-            }
-        };
-
-        if !ok {
+        let request = http
+            .post(slack_inbound_url(token, "chat.postMessage"))
+            .bearer_auth(token)
+            .json(&body);
+        let sent = crate::channel_routes::transport(guarded, async {
+            request.send_authorized().await
+        }).await;
+        if let Some(data) = slack_message_receipt(sent).await {
+            crate::channel_reply::group_buffer::delivered(chunk, data["ts"].as_str()).await;
+        } else {
             // Workspace/API rejected the markdown block — degrade to the
             // classic mrkdwn text path so nothing is dropped.
             warn!("Slack: markdown block rejected — falling back to mrkdwn text");
@@ -1769,7 +2140,10 @@ async fn send_markdown_message(
                 if crate::channel_reply::guard_lost(guarded).await {
                     return false;
                 }
-                if !send_message(http, token, channel, piece, thread_ts).await { return false; }
+                let delivered = crate::channel_routes::transport(
+                    guarded, send_message(http, token, channel, piece, thread_ts),
+                ).await;
+                if !delivered { return false; }
             }
         }
     }
@@ -1801,32 +2175,76 @@ async fn send_message(
     } else {
         request.json(&body)
     };
-    match request.send().await {
-        Ok(resp) => {
-            if let Ok(data) = resp.json::<serde_json::Value>().await {
-                let ok = data.get("ok").and_then(|v| v.as_bool()) == Some(true);
-                if ok { crate::channel_reply::group_buffer::delivered(text, data.get("ts").and_then(|v| v.as_str())).await; }
-                else { error!("Slack send failed: {}", data.get("error").and_then(|v| v.as_str()).unwrap_or_default()); }
-                ok
-            } else { false }
-        }
-        Err(e) => { error!("Slack send error: {e}"); false },
-    }
+    let Some(data) = slack_message_receipt(request.send_authorized().await).await else {
+        return false;
+    };
+    crate::channel_reply::group_buffer::delivered(text, data["ts"].as_str()).await;
+    true
 }
 
-async fn remove_reaction_add_done(http: &reqwest::Client, token: &str, channel: &str, ts: &str) {
-    let _ = http
-        .post(slack_inbound_url(token, "reactions.remove"))
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({ "channel": channel, "name": "hourglass_flowing_sand", "timestamp": ts }))
-        .send()
-        .await;
-    let _ = http
-        .post(slack_inbound_url(token, "reactions.add"))
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({ "channel": channel, "name": "white_check_mark", "timestamp": ts }))
-        .send()
-        .await;
+async fn with_slack_thinking_reaction<F: std::future::Future>(
+    http: &reqwest::Client,
+    bot_token: &str,
+    channel: &str,
+    ts: &str,
+    turn_status: &Arc<crate::channel_routes::TurnStatus>,
+    reply: F,
+) -> F::Output {
+    // A quick reply does not need a transient reaction. If an add starts,
+    // keep its bounded response so cleanup only removes an acknowledged add.
+    let (reply_ready, mut reply_finished) = tokio::sync::oneshot::channel();
+    let (guarded, added_thinking) = tokio::join!(
+        async {
+            let guarded = reply.await;
+            let _ = reply_ready.send(());
+            guarded
+        },
+        async {
+            tokio::select! {
+                biased;
+                _ = &mut reply_finished => false,
+                bound = turn_status.wait_until_bound() => {
+                    if !bound {
+                        return false;
+                    }
+                    turn_status.transport(slack_reaction(
+                        http, bot_token, channel, ts, "reactions.add", "hourglass_flowing_sand",
+                    )).await
+                }
+            }
+        },
+    );
+    if added_thinking {
+        turn_status.cleanup(slack_reaction(
+            http, bot_token, channel, ts, "reactions.remove", "hourglass_flowing_sand",
+        )).await;
+    }
+    guarded
+}
+
+async fn slack_reaction(
+    http: &reqwest::Client,
+    token: &str,
+    channel: &str,
+    ts: &str,
+    method: &str,
+    reaction: &str,
+) -> bool {
+    let Ok(response) = http
+        .post(slack_inbound_url(token, method))
+        .bearer_auth(token)
+        .json(&json!({ "channel": channel, "name": reaction, "timestamp": ts }))
+        .timeout(std::time::Duration::from_secs(5))
+        .send_authorized()
+        .await
+    else {
+        return false;
+    };
+    if !response.status().is_success() {
+        return false;
+    }
+    response.json::<serde_json::Value>().await
+        .is_ok_and(|body| body.get("ok").and_then(|value| value.as_bool()) == Some(true))
 }
 
 /// Split a message into chunks of at most `max_len` bytes, respecting line
@@ -2236,6 +2654,19 @@ impl SlackDecisionAccount {
         p["team_id"].as_str().or_else(|| p["team"]["id"].as_str()) == Some(self.team_id.as_str())
             && p["api_app_id"].as_str() == Some(self.app_id.as_str())
     }
+
+    fn decision_context(
+        &self,
+        channel_id: &str,
+        principal: &str,
+    ) -> crate::approval::DecisionContext {
+        crate::approval::DecisionContext {
+            channel: "slack".into(),
+            account_id: self.account_id.clone(),
+            conversation_id: channel_id.into(),
+            principal_id: principal.into(),
+        }
+    }
 }
 /// Why the decision account could not be verified (F4, review L7). Carries
 /// Slack's own `error` / `needed` fields, never the token.
@@ -2317,6 +2748,14 @@ async fn verified_slack_decision_account(
     })
 }
 
+pub(crate) async fn owner_question_token_matches(
+    http: &reqwest::Client, token: &str, expected: &str,
+) -> bool {
+    let Some((label, _)) = expected.split_once('|') else { return false; };
+    verified_slack_decision_account(http, token, label).await
+        .is_ok_and(|account| account.account_id == expected)
+}
+
 #[cfg(test)]
 mod bound_account_tests {
     use super::*;
@@ -2363,6 +2802,31 @@ fn slack_execution_key(
             .unwrap_or("unverified")
     )
 }
+// Decision acknowledgements use decision authority independently of an ordinary
+// model turn. Read it after dispatch, immediately before posting the result.
+async fn send_slack_decision_thread_ack(
+    ctx: &ReplyContext,
+    context: &crate::approval::DecisionContext,
+    scope: crate::decision_notify::DecisionAccessScope<'_>,
+    http: &reqwest::Client,
+    token: &str,
+    thread: &str,
+    outcome: Result<String, String>,
+) {
+    if crate::decision_notify::check_trusted_decision_access(ctx, context, scope, "")
+        .await.is_err()
+    {
+        return;
+    }
+    let ack = outcome.unwrap_or_else(|error| format!("⚠ {error}"));
+    let _ = http.post(slack_inbound_url(token, "chat.postMessage"))
+        .bearer_auth(token)
+        .json(&json!({ "channel": context.conversation_id, "thread_ts": thread, "text": ack }))
+        .timeout(std::time::Duration::from_secs(3))
+        .send_authorized()
+        .await;
+}
+
 async fn slack_decision_fastlane(
     payload: &serde_json::Value,
     token: &str,
@@ -2445,7 +2909,7 @@ async fn slack_decision_fastlane(
             http.post(slack_inbound_url(token, "chat.postMessage"))
                 .bearer_auth(token)
                 .json(&body)
-                .send(),
+                .send_authorized(),
         )
         .await;
         return true;
@@ -2456,6 +2920,11 @@ async fn slack_decision_fastlane(
     else {
         return false;
     };
+    if crate::decision_notify::check_trusted_decision_access(ctx, &context, scope, &text)
+        .await.is_err()
+    {
+        return true;
+    }
     let target = crate::approval::TrustedReplyTarget::new(
         context,
         token.to_owned(),
@@ -2501,7 +2970,7 @@ mod socket_fastlane_tests {
                                         "channel_type": "im",
                                         "user": user,
                                         "thread_ts": thread,
-                                        "ts": id,
+                                        "ts": format!("1700000001.{:06}", id.parse::<u32>().unwrap_or(999_999)),
                                         "text": text
                                     }
                        }
@@ -2530,6 +2999,8 @@ mod socket_fastlane_tests {
             serde_json::json!({"ok":true,"bot":{"app_id":"A1"}}),
         );
         let fixture = NativeCuFixture::new(&provider.token).await;
+        fixture.bind_channel_routes("slack", "slack|T1|UBOT|A1", "H1",
+            &["slack:thread:C1:1700000000.123456"]).await;
         let _cu = install_named_job(&provider.token, "run cu", fixture.work("socket-cu-turn"));
         let token = provider.token.clone();
         let ctx = fixture.ctx.clone();
@@ -2539,20 +3010,20 @@ mod socket_fastlane_tests {
         let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
         server
             .send(Message::Text(
-                envelope("1", "123.45", "H1", "run cu").into(),
+                envelope("1", "1700000000.123456", "H1", "run cu").into(),
             ))
             .await
             .unwrap();
         let id = fixture.pending_id().await;
         server
             .send(Message::Text(
-                envelope("2", "other-thread", "H1", &format!("確認 {id}")).into(),
+                envelope("2", "1700000000.654321", "H1", &format!("確認 {id}")).into(),
             ))
             .await
             .unwrap();
         server
             .send(Message::Text(
-                envelope("3", "123.45", "H2", &format!("確認 {id}")).into(),
+                envelope("3", "1700000000.123456", "H2", &format!("確認 {id}")).into(),
             ))
             .await
             .unwrap();
@@ -2574,7 +3045,7 @@ mod socket_fastlane_tests {
         assert_eq!(fixture.executed.load(Ordering::SeqCst), 0);
         let mut wrong_app: serde_json::Value = serde_json::from_str(&envelope(
             "wrong-app",
-            "123.45",
+            "1700000000.123456",
             "H1",
             &format!("確認 {id}"),
         ))
@@ -2600,7 +3071,7 @@ mod socket_fastlane_tests {
         assert_eq!(fixture.executed.load(Ordering::SeqCst), 0);
         server
             .send(Message::Text(
-                envelope("4", "123.45", "H1", &format!("確認 {id}")).into(),
+                envelope("4", "1700000000.123456", "H1", &format!("確認 {id}")).into(),
             ))
             .await
             .unwrap();
@@ -2608,7 +3079,7 @@ mod socket_fastlane_tests {
         assert_eq!(fixture.executed.load(Ordering::SeqCst), 1);
         assert!(provider.requests().iter().any(|r| {
             r.path.ends_with("chat.postMessage")
-                && r.body["thread_ts"] == "123.45"
+                && r.body["thread_ts"] == "1700000000.123456"
                 && r.body["text"]
                     .as_str()
                     .is_some_and(|text| text.contains(&id))
@@ -2646,10 +3117,817 @@ async fn slack_busy_ack(payload: serde_json::Value, token: String, http: reqwest
 }
 
 #[cfg(test)]
+mod progress_receipt_tests {
+    use super::*;
+    use crate::test_channel_provider::TestChannelProvider;
+
+    #[tokio::test]
+    async fn slack_progress_adopts_only_successful_post_receipt() {
+        let provider = TestChannelProvider::start().await;
+        let http = reqwest::Client::new();
+        let post = || {
+            post_message_returning_ts(&http, &provider.token, "D42", "progress", Some("123.45"))
+        };
+        let path = "/api/chat.postMessage";
+        const TS: &str = "1760000000.000001";
+        for (status, ok, timestamp, expected) in [
+            (429, true, TS, None),
+            (503, true, TS, None),
+            (200, false, TS, None),
+            (200, true, "456.78", None),
+            (200, true, TS, Some(TS)),
+        ] {
+            provider.enqueue_response(path, json!({
+                "__status": status,
+                "ok": ok,
+                "ts": timestamp,
+            }));
+            assert_eq!(post().await.as_deref(), expected, "HTTP {status}, ok={ok}");
+        }
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 5);
+        for request in requests {
+            assert_eq!(request.path, path);
+            assert_eq!(request.body["channel"], "D42");
+            assert_eq!(request.body["thread_ts"], "123.45");
+        }
+    }
+}
+
+#[cfg(test)]
+mod markdown_delivery_tests {
+    use super::*;
+    use crate::test_channel_provider::TestChannelProvider;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn slack_markdown_fallback_rechecks_isolation_after_provider_rejection() {
+        for revoke in [false, true] {
+            let provider = TestChannelProvider::start().await;
+            let home = tempfile::tempdir().unwrap();
+            let http = reqwest::Client::new();
+            let live = Arc::new(AtomicBool::new(true));
+            let (arrived, release) = provider.hold_response("/api/chat.postMessage");
+            provider.enqueue_response("/api/chat.postMessage", json!({
+                "ok": false, "error": "invalid_blocks"
+            }));
+            let send = duduclaw_mcp_boundary::io_authority::scope(
+                crate::isolation_io_test_support::context(live.clone()),
+                send_markdown_message(
+                    home.path(), &http, &provider.token, "D42", "**answer**",
+                    Some("123.45"), None, None, None,
+                ),
+            );
+            let observe = async {
+                tokio::time::timeout(std::time::Duration::from_secs(3), arrived)
+                    .await.unwrap().unwrap();
+                if revoke {
+                    live.store(false, Ordering::SeqCst);
+                }
+                release.send(()).unwrap();
+            };
+            let (delivered, ()) = tokio::join!(send, observe);
+            assert_eq!(delivered, !revoke);
+            let requests = provider.requests();
+            assert_eq!(requests.len(), if revoke { 1 } else { 2 });
+            assert!(requests[0].body["blocks"].is_array());
+            assert_eq!(requests[0].body["thread_ts"], "123.45");
+            if !revoke {
+                assert!(requests[1].body["blocks"].is_null());
+                assert_eq!(requests[1].body["thread_ts"], "123.45");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod reaction_tests {
+    use super::*;
+    use crate::channel_reply::entry_gate_test_helpers::{
+        bind_and_require_fixture_route, owned_channel,
+    };
+    use crate::channel_routes::{self, TurnStatus};
+    use crate::test_channel_provider::TestChannelProvider;
+    use duduclaw_auth::UserDb;
+
+    fn event(text: &str) -> serde_json::Value {
+        json!({
+            "team_id": "T1", "api_app_id": "A1",
+            "event": {
+                "type": "message", "channel": "D42", "channel_type": "im",
+                "user": "U42", "ts": "1760000000.000001", "text": text,
+            },
+        })
+    }
+
+    fn account() -> SlackDecisionAccount {
+        SlackDecisionAccount {
+            account_id: "slack|T1|UBOT|A1".into(),
+            team_id: "T1".into(),
+            app_id: "A1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn slack_event_completion_requires_positive_markdown_or_plain_receipt() {
+        for (status, ok, fallback, completed) in [
+            (429, true, Some((429, true)), false),
+            (503, true, Some((503, true)), false),
+            (200, false, Some((200, false)), false),
+            (200, true, None, true),
+            (200, false, Some((200, true)), true),
+        ] {
+            let (dir, ctx, _runtime, calls) =
+                owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+            let ctx = Arc::new(ctx);
+            let _cloud = crate::channel_reply::NoImplicitCloud::at(dir.path());
+            let account = account();
+            bind_and_require_fixture_route(
+                &ctx,
+                "slack",
+                &account.account_id,
+                "slack:U42",
+                "U42",
+                "worker",
+            )
+            .await;
+            let provider = TestChannelProvider::start().await;
+            let path = "/api/chat.postMessage";
+            provider.enqueue_response(path, json!({"__status": status, "ok": ok}));
+            if let Some((status, ok)) = fallback {
+                provider.enqueue_response(path, json!({"__status": status, "ok": ok}));
+            }
+            handle_event(
+                &event("hello"),
+                &provider.token,
+                "UBOT",
+                "T1",
+                &ctx,
+                &reqwest::Client::new(),
+                Some("worker"),
+                Some(&account),
+            )
+            .await;
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let requests = provider.requests();
+            let posts: Vec<_> = requests.iter().filter(|r| r.path == path).collect();
+            assert_eq!(posts.len(), if fallback.is_some() { 2 } else { 1 });
+            assert!(posts[0].body["blocks"].is_array());
+            if fallback.is_some() {
+                assert!(posts[1].body["blocks"].is_null());
+            }
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(
+                        |r| r.path == "/api/reactions.add" && r.body["name"] == "white_check_mark"
+                    )
+                    .count(),
+                usize::from(completed),
+                "HTTP {status}, ok={ok}, fallback={fallback:?}",
+            );
+        }
+    }
+
+    struct BlockCommandSender(Arc<ReplyContext>);
+
+    #[async_trait::async_trait]
+    impl channel_routes::LiveTransportCheck for BlockCommandSender {
+        async fn valid(&self) -> bool {
+            self.0
+                .channel_settings
+                .set("slack", "global", "blocked_users", r#"["U42"]"#)
+                .await
+                .unwrap();
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn slack_event_status_reply_rechecks_access_at_send() {
+        for revoke in [false, true] {
+            let (_dir, ctx, _runtime, _calls) =
+                owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+            let ctx = Arc::new(ctx);
+            let account = account();
+            let route = bind_and_require_fixture_route(
+                &ctx,
+                "slack",
+                &account.account_id,
+                "slack:U42",
+                "U42",
+                "worker",
+            )
+            .await;
+            let provider = TestChannelProvider::start().await;
+            let payload = event("/status");
+            let http = reqwest::Client::new();
+            let reply = channel_routes::scope(
+                Some(route),
+                handle_event(
+                    &payload,
+                    &provider.token,
+                    "UBOT",
+                    "T1",
+                    &ctx,
+                    &http,
+                    Some("worker"),
+                    Some(&account),
+                ),
+            );
+            if revoke {
+                channel_routes::check_transport(Arc::new(BlockCommandSender(ctx.clone())), reply)
+                    .await;
+                assert_eq!(
+                    ctx.channel_settings
+                        .get("slack", "global", "blocked_users")
+                        .await
+                        .as_deref(),
+                    Some(r#"["U42"]"#)
+                );
+                assert!(provider.requests().is_empty());
+            } else {
+                reply.await;
+                let requests = provider.requests();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].path, "/api/chat.postMessage");
+                assert_eq!(requests[0].body["channel"], "D42");
+                assert_eq!(requests[0].body["thread_ts"], "1760000000.000001");
+                assert!(
+                    requests[0].body["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Actual Worker")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slack_event_pairing_reply_rechecks_access_at_send() {
+        for (require_pairing, valid_code, revoke) in [
+            (true, true, false),
+            (true, true, true),
+            (true, false, false),
+            (true, false, true),
+            (false, true, false),
+        ] {
+            let (dir, ctx, _runtime, _calls) =
+                owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+            let ctx = Arc::new(ctx);
+            ctx.channel_settings
+                .set(
+                    "slack",
+                    "global",
+                    "require_pairing",
+                    if require_pairing { "true" } else { "false" },
+                )
+                .await
+                .unwrap();
+            let code = ctx
+                .access_control
+                .generate_pairing_code("U42")
+                .await
+                .unwrap();
+            let wrong_code = if code == "000000" { "111111" } else { "000000" };
+            let command = if !require_pairing {
+                format!("/PAIR\t{code}")
+            } else if valid_code {
+                format!("/pair {code}")
+            } else {
+                format!("/pair {wrong_code}")
+            };
+            let account = account();
+            let provider = TestChannelProvider::start().await;
+            let payload = event(&command);
+            let http = reqwest::Client::new();
+            let reply = channel_routes::scope(
+                None,
+                handle_event(
+                    &payload,
+                    &provider.token,
+                    "UBOT",
+                    "T1",
+                    &ctx,
+                    &http,
+                    Some("worker"),
+                    Some(&account),
+                ),
+            );
+            if revoke {
+                channel_routes::check_transport(Arc::new(BlockCommandSender(ctx.clone())), reply)
+                    .await;
+                assert_eq!(
+                    ctx.channel_settings
+                        .get("slack", "global", "blocked_users")
+                        .await
+                        .as_deref(),
+                    Some(r#"["U42"]"#)
+                );
+                assert!(
+                    provider.requests().is_empty(),
+                    "valid_code={valid_code} must withhold revoked pairing reply"
+                );
+            } else {
+                reply.await;
+                let requests = provider.requests();
+                assert_eq!(requests.len(), 1, "valid_code={valid_code}");
+                assert_eq!(requests[0].path, "/api/chat.postMessage");
+                assert_eq!(requests[0].body["channel"], "D42");
+                assert_eq!(requests[0].body["thread_ts"], "1760000000.000001");
+                let text = requests[0].body["text"].as_str().unwrap();
+                if valid_code {
+                    assert_eq!(text, "✅ 配對成功，現在可以開始對話了。");
+                } else {
+                    assert!(text.contains("配對碼錯誤或已過期"), "{text}");
+                }
+            }
+            let expected_post_state = if valid_code {
+                crate::access_control::AccessDecision::Allowed
+            } else {
+                crate::access_control::AccessDecision::RequirePairing
+            };
+            assert_eq!(
+                ctx.access_control
+                    .check_access("U42", None, &[], true)
+                    .await,
+                expected_post_state
+            );
+            if !valid_code {
+                let persisted: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(dir.path().join("access_control.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(persisted["pending"]["U42"]["failed_attempts"], 1);
+            }
+        }
+
+        for (require_pairing, already_approved) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            use crate::access_control::{AccessDecision, PAIRING_VERIFICATION_CALLS};
+            let (dir, ctx, _runtime, _calls) =
+                owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+            let ctx = Arc::new(ctx);
+            ctx.channel_settings
+                .set(
+                    "slack",
+                    "global",
+                    "require_pairing",
+                    if require_pairing { "true" } else { "false" },
+                )
+                .await
+                .unwrap();
+            if already_approved {
+                ctx.access_control.approve_user("U42").await;
+            }
+            let expected = if already_approved {
+                AccessDecision::Allowed
+            } else {
+                AccessDecision::RequirePairing
+            };
+            assert_eq!(
+                ctx.access_control
+                    .check_access_dual("U42", "slack:U42", None, &[], true)
+                    .await,
+                expected
+            );
+            let code = ctx
+                .access_control
+                .generate_pairing_code("U42")
+                .await
+                .unwrap();
+            let path = dir.path().join("access_control.json");
+            let before = std::fs::read(&path).unwrap();
+            std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+            let account = account();
+            let provider = TestChannelProvider::start().await;
+            let http = reqwest::Client::new();
+            for verb in ["/pair ", "/PAIR ", "/pair\t", "/pair\n"] {
+                let payload = event(&format!("{verb}{code}"));
+                PAIRING_VERIFICATION_CALLS
+                    .scope(std::cell::Cell::new(0), async {
+                        channel_routes::scope(
+                            None,
+                            handle_event(
+                                &payload,
+                                &provider.token,
+                                "UBOT",
+                                "T1",
+                                &ctx,
+                                &http,
+                                Some("worker"),
+                                Some(&account),
+                            ),
+                        )
+                        .await;
+                        assert_eq!(
+                            PAIRING_VERIFICATION_CALLS.with(|calls| calls.get()),
+                            1,
+                            "require_pairing={require_pairing}, already_approved={already_approved}, verb={verb:?}"
+                        );
+                    })
+                    .await;
+                assert!(
+                    provider.requests().is_empty(),
+                    "save failure must withhold the pairing reply with require_pairing={require_pairing}, already_approved={already_approved}, verb={verb:?}"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+            assert_eq!(
+                ctx.access_control
+                    .check_access_dual("U42", "slack:U42", None, &[], true)
+                    .await,
+                expected
+            );
+        }
+
+        // Fixed prompt branch stays independent of dynamic `/pair` verdicts.
+        {
+            let (_dir, ctx, _runtime, _calls) =
+                owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+            let ctx = Arc::new(ctx);
+            ctx.channel_settings
+                .set("slack", "global", "require_pairing", "true")
+                .await
+                .unwrap();
+            let account = account();
+            let route = bind_and_require_fixture_route(
+                &ctx,
+                "slack",
+                &account.account_id,
+                "slack:U42",
+                "U42",
+                "worker",
+            )
+            .await;
+            let provider = TestChannelProvider::start().await;
+            let payload = event("/status");
+            let http = reqwest::Client::new();
+            channel_routes::scope(
+                Some(route),
+                handle_event(
+                    &payload,
+                    &provider.token,
+                    "UBOT",
+                    "T1",
+                    &ctx,
+                    &http,
+                    Some("worker"),
+                    Some(&account),
+                ),
+            )
+            .await;
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0].body["text"],
+                "🔒 尚未配對。請向管理員索取配對碼，並輸入：/pair <配對碼>"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn slack_slash_pairing_reply_rechecks_access_at_send() {
+        use crate::access_control::PAIRING_VERIFICATION_CALLS;
+
+        for (require_pairing, already_approved, valid_code, save_fails, block_at_send) in [
+            (true, false, true, false, false),
+            (true, false, false, false, false),
+            (true, false, true, true, false),
+            (false, true, true, true, false),
+            (true, false, true, false, true),
+            (true, false, false, false, true),
+        ] {
+            let (dir, ctx, _runtime, _calls) =
+                owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+            let ctx = Arc::new(ctx);
+            let account = account();
+            ctx.channel_settings
+                .set(
+                    "slack",
+                    "global",
+                    "require_pairing",
+                    if require_pairing { "true" } else { "false" },
+                )
+                .await
+                .unwrap();
+            if valid_code && !save_fails && !block_at_send {
+                bind_and_require_fixture_route(
+                    &ctx,
+                    "slack",
+                    &account.account_id,
+                    "slack:group:C42",
+                    "U42",
+                    "worker",
+                )
+                .await;
+            }
+            if already_approved {
+                ctx.access_control.approve_user("U42").await;
+            }
+            let code = ctx
+                .access_control
+                .generate_pairing_code("U42")
+                .await
+                .unwrap();
+            let wrong_code = if code == "000000" { "111111" } else { "000000" };
+            let submitted = if valid_code { code.as_str() } else { wrong_code };
+            let path = dir.path().join("access_control.json");
+            let before = std::fs::read(&path).unwrap();
+            if save_fails {
+                std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+            }
+            let provider = TestChannelProvider::start().await;
+            let response_path = format!("/commands/{}", provider.token);
+            let payload = json!({
+                "command": "/duduclaw",
+                "text": format!("pair {submitted}"),
+                "team_id": "T1",
+                "api_app_id": "A1",
+                "channel_id": "C42",
+                "user_id": "U42",
+                "response_url": format!("https://hooks.slack.com{response_path}"),
+            });
+            let http = reqwest::Client::new();
+
+            PAIRING_VERIFICATION_CALLS
+                .scope(std::cell::Cell::new(0), async {
+                    let reply = channel_routes::scope(
+                        None,
+                        handle_slash_command_envelope(
+                            payload,
+                            &ctx,
+                            &http,
+                            Some("worker"),
+                            Some(&account),
+                        ),
+                    );
+                    if block_at_send {
+                        channel_routes::check_transport(
+                            Arc::new(BlockCommandSender(ctx.clone())),
+                            reply,
+                        )
+                        .await;
+                    } else {
+                        reply.await;
+                    }
+                    let calls = PAIRING_VERIFICATION_CALLS.with(|calls| calls.get());
+                    assert_eq!(calls, if valid_code { 1 } else { 2 });
+                })
+                .await;
+
+            let requests = provider.requests();
+            if save_fails || block_at_send {
+                assert!(requests.is_empty());
+            } else {
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].path, response_path);
+                assert_eq!(requests[0].body["response_type"], "ephemeral");
+                let expected = if valid_code {
+                    "✅ 配對成功，現在可以開始對話了。"
+                } else {
+                    "❌ 配對碼錯誤或已過期，請向管理員索取新的配對碼。"
+                };
+                assert_eq!(requests[0].body["text"], expected);
+            }
+            if block_at_send {
+                assert_eq!(
+                    ctx.channel_settings
+                        .get("slack", "global", "blocked_users")
+                        .await
+                        .as_deref(),
+                    Some(r#"["U42"]"#)
+                );
+            }
+            if save_fails {
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            } else if !valid_code {
+                let persisted: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(persisted["pending"]["U42"]["failed_attempts"], 1);
+            }
+            assert_eq!(
+                ctx.access_control
+                    .runtime_approved_users()
+                    .await
+                    .iter()
+                    .any(|user| user == "U42"),
+                already_approved || (valid_code && !save_fails)
+            );
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PairingStateFailure {
+        InvalidJson,
+        Directory,
+    }
+
+    impl PairingStateFailure {
+        fn apply(self, path: &std::path::Path) {
+            match self {
+                Self::InvalidJson => std::fs::write(path, b"{").unwrap(),
+                Self::Directory => std::fs::create_dir(path).unwrap(),
+            }
+        }
+    }
+
+    struct FailPairingStateAtSend(std::path::PathBuf, PairingStateFailure);
+
+    #[async_trait::async_trait]
+    impl channel_routes::LiveTransportCheck for FailPairingStateAtSend {
+        async fn valid(&self) -> bool {
+            self.1.apply(&self.0);
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn slack_pairing_rejection_requires_readable_state() {
+        use crate::access_control::PAIRING_VERIFICATION_CALLS;
+
+        for native in [false, true] {
+            for (failure, at_send) in [
+                (None, false),
+                (Some(PairingStateFailure::InvalidJson), false),
+                (Some(PairingStateFailure::Directory), false),
+                (Some(PairingStateFailure::InvalidJson), true),
+                (Some(PairingStateFailure::Directory), true),
+            ] {
+                let (dir, ctx, _runtime, _calls) =
+                    owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+                let ctx = Arc::new(ctx);
+                let account = account();
+                let path = dir.path().join("access_control.json");
+                assert!(!path.exists());
+                if let Some(failure) = failure.filter(|_| !at_send) {
+                    failure.apply(&path);
+                }
+                let provider = TestChannelProvider::start().await;
+                let response_path = format!("/commands/{}", provider.token);
+                let http = reqwest::Client::new();
+                let reply = channel_routes::scope(None, async {
+                    if native {
+                        let payload = json!({
+                            "command": "/duduclaw",
+                            "text": "pair 000000",
+                            "team_id": "T1",
+                            "api_app_id": "A1",
+                            "channel_id": "C42",
+                            "user_id": "U42",
+                            "response_url": format!("https://hooks.slack.com{response_path}"),
+                        });
+                        handle_slash_command_envelope(
+                            payload,
+                            &ctx,
+                            &http,
+                            Some("worker"),
+                            Some(&account),
+                        )
+                        .await;
+                    } else {
+                        handle_event(
+                            &event("/pair 000000"),
+                            &provider.token,
+                            "UBOT",
+                            "T1",
+                            &ctx,
+                            &http,
+                            Some("worker"),
+                            Some(&account),
+                        )
+                        .await;
+                    }
+                });
+                PAIRING_VERIFICATION_CALLS
+                    .scope(std::cell::Cell::new(0), async {
+                        if let Some(failure) = failure.filter(|_| at_send) {
+                            channel_routes::check_transport(
+                                Arc::new(FailPairingStateAtSend(path.clone(), failure)),
+                                reply,
+                            )
+                            .await;
+                        } else {
+                            reply.await;
+                        }
+                        assert_eq!(PAIRING_VERIFICATION_CALLS.with(|calls| calls.get()), 2);
+                    })
+                    .await;
+                // A late failure must actually have reached the transport check.
+                assert_eq!(path.exists(), failure.is_some());
+                let requests = provider.requests();
+                if failure.is_some() {
+                    assert!(
+                        requests.is_empty(),
+                        "native={native}, failure={failure:?}, at_send={at_send}"
+                    );
+                } else {
+                    assert_eq!(requests.len(), 1);
+                    if native {
+                        assert_eq!(requests[0].path, response_path);
+                        assert_eq!(requests[0].body["response_type"], "ephemeral");
+                    } else {
+                        assert_eq!(requests[0].path, "/api/chat.postMessage");
+                    }
+                    assert_eq!(
+                        requests[0].body["text"],
+                        "❌ 配對碼錯誤或已過期，請向管理員索取新的配對碼。"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slack_thinking_reaction_cleans_only_acknowledged_add_after_revocation() {
+        for accepted in [true, false] {
+            let (dir, ctx, _runtime, _calls) = owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+            let ctx = Arc::new(ctx);
+            let session = "slack:U42";
+            let route = bind_and_require_fixture_route(
+                &ctx, "slack", "slack|T1|UBOT|A1", session, "U42", "worker",
+            ).await;
+            let turn = TurnStatus::new(ctx.clone(), Some(route.clone()), session, "U42", None).await;
+            let provider = TestChannelProvider::start().await;
+            let http = reqwest::Client::new();
+            let (arrived, release) = provider.hold_response("/api/reactions.add");
+            provider.enqueue_response("/api/reactions.add", if accepted {
+                json!({"ok": true})
+            } else {
+                json!({"ok": false, "error": "already_reacted"})
+            });
+
+            let actual_reply = async {
+                let bound = route.open_turn_session(&ctx, session).await.unwrap();
+                turn.scope(async {
+                    channel_routes::bind_turn_status(&route, &route.session_id(), &bound.created_at);
+                }).await;
+                tokio::time::timeout(std::time::Duration::from_secs(3), arrived)
+                    .await.unwrap().unwrap();
+
+                let users = UserDb::new(&dir.path().join("users.db")).unwrap();
+                users.unbind_channel_identity("slack", "U42").unwrap();
+                assert!(!turn.transport(slack_reaction(
+                    &http, &provider.token, "D42", "123.45", "reactions.add", "white_check_mark",
+                )).await);
+                release.send(()).unwrap();
+            };
+            with_slack_thinking_reaction(
+                &http, &provider.token, "D42", "123.45", &turn, actual_reply,
+            ).await;
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), if accepted { 2 } else { 1 });
+            assert_eq!(requests[0].path, "/api/reactions.add");
+            if accepted {
+                assert_eq!(requests[1].path, "/api/reactions.remove");
+                assert_eq!(requests[1].body, requests[0].body);
+            }
+            assert_eq!(requests[0].body, json!({
+                "channel": "D42", "name": "hourglass_flowing_sand", "timestamp": "123.45"
+            }));
+        }
+    }
+}
+
+#[cfg(test)]
 mod native_callback_acl_tests {
     use super::*;
     use crate::decision_notify::native_loop_fixture::*;
     use crate::test_channel_provider::TestChannelProvider;
+    #[tokio::test]
+    async fn slack_thread_ack_rechecks_access_before_posting_decision_result() {
+        let provider = TestChannelProvider::start().await;
+        let fixture = NativeCuFixture::new(&provider.token).await;
+        let context = crate::approval::DecisionContext {
+            channel: "slack".into(),
+            account_id: "slack|T1|UBOT|A1".into(),
+            principal_id: "H1".into(),
+            conversation_id: "C1".into(),
+        };
+        let scope = crate::decision_notify::DecisionAccessScope {
+            channel_id: Some("C1"),
+            guild_id: None,
+            session_id: Some("slack:group:C1"),
+        };
+        let http = reqwest::Client::new();
+        send_slack_decision_thread_ack(
+            &fixture.ctx, &context, scope, &http, &provider.token, "123.45", Ok("approved".into()),
+        ).await;
+        let result_before_revocation = Ok("another approved decision".into());
+        revoke_native_access(&fixture, "slack", "global", "blocked").await;
+        send_slack_decision_thread_ack(
+            &fixture.ctx, &context, scope, &http, &provider.token, "123.45", result_before_revocation,
+        ).await;
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/api/chat.postMessage");
+        assert_eq!(requests[0].body, json!({
+            "channel": "C1", "thread_ts": "123.45", "text": "approved"
+        }));
+    }
+
     #[tokio::test]
     async fn actual_native_callback_rechecks_sql_revocation_and_fails_closed() {
         for mode in [

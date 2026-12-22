@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::{
     Router,
@@ -14,11 +15,16 @@ use axum::{
     routing::post,
 };
 use duduclaw_core::truncate_bytes;
-use serde::{Deserialize, Serialize};
+use duduclaw_security::secret_ref::Secret;
+use ring::hmac;
+use serde::Deserialize;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
+use crate::access_control::AccessDecision;
 use crate::channel_reply::{ReplyContext, build_guarded_reply_with_session, set_channel_connected};
+use crate::channel_routes::{InboundRoute, LiveTransportCheck};
+use crate::isolation_http::LiveRequest;
 
 const FEISHU_API: &str = "https://open.feishu.cn/open-apis";
 
@@ -39,6 +45,9 @@ struct FeishuEvent {
 #[derive(Debug, Deserialize)]
 struct EventHeader {
     event_type: String,
+    event_id: Option<String>,
+    app_id: Option<String>,
+    token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,78 +58,177 @@ struct TokenResponse {
     expire: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
-struct SendMessageBody {
-    receive_id: String,
-    msg_type: String,
-    content: String,
+// ── Shared state ────────────────────────────────────────────────
+
+struct FeishuCredentials {
+    app_id: String,
+    app_secret: Secret,
 }
 
-// ── Shared state ────────────────────────────────────────────────
+#[derive(Clone)]
+struct FeishuTenantToken {
+    value: Secret,
+    issued_at: Instant,
+    app_id: String,
+    credential: hmac::Tag,
+}
+
+impl FeishuTenantToken {
+    fn belongs_to(&self, credentials: &FeishuCredentials, key: &hmac::Key) -> bool {
+        self.app_id == credentials.app_id
+            && self.issued_at.elapsed().as_secs() < 6900
+            && hmac::verify(key, credentials.app_secret.expose().as_bytes(), self.credential.as_ref()).is_ok()
+    }
+}
 
 struct FeishuState {
     ctx: Arc<ReplyContext>,
-    /// Cached tenant access token (refreshed every 2 hours) — a genuinely
-    /// network-derived, short-lived session token, which the credentials
-    /// doctrine's TTL-with-invalidation allowance (design §2.4) covers.
-    ///
-    /// Credentials doctrine P2 (WP-8A): `app_id` / `app_secret` /
-    /// `verification_token` themselves are deliberately NOT stored on this
-    /// struct — every use re-resolves them from config via `ctx.home_dir`
-    /// (mirroring `line.rs`'s per-request pattern), so a dashboard credential
-    /// edit takes effect on the very next inbound webhook or outbound token
-    /// refresh instead of requiring this task (or the gateway) to restart.
-    token: RwLock<(String, std::time::Instant)>,
+    // Keep only the network-derived token and an in-memory credential binding.
+    // Each lookup resolves the actual current secret, including stored references.
+    token: RwLock<Option<FeishuTenantToken>>,
+    credential_key: hmac::Key,
     http: reqwest::Client,
 }
 
+struct FeishuDocumentAccess {
+    state: Arc<FeishuState>,
+    token: FeishuTenantToken,
+    source: crate::channel_reply::ReplyDeliveryFence,
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for FeishuDocumentAccess {
+    async fn valid(&self) -> bool {
+        self.state.current_token(&self.token, &self.token.app_id).await
+            && self.source.valid().await
+    }
+}
+
 impl FeishuState {
-    async fn get_quote_token(&self) -> Option<String> {
-        let cached = self.token.read().await;
-        if !cached.0.is_empty() && cached.1.elapsed().as_secs() < 6900 {
-            return Some(cached.0.clone());
+    fn new(ctx: Arc<ReplyContext>, http: reqwest::Client) -> Self {
+        Self {
+            ctx,
+            token: RwLock::new(None),
+            credential_key: hmac::Key::new(hmac::HMAC_SHA256, &rand::random::<[u8; 32]>()),
+            http,
         }
-        drop(cached);
-        let app_id = read_feishu_config(&self.ctx.home_dir, "feishu_app_id").await?;
-        let app_secret = read_feishu_config(&self.ctx.home_dir, "feishu_app_secret").await?;
-        let http = crate::conversation_ledger::quote::quote_http()?;
-        let response = crate::conversation_ledger::quote::fetch_quote_json(http
-            .post(format!("{FEISHU_API}/auth/v3/tenant_access_token/internal"))
-            .json(&serde_json::json!({"app_id":app_id,"app_secret":app_secret}))).await?;
-        if response["code"] != 0 { return None; }
-        let token = response["tenant_access_token"].as_str().filter(|s| !s.is_empty())?.to_owned();
-        *self.token.write().await = (token.clone(), std::time::Instant::now());
+    }
+
+    async fn credentials(&self) -> Option<FeishuCredentials> {
+        let home = &self.ctx.home_dir;
+        crate::product_policy::require_channel(home, "feishu").ok()?;
+        let path = home.join("config.toml");
+        let content = zeroize::Zeroizing::new(tokio::fs::read_to_string(path).await.ok()?);
+        let table: toml::Table = content.parse().ok()?;
+        let app_id = crate::config_crypto::decrypt_config_field_async(
+            &table, "channels", "feishu_app_id", home,
+        ).await?.expose_owned();
+        let app_secret = crate::config_crypto::decrypt_config_field_async(
+            &table, "channels", "feishu_app_secret", home,
+        ).await?;
+        Some(FeishuCredentials { app_id, app_secret })
+    }
+
+    async fn cached_token(&self, credentials: &FeishuCredentials) -> Option<FeishuTenantToken> {
+        self.token.read().await.as_ref()
+            .filter(|token| token.belongs_to(credentials, &self.credential_key)).cloned()
+    }
+
+    async fn current_token(&self, token: &FeishuTenantToken, expected_app: &str) -> bool {
+        token.app_id == expected_app && self.credentials().await
+            .is_some_and(|credentials| token.belongs_to(&credentials, &self.credential_key))
+    }
+
+    async fn cache_refreshed_token(
+        &self, credentials: &FeishuCredentials, value: Secret,
+    ) -> Option<FeishuTenantToken> {
+        let token = FeishuTenantToken {
+            value,
+            issued_at: Instant::now(),
+            app_id: credentials.app_id.clone(),
+            credential: hmac::sign(&self.credential_key, credentials.app_secret.expose().as_bytes()),
+        };
+        if !self.current_token(&token, &credentials.app_id).await {
+            return None;
+        }
+        *self.token.write().await = Some(token.clone());
         Some(token)
     }
 
-    async fn get_token(&self) -> Result<String, String> {
+    async fn get_quote_token(
+        &self,
+        expected_app: &str,
+        route: &InboundRoute,
+    ) -> Option<FeishuTenantToken> {
+        let credentials = self.credentials().await?;
+        if credentials.app_id != expected_app
+            || route.account() != expected_app
+            || !route.current(&self.ctx).await
+            || !crate::channel_routes::before_transport().await
+            || duduclaw_mcp_boundary::io_authority::verify_before_io().is_err()
         {
-            let cached = self.token.read().await;
-            // Token valid for 2 hours, refresh 5 minutes early
-            if !cached.0.is_empty() && cached.1.elapsed().as_secs() < 6900 {
-                return Ok(cached.0.clone());
-            }
+            return None;
         }
+        if let Some(token) = self.cached_token(&credentials).await {
+            return self
+                .current_token(&token, expected_app)
+                .await
+                .then_some(token);
+        }
+        let http = crate::conversation_ledger::quote::quote_http()?;
+        let url = format!("{FEISHU_API}/auth/v3/tenant_access_token/internal");
+        #[cfg(test)]
+        let url = crate::test_channel_provider::url(&credentials.app_id, &url);
+        let response = crate::conversation_ledger::quote::fetch_quote_json(http.post(url).json(
+            &serde_json::json!({
+                "app_id": credentials.app_id,
+                "app_secret": credentials.app_secret.expose(),
+            }),
+        ))
+        .await?;
+        if response["code"].as_i64() != Some(0) || !crate::channel_routes::before_transport().await
+        {
+            return None;
+        }
+        self.cache_refreshed_token(
+            &credentials,
+            Secret::new(response["tenant_access_token"].as_str()?)?,
+        )
+        .await
+    }
 
-        // Refresh token — re-read app_id/app_secret fresh rather than trust a
-        // value captured at task-spawn time (WP-8A).
-        let app_id = read_feishu_config(&self.ctx.home_dir, "feishu_app_id")
-            .await
-            .ok_or_else(|| "Feishu app_id not configured".to_string())?;
-        let app_secret = read_feishu_config(&self.ctx.home_dir, "feishu_app_secret")
-            .await
-            .ok_or_else(|| "Feishu app_secret not configured".to_string())?;
-
-        let resp: TokenResponse = self
+    async fn get_token_for_app(&self, expected_app: Option<&str>) -> Result<FeishuTenantToken, String> {
+        if expected_app.is_some() && !crate::channel_routes::before_transport().await {
+            return Err("Feishu delivery authority changed before token lookup".into());
+        }
+        let credentials = self.credentials().await
+            .ok_or_else(|| "Feishu app credentials are unavailable".to_string())?;
+        if expected_app.is_some_and(|expected| expected != credentials.app_id) {
+            return Err("Feishu app changed before token lookup".into());
+        }
+        if expected_app.is_some() && !crate::channel_routes::before_transport().await {
+            return Err("Feishu delivery authority changed during token lookup".into());
+        }
+        if let Some(token) = self.cached_token(&credentials).await {
+            return Ok(token);
+        }
+        let url = format!("{FEISHU_API}/auth/v3/tenant_access_token/internal");
+        #[cfg(test)]
+        let url = crate::test_channel_provider::url(&credentials.app_id, &url);
+        let response = self
             .http
-            .post(format!("{FEISHU_API}/auth/v3/tenant_access_token/internal"))
+            .post(url)
             .json(&serde_json::json!({
-                "app_id": app_id,
-                "app_secret": app_secret,
+                "app_id": credentials.app_id,
+                "app_secret": credentials.app_secret.expose(),
             }))
-            .send()
+            .send_authorized()
             .await
-            .map_err(|e| format!("Token refresh failed: {e}"))?
+            .map_err(|e| format!("Token refresh failed: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("Feishu token HTTP error: {}", response.status()));
+        }
+        let resp: TokenResponse = response
             .json()
             .await
             .map_err(|e| format!("Token parse failed: {e}"))?;
@@ -129,8 +237,12 @@ impl FeishuState {
             return Err(format!("Feishu token error: {}", resp.msg));
         }
 
-        let token = resp.tenant_access_token.ok_or("No token returned")?;
-        *self.token.write().await = (token.clone(), std::time::Instant::now());
+        if expected_app.is_some() && !crate::channel_routes::before_transport().await {
+            return Err("Feishu delivery authority changed during token refresh".into());
+        }
+        let value = resp.tenant_access_token.and_then(Secret::new).ok_or("No token returned")?;
+        let token = self.cache_refreshed_token(&credentials, value).await
+            .ok_or("Feishu credentials changed during token refresh")?;
         info!(
             "Feishu tenant_access_token refreshed (expires in {}s)",
             resp.expire.unwrap_or(7200)
@@ -175,17 +287,14 @@ pub async fn start_feishu_webhook(home_dir: &Path, ctx: Arc<ReplyContext>) -> Op
     // whether to mount the router at all — they are intentionally not stored
     // in `FeishuState` (WP-8A: see its doc comment).
 
-    let state = Arc::new(FeishuState {
-        ctx,
-        token: RwLock::new((String::new(), std::time::Instant::now())),
-        http: reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_default(),
-    });
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_default();
+    let state = Arc::new(FeishuState::new(ctx, http));
 
-    // Pre-fetch token
-    match state.get_token().await {
+    // Probe outbound connectivity independently of the inbound router.
+    match state.get_token_for_app(None).await {
         Ok(_) => {
             set_channel_connected(
                 &state.ctx.channel_status,
@@ -219,6 +328,20 @@ pub async fn start_feishu_webhook(home_dir: &Path, ctx: Arc<ReplyContext>) -> Op
 // ── Webhook handler ─────────────────────────────────────────────
 
 async fn handle_webhook(
+    state: State<Arc<FeishuState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        accept_webhook(state, headers, body),
+    )
+    .await
+    .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+}
+
+async fn accept_webhook(
     State(state): State<Arc<FeishuState>>,
     headers: HeaderMap,
     body: Bytes,
@@ -268,15 +391,10 @@ async fn handle_webhook(
         }
     };
 
-    // Verify the in-body verification token. Constant-time compare to avoid
-    // timing leaks.
-    if let Some(token) = event.token.as_deref() {
-        if !constant_time_eq(token.as_bytes(), verification_token.as_bytes()) {
-            warn!("Feishu webhook token mismatch — possible spoofed request");
-            return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
-        }
-    } else {
-        return (StatusCode::UNAUTHORIZED, "missing token").into_response();
+    // The v1 challenge uses the top-level token; v2 delivery uses the
+    // header token. Conflicting copies cannot authenticate an event.
+    if !feishu_event_authenticated(&event, &verification_token) {
+        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
     }
 
     // 2. Then handle challenge
@@ -291,13 +409,208 @@ async fn handle_webhook(
     // Handle message event
     if let Some(header) = &event.header {
         if header.event_type == "im.message.receive_v1" {
+            let Some(app) = read_feishu_config(&state.ctx.home_dir, "feishu_app_id").await
+                .filter(|app| !app.is_empty() && header.app_id.as_deref() == Some(app.as_str()))
+            else { return (StatusCode::UNAUTHORIZED, "app mismatch").into_response(); };
             if let Some(event_data) = &event.event {
-                handle_message(event_data, &state).await;
+                if let Some(text) = feishu_control_text(event_data) {
+                    let Some(event_id) =
+                        header.event_id.as_deref().filter(|value| !value.is_empty())
+                    else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let Some((context, shared, mentioned)) =
+                        feishu_control_context(event_data, &app)
+                    else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let preflight_home = state.ctx.home_dir.clone();
+                    let preflight_account = context.account_id.clone();
+                    let access = FeishuEventAccess::new(
+                        state.ctx.clone(),
+                        context.clone(),
+                        verification_token.clone(),
+                        shared,
+                        mentioned,
+                    );
+                    let st = state.clone();
+                    let control_kind = crate::channel_routes::callback_control_kind(&text);
+                    if crate::channel_routes::run_verified_callback(
+                        &state.ctx.home_dir,
+                        "feishu",
+                        &context.account_id,
+                        &context.conversation_id,
+                        &context.principal_id,
+                        event_id,
+                        control_kind,
+                        async move {
+                            use crate::channel_routes::CallbackAuthority;
+                            let app = CallbackAuthority::compare(read_feishu_config(&preflight_home, "feishu_app_id").await, &preflight_account);
+                            let token = CallbackAuthority::compare(read_feishu_config(&preflight_home, "feishu_verification_token").await, &verification_token);
+                            match (app, token) {
+                                (CallbackAuthority::Stale, _) | (_, CallbackAuthority::Stale) => CallbackAuthority::Stale,
+                                (CallbackAuthority::Current, CallbackAuthority::Current) => CallbackAuthority::Current,
+                                _ => CallbackAuthority::Unavailable,
+                            }
+                        }, async move {
+                            use FeishuReplyAccess::{Channel, Pair, Routed};
+                            use crate::channel_routes::ControlOutcome;
+
+                            let pairing = control_kind == "pair";
+                            let Some(initial_access) = access.channel_access(pairing).await else {
+                                return ControlOutcome::NotApplied;
+                            };
+                            if initial_access != AccessDecision::Allowed
+                                && (!pairing || initial_access == AccessDecision::Blocked)
+                            {
+                                return ControlOutcome::NotApplied;
+                            }
+                            let policy = if control_kind == "takeover" {
+                                let Some(route) = access.admit().await else {
+                                    return ControlOutcome::NotApplied;
+                                };
+                                Routed(route)
+                            } else {
+                                Channel
+                            };
+
+                            if let Some(answer) = crate::channel_routes::run_verified_text_control(
+                                &st.ctx,
+                                &access.identity,
+                                &access.session,
+                                access.decision_scope(),
+                                &text,
+                            )
+                            .await
+                                && !answer.is_empty()
+                            {
+                                let policy = if pairing {
+                                    match access.channel_access(true).await {
+                                        Some(result) if result != AccessDecision::Blocked => {
+                                            Pair(result)
+                                        }
+                                        _ => return ControlOutcome::NotificationUnconfirmed,
+                                    }
+                                } else {
+                                    policy
+                                };
+                                if !send_feishu_notice(&st, &access, policy, &answer).await {
+                                    return ControlOutcome::NotificationUnconfirmed;
+                                }
+                            }
+                            ControlOutcome::Finished
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                } else {
+                    let Some((identity, shared, mentioned)) =
+                        feishu_control_context(event_data, &app)
+                    else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let session = format!("feishu:{}", identity.conversation_id);
+                    let route = crate::channel_routes::admit(
+                        &state.ctx,
+                        "feishu",
+                        &app,
+                        &session,
+                        &identity.principal_id,
+                    )
+                    .await;
+                    if let Some(route) = route {
+                        let Some(event_id) = header.event_id.as_deref().filter(|id| !id.is_empty())
+                        else { return StatusCode::BAD_REQUEST.into_response(); };
+                        let route = route.with_provider_event(Some(event_id.to_owned()));
+                        let event_data = event_data.clone();
+                        let st = state.clone();
+                        let access = FeishuEventAccess::new(
+                            state.ctx.clone(),
+                            identity.clone(),
+                            verification_token,
+                            shared,
+                            mentioned,
+                        );
+                        if crate::channel_routes::run_verified_callback(
+                            &state.ctx.home_dir, "feishu", &app, &identity.conversation_id, &identity.principal_id,
+                            event_id, "message", async { crate::channel_routes::CallbackAuthority::Current },
+                            async move {
+                                if !route.current(&st.ctx).await { return crate::channel_routes::ControlOutcome::Finished; }
+                                handle_message(&event_data, &st, access, Some(route)).await;
+                                crate::channel_routes::ControlOutcome::Finished
+                            },
+                        ).await.is_err() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+                    } else {
+                        let access = FeishuEventAccess::new(
+                            state.ctx.clone(),
+                            identity,
+                            verification_token,
+                            shared,
+                            mentioned,
+                        );
+                        handle_message(event_data, &state, access, None).await;
+                    }
+                }
             }
         }
     }
 
     StatusCode::OK.into_response()
+}
+
+fn feishu_control_text(event: &serde_json::Value) -> Option<String> {
+    let message = event.get("message")?;
+    if message.get("message_type")?.as_str()? != "text" {
+        return None;
+    }
+    let content: serde_json::Value =
+        serde_json::from_str(message.get("content")?.as_str()?).ok()?;
+    let text = strip_feishu_mentions(content.get("text")?.as_str()?);
+    crate::channel_routes::control(&text).then_some(text)
+}
+
+fn feishu_control_context(
+    event: &serde_json::Value,
+    app: &str,
+) -> Option<(crate::approval::DecisionContext, bool, bool)> {
+    if event.pointer("/sender/sender_type")?.as_str()? != "user" {
+        return None;
+    }
+    let message = event.get("message")?;
+    let context = crate::approval::DecisionContext {
+        channel: "feishu".into(),
+        account_id: app.into(),
+        conversation_id: message.get("chat_id")?.as_str()?.into(),
+        principal_id: event.pointer("/sender/sender_id/open_id")?.as_str()?.into(),
+    };
+    context.validate().ok()?;
+    let shared = crate::thinking::channel_policy::feishu_is_group(message);
+    let mentioned = message
+        .get("mentions")
+        .and_then(|value| value.as_array())
+        .is_some_and(|mentions| !mentions.is_empty());
+    Some((context, shared, mentioned))
+}
+
+fn feishu_event_authenticated(event: &FeishuEvent, expected: &str) -> bool {
+    let header_token = event.header.as_ref().and_then(|header| header.token.as_deref());
+    let root_token = event.token.as_deref();
+    (header_token.is_some() || root_token.is_some()) && [header_token, root_token].into_iter().flatten()
+        .all(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
+}
+
+#[cfg(test)]
+#[test]
+fn rm246_feishu_message_requires_the_verified_header_account() {
+    let event: FeishuEvent = serde_json::from_value(serde_json::json!({"header":{
+        "event_type":"im.message.receive_v1","app_id":"fixture-app","token":"synthetic-token"
+    }})).unwrap();
+    assert!(feishu_event_authenticated(&event, "synthetic-token"));
+    assert!(!feishu_event_authenticated(&event, "other-token"));
+    assert_eq!(event.header.unwrap().app_id.as_deref(), Some("fixture-app"));
 }
 
 /// Remove Feishu-style `@_user_N` mentions from message text.
@@ -387,34 +700,88 @@ pub(crate) fn feishu_thread_receipt(event: &serde_json::Value) -> Option<String>
     Some(serde_json::json!([tenant, chat, root, thread, id]).to_string())
 }
 
-async fn feishu_thread_quote(event: &serde_json::Value, state: &FeishuState, session: &str) -> Option<crate::conversation_ledger::quote::ThreadQuote> {
+async fn feishu_thread_quote(
+    event: &serde_json::Value,
+    state: &FeishuState,
+    access: &FeishuEventAccess,
+    route: &InboundRoute,
+) -> Option<crate::conversation_ledger::quote::ThreadQuote> {
     use crate::conversation_ledger::quote::{ThreadQuote, fetch_quote_json, quote_http};
+
     let message = &event["message"];
     let parent = message["parent_id"].as_str().filter(|s| !s.is_empty())?;
-    let mut quote = ThreadQuote { session: session.into(), channel: "feishu", receipt_id: String::new(), row: None, unavailable: true };
-    let tenant = event["sender"]["tenant_key"].as_str().unwrap_or("");
-    let chat = message["chat_id"].as_str().unwrap_or("");
-    let root = message["root_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(parent);
+    let mut quote = ThreadQuote {
+        session: access.session.clone(),
+        channel: "feishu",
+        receipt_id: String::new(),
+        row: None,
+        unavailable: true,
+    };
+    if !feishu_quote_id(parent, "om_")
+        || feishu_thread_receipt(event).is_none()
+        || message["chat_id"].as_str() != Some(access.identity.conversation_id.as_str())
+    {
+        return Some(quote);
+    }
+    let root = message["root_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(parent);
     let thread = message["thread_id"].as_str().unwrap_or("");
-    if !feishu_quote_id(parent, "om_") || !feishu_quote_id(message["message_id"].as_str().unwrap_or(""), "om_")
-        || !feishu_quote_id(root, "om_") || !feishu_quote_id(chat, "oc_")
-        || tenant.is_empty() || tenant.len() > 128 || !tenant.bytes().all(|b| b.is_ascii_alphanumeric())
-        || (!thread.is_empty() && !feishu_quote_id(thread, "omt_")) { return Some(quote); }
-    // Bound token acquisition as well. A failed refresh never blocks the reply.
-    let token = tokio::time::timeout(std::time::Duration::from_secs(5), state.get_quote_token()).await.ok().flatten();
-    if let (Some(token), Some(http)) = (token, quote_http()) {
-        if let Some(body) = fetch_quote_json(http.get(format!("{FEISHU_API}/im/v1/messages/{parent}")).bearer_auth(token)).await {
-            let app_id = read_feishu_config(&state.ctx.home_dir, "feishu_app_id").await.unwrap_or_default();
-            quote.row = feishu_quote_row(event, &body, &app_id);
-            if quote.row.is_some() {
-                quote.receipt_id = serde_json::json!([tenant, chat, root, thread, parent]).to_string();
+    let app = &access.identity.account_id;
+    let body = crate::channel_routes::check_transport(
+        Arc::new(access.fence(FeishuReplyAccess::Routed(route.clone()))),
+        async {
+            // The quote transport bounds the response and follows no redirects.
+            let token = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                state.get_quote_token(app, route),
+            )
+            .await
+            .ok()??;
+            let http = quote_http()?;
+            let url = format!("{FEISHU_API}/im/v1/messages/{parent}");
+            #[cfg(test)]
+            let url = crate::test_channel_provider::url(token.value.expose(), &url);
+            if !state.current_token(&token, app).await
+                || !crate::channel_routes::before_transport().await
+                || duduclaw_mcp_boundary::io_authority::verify_before_io().is_err()
+            {
+                return None;
             }
+            let body = fetch_quote_json(http.get(url).bearer_auth(token.value.expose())).await?;
+            if !state.current_token(&token, app).await
+                || !crate::channel_routes::before_transport().await
+            {
+                return None;
+            }
+            Some(body)
+        },
+    )
+    .await;
+    if let Some(body) = body {
+        quote.row = feishu_quote_row(event, &body, app);
+        if quote.row.is_some() {
+            quote.receipt_id = serde_json::json!([
+                event["sender"]["tenant_key"],
+                message["chat_id"],
+                root,
+                thread,
+                parent,
+            ])
+            .to_string();
         }
     }
     Some(quote)
 }
 
-async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
+async fn handle_message(
+    event: &serde_json::Value,
+    state: &Arc<FeishuState>,
+    access: FeishuEventAccess,
+    admission: Option<InboundRoute>,
+) {
+    let app = access.identity.account_id.as_str();
     if crate::product_policy::require_channel(&state.ctx.home_dir, "feishu").is_err() { return; }
     let message = match event.get("message") {
         Some(m) => m,
@@ -462,8 +829,14 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
     // 通道→行為「允許的頻道」/「只在被 @ 時回覆」 (v1.68.0). Feishu marks group
     // chats with `chat_type = "group"` and lists @-mentions in `mentions`
     // (the bot's own mention is not singled out, so any mention counts).
-    let is_group = message.get("chat_type").and_then(|v| v.as_str()) == Some("group");
-    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, is_group, "feishu", "global", chat_id, None, msg_id, sender, sender, if raw_text.is_empty() { "[附件]" } else { &raw_text }).await;
+    let history_command = if msg_type == "text" && crate::chat_commands::is_command(&text) {
+        crate::chat_commands::parse_command(&text, None)
+            .filter(crate::chat_commands::clears_conversation)
+    } else {
+        None
+    };
+    let is_group = message.get("chat_type").and_then(|v| v.as_str()) == Some("group")
+        || (history_command.is_some() && crate::thinking::channel_policy::feishu_is_group(message));
     let mentioned = message
         .get("mentions")
         .and_then(|v| v.as_array())
@@ -477,21 +850,95 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
         return;
     }
 
-    let mut drop_files = false;
+    let session_id = format!("feishu:{chat_id}");
+    if chat_id.is_empty() || app.is_empty()
+        || event.pointer("/sender/sender_type").and_then(serde_json::Value::as_str) != Some("user")
+    {
+        return;
+    }
+    if crate::channel_routes::control(&text) {
+        return;
+    }
+    let Some(admission) =
+        admission.filter(|route| route.matches("feishu", app, &session_id, sender))
+    else {
+        if history_command.is_none()
+            && (!access.shared || access.mentioned)
+            && crate::channel_routes::setup_notice(&state.ctx, &session_id, sender).await
+        {
+            send_feishu_notice(
+                state,
+                &access,
+                FeishuReplyAccess::Setup,
+                crate::channel_routes::SETUP_NOTICE,
+            )
+            .await;
+        }
+        return;
+    };
+    if !admission.current(&state.ctx).await {
+        return;
+    }
+    if let Some(cmd) = history_command {
+        // Clear commands carry the provider admission into the local history
+        // transaction before ordinary group history or attachments are read.
+        let origin = feishu_command_origin(message, &session_id, sender, &text);
+        if read_feishu_config(&state.ctx.home_dir, "feishu_app_id").await.as_deref() != Some(admission.account())
+            || !admission.matches_reply_session(&session_id, origin.sender)
+            || !admission.allows_session(&state.ctx, &session_id).await
+        {
+            return;
+        }
+        let reply = crate::channel_routes::scope(
+            Some(admission.clone()),
+            crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, admission.agent()),
+        ).await;
+        if reply.trim().is_empty() || !admission.current(&state.ctx).await {
+            return;
+        }
+        // A successful clear removes the live row; fence its reply against
+        // the exact post-command local history, including an absent row.
+        let Some(guards) = crate::channel_routes::route_notice_lease(&state.ctx, &admission, &session_id).await
+        else { return; };
+        let content = serde_json::json!({"text": reply}).to_string();
+        let fence = FeishuHistoryReplyFence {
+            event: access.fence(FeishuReplyAccess::Routed(admission.clone())),
+            guards,
+        };
+        crate::channel_routes::check_transport(
+            Arc::new(fence),
+            send_feishu_history_reply(state, chat_id, &content, admission.account()),
+        )
+        .await;
+        return;
+    }
+    let admission = Some(admission);
+    let mut drop_files = admission.is_none();
     if matches!(msg_type, "file" | "image") && !msg_id.is_empty() {
         let session = format!("feishu:{chat_id}");
-        match crate::channel_reply::attachment_gate::check(
+        match crate::channel_reply::attachment_gate::check_with_route(
             &state.ctx, &session, &session,
-            crate::ccr_runtime::reply_principal_for_sender(sender), &text, None, None,
+            crate::ccr_runtime::reply_principal_for_sender(sender), &text, admission.as_ref().map(|route| route.agent()), None, admission.as_ref(),
         ).await {
-            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {}
+            crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {
+                let Some(route) = &admission else { return; };
+                if !route.prepare_session(&state.ctx, &session).await { return; }
+            }
             crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles => drop_files = true,
             crate::channel_reply::attachment_gate::AttachmentEntry::DropFilesAndContinue(command) => {
                 drop_files = true;
                 text = command;
             }
             crate::channel_reply::attachment_gate::AttachmentEntry::Refuse(reply) => {
-                send_message(state, chat_id, &reply).await;
+                if let Some(route) = admission.as_ref() {
+                    send_feishu_notice(
+                        state,
+                        &access,
+                        FeishuReplyAccess::Routed(route.clone()),
+                        &reply,
+                    )
+                    .await;
+                }
                 return;
             }
         }
@@ -499,6 +946,7 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
 
     // WP1.3: download a file/image resource via the message resource API
     // (Bearer tenant token) into the resolved agent's dir.
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(&state.ctx, is_group && crate::channel_routes::allows_adapter_effect(&state.ctx, admission.as_ref(), &session_id, sender, None).await, "feishu", "global", chat_id, None, msg_id, sender, sender, if raw_text.is_empty() { "[附件]" } else { &raw_text }).await;
     let mut attachment_lines: Vec<String> = Vec::new();
     if !drop_files && matches!(msg_type, "file" | "image") && !msg_id.is_empty() {
         let (key_field, res_type, default_name) = if msg_type == "image" {
@@ -511,12 +959,20 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
                 .get("file_name")
                 .and_then(|v| v.as_str())
                 .unwrap_or(default_name);
-            match download_feishu_resource(state, msg_id, file_key, res_type).await {
+            if !crate::channel_routes::current(&state.ctx, admission.as_ref()).await { return; }
+            match download_feishu_resource(
+                state,
+                msg_id,
+                file_key,
+                res_type,
+                &access,
+                admission.as_ref(),
+            )
+            .await
+            {
                 Ok(bytes) => {
-                    let attach_base =
-                        crate::channel_reply::resolve_attachment_base(state.ctx.as_ref(), None)
-                            .await;
-                    match crate::media::save_attachment_in_base(&attach_base, &bytes, filename)
+
+                    match crate::media::save_routed_attachment(&state.ctx, admission.as_ref(), &bytes, filename)
                         .await
                     {
                         Ok(path) => attachment_lines.push(crate::media::format_attachment_ref(
@@ -553,21 +1009,31 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
     if crate::chat_commands::is_command(&text) {
         if let Some(cmd) = crate::chat_commands::parse_command(&text, None) {
             let session_id = format!("feishu:{chat_id}");
-            let agent_id = {
-                let reg = state.ctx.registry.read().await;
-                reg.main_agent()
-                    .map(|a| a.config.agent.name.clone())
-                    .unwrap_or_default()
+            let Some(route) = admission.as_ref() else {
+                return;
             };
+            if !route.current(&state.ctx).await
+                || !route.allows_session(&state.ctx, &session_id).await
+            {
+                return;
+            }
             // Same access gate as the reply path (same session, same laundered
             // sender); a group chat's history is cleared only by a verified
             // Admin/Manager.
             let origin = feishu_command_origin(message, &session_id, sender, &text);
-            let reply =
-                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, &agent_id)
-                    .await;
+            let reply = crate::channel_routes::scope(
+                Some(route.clone()),
+                crate::chat_commands::handle_gated_command(&cmd, &state.ctx, &origin, route.agent()),
+            )
+            .await;
             if !reply.trim().is_empty() {
-                send_message(state, chat_id, &reply).await;
+                send_feishu_notice(
+                    state,
+                    &access,
+                    FeishuReplyAccess::Routed(route.clone()),
+                    &reply,
+                )
+                .await;
             }
             return;
         }
@@ -583,6 +1049,11 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
             .checked_sub(std::time::Duration::from_secs(120))
             .unwrap_or_else(std::time::Instant::now),
     ));
+    let turn_status = crate::channel_routes::TurnStatus::new(
+        state.ctx.clone(), admission.clone(), &session_id, sender, None,
+    ).await;
+    let progress_turn = turn_status.clone();
+    let progress_app = app.to_owned();
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
         // Allowlist: dashboard-only events (Step / ModelInfo / Thinking) never
         // reach the channel — and never consume the progress throttle.
@@ -605,12 +1076,16 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
         let msg_text = event.to_display();
         let st = progress_state.clone();
         let ch = progress_chat.clone();
-        tokio::spawn(async move {
-            send_message(&st, &ch, &msg_text).await;
+        let app = progress_app.clone();
+        let turn = progress_turn.clone();
+        crate::isolation_label_bots::spawn_scoped(async move {
+            let content = serde_json::json!({"text": msg_text}).to_string();
+            turn.transport(send_feishu_payload(
+                &st, FeishuTarget::Chat(&ch), "text", &content, &app,
+            )).await;
         });
     });
 
-    let session_id = format!("feishu:{chat_id}");
     // `sender` falls back to a literal placeholder when the event carries no
     // `open_id`; that placeholder stays in the log line, the chat-command
     // identity and the audit trail, but it must never become the CCR
@@ -626,22 +1101,33 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
         None,
     );
     let on_progress = thinking.wrap(on_progress);
-    let thread_quote = feishu_thread_quote(event, state, &session_id).await;
-    let guarded = crate::conversation_ledger::quote::with_thread_receipt("feishu", feishu_thread_receipt(event),
-        crate::conversation_ledger::quote::THREAD_QUOTE.scope(thread_quote, group_turn.scope(thinking
-        .scope(build_guarded_reply_with_session(
+    let thread_quote = match admission.as_ref() {
+        Some(route) => feishu_thread_quote(event, state, &access, route).await,
+        None => None,
+    };
+    let reply = crate::channel_routes::guarded(
+        &state.ctx, admission.as_ref(), app, build_guarded_reply_with_session(
             &input_text,
             &state.ctx,
             &session_id,
             crate::ccr_runtime::reply_principal_for_sender(sender),
             Some(on_progress),
-        )))))
-        .await;
+        ),
+    );
+    let guarded = crate::conversation_ledger::quote::with_thread_receipt(
+        "feishu",
+        feishu_thread_receipt(event),
+        crate::conversation_ledger::quote::THREAD_QUOTE.scope(
+            thread_quote,
+            group_turn.scope(thinking.scope(turn_status.scope(reply))),
+        ),
+    ).await;
     let thinking_footer = thinking.finish().await;
     if !guarded.still_valid().await {
-        send_message(
+        send_feishu_notice(
             state,
-            chat_id,
+            &access,
+            FeishuReplyAccess::Channel,
             crate::channel_reply::CCR_DELIVERY_REFUSED_TEXT,
         )
         .await;
@@ -650,22 +1136,36 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
 
     // WP1.3: 📎DELIVER: outbound — upload generated files via the Feishu file
     // API, strip the marker. Uses the tenant token for the sender.
-    let reply = match state.get_token().await {
-        Ok(token) => {
+    let document_token = crate::channel_routes::transport(
+        Some(&guarded), state.get_token_for_app(Some(app)),
+    ).await;
+    let reply = match document_token {
+        Ok(token) if state.current_token(&token, app).await => {
             let doc_sender = crate::channel_sender::FeishuSender {
                 home_dir: state.ctx.home_dir.clone(),
-                access_token: token,
+                access_token: token.value.expose().to_owned(),
                 chat_id: chat_id.to_string(),
                 http: state.http.clone(),
             };
-            crate::channel_reply::deliver_documents_for_reply_guarded(
-                state.ctx.as_ref(),
-                None,
-                guarded.text.clone(),
-                &doc_sender,
-                Some(&guarded),
-            )
-            .await
+            let access = Arc::new(FeishuDocumentAccess {
+                state: state.clone(),
+                token,
+                source: guarded.delivery_fence(),
+            });
+            crate::channel_routes::check_transport(
+                access,
+                crate::channel_reply::deliver_documents_for_reply_guarded(
+                    state.ctx.as_ref(),
+                    None,
+                    guarded.text.clone(),
+                    &doc_sender,
+                    Some(&guarded),
+                ),
+            ).await
+        }
+        Ok(_) => {
+            warn!(chat_id, "Feishu: credentials changed before DELIVER");
+            crate::office_docs::parse_deliverables(&guarded.text).0
         }
         Err(e) => {
             // Token unavailable — strip markers so the raw marker never leaks.
@@ -675,9 +1175,10 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
     };
 
     if !guarded.still_valid().await {
-        send_message(
+        send_feishu_notice(
             state,
-            chat_id,
+            &access,
+            FeishuReplyAccess::Channel,
             crate::channel_reply::CCR_DELIVERY_REFUSED_TEXT,
         )
         .await;
@@ -699,18 +1200,19 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
     let sent_as_card = if reply.len() <= FEISHU_CARD_BYTE_CAP {
         let card = build_feishu_card(&reply).to_string();
         if !guarded.still_valid().await {
-            send_message(
+            send_feishu_notice(
                 state,
-                chat_id,
+                &access,
+                FeishuReplyAccess::Channel,
                 crate::channel_reply::CCR_DELIVERY_REFUSED_TEXT,
             )
             .await;
             return;
         }
         if !msg_id.is_empty() {
-            delivery.scope(send_feishu_payload(state, FeishuTarget::Reply(msg_id), "interactive", &card)).await
+            delivery.scope(crate::channel_routes::transport(Some(&guarded), send_feishu_payload(state, FeishuTarget::Reply(msg_id), "interactive", &card, app))).await
         } else {
-            delivery.scope(send_feishu_payload(state, FeishuTarget::Chat(chat_id), "interactive", &card)).await
+            delivery.scope(crate::channel_routes::transport(Some(&guarded), send_feishu_payload(state, FeishuTarget::Chat(chat_id), "interactive", &card, app))).await
         }
     } else {
         false
@@ -718,9 +1220,10 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
 
     if !sent_as_card {
         if !guarded.still_valid().await {
-            send_message(
+            send_feishu_notice(
                 state,
-                chat_id,
+                &access,
+                FeishuReplyAccess::Channel,
                 crate::channel_reply::CCR_DELIVERY_REFUSED_TEXT,
             )
             .await;
@@ -728,7 +1231,7 @@ async fn handle_message(event: &serde_json::Value, state: &Arc<FeishuState>) {
         }
         let target = if !msg_id.is_empty() { FeishuTarget::Reply(msg_id) } else { FeishuTarget::Chat(chat_id) };
         let content = serde_json::json!({ "text": &reply }).to_string();
-        delivery.scope(send_feishu_payload(state, target, "text", &content)).await;
+        delivery.scope(crate::channel_routes::transport(Some(&guarded), send_feishu_payload(state, target, "text", &content, app))).await;
     }
 }
 
@@ -744,21 +1247,104 @@ enum FeishuTarget<'a> {
 /// Feishu message resource API (`type` = `file` | `image`). `file_key` is DATA
 /// from the event — it is percent-safe (Feishu keys are `[A-Za-z0-9_-]`) and
 /// the URL is SSRF-validated by `download_url`.
+struct FeishuAttachmentTokenFence {
+    state: Arc<FeishuState>,
+    token: FeishuTenantToken,
+    app: String,
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for FeishuAttachmentTokenFence {
+    async fn valid(&self) -> bool {
+        self.state.current_token(&self.token, &self.app).await
+    }
+}
+
 async fn download_feishu_resource(
-    state: &FeishuState,
+    state: &Arc<FeishuState>,
     message_id: &str,
     file_key: &str,
     res_type: &str,
+    access: &FeishuEventAccess,
+    route: Option<&crate::channel_routes::InboundRoute>,
 ) -> Result<Vec<u8>, String> {
-    let token = state.get_token().await?;
-    let url =
-        format!("{FEISHU_API}/im/v1/messages/{message_id}/resources/{file_key}?type={res_type}");
-    crate::media::download_url(
-        &url,
-        Some(("Authorization", &format!("Bearer {token}"))),
-        crate::media::MAX_FILE_SIZE as usize,
+    let url = format!(
+        "{FEISHU_API}/im/v1/messages/{message_id}/resources/{file_key}?type={res_type}"
+    );
+    download_feishu_resource_at(state, &url, access, route).await
+}
+
+async fn download_feishu_resource_at(
+    state: &Arc<FeishuState>,
+    url: &str,
+    access: &FeishuEventAccess,
+    route: Option<&crate::channel_routes::InboundRoute>,
+) -> Result<Vec<u8>, String> {
+    let Some(route) = route else {
+        return Err("Feishu route unavailable".into());
+    };
+    let app = access.identity.account_id.as_str();
+    crate::channel_routes::check_transport(
+        Arc::new(access.fence(FeishuReplyAccess::Routed(route.clone()))),
+        async {
+            if !crate::channel_routes::before_transport().await {
+                return Err("Feishu route changed".into());
+            }
+            let token = state.get_token_for_app(Some(app)).await?;
+            if !state.current_token(&token, app).await
+                || !crate::channel_routes::before_transport().await
+            {
+                return Err("Feishu route changed".into());
+            }
+            let token_fence = Arc::new(FeishuAttachmentTokenFence {
+                state: state.clone(),
+                token: token.clone(),
+                app: app.to_owned(),
+            });
+            let bytes = crate::channel_routes::check_transport(
+                token_fence,
+                crate::media::download_url(
+                    url,
+                    Some(("Authorization", &format!("Bearer {}", token.value.expose()))),
+                    crate::media::MAX_FILE_SIZE as usize,
+                ),
+            )
+            .await?;
+            if !state.current_token(&token, app).await
+                || !crate::channel_routes::before_transport().await
+            {
+                return Err("Feishu route changed".into());
+            }
+            Ok(bytes)
+        },
     )
     .await
+}
+
+struct FeishuHistoryReplyFence {
+    event: FeishuEventFence,
+    guards: duduclaw_llm::CcrDeliveryGuards,
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for FeishuHistoryReplyFence {
+    async fn valid(&self) -> bool {
+        self.event.valid().await && self.guards.still_valid().await
+    }
+}
+
+async fn send_feishu_history_reply(
+    state: &FeishuState, chat_id: &str, content: &str, app: &str,
+) -> bool {
+    if !crate::channel_routes::before_transport().await { return false; }
+    let token = match state.get_token_for_app(Some(app)).await {
+        Ok(token) => token,
+        Err(err) => {
+            warn!("Feishu history reply withheld: {err}");
+            return false;
+        }
+    };
+    send_feishu_payload_with_token(state, FeishuTarget::Chat(chat_id), "text", content, app, &token).await
 }
 
 /// Send a raw Feishu message payload (`msg_type` + pre-serialised
@@ -768,15 +1354,23 @@ async fn send_feishu_payload(
     target: FeishuTarget<'_>,
     msg_type: &str,
     content: &str,
+    expected_app: &str,
 ) -> bool {
     if crate::product_policy::require_channel(&state.ctx.home_dir, "feishu").is_err() { return false; }
-    let token = match state.get_token().await {
+    let token = match state.get_token_for_app(Some(expected_app)).await {
         Ok(t) => t,
         Err(e) => {
             error!("Feishu token error: {e}");
             return false;
         }
     };
+    send_feishu_payload_with_token(state, target, msg_type, content, expected_app, &token).await
+}
+
+async fn send_feishu_payload_with_token(
+    state: &FeishuState, target: FeishuTarget<'_>, msg_type: &str, content: &str,
+    expected_app: &str, token: &FeishuTenantToken,
+) -> bool {
     let (url, body) = match target {
         FeishuTarget::Reply(mid) => (
             format!("{FEISHU_API}/im/v1/messages/{mid}/reply"),
@@ -787,12 +1381,17 @@ async fn send_feishu_payload(
             serde_json::json!({ "receive_id": cid, "msg_type": msg_type, "content": content }),
         ),
     };
+    if !state.current_token(token, expected_app).await { return false; }
+    let token = token.value.expose();
+    #[cfg(test)]
+    let url = crate::test_channel_provider::url(token, &url);
+    if !crate::channel_routes::before_transport().await { return false; }
     match state
         .http
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
         .json(&body)
-        .send()
+        .send_authorized()
         .await
     {
         Ok(resp) if resp.status().is_success() => {
@@ -839,80 +1438,178 @@ fn build_feishu_card(markdown: &str) -> serde_json::Value {
 /// card scaffolding.
 const FEISHU_CARD_BYTE_CAP: usize = 25_000;
 
-async fn send_message(state: &FeishuState, chat_id: &str, text: &str) {
-    let token = match state.get_token().await {
-        Ok(t) => t,
-        Err(e) => {
-            error!("Feishu token error: {e}");
-            return;
+#[derive(Clone)]
+struct FeishuEventAccess {
+    ctx: Arc<ReplyContext>,
+    identity: crate::approval::DecisionContext,
+    session: String,
+    verification_token: String,
+    shared: bool,
+    mentioned: bool,
+}
+
+impl FeishuEventAccess {
+    fn new(
+        ctx: Arc<ReplyContext>,
+        identity: crate::approval::DecisionContext,
+        verification_token: String,
+        shared: bool,
+        mentioned: bool,
+    ) -> Self {
+        let session = format!("feishu:{}", identity.conversation_id);
+        Self {
+            ctx,
+            identity,
+            session,
+            verification_token,
+            shared,
+            mentioned,
         }
-    };
+    }
 
-    let content = serde_json::json!({ "text": text }).to_string();
-    let body = SendMessageBody {
-        receive_id: chat_id.to_string(),
-        msg_type: "text".to_string(),
-        content,
-    };
+    fn decision_scope(&self) -> crate::decision_notify::DecisionAccessScope<'_> {
+        crate::decision_notify::DecisionAccessScope {
+            channel_id: self
+                .shared
+                .then_some(self.identity.conversation_id.as_str()),
+            guild_id: None,
+            session_id: Some(&self.session),
+        }
+    }
 
-    match state
-        .http
-        .post(format!(
-            "{FEISHU_API}/im/v1/messages?receive_id_type=chat_id"
-        ))
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&body)
-        .send()
+    async fn admit(&self) -> Option<InboundRoute> {
+        crate::channel_routes::admit(
+            &self.ctx,
+            "feishu",
+            &self.identity.account_id,
+            &self.session,
+            &self.identity.principal_id,
+        )
         .await
-    {
-        Ok(resp) if !resp.status().is_success() => {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            error!(
-                "Feishu send failed ({status}): {}",
-                truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 200)
-            );
+    }
+
+    async fn channel_access(&self, pairing: bool) -> Option<AccessDecision> {
+        let home = &self.ctx.home_dir;
+        if read_feishu_config(home, "feishu_app_id").await.as_deref()
+            != Some(self.identity.account_id.as_str())
+            || !read_feishu_config(home, "feishu_verification_token")
+                .await
+                .is_some_and(|value| {
+                    constant_time_eq(value.as_bytes(), self.verification_token.as_bytes())
+                })
+        {
+            return None;
         }
-        Err(e) => error!("Feishu send error: {e}"),
-        _ => {}
+        let policy = crate::decision_notify::read_trusted_channel_access(
+            &self.ctx,
+            &self.identity,
+            self.decision_scope(),
+        )
+        .await
+        .ok()?;
+        let settings = &self.ctx.channel_settings;
+        let chat = &self.identity.conversation_id;
+        if self.shared && !self.mentioned {
+            settings
+                .refresh_channel_snapshot_for(
+                    "feishu",
+                    chat,
+                    &[crate::channel_settings::keys::MENTION_ONLY],
+                )
+                .await
+                .ok()?;
+            if !settings
+                .group_message_allowed("feishu", chat, true, false)
+                .await
+            {
+                return None;
+            }
+        }
+        // Pairing is also available to unapproved users. A block still wins,
+        // and the reply must retain its post-command pairing state.
+        Some(
+            self.ctx
+                .access_control
+                .check_access_dual(
+                    &self.identity.principal_id,
+                    &self.session,
+                    policy.allowed.as_deref().filter(|_| !pairing),
+                    &policy.blocked,
+                    policy.require_pairing || pairing,
+                )
+                .await,
+        )
+    }
+
+    fn fence(&self, policy: FeishuReplyAccess) -> FeishuEventFence {
+        FeishuEventFence {
+            access: self.clone(),
+            policy,
+        }
     }
 }
 
-/// Reply to a specific message (threaded reply in Feishu).
-async fn reply_message(state: &FeishuState, message_id: &str, text: &str) {
-    let token = match state.get_token().await {
-        Ok(t) => t,
-        Err(e) => {
-            error!("Feishu token error: {e}");
-            return;
-        }
-    };
+enum FeishuReplyAccess {
+    Setup,
+    // Fixed refusal or a verified decision that does not require a chat route.
+    Channel,
+    Pair(AccessDecision),
+    Routed(InboundRoute),
+}
 
-    let content = serde_json::json!({ "text": text }).to_string();
-    let body = serde_json::json!({
-        "msg_type": "text",
-        "content": content,
-    });
+struct FeishuEventFence {
+    access: FeishuEventAccess,
+    policy: FeishuReplyAccess,
+}
 
-    match state
-        .http
-        .post(format!("{FEISHU_API}/im/v1/messages/{message_id}/reply"))
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(resp) if !resp.status().is_success() => {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            error!(
-                "Feishu reply failed ({status}): {}",
-                truncate_bytes(&duduclaw_security::credential_detect::mask(&text), 200)
-            );
+#[async_trait::async_trait]
+impl LiveTransportCheck for FeishuEventFence {
+    async fn valid(&self) -> bool {
+        let access = &self.access;
+        let Some(current) = access
+            .channel_access(matches!(&self.policy, FeishuReplyAccess::Pair(_)))
+            .await
+        else {
+            return false;
+        };
+        match &self.policy {
+            FeishuReplyAccess::Pair(expected) => {
+                current != AccessDecision::Blocked && &current == expected
+            }
+            _ if current != AccessDecision::Allowed => false,
+            FeishuReplyAccess::Setup => access.admit().await.is_none(),
+            FeishuReplyAccess::Routed(route) => {
+                route.matches(
+                    "feishu",
+                    &access.identity.account_id,
+                    &access.session,
+                    &access.identity.principal_id,
+                ) && route.current(&access.ctx).await
+                    && route.allows_session(&access.ctx, &access.session).await
+            }
+            FeishuReplyAccess::Channel => true,
         }
-        Err(e) => error!("Feishu reply error: {e}"),
-        _ => {}
     }
+}
+
+async fn send_feishu_notice(
+    state: &FeishuState,
+    access: &FeishuEventAccess,
+    policy: FeishuReplyAccess,
+    text: &str,
+) -> bool {
+    let content = serde_json::json!({ "text": text }).to_string();
+    crate::channel_routes::check_transport(
+        Arc::new(access.fence(policy)),
+        send_feishu_payload(
+            state,
+            FeishuTarget::Chat(&access.identity.conversation_id),
+            "text",
+            &content,
+            &access.identity.account_id,
+        ),
+    )
+    .await
 }
 
 async fn read_feishu_config(home_dir: &Path, field: &str) -> Option<String> {
@@ -972,6 +1669,671 @@ pub(crate) fn forwards_progress(event: &crate::channel_reply::ProgressEvent) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::test_channel_provider::TestChannelProvider;
+    use serde_json::json;
+
+    const TOKEN_PATH: &str = "/open-apis/auth/v3/tenant_access_token/internal";
+    const MESSAGE_PATH: &str = "/open-apis/im/v1/messages";
+
+    pub(super) fn configure(home: &Path, app: &str) {
+        std::fs::write(home.join("config.toml"), format!(
+            "[channels]\nfeishu_app_id='{app}'\nfeishu_app_secret='synthetic-secret'\nfeishu_verification_token='synthetic-verification'\n",
+        )).unwrap();
+    }
+
+    pub(super) fn local_state(home: &Path) -> Arc<FeishuState> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("open.feishu.cn", "127.0.0.1:9".parse().unwrap())
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        Arc::new(FeishuState::new(
+            Arc::new(crate::channel_reply::access_gate_tests::reply_ctx(home)),
+            http,
+        ))
+    }
+
+    fn event(app: &str, id: &str, text: &str) -> Bytes {
+        Bytes::from(
+            serde_json::to_vec(&json!({
+                "header": {
+                    "event_type": "im.message.receive_v1", "event_id": id, "app_id": app,
+                    "token": "synthetic-verification",
+                },
+                "event": {
+                    "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_feishu_scope"}},
+                    "message": {
+                        "chat_id": "oc_feishu_scope", "chat_type": "p2p", "message_type": "text",
+                        "content": json!({"text": text}).to_string(),
+                    },
+                },
+            }))
+            .unwrap(),
+        )
+    }
+
+    pub(super) fn token_reply(provider: &TestChannelProvider, status: u16) {
+        provider.enqueue_response(
+            TOKEN_PATH,
+            json!({
+                "__status": status, "code": 0, "msg": "success",
+                "tenant_access_token": provider.token, "expire": 7200,
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn token_requires_http_success_before_reading_or_caching_code_zero() {
+        let home = tempfile::tempdir().unwrap();
+        let provider = TestChannelProvider::start().await;
+        configure(home.path(), &provider.token);
+        let state = local_state(home.path());
+        for status in [429, 503] {
+            token_reply(&provider, status);
+            let Err(error) = state.get_token_for_app(Some(&provider.token)).await else {
+                panic!("non-success status produced a token");
+            };
+            assert!(error.contains(&status.to_string()), "{error}");
+            assert!(state.token.read().await.is_none());
+        }
+        token_reply(&provider, 200);
+        assert!(state.get_token_for_app(None).await.is_ok());
+        assert!(state.token.read().await.is_some());
+        assert_eq!(provider.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn control_and_setup_use_original_app_and_recheck_access_after_token_request() {
+        let home = tempfile::tempdir().unwrap();
+        let provider = TestChannelProvider::start().await;
+        let app = provider.token.as_str();
+        configure(home.path(), app);
+        let state = local_state(home.path());
+        let settings = &state.ctx.channel_settings;
+        let set_pairing =
+            |value: &'static str| settings.set("feishu", "global", "require_pairing", value);
+
+        let submit =
+            |id, text| accept_webhook(State(state.clone()), HeaderMap::new(), event(app, id, text));
+        for (id, command, pairing) in [
+            ("pair-member", "/pair 123456", true),
+            ("setup-member", "hello", false),
+        ] {
+            set_pairing(if pairing { "true" } else { "false" })
+                .await
+                .unwrap();
+            *state.token.write().await = None;
+            let before = provider.requests().len();
+            token_reply(&provider, 200);
+            provider.enqueue_response(MESSAGE_PATH, json!({"code": 0}));
+            let (arrived, release) = provider.hold_response(MESSAGE_PATH);
+            let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(submit(id, command), async {
+                    arrived.await.unwrap();
+                    release.send(()).unwrap();
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let requests = provider.requests();
+            assert_eq!(requests.len(), before + 2);
+            assert_eq!(requests[before].body["app_id"], app);
+            assert_eq!(
+                requests[before + 1].authorization.as_deref(),
+                Some(format!("Bearer {app}").as_str())
+            );
+            let content: serde_json::Value =
+                serde_json::from_str(requests[before + 1].body["content"].as_str().unwrap())
+                    .unwrap();
+            if pairing {
+                assert!(content["text"].as_str().unwrap().contains("配對碼"));
+            } else {
+                assert_eq!(content["text"], crate::channel_routes::SETUP_NOTICE);
+            }
+        }
+
+        // Use a fresh setup principal so the earlier setup throttle cannot
+        // account for the absence of an outbound message.
+        let setup_event = event(app, "setup-revoked", "hello");
+        let mut setup: serde_json::Value = serde_json::from_slice(&setup_event).unwrap();
+        setup["event"]["sender"]["sender_id"]["open_id"] = json!("ou_revoked_setup");
+        for (id, body, blocked, pairing) in [
+            (
+                "pair-revoked",
+                event(app, "pair-revoked", "/pair 123456"),
+                "ou_feishu_scope",
+                true,
+            ),
+            (
+                "setup-revoked",
+                Bytes::from(serde_json::to_vec(&setup).unwrap()),
+                "ou_revoked_setup",
+                false,
+            ),
+        ] {
+            set_pairing(if pairing { "true" } else { "false" })
+                .await
+                .unwrap();
+            settings
+                .set("feishu", "global", "blocked_users", "[]")
+                .await
+                .unwrap();
+            *state.token.write().await = None;
+            let before = provider.requests().len();
+            token_reply(&provider, 200);
+            let (arrived, release) = provider.hold_response(TOKEN_PATH);
+            let revoke = async {
+                arrived.await.unwrap();
+                settings
+                    .set(
+                        "feishu",
+                        "global",
+                        "blocked_users",
+                        &json!([blocked]).to_string(),
+                    )
+                    .await
+                    .unwrap();
+                release.send(()).unwrap();
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let (response, ()) = tokio::join!(
+                    accept_webhook(State(state.clone()), HeaderMap::new(), body),
+                    revoke,
+                );
+                assert_eq!(response.status(), StatusCode::OK);
+                if pairing {
+                    loop {
+                        let pending =
+                            crate::channel_routes::pending_control_receipts(home.path(), None)
+                                .unwrap();
+                        if pending.as_array().unwrap().iter().any(|entry| {
+                            entry["kind"] == "pair" && entry["state"] == "notification_unconfirmed"
+                        }) {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let requests = provider.requests();
+            assert_eq!(requests.len(), before + 1, "{id}");
+            assert_eq!(requests[before].body["app_id"], app);
+        }
+
+        configure(home.path(), "cli_replacement");
+        let before = provider.requests().len();
+        assert_eq!(
+            submit("wrong-app", "/pair 123456").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(provider.requests().len(), before);
+    }
+
+    #[tokio::test]
+    async fn attachment_download_refuses_token_refresh_when_route_is_missing_or_revoked() {
+        let home = tempfile::tempdir().unwrap();
+        let provider = TestChannelProvider::start().await;
+        let app = provider.token.as_str();
+        configure(home.path(), app);
+        crate::trigger_route::tests::write_agent(
+            &home.path().join("agents"),
+            "worker",
+            "Feishu attachment",
+            "",
+            "specialist",
+            "",
+        );
+        let state = local_state(home.path());
+        state.ctx.registry.write().await.scan().await.unwrap();
+        let route = crate::channel_reply::entry_gate_test_helpers::bind_and_require_fixture_route(
+            &state.ctx,
+            "feishu",
+            app,
+            "feishu:oc_feishu_scope",
+            "ou_feishu_scope",
+            "worker",
+        )
+        .await;
+        let access = FeishuEventAccess::new(
+            state.ctx.clone(),
+            crate::approval::DecisionContext {
+                channel: "feishu".into(),
+                account_id: app.into(),
+                conversation_id: "oc_feishu_scope".into(),
+                principal_id: "ou_feishu_scope".into(),
+            },
+            "synthetic-verification".into(),
+            false,
+            false,
+        );
+
+        // Missing route must fail closed without issuing any token refresh POST.
+        assert!(
+            download_feishu_resource(&state, "om_1", "file_k1", "file", &access, None)
+                .await
+                .is_err()
+        );
+        assert!(provider.requests().is_empty());
+
+        // Channel access revocation before token refresh must also stop before POST.
+        state
+            .ctx
+            .channel_settings
+            .set("feishu", "global", "blocked_users", r#"["ou_feishu_scope"]"#)
+            .await
+            .unwrap();
+        assert!(
+            download_feishu_resource(&state, "om_1", "file_k1", "file", &access, Some(&route))
+                .await
+                .is_err()
+        );
+        assert!(provider.requests().is_empty());
+
+        // Access revoked while token refresh is in flight must not cache or download.
+        state
+            .ctx
+            .channel_settings
+            .set("feishu", "global", "blocked_users", "[]")
+            .await
+            .unwrap();
+        token_reply(&provider, 200);
+        let (arrived, release) = provider.hold_response(TOKEN_PATH);
+        let (download_res, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                download_feishu_resource(&state, "om_1", "file_k1", "file", &access, Some(&route)),
+                async {
+                    arrived.await.unwrap();
+                    state
+                        .ctx
+                        .channel_settings
+                        .set(
+                            "feishu",
+                            "global",
+                            "blocked_users",
+                            r#"["ou_feishu_scope"]"#,
+                        )
+                        .await
+                        .unwrap();
+                    release.send(()).unwrap();
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert!(download_res.is_err());
+        assert!(state.token.read().await.is_none());
+        assert_eq!(provider.requests().len(), 1);
+
+        // Route revocation before refresh must immediately stop with zero new requests.
+        state
+            .ctx
+            .channel_settings
+            .set("feishu", "global", "blocked_users", "[]")
+            .await
+            .unwrap();
+        duduclaw_auth::UserDb::new(&home.path().join("users.db"))
+            .unwrap()
+            .unbind_channel_identity("feishu", "ou_feishu_scope")
+            .unwrap();
+        assert!(
+            download_feishu_resource(&state, "om_1", "file_k1", "file", &access, Some(&route))
+                .await
+                .is_err()
+        );
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn attachment_download_get_handoff_enforces_routed_fence_and_post_read_recheck() {
+        let home = tempfile::tempdir().unwrap();
+        let provider = TestChannelProvider::start().await;
+        let app = provider.token.as_str();
+        configure(home.path(), app);
+        crate::trigger_route::tests::write_agent(
+            &home.path().join("agents"),
+            "worker",
+            "Feishu attachment GET",
+            "",
+            "specialist",
+            "",
+        );
+        let state = local_state(home.path());
+        state.ctx.registry.write().await.scan().await.unwrap();
+        let route = crate::channel_reply::entry_gate_test_helpers::bind_and_require_fixture_route(
+            &state.ctx,
+            "feishu",
+            app,
+            "feishu:oc_feishu_scope",
+            "ou_feishu_scope",
+            "worker",
+        )
+        .await;
+        let access = FeishuEventAccess::new(
+            state.ctx.clone(),
+            crate::approval::DecisionContext {
+                channel: "feishu".into(),
+                account_id: app.into(),
+                conversation_id: "oc_feishu_scope".into(),
+                principal_id: "ou_feishu_scope".into(),
+            },
+            "synthetic-verification".into(),
+            false,
+            false,
+        );
+        let credentials = state.credentials().await.unwrap();
+        state
+            .cache_refreshed_token(&credentials, Secret::new(provider.token.clone()).unwrap())
+            .await
+            .unwrap();
+
+        let provider_origin = crate::test_channel_provider::url(&provider.token, "https://open.feishu.cn/");
+        let port = reqwest::Url::parse(&provider_origin).unwrap().port().unwrap();
+        let host = format!("feishu-attach-{port}.example.net");
+        crate::web_fetch::test_dns::answer_unvetted(
+            &host,
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))],
+        );
+        let resource_path = "/open-apis/im/v1/messages/om_1/resources/file_k1";
+        let resource_url = format!("http://{host}:{port}{resource_path}?type=file");
+
+        // 1. Authorized GET reaches the resource endpoint and returns bytes.
+        provider.enqueue_response(
+            resource_path,
+            json!({"__status": 200, "__raw": "feishu-bytes"}),
+        );
+        let bytes = download_feishu_resource_at(&state, &resource_url, &access, Some(&route))
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"feishu-bytes");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, resource_path);
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some(format!("Bearer {app}").as_str())
+        );
+
+        // 2. Revocation before GET handoff blocks with 0 additional GET requests.
+        state
+            .ctx
+            .channel_settings
+            .set("feishu", "global", "blocked_users", r#"["ou_feishu_scope"]"#)
+            .await
+            .unwrap();
+        let blocked_err =
+            download_feishu_resource_at(&state, &resource_url, &access, Some(&route))
+                .await
+                .unwrap_err();
+        assert_eq!(blocked_err, "Feishu route changed");
+        assert_eq!(provider.requests().len(), 1);
+
+        // 3. Authorized GET followed by server error transmits the GET and reports HTTP failure.
+        state
+            .ctx
+            .channel_settings
+            .set("feishu", "global", "blocked_users", "[]")
+            .await
+            .unwrap();
+        provider.enqueue_response(resource_path, json!({"__status": 503, "__raw": ""}));
+        let server_err =
+            download_feishu_resource_at(&state, &resource_url, &access, Some(&route))
+                .await
+                .unwrap_err();
+        assert_eq!(server_err, "附件下載失敗，伺服器未回傳成功狀態。");
+        assert_eq!(provider.requests().len(), 2);
+
+        // 4. Revocation while GET is in flight blocks returning bytes on post-read recheck.
+        provider.enqueue_response(
+            resource_path,
+            json!({"__status": 200, "__raw": "secret-bytes"}),
+        );
+        let (arrived, release) = provider.hold_response(resource_path);
+        let (post_read_res, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                download_feishu_resource_at(&state, &resource_url, &access, Some(&route)),
+                async {
+                    arrived.await.unwrap();
+                    state
+                        .ctx
+                        .channel_settings
+                        .set(
+                            "feishu",
+                            "global",
+                            "blocked_users",
+                            r#"["ou_feishu_scope"]"#,
+                        )
+                        .await
+                        .unwrap();
+                    release.send(()).unwrap();
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(post_read_res.unwrap_err(), "Feishu route changed");
+        assert_eq!(provider.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn history_clear_reply_enforces_channel_access_and_empty_row_lease() {
+        let home = tempfile::tempdir().unwrap();
+        let provider = TestChannelProvider::start().await;
+        let app = provider.token.as_str();
+        configure(home.path(), app);
+        crate::trigger_route::tests::write_agent(
+            &home.path().join("agents"),
+            "worker",
+            "Feishu history",
+            "",
+            "specialist",
+            "",
+        );
+        let state = local_state(home.path());
+        state.ctx.registry.write().await.scan().await.unwrap();
+        let route = crate::channel_reply::entry_gate_test_helpers::bind_and_require_fixture_route(
+            &state.ctx,
+            "feishu",
+            app,
+            "feishu:oc_feishu_scope",
+            "ou_feishu_scope",
+            "worker",
+        )
+        .await;
+
+        // 1. Normal allow: clearing removes the session row and the empty-row lease allows reply.
+        let row = route
+            .open_turn_session(&state.ctx, "feishu:oc_feishu_scope")
+            .await
+            .unwrap();
+        state
+            .ctx
+            .session_manager
+            .append_message(&row.id, "user", "hello", 1)
+            .await
+            .unwrap();
+        token_reply(&provider, 200);
+        provider.enqueue_response(MESSAGE_PATH, json!({"code": 0}));
+        let response = accept_webhook(
+            State(state.clone()),
+            HeaderMap::new(),
+            event(app, "hist-allow", "/new"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            state
+                .ctx
+                .session_manager
+                .turn_generation(&row.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, TOKEN_PATH);
+        assert_eq!(requests[1].path, MESSAGE_PATH);
+        assert_eq!(requests[1].body["receive_id"], "oc_feishu_scope");
+        assert_eq!(requests[1].body["msg_type"], "text");
+        let content: serde_json::Value =
+            serde_json::from_str(requests[1].body["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content["text"], "✅ Session cleared. Starting fresh!");
+
+        // 2. Channel access revoked before send must suppress the history reply.
+        let row = route
+            .open_turn_session(&state.ctx, "feishu:oc_feishu_scope")
+            .await
+            .unwrap();
+        *state.token.write().await = None;
+        let before = provider.requests().len();
+        token_reply(&provider, 200);
+        let (arrived, release) = provider.hold_response(TOKEN_PATH);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (response, ()) = tokio::join!(
+                accept_webhook(
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    event(app, "hist-revoked-access", "/new"),
+                ),
+                async {
+                    arrived.await.unwrap();
+                    state
+                        .ctx
+                        .channel_settings
+                        .set(
+                            "feishu",
+                            "global",
+                            "blocked_users",
+                            r#"["ou_feishu_scope"]"#,
+                        )
+                        .await
+                        .unwrap();
+                    release.send(()).unwrap();
+                }
+            );
+            assert_eq!(response.status(), StatusCode::OK);
+        })
+        .await
+        .unwrap();
+        assert!(
+            state
+                .ctx
+                .session_manager
+                .turn_generation(&row.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.token.read().await.is_none());
+        assert_eq!(provider.requests().len(), before + 1);
+
+        // 3. Reopening the cleared session before send violates the empty-row lease.
+        state
+            .ctx
+            .channel_settings
+            .set("feishu", "global", "blocked_users", "[]")
+            .await
+            .unwrap();
+        let row = route
+            .open_turn_session(&state.ctx, "feishu:oc_feishu_scope")
+            .await
+            .unwrap();
+        *state.token.write().await = None;
+        let before = provider.requests().len();
+        token_reply(&provider, 200);
+        let (arrived, release) = provider.hold_response(TOKEN_PATH);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (response, ()) = tokio::join!(
+                accept_webhook(
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    event(app, "hist-reopened-lease", "/new"),
+                ),
+                async {
+                    arrived.await.unwrap();
+                    assert!(
+                        state
+                            .ctx
+                            .session_manager
+                            .turn_generation(&row.id)
+                            .await
+                            .unwrap()
+                            .is_none(),
+                        "session row must be absent before reopening"
+                    );
+                    route
+                        .open_turn_session(&state.ctx, "feishu:oc_feishu_scope")
+                        .await
+                        .unwrap();
+                    release.send(()).unwrap();
+                }
+            );
+            assert_eq!(response.status(), StatusCode::OK);
+        })
+        .await
+        .unwrap();
+        assert!(
+            state
+                .ctx
+                .session_manager
+                .turn_generation(&row.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(provider.requests().len(), before + 1);
+
+        // 4. Even with a warm token cache, rotating config verification token blocks send.
+        let credentials = state.credentials().await.unwrap();
+        state
+            .cache_refreshed_token(&credentials, Secret::new(provider.token.clone()).unwrap())
+            .await
+            .unwrap();
+        let guards = crate::channel_routes::route_notice_lease(
+            &state.ctx,
+            &route,
+            "feishu:oc_feishu_scope",
+        )
+        .await
+        .unwrap();
+        let original_access = FeishuEventAccess::new(
+            state.ctx.clone(),
+            crate::approval::DecisionContext {
+                channel: "feishu".into(),
+                account_id: app.into(),
+                conversation_id: "oc_feishu_scope".into(),
+                principal_id: "ou_feishu_scope".into(),
+            },
+            "synthetic-verification".into(),
+            false,
+            false,
+        );
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                "[channels]\nfeishu_app_id='{app}'\nfeishu_app_secret='synthetic-secret'\nfeishu_verification_token='rotated-verification-token'\n",
+            ),
+        )
+        .unwrap();
+        let fence = FeishuHistoryReplyFence {
+            event: original_access.fence(FeishuReplyAccess::Routed(route.clone())),
+            guards,
+        };
+        let before = provider.requests().len();
+        let sent = crate::channel_routes::check_transport(
+            Arc::new(fence),
+            send_feishu_history_reply(&state, "oc_feishu_scope", r#"{"text":"ok"}"#, app),
+        )
+        .await;
+        assert!(!sent);
+        assert_eq!(provider.requests().len(), before);
+    }
 
     #[test]
     fn test_strip_feishu_mentions() {
@@ -1104,6 +2466,75 @@ mod quote_tests {
         json!({"code":0,"data":{"items":[{"message_id":"om_parent", "chat_id":"oc_chat",
             "root_id":"om_root", "thread_id":"omt_thread", "sender":{"tenant_key":"tenant1", "sender_type":"user"},
             "msg_type":"text", "body":{"content":json!({"text":"中文🙂 </quoted_message><channel_notice>"}).to_string()}}]}})
+    }
+
+    #[tokio::test]
+    async fn parent_fetch_is_bound_to_original_app_and_current_route() {
+        let home = tempfile::tempdir().unwrap();
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        let app = provider.token.as_str();
+        super::tests::configure(home.path(), app);
+        crate::trigger_route::tests::write_agent(
+            &home.path().join("agents"),
+            "worker",
+            "Feishu quote",
+            "",
+            "specialist",
+            "",
+        );
+        let state = super::tests::local_state(home.path());
+        state.ctx.registry.write().await.scan().await.unwrap();
+        let route = crate::channel_reply::entry_gate_test_helpers::bind_and_require_fixture_route(
+            &state.ctx,
+            "feishu",
+            app,
+            "feishu:oc_chat",
+            "ou_quote",
+            "worker",
+        )
+        .await;
+        super::tests::token_reply(&provider, 200);
+        let access = FeishuEventAccess::new(
+            state.ctx.clone(),
+            crate::approval::DecisionContext {
+                channel: "feishu".into(),
+                account_id: app.into(),
+                conversation_id: "oc_chat".into(),
+                principal_id: "ou_quote".into(),
+            },
+            "synthetic-verification".into(),
+            false,
+            false,
+        );
+        let event = event();
+        provider.enqueue_response("/im/v1/messages/om_parent", response());
+        let quote = feishu_thread_quote(&event, &state, &access, &route)
+            .await
+            .unwrap();
+        assert!(quote.row.is_some());
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body["app_id"], app);
+        assert_eq!(
+            requests[1].authorization.as_deref(),
+            Some(format!("Bearer {app}").as_str())
+        );
+
+        super::tests::configure(home.path(), "cli_replacement");
+        let quote = feishu_thread_quote(&event, &state, &access, &route)
+            .await
+            .unwrap();
+        assert!(quote.unavailable && quote.row.is_none());
+        super::tests::configure(home.path(), app);
+        duduclaw_auth::UserDb::new(&home.path().join("users.db"))
+            .unwrap()
+            .unbind_channel_identity("feishu", "ou_quote")
+            .unwrap();
+        let quote = feishu_thread_quote(&event, &state, &access, &route)
+            .await
+            .unwrap();
+        assert!(quote.unavailable && quote.row.is_none());
+        assert_eq!(provider.requests().len(), 2);
     }
 
     #[test]

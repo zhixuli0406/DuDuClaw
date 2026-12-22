@@ -98,15 +98,35 @@ fn require_feishu_code_zero(body: &str) -> Result<(), ChannelSendError> {
         return Ok(());
     };
     if let Some(code) = parsed.get("code").and_then(|v| v.as_i64()) {
-        if code != 0 {
-            let msg = parsed
-                .get("msg")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown_error");
-            return Err(ChannelSendError(format!("Feishu API error {code}: {msg}")));
-        }
+        check_feishu_code(&parsed, code)?;
     }
     Ok(())
+}
+
+fn check_feishu_code(parsed: &serde_json::Value, code: i64) -> Result<(), ChannelSendError> {
+    if code != 0 {
+        let msg = parsed
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown_error");
+        return Err(ChannelSendError(format!("Feishu API error {code}: {msg}")));
+    }
+    Ok(())
+}
+
+async fn require_feishu_document_receipt(
+    label: &str,
+    response: reqwest::Response,
+) -> Result<serde_json::Value, ChannelSendError> {
+    let body = require_api_success(label, response).await?;
+    let parsed: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|err| ChannelSendError(format!("{label} response parse failed: {err}")))?;
+    let code = parsed
+        .get("code")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| ChannelSendError(format!("{label} response has no integer code")))?;
+    check_feishu_code(&parsed, code)?;
+    Ok(parsed)
 }
 
 // ---------------------------------------------------------------------------
@@ -420,6 +440,7 @@ pub fn create_sender_for_home(home_dir: &Path, target: &ChannelTarget, http: req
             home_dir: home_dir.to_path_buf(),
             bot_token: target.token.clone(),
             chat_id: target.chat_id.clone(),
+            thread: None,
             http,
         }),
         "line" => Box::new(LineSender {
@@ -437,6 +458,7 @@ pub fn create_sender_for_home(home_dir: &Path, target: &ChannelTarget, http: req
             bot_token: target.token.clone(),
             channel_id: target.chat_id.clone(),
             user_id: target.extra_id.clone().unwrap_or_default(),
+            thread: None,
             http,
         }),
         "whatsapp" => Box::new(WhatsAppSender {
@@ -1001,6 +1023,7 @@ pub struct TelegramSender {
     pub(crate) home_dir: std::path::PathBuf,
     pub(crate) bot_token: String,
     pub(crate) chat_id: String,
+    pub(crate) thread: Option<i64>,
     pub(crate) http: reqwest::Client,
 }
 
@@ -1011,10 +1034,12 @@ impl ChannelSender for TelegramSender {
     }
 
     async fn send_text_context(&self, text: &str, kind: &str, ref_id: &str) -> Result<(), ChannelSendError> {
+        let mut options = crate::telegram_send::Options::new(&self.home_dir, kind, ref_id);
+        options.thread = self.thread;
         crate::telegram_send::send(&self.http, &crate::telegram::telegram_poll_api_base(&self.bot_token),
             &self.chat_id, text, if kind == "otp" { crate::telegram_send::Format::Plain }
                 else { crate::telegram_send::Format::MarkdownHtml },
-            crate::telegram_send::Options::new(&self.home_dir, kind, ref_id))
+            options)
             .await.map_err(|e| ChannelSendError(e.to_string()))
     }
 
@@ -1028,6 +1053,7 @@ impl ChannelSender for TelegramSender {
             .text("chat_id", self.chat_id.clone())
             .text("caption", caption.to_string())
             .part("photo", part);
+        let form = match self.thread { Some(thread) => form.text("message_thread_id", thread.to_string()), None => form };
         self.http
             .post(&url)
             .multipart(form)
@@ -1059,6 +1085,7 @@ impl ChannelSender for TelegramSender {
         let form = reqwest::multipart::Form::new()
             .text("chat_id", self.chat_id.clone())
             .part("document", part);
+        let form = match self.thread { Some(thread) => form.text("message_thread_id", thread.to_string()), None => form };
         self.http
             .post(&url)
             .multipart(form)
@@ -1357,7 +1384,13 @@ pub struct SlackSender {
     pub(crate) channel_id: String,
     /// The requesting user's Slack ID (for confirmation scoping).
     pub(crate) user_id: String,
+    pub(crate) thread: Option<String>,
     pub(crate) http: reqwest::Client,
+}
+
+fn slack_thread_payload(mut payload: serde_json::Value, thread: Option<&str>) -> serde_json::Value {
+    if let Some(thread) = thread { payload["thread_ts"] = thread.into(); }
+    payload
 }
 
 #[async_trait]
@@ -1367,10 +1400,10 @@ impl ChannelSender for SlackSender {
             .http
             .post("https://slack.com/api/chat.postMessage")
             .header("Authorization", format!("Bearer {}", self.bot_token))
-            .json(&serde_json::json!({
+            .json(&slack_thread_payload(serde_json::json!({
                 "channel": self.channel_id,
                 "text": text
-            }))
+            }), self.thread.as_deref()))
             .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack postMessage: {e}")))?;
@@ -1426,11 +1459,11 @@ impl ChannelSender for SlackSender {
         self.http
             .post("https://slack.com/api/files.completeUploadExternal")
             .header("Authorization", format!("Bearer {}", self.bot_token))
-            .json(&serde_json::json!({
+            .json(&slack_thread_payload(serde_json::json!({
                 "files": [{"id": file_id, "title": caption}],
                 "channel_id": self.channel_id,
                 "initial_comment": caption,
-            }))
+            }), self.thread.as_deref()))
             .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack completeUpload: {e}")))?;
@@ -1478,10 +1511,10 @@ impl ChannelSender for SlackSender {
         self.http
             .post("https://slack.com/api/files.completeUploadExternal")
             .header("Authorization", format!("Bearer {}", self.bot_token))
-            .json(&serde_json::json!({
+            .json(&slack_thread_payload(serde_json::json!({
                 "files": [{"id": file_id, "title": filename}],
                 "channel_id": self.channel_id,
-            }))
+            }), self.thread.as_deref()))
             .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Slack completeUpload: {e}")))?;
@@ -1802,24 +1835,28 @@ impl ChannelSender for FeishuSender {
             .text("file_type", file_type)
             .text("file_name", filename.to_string())
             .part("file", file_part);
+        let upload_url = "https://open.feishu.cn/open-apis/im/v1/files";
+        #[cfg(test)]
+        let upload_url = crate::test_channel_provider::url(&self.access_token, upload_url);
         let upload_resp = self
             .http
-            .post("https://open.feishu.cn/open-apis/im/v1/files")
+            .post(upload_url)
             .bearer_auth(&self.access_token)
             .multipart(form)
             .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Feishu file upload: {e}")))?;
-        let resp_json: serde_json::Value = upload_resp
-            .json()
-            .await
-            .map_err(|e| ChannelSendError(format!("Feishu upload parse: {e}")))?;
+        let resp_json = require_feishu_document_receipt("Feishu file upload", upload_resp).await?;
         let file_key = resp_json["data"]["file_key"]
             .as_str()
+            .filter(|key| !key.is_empty())
             .ok_or_else(|| ChannelSendError("Feishu: no file_key".into()))?;
         // Step 2: send file message.
-        self.http
-            .post("https://open.feishu.cn/open-apis/im/v1/messages")
+        let message_url = "https://open.feishu.cn/open-apis/im/v1/messages";
+        #[cfg(test)]
+        let message_url = crate::test_channel_provider::url(&self.access_token, message_url);
+        let sent = self.http
+            .post(message_url)
             .bearer_auth(&self.access_token)
             .query(&[("receive_id_type", "chat_id")])
             .json(&serde_json::json!({
@@ -1830,6 +1867,7 @@ impl ChannelSender for FeishuSender {
             .send_authorized()
             .await
             .map_err(|e| ChannelSendError(format!("Feishu sendFile: {e}")))?;
+        require_feishu_document_receipt("Feishu file message", sent).await?;
         Ok(())
     }
 
@@ -2762,6 +2800,71 @@ mod tests {
     #[test]
     fn feishu_missing_code_fails_open() {
         assert!(super::require_feishu_code_zero(r#"{"unexpected":true}"#).is_ok());
+    }
+
+    #[tokio::test]
+    async fn feishu_document_requires_http_and_integer_code_on_both_requests() {
+        let home = tempfile::tempdir().unwrap();
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        let sender = FeishuSender {
+            home_dir: home.path().to_owned(),
+            access_token: provider.token.clone(),
+            chat_id: "oc_documents".into(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let files = "/open-apis/im/v1/files";
+        let messages = "/open-apis/im/v1/messages";
+        let valid_upload = json!({"code": 0, "data": {"file_key": "file_fixture"}});
+        for (upload, message, count, success) in [
+            (
+                json!({"data": {"file_key": "file_fixture"}}),
+                None,
+                1,
+                false,
+            ),
+            (
+                json!({"code": "0", "data": {"file_key": "file_fixture"}}),
+                None,
+                1,
+                false,
+            ),
+            (json!({"code": 0, "data": {"file_key": ""}}), None, 1, false),
+            (
+                json!({"__status": 503, "code": 0, "data": {"file_key": "file_fixture"}}),
+                None,
+                1,
+                false,
+            ),
+            (valid_upload.clone(), Some(json!({})), 2, false),
+            (valid_upload.clone(), Some(json!({"code": 0.0})), 2, false),
+            (
+                valid_upload.clone(),
+                Some(json!({"__raw": "{invalid"})),
+                2,
+                false,
+            ),
+            (
+                valid_upload.clone(),
+                Some(json!({"__status": 429, "code": 0})),
+                2,
+                false,
+            ),
+            (valid_upload, Some(json!({"code": 0})), 2, true),
+        ] {
+            let before = provider.requests().len();
+            provider.enqueue_response(files, upload);
+            if let Some(message) = message {
+                provider.enqueue_response(messages, message);
+            }
+            assert_eq!(
+                sender
+                    .send_document(b"fixture", "file.txt", "text/plain")
+                    .await
+                    .is_ok(),
+                success,
+            );
+            assert_eq!(provider.requests().len(), before + count);
+        }
     }
 
     #[test]

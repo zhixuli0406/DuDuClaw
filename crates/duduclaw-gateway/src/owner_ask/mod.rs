@@ -48,6 +48,7 @@ pub(crate) fn current_goal_for(agent: &str) -> Option<GoalSource> {
 
 pub(crate) mod text;
 pub(crate) mod surface;
+pub(crate) mod routed;
 pub(crate) mod channel;
 pub(crate) mod timeout;
 pub(crate) mod resume;

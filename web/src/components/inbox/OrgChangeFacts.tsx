@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { AlertTriangle, ArrowRight } from 'lucide-react';
 import { api, type ApprovalItem, type OrgPlacement, type ReachReview } from '@/lib/api';
@@ -92,7 +92,8 @@ export function OrgChangeFacts({
 
   const review = reachOverride ?? (row?.reach !== undefined ? row : payload);
   const digest = !personal && typeof review?.reach_digest === 'string' ? review.reach_digest : undefined;
-  useEffect(() => { onReachDigest?.(digest); }, [digest, onReachDigest]);
+  // The decision must carry the digest of the review visible in this commit.
+  useLayoutEffect(() => { onReachDigest?.(digest); }, [digest, onReachDigest]);
 
   const before = row?.before ?? placementOf(payload?.before);
   const after = row?.after ?? placementOf(payload?.after);

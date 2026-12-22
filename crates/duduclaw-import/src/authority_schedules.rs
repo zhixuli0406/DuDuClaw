@@ -1,5 +1,12 @@
 //! Inventory scheduling authority per record. Old workflow grants, execution
 //! leases, delivery routes and action payloads never authorize fresh execution.
+const COMBINED_AUTOPILOT_CATALOG: &str = concat!(
+    include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql"),
+    include_str!("autopilot-approval-handoff-v189.sql"), include_str!("autopilot-budget-events-v189.sql"),
+    include_str!("autopilot-delivery-failures-v189.sql"), include_str!("autopilot-odoo-v189.sql"),
+    include_str!("autopilot-odoo-replay-v189.sql"), include_str!("autopilot-odoo-cutover-v189.sql"),
+);
+
 use super::*;
 
 fn propose(builder: &mut Builder<'_>, name: &str, kind: &str, revision: Option<i64>) -> Result<()> {
@@ -23,12 +30,38 @@ pub(super) fn sqlite(input: impl Read, wal: Option<&mut dyn Read>, builder: &mut
     // The reviewed workflow authority trigger has more than 32 comparisons.
     if workflow { conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_EXPR_DEPTH, 128)?; }
     check_sqlite(&conn)?;
-    // Autopilot: v1.79.3, v1.82 (approval ledger), or v1.86 (durable runs).
+    // Autopilot catalogs include the v1.89 approval queue dispatch receipts.
     // Ledgers, runs and steps are never authorized for reading. Exact match only.
     let catalogs: &[&str] = if workflow {
         &[include_str!("workflow-v1793.sql")]
     } else {
-        &[include_str!("autopilot-v1793.sql"), include_str!("autopilot-v182.sql"), include_str!("autopilot-v186.sql")]
+        &[include_str!("autopilot-v1793.sql"), include_str!("autopilot-v182.sql"), include_str!("autopilot-v186.sql"),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql")),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql"),
+                include_str!("autopilot-approval-handoff-v189.sql")),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql"),
+                include_str!("autopilot-approval-handoff-v189.sql"), include_str!("autopilot-budget-events-v189.sql")),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql"),
+                include_str!("autopilot-approval-handoff-v189.sql"), include_str!("autopilot-budget-events-v189.sql"),
+                include_str!("autopilot-delivery-failures-v189.sql")),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql"),
+                include_str!("autopilot-approval-handoff-v189.sql"), include_str!("autopilot-budget-events-v189.sql"),
+                include_str!("autopilot-odoo-v189.sql")),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql"),
+                include_str!("autopilot-approval-handoff-v189.sql"), include_str!("autopilot-budget-events-v189.sql"),
+                include_str!("autopilot-odoo-v189.sql"), include_str!("autopilot-odoo-replay-v189.sql")),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql"),
+                include_str!("autopilot-approval-handoff-v189.sql"), include_str!("autopilot-budget-events-v189.sql"),
+                include_str!("autopilot-odoo-v189.sql"), include_str!("autopilot-odoo-replay-v189.sql"),
+                include_str!("autopilot-odoo-cutover-v189.sql")),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql"),
+                include_str!("autopilot-approval-handoff-v189.sql"), include_str!("autopilot-budget-events-v189.sql"),
+                include_str!("autopilot-delivery-failures-v189.sql"), include_str!("autopilot-odoo-v189.sql")),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql"),
+                include_str!("autopilot-approval-handoff-v189.sql"), include_str!("autopilot-budget-events-v189.sql"),
+                include_str!("autopilot-delivery-failures-v189.sql"), include_str!("autopilot-odoo-v189.sql"),
+                include_str!("autopilot-odoo-replay-v189.sql")),
+            COMBINED_AUTOPILOT_CATALOG]
     };
     let actual = crate::sqlite::schema(&conn)?;
     let mut matched = false;
@@ -155,6 +188,92 @@ mod tests {
                 'SECRET-DEDUPE','SECRET-FROZEN','SECRET-DIGEST','awaiting','now','now','SECRET-RUN',0);");
         let proposals = extract(&request(SourceKind::AuthorityAutopilotSqlite), std::fs::File::open(file.path()).unwrap(), None).unwrap();
         inert(&proposals, 1);
+    }
+    #[test]
+    fn authority_autopilot_v189_does_not_import_approval_queue_or_handoff_owners() {
+        for schema in [
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql")),
+            concat!(include_str!("autopilot-v186.sql"), include_str!("autopilot-approval-queue-v189.sql"),
+                include_str!("autopilot-approval-handoff-v189.sql")),
+        ] {
+            let file = db(schema, "INSERT INTO autopilot_rules(id,name,trigger_event,action,created_at)
+                VALUES ('a','Approval rule','approval_created','SECRET-ACTION','now');
+                INSERT INTO autopilot_approval_queue VALUES ('SECRET-MESSAGE','SECRET-RUN',0,'SECRET-KEY',
+                    'now','SECRET-HASH','SECRET-AGENT','delegate','SECRET-PROJECTION',NULL,NULL,1);");
+            if schema.contains("CREATE TABLE IF NOT EXISTS autopilot_approval_handoff_owners") {
+                rusqlite::Connection::open(file.path()).unwrap().execute_batch(
+                    "INSERT INTO autopilot_approval_handoff_owners VALUES ('SECRET-MESSAGE','SECRET-OWNER');
+                     PRAGMA wal_checkpoint(TRUNCATE);",
+                ).unwrap();
+            }
+            let proposals = extract(&request(SourceKind::AuthorityAutopilotSqlite),
+                std::fs::File::open(file.path()).unwrap(), None).unwrap();
+            inert(&proposals, 1);
+        }
+    }
+    #[test]
+    fn authority_autopilot_v189_budget_receipts_stay_on_the_source() {
+        let file = db(concat!(include_str!("autopilot-v186.sql"),
+            include_str!("autopilot-approval-queue-v189.sql"), include_str!("autopilot-approval-handoff-v189.sql"),
+            include_str!("autopilot-budget-events-v189.sql")),
+            "INSERT INTO autopilot_rules(id,name,trigger_event,action,created_at)
+             VALUES ('a','Budget rule','vendor_budget_reached','SECRET-ACTION','now');
+             INSERT INTO autopilot_budget_periods (vendor,month_key,period_start,period_end,cap,suppressed)
+                VALUES ('SECRET-VENDOR','SECRET-MONTH',0,1,10,0);
+             UPDATE autopilot_budget_periods SET event_id='SECRET-EVENT',occurred_at='SECRET-AT'
+                WHERE vendor='SECRET-VENDOR';");
+        let proposals = extract(&request(SourceKind::AuthorityAutopilotSqlite),
+            std::fs::File::open(file.path()).unwrap(), None).unwrap();
+        inert(&proposals, 1);
+    }
+    #[test]
+    fn authority_autopilot_v189_delivery_failure_receipts_stay_on_the_source() {
+        let file = db(concat!(include_str!("autopilot-v186.sql"),
+            include_str!("autopilot-approval-queue-v189.sql"), include_str!("autopilot-approval-handoff-v189.sql"),
+            include_str!("autopilot-budget-events-v189.sql"), include_str!("autopilot-delivery-failures-v189.sql")),
+            "INSERT INTO autopilot_rules(id,name,trigger_event,action,created_at)
+             VALUES ('a','Delivery rule','delivery_failed','SECRET-ACTION','now');
+             INSERT INTO autopilot_delivery_receipts(id,source,subject,generation,occurrence,state,occurred_at)
+             VALUES ('SECRET-EVENT','cron','SECRET-SUBJECT','SECRET-GENERATION',7,'rejected','SECRET-AT');");
+        let proposals = extract(&request(SourceKind::AuthorityAutopilotSqlite),
+            std::fs::File::open(file.path()).unwrap(), None).unwrap();
+        inert(&proposals, 1);
+    }
+
+    #[test]
+    fn authority_autopilot_v189_odoo_grants_and_pending_events_are_never_imported() {
+        let file=db(concat!(include_str!("autopilot-v186.sql"),include_str!("autopilot-approval-queue-v189.sql"),
+            include_str!("autopilot-approval-handoff-v189.sql"),include_str!("autopilot-budget-events-v189.sql"),
+            include_str!("autopilot-odoo-v189.sql"),include_str!("autopilot-odoo-replay-v189.sql"),
+            include_str!("autopilot-odoo-cutover-v189.sql")),
+            "INSERT INTO autopilot_odoo_cutover VALUES('',1);
+             INSERT INTO autopilot_odoo_replay VALUES(lower(hex(zeroblob(32))),1);
+             INSERT INTO autopilot_rules(id,name,trigger_event,action,created_at)
+                VALUES ('r','Sales','odoo_assignee','SECRET-ACTION','now');
+             INSERT INTO autopilot_odoo_grants(member,rule_id,digest,generation,allowed)
+                VALUES ('SECRET-OWNER','r','SECRET-DIGEST','SECRET-GENERATION',1);
+             INSERT INTO autopilot_odoo_inbox(id,rule_id,rule_hash,source,model,record_id,version,received,max_grant)
+                VALUES ('i','r','SECRET-HASH','SECRET-SOURCE','crm.lead',1,'SECRET-VERSION',1,1);");
+        let proposals=extract(&request(SourceKind::AuthorityAutopilotSqlite),std::fs::File::open(file.path()).unwrap(),None).unwrap();
+        inert(&proposals,1);
+    }
+    #[test]
+    fn authority_autopilot_v189_combined_private_records_stay_on_the_source() {
+        let file = db(COMBINED_AUTOPILOT_CATALOG,
+            "INSERT INTO autopilot_odoo_cutover VALUES('',1);
+             INSERT INTO autopilot_odoo_replay VALUES(lower(hex(zeroblob(32))),1);
+             INSERT INTO autopilot_rules(id,name,trigger_event,action,created_at) VALUES
+                ('a','Delivery','delivery_failed','SECRET-ACTION','now'),
+                ('r','Sales','odoo_assignee','SECRET-ACTION','now');
+             INSERT INTO autopilot_delivery_receipts(id,source,subject,generation,occurrence,state,occurred_at)
+                VALUES ('SECRET-EVENT','cron','SECRET-SUBJECT','SECRET-GENERATION',7,'rejected','SECRET-AT');
+             INSERT INTO autopilot_odoo_grants(member,rule_id,digest,generation,allowed)
+                VALUES ('SECRET-OWNER','r','SECRET-DIGEST','SECRET-GENERATION',1);
+             INSERT INTO autopilot_odoo_inbox(id,rule_id,rule_hash,source,model,record_id,version,received,max_grant)
+                VALUES ('i','r','SECRET-HASH','SECRET-SOURCE','crm.lead',1,'SECRET-VERSION',1,1);");
+        let proposals = extract(&request(SourceKind::AuthorityAutopilotSqlite),
+            std::fs::File::open(file.path()).unwrap(), None).unwrap();
+        inert(&proposals, 2);
     }
     #[test]
     fn authority_workflow_proposes_latest_revisions_without_old_acceptance_or_grants() {

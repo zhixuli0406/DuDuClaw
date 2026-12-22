@@ -127,7 +127,9 @@ fn build_system_prompt(
         });
     }
 
-    if let Some(memory) = &agent.memory {
+    // The employee-wide memory and wiki have no route/session filter.
+    let allow_shared_knowledge = crate::cron_scheduler::routed::current_execution().is_none();
+    if allow_shared_knowledge && let Some(memory) = &agent.memory {
         let s = format!("# Memory\n{}", memory.trim_end());
         audit.push(crate::prompt_audit::PromptSection::new("memory", &s));
         parts.push(s);
@@ -135,7 +137,7 @@ fn build_system_prompt(
 
     // Wiki knowledge injection — L0 (Identity) + L1 (Core) pages
     let wiki_dir = agent.dir.join("wiki");
-    if wiki_dir.exists() {
+    if allow_shared_knowledge && wiki_dir.exists() {
         let store = duduclaw_memory::WikiStore::new(wiki_dir);
         let result = match citation_ctx {
             Some((agent_id, turn_id, session_id)) => {
@@ -507,6 +509,20 @@ where
         crate::autonomous_runtime::request_scope(home_dir, agent_id, request_type != RT::Chat, fut);
     if !matches!(request_type, RT::Cron | RT::Dispatch) {
         return fut.await;
+    }
+    if request_type == RT::Cron
+        && let Some(identity) = crate::cron_scheduler::routed::current_execution()
+    {
+        // Empty model history and one-shot CLI remain unchanged. Stamp host
+        // audit/egress with the occurrence, and bypass employee-wide previews
+        // and automatic knowledge distillation for this call.
+        return crate::memory_provenance::DISPATCH_RUN.scope(
+            Some((identity.session.clone(), identity.run.clone())),
+            duduclaw_memory::feedback::CURRENT_SESSION_ID.scope(
+                Some(identity.session),
+                duduclaw_memory::feedback::CURRENT_TURN_ID.scope(Some(identity.run), fut),
+            ),
+        ).await;
     }
     // The implementation resolves the provider from registry/preloaded
     // configuration. Default false: a preflight failure publishes no steps.
@@ -947,53 +963,58 @@ async fn call_claude_for_agent_resolved(
     // Direct API path passes this as an uncached secondary system block;
     // CLI / local inference paths concatenate when composing their prompt
     // (those paths manage cache opaquely through the upstream SDK).
-    let tasks_suffix = build_pending_tasks_section(home_dir, agent_id).await;
-    // U4 co-edited plan: append the agent's shared-plan checklist (steps
-    // assigned to it) so the agent opens each turn aware of the plan. Kept
-    // in the same uncached dynamic block as the task queue; rendering is
-    // byte-stable so unchanged plans don't churn prompt bytes. Independent
-    // of the task queue — a plan can exist with zero board tasks.
-    let tasks_suffix = match plan_section_for_agent(home_dir, agent_id).await {
-        Some(plan) => Some(match tasks_suffix {
-            Some(t) => format!("{t}\n\n{plan}"),
-            None => plan,
-        }),
-        None => tasks_suffix,
-    };
-    // WP-6F (agent presets P1): the agent-visible preset line — placed
-    // BEFORE working_state (design §3.2: "preset 行接在它前面即可"). A preset
-    // switch can silently change model/tools/evolution posture; without this
-    // the agent keeps reasoning from its old self-image and misattributes
-    // capability-driven failures to itself.
-    let tasks_suffix = match crate::preset_prompt::build_preset_section(home_dir, agent_id) {
-        Some(ps) => Some(match tasks_suffix {
-            Some(t) => format!("{t}\n\n{ps}"),
-            None => ps,
-        }),
-        None => tasks_suffix,
-    };
-    // Cross-wake working state: the agent's authoritative key-value posture
-    // + handoff note (working_state.rs, D3 ghost-memory fix). Placed BEFORE
-    // the recent-actions feed — standing authority first, action evidence
-    // second. Same uncached dynamic block as the task queue.
-    let tasks_suffix = match crate::working_state::build_working_state_section(home_dir, agent_id) {
-        Some(ws) => Some(match tasks_suffix {
-            Some(t) => format!("{t}\n\n{ws}"),
-            None => ws,
-        }),
-        None => tasks_suffix,
-    };
-    // Cross-invocation continuity: recent self-action feed from the audit
-    // log, so a dispatch/cron/heartbeat run opens aware of what this agent
-    // already did in other invocations (channel replies included). Same
-    // uncached dynamic block as the task queue.
-    let tasks_suffix = match crate::recent_actions::build_recent_actions_section(home_dir, agent_id)
-    {
-        Some(actions) => Some(match tasks_suffix {
-            Some(t) => format!("{t}\n\n{actions}"),
-            None => actions,
-        }),
-        None => tasks_suffix,
+    let tasks_suffix = if crate::cron_scheduler::routed::current_execution().is_some() {
+        None
+    } else {
+        let tasks_suffix = build_pending_tasks_section(home_dir, agent_id).await;
+        // U4 co-edited plan: append the agent's shared-plan checklist (steps
+        // assigned to it) so the agent opens each turn aware of the plan. Kept
+        // in the same uncached dynamic block as the task queue; rendering is
+        // byte-stable so unchanged plans don't churn prompt bytes. Independent
+        // of the task queue — a plan can exist with zero board tasks.
+        let tasks_suffix = match plan_section_for_agent(home_dir, agent_id).await {
+            Some(plan) => Some(match tasks_suffix {
+                Some(t) => format!("{t}\n\n{plan}"),
+                None => plan,
+            }),
+            None => tasks_suffix,
+        };
+        // WP-6F (agent presets P1): the agent-visible preset line — placed
+        // BEFORE working_state (design §3.2: "preset 行接在它前面即可"). A preset
+        // switch can silently change model/tools/evolution posture; without this
+        // the agent keeps reasoning from its old self-image and misattributes
+        // capability-driven failures to itself.
+        let tasks_suffix = match crate::preset_prompt::build_preset_section(home_dir, agent_id) {
+            Some(ps) => Some(match tasks_suffix {
+                Some(t) => format!("{t}\n\n{ps}"),
+                None => ps,
+            }),
+            None => tasks_suffix,
+        };
+        // Cross-wake working state: the agent's authoritative key-value posture
+        // + handoff note (working_state.rs, D3 ghost-memory fix). Placed BEFORE
+        // the recent-actions feed — standing authority first, action evidence
+        // second. Same uncached dynamic block as the task queue.
+        let tasks_suffix = match crate::working_state::build_working_state_section(home_dir, agent_id) {
+            Some(ws) => Some(match tasks_suffix {
+                Some(t) => format!("{t}\n\n{ws}"),
+                None => ws,
+            }),
+            None => tasks_suffix,
+        };
+        // Cross-invocation continuity: recent self-action feed from the audit
+        // log, so a dispatch/cron/heartbeat run opens aware of what this agent
+        // already did in other invocations (channel replies included). Same
+        // uncached dynamic block as the task queue.
+        let tasks_suffix = match crate::recent_actions::build_recent_actions_section(home_dir, agent_id)
+        {
+            Some(actions) => Some(match tasks_suffix {
+                Some(t) => format!("{t}\n\n{actions}"),
+                None => actions,
+            }),
+            None => tasks_suffix,
+        };
+        tasks_suffix
     };
 
     // Install agent-file-guard PreToolUse hook before any spawn.
@@ -1059,9 +1080,13 @@ async fn call_claude_for_agent_resolved(
         std::sync::atomic::Ordering::Relaxed,
     ));
     // This scope includes Claude, Codex, Grok and API runtime branches.
-    let _live_turn = crate::dashboard_feedback::LiveTurn::dispatch(
-        home_dir, agent_id, request_type, delegation_settings.provider.as_str(),
-    ).await;
+    let _live_turn = if crate::cron_scheduler::routed::current_execution().is_none() {
+        Some(crate::dashboard_feedback::LiveTurn::dispatch(
+            home_dir, agent_id, request_type, delegation_settings.provider.as_str(),
+        ).await)
+    } else {
+        None
+    };
 
     // The read-only explore lane (`crate::explore_lane`) is carried by the
     // Claude CLI spawn and the OpenAI-compatible runtime only. Any other
@@ -3579,6 +3604,7 @@ async fn call_local_inference_raw(
                 == duduclaw_inference::router::RoutingTier::CloudApi;
         if !router_escalates {
             if let Some(text) = crate::local_llm::try_local_tool_loop(
+                home_dir,
                 &engine,
                 prompt,
                 system_prompt,
@@ -3600,6 +3626,27 @@ async fn call_local_inference_raw(
         model_id: model_id.map(|s| s.to_string()),
     };
 
+    let authority_home = home_dir.to_path_buf();
+    let authority_agent = agent_id.map(str::to_owned);
+    let check_model = move |selected: &str| {
+        let permit = crate::model_tier::require(
+            &authority_home,
+            authority_agent.as_deref(),
+            &format!("local:{selected}"),
+            crate::model_tier::TierSite::Primary,
+        ).map_err(crate::model_tier::TierRefusal::into_error)?;
+        permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)
+    };
+    let local_error = |error: duduclaw_inference::InferenceError| {
+        if let duduclaw_inference::InferenceError::Other(reason) = &error
+            && crate::entry_gate::background_refusal_code(reason).is_some()
+        {
+            return reason.clone();
+        }
+        format!("Local inference error: {error}")
+    };
+
+    duduclaw_inference::openai_compat::scope_model_selection_check(check_model, async {
     // Use router if enabled — may escalate to Cloud API
     if engine.router_enabled() {
         match engine.route_and_generate(&request).await {
@@ -3619,16 +3666,13 @@ async fn call_local_inference_raw(
             }
             Err(e) => {
                 warn!(error = %e, "Routed local inference failed");
-                return Err(format!("Local inference error: {e}"));
+                return Err(local_error(e));
             }
         }
     }
 
     // No router — direct generation
-    let response = engine
-        .generate(&request)
-        .await
-        .map_err(|e| format!("Local inference error: {e}"))?;
+    let response = engine.generate(&request).await.map_err(local_error)?;
 
     info!(
         model = %response.model_id,
@@ -3639,6 +3683,7 @@ async fn call_local_inference_raw(
     );
 
     Ok(response.text)
+    }).await
     }.await;
     // Provider adapters may wrap transport errors; retain a typed refusal so
     // a revoked local call cannot escape into the cloud fallback path.
@@ -4891,7 +4936,35 @@ fn prepare_claude_cmd(
     identity: SpawnIdentity<'_>,
 ) -> Result<(tokio::process::Command, ClaudeCmdGuards), String> {
     let mut cmd = duduclaw_core::platform::async_command_for(claude_path);
+    let guards = configure_claude_cmd(
+        &mut cmd,
+        claude_path,
+        prompt,
+        model,
+        system_prompt,
+        capabilities,
+        work_dir,
+        home_dir,
+        effort,
+        identity,
+        tempfile::NamedTempFile::new,
+    )?;
+    Ok((cmd, guards))
+}
 
+fn configure_claude_cmd(
+    cmd: &mut tokio::process::Command,
+    claude_path: &str,
+    prompt: &str,
+    model: &str,
+    system_prompt: &str,
+    capabilities: Option<&duduclaw_core::types::CapabilitiesConfig>,
+    work_dir: Option<&Path>,
+    home_dir: &Path,
+    effort: Option<duduclaw_core::effort::Effort>,
+    identity: SpawnIdentity<'_>,
+    create_prompt_file: impl FnOnce() -> std::io::Result<tempfile::NamedTempFile>,
+) -> Result<ClaudeCmdGuards, String> {
     // WP-8B (credentials doctrine P3, 2026-08): the child used to inherit the
     // gateway's FULL environment (`tokio::process::Command` default), which
     // meant every vendor `*_API_KEY` configured for ANY agent/provider on
@@ -4925,7 +4998,7 @@ fn prepare_claude_cmd(
     };
     let budget_prompt = duduclaw_core::turn_limits::budget_prompt(system_prompt, max_turns);
     let system_prompt = budget_prompt.as_str();
-    let git_env_granted = duduclaw_core::apply_agent_cli_env_allowlist_for(&mut cmd, capabilities);
+    let git_env_granted = duduclaw_core::apply_agent_cli_env_allowlist_for(cmd, capabilities);
     // A team role is a short-lived `-p` main conversation, so give its
     // otherwise stable role/identity prefix the one-hour cache window. This
     // applies only to a validated role-member scaffold; ordinary agent and
@@ -5011,6 +5084,9 @@ fn prepare_claude_cmd(
         "--max-turns",
         &max_turns.to_string(),
     ]);
+    if crate::cron_scheduler::routed::current_execution().is_some() {
+        cmd.arg("--no-session-persistence");
+    }
     // An unset model (`[model] utility = ""`, a failover with no model) must
     // leave the choice to the CLI. `--model ""` was sent verbatim before
     // 2026-10-22; in that day's logs only those calls failed with
@@ -5135,27 +5211,15 @@ fn prepare_claude_cmd(
     };
     let system_prompt = system_prompt_cli.as_ref();
     let prompt_guard = if !system_prompt.is_empty() {
-        match tempfile::NamedTempFile::new() {
-            Ok(mut f) => {
-                use std::io::Write;
-                match f.write_all(system_prompt.as_bytes()) {
-                    Ok(()) => {
-                        let path = f.into_temp_path();
-                        cmd.args(["--system-prompt-file", &path.to_string_lossy()]);
-                        Some(path)
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "Failed to write system prompt tempfile, using arg fallback");
-                        cmd.args(["--system-prompt", system_prompt]);
-                        None
-                    }
-                }
-            }
-            Err(_) => {
-                cmd.args(["--system-prompt", system_prompt]);
-                None
-            }
-        }
+        use std::io::Write;
+        // A prompt passed in argv would be visible in the process list.
+        let mut file = create_prompt_file()
+            .map_err(|e| format!("cannot create Claude system prompt file: {e}"))?;
+        file.write_all(system_prompt.as_bytes())
+            .map_err(|e| format!("cannot write Claude system prompt file: {e}"))?;
+        let path = file.into_temp_path();
+        cmd.args(["--system-prompt-file", &path.to_string_lossy()]);
+        Some(path)
     } else {
         None
     };
@@ -5184,7 +5248,7 @@ fn prepare_claude_cmd(
         cmd.env(duduclaw_core::ENV_REPLY_SENDER, &sender);
     }
     // RM-124: the WebChat conversation this turn answers (webchat turns only).
-    crate::scheduled_webchat::inject_env(&mut cmd);
+    crate::scheduled_webchat::inject_env(cmd);
 
     // v1.10: Inject wiki RL trust feedback context so the MCP server can
     // attach turn_id / session_id to sub-agent dispatch BusMessages.
@@ -5209,10 +5273,10 @@ fn prepare_claude_cmd(
     if let Some(turn) = crate::runtime_turn::current() {
         cmd.env(duduclaw_core::egress_guard::ENV_TURN_ALIAS, turn);
     }
-    crate::memory_provenance::inject_turn_user_message_env(&mut cmd);
-    crate::memory_provenance::inject_dispatch_run_env(&mut cmd);
+    crate::memory_provenance::inject_turn_user_message_env(cmd);
+    crate::memory_provenance::inject_dispatch_run_env(cmd);
     // The person this turn or run is for (never an inherited gateway value).
-    crate::on_behalf_of::inject_env(&mut cmd);
+    crate::on_behalf_of::inject_env(cmd);
 
     // The spawned employee is the one whose identity owns this spawn's
     // config directory (its `.mcp.json` names the same id). Recorded only
@@ -5224,29 +5288,71 @@ fn prepare_claude_cmd(
     let knowledge = spawned.and_then(crate::knowledge::turn_requesters::register_current_turn);
     let principal_context =
         spawned.and_then(|agent| crate::on_behalf_of::context::register(home_dir, agent));
-    crate::on_behalf_of::context::inject(&mut cmd, principal_context.as_ref());
+    crate::on_behalf_of::context::inject(cmd, principal_context.as_ref());
 
     // RM-166: the spawned employee's own identity pair for the
     // agent-file-guard hook, which inherits this CLI's (allowlist-cleared)
     // env. `config_dir` is the directory whose hook settings this spawn loads
     // (`claude_hook_args` above), i.e. the employee this spawn runs for — a
     // team role member gets its own scaffold's identity, never its parent's.
-    crate::agent_hook_installer::apply_hook_identity_env(&mut cmd, config_dir);
+    crate::agent_hook_installer::apply_hook_identity_env(cmd, config_dir);
 
     let run_identity = crate::run_identity::issue(home_dir, spawned.unwrap_or("system"), "claude",
         crate::runtime_config::claude_timeout_secs(home_dir, config_dir))?;
-    run_identity.apply(&mut cmd);
-    Ok((
-        cmd,
-        ClaudeCmdGuards {
-            identity: run_identity,
-            prompt: prompt_guard,
-            mcp_proxy: mcp_proxy_guard,
-            turn,
-            knowledge,
-            principal_context,
-        },
-    ))
+    run_identity.apply(cmd);
+    Ok(ClaudeCmdGuards {
+        identity: run_identity,
+        prompt: prompt_guard,
+        mcp_proxy: mcp_proxy_guard,
+        turn,
+        knowledge,
+        principal_context,
+    })
+}
+
+#[test]
+fn tempfile_failure_refuses_without_argv_fallback() {
+    let home = tempfile::tempdir().unwrap();
+    let file = tempfile::NamedTempFile::new_in(home.path()).unwrap();
+    let read_only = std::fs::File::open(file.path()).unwrap();
+    let read_only_file = tempfile::NamedTempFile::from_parts(read_only, file.into_temp_path());
+    let system_prompt = "private system prompt fixture";
+    let mut spawn_attempts = 0;
+
+    for (file, operation) in [
+        (
+            tempfile::NamedTempFile::new_in(home.path().join("missing")),
+            "create",
+        ),
+        (Ok(read_only_file), "write"),
+    ] {
+        let claude_path = "claude-fixture";
+        let mut cmd = duduclaw_core::platform::async_command_for(claude_path);
+        let result = configure_claude_cmd(
+            &mut cmd,
+            claude_path,
+            "report",
+            "fixture-model",
+            system_prompt,
+            None,
+            None,
+            home.path(),
+            None,
+            SpawnIdentity::default(),
+            || file,
+        );
+        // The caller reaches the spawn boundary only after preparation succeeds.
+        let result = result.map(|_guards| spawn_attempts += 1);
+        assert!(!cmd.as_std().get_args().any(|arg| {
+            arg == "--system-prompt"
+                || arg == "--system-prompt-file"
+                || arg.to_string_lossy().contains(system_prompt)
+        }));
+        let error = result.unwrap_err();
+        assert!(error.starts_with(&format!("cannot {operation} Claude system prompt file:")));
+        assert!(!error.contains(system_prompt));
+    }
+    assert_eq!(spawn_attempts, 0);
 }
 
 /// Exercise the actual CLI preparation/registration boundary without starting

@@ -172,24 +172,7 @@ You can buy either online by card from Taiwan; the process includes identity/org
 1. In the Azure portal, create a **Trusted Signing account** + **Certificate Profile** and complete identity verification.
 2. Create a service principal and set these CI secrets: `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`,
    `AZURE_TS_ENDPOINT`, `AZURE_TS_ACCOUNT`, `AZURE_TS_PROFILE`.
-3. Sign in CI using the official action (replacing the plain-`.pfx` step):
-   ```yaml
-   - name: Azure Trusted Signing
-     if: matrix.os == 'windows-latest'
-     uses: azure/trusted-signing-action@v0
-     with:
-       azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-       azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-       azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-       endpoint: ${{ secrets.AZURE_TS_ENDPOINT }}
-       trusted-signing-account-name: ${{ secrets.AZURE_TS_ACCOUNT }}
-       certificate-profile-name: ${{ secrets.AZURE_TS_PROFILE }}
-       files-folder: src-tauri/target
-       files-folder-filter: msi,exe
-       file-digest: SHA256
-       timestamp-rfc3161: http://timestamp.acs.microsoft.com
-       timestamp-digest: SHA256
-   ```
+3. Set the repository variable `WINDOWS_SIGN_METHOD=azure`. The desktop workflow sets Tauri's Windows signing command to use the pinned Trusted Signing module. Tauri signs the MSI before generating its updater signature and uploading both to the draft.
 
 > ⚠️ **Regional restriction**: Azure Trusted Signing is currently open only to organizations in the **US/Canada/EU/UK**, and to
 > **individual developers in the US/Canada**. **Taiwan/Macau and similar regions don't qualify**: you can fill out the form and create the resources, but
@@ -228,10 +211,10 @@ pwsh scripts/desktop/sign-windows.ps1 -Artifact path\to\DuDuClaw_1.30.1_x64.msi
   clicks "Run anyway" (仍要執行) to proceed.
 - If you're developing on macOS and the audience skews Mac/Taiwan, **do Gate A (get it running locally) + Gate B (macOS signing) first**;
   Windows can **ship unsigned initially**, and get signed later once you have a Wise/Revolut card or actual Windows users need it.
-- In CI: when the repo variable `WINDOWS_SIGN_METHOD` isn't set, the signing step **auto-skips** (see
+- In CI: when Azure is unselected and no fallback PFX is configured, Authenticode is skipped (see
   [desktop-release.yml](../../.github/workflows/desktop-release.yml)), so it doesn't block releases on other platforms.
 
-**Acceptance (D4.2 🧪)**: download the signed `.msi` on a clean Windows machine — SmartScreen should **not** block it (OV needs accumulated reputation; EV/Azure clears faster).
+**Acceptance (D4.2 🧪)**: for a signed release, verify timestamped Authenticode on the downloaded `.msi`. The workflow compares the draft asset digest with the checked installer and matches both Windows updater entries to its URL and updater signature. Also open the installer on a clean Windows machine and record the SmartScreen result.
 
 ---
 

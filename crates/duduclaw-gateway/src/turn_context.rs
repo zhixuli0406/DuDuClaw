@@ -40,6 +40,9 @@ type Entry = (
 struct OwnerAskRegistration {
     requester: duduclaw_knowledge::requester::RequesterIdentity,
     goal: Option<crate::owner_ask::GoalSource>,
+    route: Option<crate::channel_routes::InboundRoute>,
+    ledger_generation: Option<String>,
+    ledger_app: Option<Arc<crate::googlechat::GoogleChatCreds>>,
     // Shared by overlapping spawns of the same turn, until its last guard ends.
     claimed: Arc<AtomicBool>,
 }
@@ -134,6 +137,7 @@ pub fn register(agent_id: &str, turn_id: &str, reply_channel: &str) -> Option<Tu
     }
     let key = (agent_id.to_string(), turn_id.to_string());
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let attended = crate::computer_use_sessions::attended::capture(agent_id, turn_id);
     let mut turns = registry().lock().ok()?;
     let entries = turns.entry(key.clone()).or_default();
     let claimed = entries.last().map(|entry| entry.9.claimed.clone())
@@ -150,7 +154,7 @@ pub fn register(agent_id: &str, turn_id: &str, reply_channel: &str) -> Option<Tu
                 .try_with(Clone::clone)
                 .ok()
                 .flatten(),
-            crate::computer_use_sessions::attended::capture(agent_id, turn_id),
+            attended,
             duduclaw_memory::feedback::CURRENT_SESSION_ID.try_with(Clone::clone).ok().flatten(),
             crate::claude_runner::REPLY_SENDER.try_with(Clone::clone).ok()
                 .filter(|sender| duduclaw_core::is_valid_agent_id(sender)),
@@ -163,6 +167,10 @@ pub fn register(agent_id: &str, turn_id: &str, reply_channel: &str) -> Option<Tu
             OwnerAskRegistration {
                 requester: crate::knowledge::turn_requesters::current_requester(),
                 goal: crate::owner_ask::current_goal_for(agent_id),
+                route: crate::channel_routes::scoped_route().flatten(),
+                ledger_generation: crate::channel_reply::OUTBOUND_TURN_GENERATION
+                    .try_with(|generation| generation.get().cloned()).ok().flatten(),
+                ledger_app: crate::googlechat::ledger_turn_app(),
                 claimed,
             },
         ));
@@ -373,10 +381,10 @@ pub(crate) fn target_for(
 /// turn. Principal/transport context alone never establishes this proof.
 pub(crate) fn attended_live_for(agent_id:&str,turn_id:&str)->bool {
     if !valid_turn_id(turn_id) {return false;}
-    registry().lock().unwrap_or_else(|p|p.into_inner())
+    let proof = registry().lock().unwrap_or_else(|p|p.into_inner())
         .get(&(agent_id.into(),turn_id.into())).and_then(|list|list.last())
-        .and_then(|(_,_,_,_,proof,..)|proof.as_ref())
-        .is_some_and(|proof|proof.valid_for(agent_id,turn_id))
+        .and_then(|(_,_,_,_,proof,..)|proof.clone());
+    proof.is_some_and(|proof|proof.valid_for(agent_id,turn_id))
 }
 
 /// Only a server-registered, bound human turn grants a source recipient.
@@ -446,6 +454,52 @@ mod recipient_tests {
             RequesterIdentity::ChannelUser {channel: "line".into(), chat: "real".into(), sender: "person".into(), user_id: Some("verified-user".into()), attested_private: false}).unwrap();
         assert_eq!(source_conversation_for("forged-bot", "real-turn").as_deref(), Some("line:real"));
     }
+}
+
+/// One verified Google Chat turn provides the destination and its original
+/// generation. Never discover a destination from an MCP address.
+pub(crate) fn googlechat_ledger_turn(
+    agent: &str,
+    turn: &str,
+    space: &str,
+) -> Option<(crate::channel_routes::InboundRoute, String, Arc<crate::googlechat::GoogleChatCreds>)> {
+    let turns = registry().lock().ok()?;
+    let entry = turns.get(&(agent.into(), turn.into()))?.last()?;
+    let route = entry.9.route.as_ref()?;
+    let (channel, account, conversation, sender) = route.transport_subject();
+    let thread = crate::googlechat_conversation::thread_from_session(conversation)?;
+    let target = entry.3.as_ref()?;
+    let app = entry.9.ledger_app.as_ref()?;
+    let duduclaw_knowledge::requester::RequesterIdentity::ChannelUser {
+        user_id: Some(user), attested_private: true, ..
+    } = &entry.9.requester else {
+        return None;
+    };
+    if channel != "googlechat" || route.agent() != agent
+        || user != route.scoped_takeover_person()
+        || entry.5.as_deref() != Some(route.session_id().as_str())
+        || crate::googlechat_conversation::space_from_session(conversation) != Some(space)
+        || target.conversation_audience != crate::approval::ConversationAudience::Private
+        || app.client_email() != account
+        || target.context.channel != channel || target.context.account_id != account
+        || target.context.principal_id != sender
+        || target.context.conversation_id != format!("{space}:{thread}")
+    {
+        return None;
+    }
+    Some((route.clone(), entry.9.ledger_generation.clone()?, app.clone()))
+}
+
+/// One registry entry supplies the requester, storage session and route.
+pub(crate) fn scheduled_channel_turn(
+    agent: &str, turn: &str,
+) -> Option<(duduclaw_knowledge::requester::RequesterIdentity, String, Option<crate::channel_routes::InboundRoute>)> {
+    if !valid_turn_id(turn) {
+        return None;
+    }
+    let registry = registry().lock().ok()?;
+    let entry = registry.get(&(agent.into(), turn.into()))?.last()?;
+    Some((entry.9.requester.clone(), entry.5.clone()?, entry.9.route.clone()))
 }
 
 /// The host session captured while this exact employee's turn was running.

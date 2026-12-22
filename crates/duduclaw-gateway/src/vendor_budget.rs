@@ -56,22 +56,43 @@ pub(crate) async fn read_spend(home: &Path, month: BudgetMonth) -> Result<BTreeM
     }).await.map_err(|_| REFUSAL.to_owned())?
 }
 
+fn configured_limit(home: &Path, vendor: &str) -> Result<Option<(Option<chrono_tz::Tz>, u64)>, String> {
+    let config = settings(home)?;
+    let caps = configured_caps(&config).map_err(|_| REFUSAL.to_owned())?;
+    let Some(cap) = caps.get(vendor_id(vendor)) else { return Ok(None); };
+    let timezone = configured_timezone(&config).map_err(|_| REFUSAL.to_owned())?;
+    Ok(Some((timezone, *cap)))
+}
+
+pub(crate) fn current_limit(
+    home: &Path, vendor: &str, now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<(BudgetMonth, u64)>, String> {
+    Ok(configured_limit(home, vendor)?.map(|(timezone, cap)| (BudgetMonth::at(now, timezone), cap)))
+}
+
 /// The final account's billing kind is authoritative. Subscription paths never
 /// need to read vendor caps or the money ledger.
 pub async fn gate(home: &Path, vendor: &str, metered: bool) -> Result<(), String> {
     if !metered { return Ok(()); }
-    let config = settings(home)?;
-    let caps = configured_caps(&config).map_err(|_| REFUSAL.to_owned())?;
     let vendor = vendor_id(vendor);
-    let Some(cap) = caps.get(vendor) else { return Ok(()); };
-    let timezone = configured_timezone(&config).map_err(|_| REFUSAL.to_owned())?;
+    let Some((timezone, cap)) = configured_limit(home, vendor)? else { return Ok(()); };
     let rotator = crate::claude_runner::get_rotator_cached(home).await.map_err(|_| REFUSAL.to_owned())?;
-    let spend = match read_spend(home, BudgetMonth::at(chrono::Utc::now(), timezone)).await {
+    let period = BudgetMonth::at(chrono::Utc::now(), timezone);
+    let spend = match read_spend(home, period.clone()).await {
         Ok(spend) => spend,
         Err(error) => { rotator.note_vendor_ledger_unavailable().await; return Err(error); }
     };
-    if spend.get(vendor).map_or(0, |s| s.spent_cents) >= *cap {
-        rotator.note_vendor_cap_reached(vendor, *cap).await;
+    let metered_spend = spend.get(vendor).map_or(0, |s| s.spent_cents);
+    if duduclaw_core::gateway_instance::held(home) {
+        let (home, vendor) = (home.to_path_buf(), vendor.to_owned());
+        let result = tokio::task::spawn_blocking(move ||
+            crate::autopilot_store::budget_events::observe(&home, &vendor, &period, cap, metered_spend)).await;
+        if !matches!(result, Ok(Ok(()))) {
+            tracing::warn!("autopilot: could not persist vendor budget observation");
+        }
+    }
+    if metered_spend >= cap {
+        rotator.note_vendor_cap_reached(vendor, cap).await;
         return Err(REFUSAL.into());
     }
     // Live charges may precede their detached ledger write.

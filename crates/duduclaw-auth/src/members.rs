@@ -26,7 +26,8 @@ pub struct NewMember {
     pub role: UserRole,
     #[serde(default)]
     pub department: Option<String>,
-    pub primary_agent_id: String,
+    #[serde(default)]
+    pub primary_agent_id: Option<String>,
     #[serde(default)]
     pub avatar_agent_id: Option<String>,
     pub bindings: Vec<MemberBinding>,
@@ -55,7 +56,7 @@ impl NewMember {
         if let Some(department) = self.department.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
             if !duduclaw_core::is_valid_department(department) { return Err("member_invalid_department"); }
         }
-        if self.bindings.is_empty() || self.bindings.len() > 64 { return Err("member_invalid_bindings"); }
+        if self.bindings.len() > 64 { return Err("member_invalid_bindings"); }
         let mut names = HashSet::new();
         for binding in &self.bindings {
             if !duduclaw_core::is_valid_agent_id(&binding.agent_name)
@@ -63,8 +64,9 @@ impl NewMember {
                 || !names.insert(binding.agent_name.as_str())
             { return Err("member_invalid_bindings"); }
         }
-        if !self.bindings.iter().any(|binding| binding.agent_name == self.primary_agent_id
-            && binding.access_level.at_least(AccessLevel::Operator)) {
+        if self.primary_agent_id.as_deref().is_some_and(|primary|
+            !self.bindings.iter().any(|binding| binding.agent_name == primary
+                && binding.access_level.at_least(AccessLevel::Operator))) {
             return Err("member_invalid_primary");
         }
         if let Some(avatar) = &self.avatar_agent_id {
@@ -122,7 +124,7 @@ impl UserDb {
              department,must_change_password,primary_agent_id,avatar_agent_id)
              VALUES(?1,?2,?3,'',?4,'active',?5,?5,?6,1,?7,?8)",
             params![id, member.email.trim(), member.display_name.trim(), member.role.to_string(), now,
-                member.department.as_deref().map(str::trim).filter(|d| !d.is_empty()), member.avatar_agent_id.as_deref().unwrap_or(&member.primary_agent_id), member.avatar_agent_id],
+                member.department.as_deref().map(str::trim).filter(|d| !d.is_empty()), member.avatar_agent_id.as_deref().or(member.primary_agent_id.as_deref()), member.avatar_agent_id],
         ).map_err(|_| "member_storage_unavailable")?;
         for binding in &member.bindings {
             tx.execute(
@@ -171,7 +173,7 @@ mod tests {
     fn member(invite: bool) -> NewMember {
         NewMember {
             email: "member@test.invalid".into(), display_name: "新同仁".into(), role: UserRole::Employee,
-            department: Some("support".into()), avatar_agent_id: None, primary_agent_id: "helper".into(), invite,
+            department: Some("support".into()), avatar_agent_id: None, primary_agent_id: Some("helper".into()), invite,
             bindings: vec![MemberBinding { agent_name: "helper".into(), access_level: AccessLevel::Operator },
                 MemberBinding { agent_name: "reader".into(), access_level: AccessLevel::Viewer }],
         }
@@ -223,13 +225,22 @@ mod tests {
         assert!(created.user.must_change_password);
     }
     #[test]
+    fn rm246_member_primary_and_avatar_can_both_be_left_unassigned() {
+        let (_dir, db, admin) = fixture();
+        let input = NewMember { primary_agent_id: None, bindings: Vec::new(), ..member(false) };
+        let user = db.create_member_at_epoch(&input, &admin.id, admin.credential_epoch).unwrap().user;
+        assert_eq!(db.configured_primary_agent(&user.id).unwrap(), None);
+        assert_eq!(db.avatar_agent(&user.id).unwrap(), None);
+        assert!(db.get_user_agents(&user.id).unwrap().is_empty());
+    }
+    #[test]
     fn member_validation_and_duplicate_email_leave_no_partial_rows() {
         let (_dir, db, admin) = fixture();
         let base = member(true);
         for malformed in [
             NewMember { email: "bad\r\n@test.invalid".into(), ..base.clone() },
-            NewMember { primary_agent_id: "unbound".into(), ..base.clone() },
-            NewMember { primary_agent_id: "reader".into(), ..base.clone() },
+            NewMember { primary_agent_id: Some("unbound".into()), ..base.clone() },
+            NewMember { primary_agent_id: Some("reader".into()), ..base.clone() },
             NewMember { department: Some("../bad".into()), ..base.clone() },
             NewMember { bindings: vec![base.bindings[0].clone(), base.bindings[0].clone()], ..base.clone() },
             NewMember { bindings: vec![MemberBinding { agent_name: "helper".into(), access_level: AccessLevel::Owner }], ..base.clone() },

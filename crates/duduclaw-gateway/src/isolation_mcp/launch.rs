@@ -10,11 +10,12 @@ pub(super) struct AuthorizedLaunch {
     prepared: Mutex<Option<PreparedAuthority>>,
     run: Mutex<Option<RunHandle>>,
     revoked: Arc<AtomicBool>,
+    attendance: Option<super::runtime::HostAttendance>,
 }
 impl AuthorizedLaunch {
     pub(super) fn new(inner: Arc<ProtectedMcpLaunch>, authority: Arc<GatewayAuthority>,
-        prepared: PreparedAuthority) -> Self {
-        Self { inner, authority, prepared: Mutex::new(Some(prepared)), run: Mutex::new(None), revoked: Arc::new(AtomicBool::new(false)) }
+        prepared: PreparedAuthority, attendance: Option<super::runtime::HostAttendance>) -> Self {
+        Self { inner, authority, prepared: Mutex::new(Some(prepared)), run: Mutex::new(None), revoked: Arc::new(AtomicBool::new(false)), attendance }
     }
 }
 impl ProtectedLaunch for AuthorizedLaunch {
@@ -22,6 +23,12 @@ impl ProtectedLaunch for AuthorizedLaunch {
     fn task(&self) -> Option<Text<128>> { self.inner.task() }
     fn wait_origin(&self) -> WaitOrigin { self.inner.wait_origin() }
     fn caller_employee(&self) -> Option<EmployeeId> { self.inner.caller_employee() }
+    fn verify_spawn_handoff(&self) -> Result<(), BackendError> {
+        if self.revoked.load(Ordering::Acquire) { return Err(BackendError::Denied); }
+        if let Some(attendance) = &self.attendance { attendance.verify()?; }
+        if self.revoked.load(Ordering::Acquire) { return Err(BackendError::Denied); }
+        Ok(())
+    }
     fn prepare<'a>(&'a self, run: RunHandle, class: ExecutionClass, runtime: RuntimeKind,
         native: &'a NativeCommandSnapshot, pty: bool) -> BackendFuture<'a, SpawnPolicy> {
         Box::pin(async move {

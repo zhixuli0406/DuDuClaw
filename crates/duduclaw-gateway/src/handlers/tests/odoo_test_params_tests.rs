@@ -226,3 +226,18 @@ fn scrub_short_error_redacts_credential_kv() {
         "expected redaction marker: {out}"
     );
 }
+
+#[test]
+fn odoo_json2_test_config_requires_api_key_mode_and_pinned_destination() {
+    let mut params = full_params();
+    params["protocol"] = json!("json2");
+    let (config, credential) = MethodHandler::build_test_config_from_params(&params, false).unwrap();
+    assert!(config.uses_json2());
+    assert!(credential.is_some());
+    for (field, value) in [("auth_method", "password"), ("username", ""),
+        ("url", "https://erp.example.com/odoo?database=wrong"), ("protocol", "xmlrpc")] {
+        let mut invalid = params.clone();
+        invalid[field] = json!(value);
+        assert!(MethodHandler::build_test_config_from_params(&invalid, false).is_err());
+    }
+}

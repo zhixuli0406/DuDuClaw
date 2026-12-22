@@ -124,6 +124,8 @@ pub(crate) struct CcrTurnDelivery {
     /// No employee answers this turn: its fixed notice is delivered live
     /// only. No session exists and none is created, so nothing is stored.
     pub(super) no_responder_notice: std::sync::atomic::AtomicBool,
+    /// Host-authored routing guidance with no employee data or stored reply.
+    pub(super) route_notice_only: std::sync::atomic::AtomicBool,
     /// RM-191: the exact raw fixed notice (injection block, failsafe,
     /// breaker, killswitch, budget, redaction refusal) the pipeline returned
     /// before it ensured its session (`mark_live_only_notice`). It still goes
@@ -159,6 +161,7 @@ impl Default for CcrTurnDelivery {
             turn_generation: Default::default(),
             failure_notice_only: Default::default(),
             no_responder_notice: Default::default(),
+            route_notice_only: Default::default(),
             fixed_notice_raw: Default::default(),
             live_only_notice: Default::default(),
             live_only_unstored: Default::default(),
@@ -340,6 +343,9 @@ pub(super) fn record_turn_assistant_message(session_id: &str, message_id: i64) {
 /// (`GuardedReply::persist_webchat`) is bound to the row the turn started
 /// in. No-op outside a guarded reply.
 pub(super) fn record_turn_generation(generation: Option<&str>) {
+    if let Some(generation) = generation {
+        let _ = OUTBOUND_TURN_GENERATION.try_with(|outbound| outbound.set(generation.to_owned()));
+    }
     let _ = CCR_TURN_DELIVERY.try_with(|delivery| {
         *delivery
             .turn_generation
@@ -348,11 +354,23 @@ pub(super) fn record_turn_generation(generation: Option<&str>) {
     });
 }
 
+tokio::task_local! {
+    /// Publish the core turn's session generation to an adapter callback
+    /// that may be invoked outside this task.
+    pub(crate) static OUTBOUND_TURN_GENERATION: std::sync::Arc<std::sync::OnceLock<String>>;
+}
+
 /// The turn answers with the fixed no-responder notice before any session
 /// exists: deliver it live, never store it. No-op outside a guarded reply.
 pub(super) fn mark_no_responder_notice() {
     let _ = CCR_TURN_DELIVERY.try_with(|delivery| {
         delivery.no_responder_notice.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+pub(super) fn mark_route_notice_only() {
+    let _ = CCR_TURN_DELIVERY.try_with(|delivery| {
+        delivery.route_notice_only.store(true, std::sync::atomic::Ordering::SeqCst);
     });
 }
 
@@ -552,6 +570,12 @@ impl ReplyDeliveryFence {
 }
 
 impl GuardedReply {
+    pub(crate) fn route_refused() -> Self {
+        let mut reply = Self::refused();
+        reply.text.clear();
+        reply
+    }
+
     pub(crate) fn delivery_fence(&self) -> ReplyDeliveryFence {
         ReplyDeliveryFence { cancel: None, guards: self.guards.clone(), revoked: self.revoked.clone(),
             contended: Arc::new(std::sync::atomic::AtomicBool::new(false)) }

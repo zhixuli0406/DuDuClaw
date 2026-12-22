@@ -85,7 +85,9 @@ jobs:
 
       - name: Check Linux archive size budget
         if: runner.os == 'Linux'
-        run: python3 scripts/check_update_archive_size.py --binary target/${{ matrix.target }}/release/duduclaw --archive-name duduclaw-linux-${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'x64' || 'arm64' }}.tar.gz --summary "$GITHUB_STEP_SUMMARY"
+        run: |
+          readelf --wide --section-headers target/${{ matrix.target }}/release/duduclaw
+          python3 scripts/check_update_archive_size.py --binary target/${{ matrix.target }}/release/duduclaw --archive-name duduclaw-linux-${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'x64' || 'arm64' }}.tar.gz --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Guard x86_64 dynamic symbol count
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -115,10 +117,10 @@ jobs:
         run: |
           set -euo pipefail
           cross --version
-          cross rustc --locked --release --target ${{ matrix.target }} -p duduclaw-cli --bin duduclaw --no-default-features --features duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl -- --print link-args 2>&1 | tee "$RUNNER_TEMP/rm230-link-args-default.log"
+          cross rustc --locked --release --target ${{ matrix.target }} -p duduclaw-cli --bin duduclaw --no-default-features --features duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl,duduclaw-gateway/managed-webhook-keychain -- --print link-args 2>&1 | tee "$RUNNER_TEMP/rm230-link-args-default.log"
           grep -E -- '-rdynamic|-Wl,-E|--export-dynamic|--dynamic-list|--version-script' "$RUNNER_TEMP/rm230-link-args-default.log" || true
           readelf --dyn-syms -W target/${{ matrix.target }}/release/duduclaw | wc -l
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,--version-script=scripts/linux/duduclaw-exports.map" cross rustc --locked --release --target x86_64-unknown-linux-gnu -p duduclaw-cli --bin duduclaw --no-default-features --features duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl -- --print link-args 2>&1 | tee "$RUNNER_TEMP/rm230-link-args-version-script.log"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,--version-script=scripts/linux/duduclaw-exports.map" cross rustc --locked --release --target x86_64-unknown-linux-gnu -p duduclaw-cli --bin duduclaw --no-default-features --features duduclaw-gateway/dashboard,duduclaw-cli/dashboard,duduclaw-gateway/vendored-openssl,duduclaw-gateway/managed-webhook-keychain -- --print link-args 2>&1 | tee "$RUNNER_TEMP/rm230-link-args-version-script.log"
           grep -E -- '--version-script' "$RUNNER_TEMP/rm230-link-args-version-script.log" || true
           readelf --dyn-syms -W target/x86_64-unknown-linux-gnu/release/duduclaw | wc -l
           docker image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}'

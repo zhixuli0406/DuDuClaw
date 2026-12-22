@@ -45,6 +45,9 @@ impl MethodHandler {
         let mut rules = Vec::new();
         let mut display = crate::dept_grants::DisplayAutopilotCreatorAccessCache::load(self).await;
         for row in store.list_rules().await? {
+            if (row.trigger_event == crate::autopilot_store::budget_events::TRIGGER || row.trigger_event == crate::odoo_events::assignee::TRIGGER) && !live.is_admin() {
+                continue;
+            }
             let Some(mut rule) = affecting_rule(&row, &visible, &hidden)? else { continue; };
             let history: Vec<Value> = store.list_history(Some(&row.id), 20).await?.into_iter()
                 .map(|entry| json!({"triggered_at": entry.triggered_at, "result": entry.result})).collect();
@@ -74,19 +77,25 @@ fn affecting_rule(
     let mut require_approval = false;
     for step in steps {
         let kind = step.get("type").and_then(Value::as_str).ok_or(INVALID_RULE)?;
-        if !matches!(kind, "delegate" | "run_skill" | "notify" | "proactive_notify" | "wait") {
+        if !matches!(kind, "delegate" | "run_skill" | "create_task" | "draft_mail" | "notify" | "proactive_notify" | "wait" | "webhook") {
             return Err(INVALID_RULE.into());
         }
         kinds.push(kind);
         let approval = crate::approval::rule_requires_approval(step);
         require_approval |= approval;
-        if !matches!(kind, "delegate" | "run_skill") { continue; }
+        if !matches!(kind, "delegate" | "run_skill" | "create_task" | "draft_mail") { continue; }
         let target = step.get("target_agent").and_then(Value::as_str).ok_or(INVALID_RULE)?;
         if !visible.contains(target) { continue; }
-        let field = if kind == "delegate" { "prompt" } else { "skill_name" };
-        let template = step.get(field).and_then(Value::as_str).ok_or(INVALID_RULE)?;
         let mut item = json!({"type": kind, "target_agent": target, "require_approval": approval});
-        item[field] = json!(template);
+        let field = match kind {
+            "delegate" => Some("prompt"),
+            "run_skill" => Some("skill_name"),
+            _ => None,
+        };
+        if let Some(field) = field {
+            let template = step.get(field).and_then(Value::as_str).ok_or(INVALID_RULE)?;
+            item[field] = json!(template);
+        }
         actions.push(item);
         targets.insert(target);
     }

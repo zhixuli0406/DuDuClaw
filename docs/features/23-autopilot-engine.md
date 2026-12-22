@@ -113,6 +113,12 @@ In the dashboard, opening such a rule with the edit button shows "No conditions:
 
 ---
 
+## Monthly spend triggers and internal tasks
+
+Company administrators can use a provider's metered spend crossing its monthly limit as an automation trigger. Permissions are checked again when work is queued.
+
+When automation creates an internal task, it saves the completion status and the history together.
+
 ## The Three Action Types
 
 When a rule's event matches, its conditions pass, and its breaker is closed, the engine dispatches one of three actions:

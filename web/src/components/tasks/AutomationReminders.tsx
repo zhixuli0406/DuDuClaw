@@ -46,8 +46,9 @@ export function AutomationReminders({ enabled }: { enabled: boolean }) {
         <div key={row.id} className="flex items-center justify-between gap-3 py-3">
           <div className="min-w-0"><p className="truncate text-sm">{row.message}</p>
             <p className="text-xs text-muted-foreground">{row.agent_id} · {formatDateTime(row.trigger_at, { locale: intl.locale })}</p>
+            {row.status === 'needs_review' && <p className="text-xs">{t('routines.reminderNeedsReview')}</p>}
           </div>
-          {row.status === 'pending' && row.can_manage && <Button variant="ghost" size="sm" onClick={() => setCancel(row)}>{t('common.cancel')}</Button>}
+          {(row.status === 'pending' || row.status === 'needs_review') && row.can_manage && <Button variant="ghost" size="sm" onClick={() => setCancel(row)}>{t('common.cancel')}</Button>}
         </div>)}</CardContent></Card>}
     {cancel && <ConfirmDialog open title={t('routines.cancelReminder')} message={cancel.message}
       confirmLabel={t('common.confirm')} onClose={() => setCancel(null)} onConfirm={() => {

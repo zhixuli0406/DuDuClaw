@@ -9,8 +9,12 @@ pub(crate) trait LiveRequest {
 impl LiveRequest for reqwest::RequestBuilder {
     fn send_authorized(self) -> impl Future<Output = Result<reqwest::Response, String>> + Send {
         let authority = duduclaw_mcp_boundary::io_authority::capture();
+        let delivery = crate::channel_routes::transport_fence();
         async move {
             authority.scope(async move {
+                if let Some(fence) = delivery && !fence.valid().await {
+                    return Err("channel reply authority changed".into());
+                }
                 duduclaw_mcp_boundary::io_authority::verify_before_io().map_err(|e| e.to_string())?;
                 self.send().await.map_err(|e| e.without_url().to_string())
             }).await

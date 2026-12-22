@@ -217,3 +217,30 @@ fn affecting_me_is_registered_without_department_delegation_or_personal_exemptio
     )));
     assert!(!super::super::personal_p1g_gate::metadata_allowlisted(METHOD));
 }
+
+#[test]
+fn rm138_affecting_view_identifies_task_target_without_draft_content() {
+    let row = rule(
+        "task",
+        None,
+        json!({"type":"steps","steps":[
+            {"type":"create_task","target_agent":"a1","title":"private title","description":"private details","require_approval":true}
+        ]}),
+    );
+    let visible = BTreeSet::from(["a1".to_string()]);
+    let hidden = BTreeSet::new();
+    let projected = affecting_rule(&row, &visible, &hidden).unwrap().unwrap();
+    assert_eq!(projected["target_agents"], json!(["a1"]));
+    assert_eq!(
+        projected["actions"],
+        json!([
+            {"type":"create_task","target_agent":"a1","require_approval":true}
+        ])
+    );
+    assert!(!projected.to_string().contains("private title"));
+    assert!(
+        affecting_rule(&row, &BTreeSet::new(), &hidden)
+            .unwrap()
+            .is_none()
+    );
+}

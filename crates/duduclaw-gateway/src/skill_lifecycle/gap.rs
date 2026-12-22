@@ -1,7 +1,6 @@
 //! Skill gap detection — writes detected gaps to feedback.jsonl
 //! for the evolution engine to pick up and generate new skills.
 
-use std::io::Write;
 use std::path::Path;
 
 use chrono::Utc;
@@ -35,16 +34,50 @@ pub fn inject_skill_gap(gap: &SkillGap, home_dir: &Path, agent_id: &str) {
     });
 
     let feedback_path = home_dir.join("feedback.jsonl");
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&feedback_path)
+    if let Err(error) =
+        crate::external_factors::append_feedback_record(&feedback_path, &signal.to_string())
     {
-        Ok(mut f) => {
-            let _ = writeln!(f, "{}", signal);
-        }
-        Err(e) => {
-            warn!("Failed to write skill gap to feedback.jsonl: {e}");
-        }
+        warn!(path = %feedback_path.display(), %error, "Failed to append or flush skill gap record");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn skill_gap_and_external_feedback_append_to_the_same_log() {
+        let home = tempfile::tempdir().unwrap();
+        let gap = SkillGap {
+            suggested_name: "list inventory".into(),
+            suggested_description: "Read available inventory".into(),
+            evidence: vec!["first\nsecond".into()],
+        };
+        let other = crate::external_factors::submit_feedback(
+            home.path(),
+            "worker",
+            "rating",
+            "test",
+            "positive",
+        );
+        let (other, ()) = tokio::join!(other, async {
+            inject_skill_gap(&gap, home.path(), "worker");
+        });
+        other.unwrap();
+
+        let content = std::fs::read_to_string(home.path().join("feedback.jsonl")).unwrap();
+        let records: Vec<_> = content
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        let skill = records
+            .iter()
+            .find(|row| row["type"] == "skill_gap")
+            .unwrap();
+        assert_eq!(skill["channel"], "evolution");
+        assert_eq!(skill["agent_id"], "worker");
+        assert!(skill["detail"].as_str().unwrap().contains("first\nsecond"));
+        assert!(records.iter().any(|row| row["type"] == "rating"));
     }
 }

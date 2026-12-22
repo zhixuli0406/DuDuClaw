@@ -452,6 +452,11 @@ pub(crate) fn source_admission(
     if origin::refused_conversation(channel, chat_id) {
         return Err(OriginDenial::PublicVisitor);
     }
+    if channel == "discord" {
+        let proof = task.source_origin_proof.as_deref().ok_or(OriginDenial::NoProof)?;
+        origin::discord_delivery_route(home_dir, &task.assigned_to, chat_id, proof)?;
+        return Ok(Some(proof.to_owned()));
+    }
     let ai_created = task.source_origin_proof.is_some() || task.created_via.as_deref() == Some("agent");
     if !ai_created {
         return Ok(None);
@@ -466,6 +471,8 @@ pub(crate) fn source_admission(
 /// [`source_admission`]) or, only when the goal has no source at all, the
 /// assigned employee's `[proactive]` destination.
 pub(crate) fn goal_target(home_dir: &Path, task: &TaskRow) -> GoalTarget {
+    use crate::recipient_guard::origin::OriginDenial;
+
     if let Some((channel, chat_id)) = task_source_target(task) {
         return match source_admission(home_dir, task, &channel, &chat_id) {
             Ok(Some(proof)) if channel == crate::scheduled_webchat::CHANNEL => {
@@ -474,11 +481,22 @@ pub(crate) fn goal_target(home_dir: &Path, task: &TaskRow) -> GoalTarget {
             Ok(proof) => GoalTarget::Send { channel, chat_id, proof },
             Err(denial) => {
                 crate::recipient_guard::origin::audit_refusal(home_dir, &task.assigned_to, "goal", &task.id, denial);
+                if channel == "discord" && matches!(denial, OriginDenial::NoProof) {
+                    crate::session::routed_takeover::hold_unverified_background(
+                        home_dir, "goal.origin", &channel, &chat_id, &task.id,
+                    );
+                }
                 GoalTarget::Refused(denial)
             }
         };
     }
     match agent_notify_target(home_dir, &task.assigned_to) {
+        Some((channel, chat_id)) if channel == "discord" => {
+            crate::session::routed_takeover::hold_unverified_background(
+                home_dir, "goal.origin", &channel, &chat_id, &task.id,
+            );
+            GoalTarget::Refused(OriginDenial::NoProof)
+        }
         Some((channel, chat_id)) => GoalTarget::Send { channel, chat_id, proof: None },
         None => GoalTarget::Nothing,
     }
@@ -499,13 +517,22 @@ pub(crate) async fn deferred_origin_allowed(
 ) -> bool {
     use crate::recipient_guard::origin::{self, OriginDenial};
     let verify_proof = |proof: &str| {
+        if notice.channel == "discord" && (notice.notify_type.starts_with("goal.")
+            || notice.decision_source.as_deref() == Some(DecisionSource::Goal.token())) {
+            return origin::discord_delivery_route(home_dir, &notice.agent_id, &notice.chat_id, proof)
+                .map(|_| ());
+        }
         duduclaw_core::recipient_policy::channel_recipient(&notice.channel, &notice.chat_id)
             .ok_or(OriginDenial::ProofInvalid)
             .and_then(|recipient| origin::verify(home_dir, &notice.agent_id, &recipient, Some(proof)).map(|_| ()))
     };
     let goal_card = notice.kind == crate::notify_governance::NoticeKind::Decision
         && notice.decision_source.as_deref() == Some(DecisionSource::Goal.token());
-    let verdict = if goal_card {
+    let discord_goal = notice.channel == "discord"
+        && (goal_card || notice.notify_type.starts_with("goal."));
+    let verdict = if discord_goal && notice.origin_proof.is_none() {
+        Err(OriginDenial::NoProof)
+    } else if goal_card {
         match notice.decision_id.as_deref().filter(|id| !id.is_empty()) {
             None => Err(OriginDenial::NoProof),
             Some(task_id) => match TaskStore::open(home_dir) {
@@ -640,6 +667,15 @@ pub async fn notify_goal_progress(
         }
         GoalTarget::Refused(_) | GoalTarget::Nothing => return NotifyOutcome::NoTarget,
     };
+    let routed_discord = channel == "discord" && proof.as_deref().is_some_and(|proof| {
+        crate::recipient_guard::origin::discord_delivery_route(home_dir, &task.assigned_to, &chat_id, proof)
+            .is_ok()
+    });
+    if !routed_discord && crate::session::routed_takeover::hold_unverified_background(
+        home_dir, "goal.progress", &channel, &chat_id, &task.id,
+    ) {
+        return NotifyOutcome::Deferred;
+    }
     // V-M-10: a chat is not a dashboard identity; a task limited to an
     // audience only announces that something happened.
     let text = if crate::goal_notify_private::channel_may_carry(home_dir, &task.id, &channel) {
@@ -666,7 +702,9 @@ pub async fn notify_goal_progress(
         return NotifyOutcome::NoTarget;
     };
     let http = reqwest::Client::new();
-    if send_goal_text(home_dir, &http, &task.assigned_to, &channel, &token, &chat_id, &text).await {
+    if with_goal_transport(home_dir, &http, &task.assigned_to, &channel, &token, &chat_id, proof.as_deref(),
+        send_goal_text(home_dir, &http, &task.assigned_to, &channel, &token, &chat_id, &text),
+    ).await {
         NotifyOutcome::Sent
     } else {
         NotifyOutcome::SendFailed
@@ -1183,7 +1221,9 @@ async fn send_private_notice(
         return NotifyOutcome::NoTarget;
     };
     let http = reqwest::Client::new();
-    if send_goal_text(home_dir, &http, &task.assigned_to, channel, &token, chat_id, text).await
+    if with_goal_transport(home_dir, &http, &task.assigned_to, channel, &token, chat_id, proof,
+        send_goal_text(home_dir, &http, &task.assigned_to, channel, &token, chat_id, text),
+    ).await
     {
         NotifyOutcome::Sent
     } else {
@@ -1289,7 +1329,9 @@ pub async fn notify_goal_observer(home_dir: &Path, task: &TaskRow, resolution: &
         return false;
     };
     let http = reqwest::Client::new();
-    send_goal_text(home_dir, &http, &task.assigned_to, &channel, &token, &chat_id, &text).await
+    with_goal_transport(home_dir, &http, &task.assigned_to, &channel, &token, &chat_id, proof.as_deref(),
+        send_goal_text(home_dir, &http, &task.assigned_to, &channel, &token, &chat_id, &text),
+    ).await
 }
 
 /// Render the zh-TW kickoff approval body. `trajectory` is the optional D2
@@ -3554,8 +3596,10 @@ mod tests {
             let outcome = notify_agent_plain(home.path(), "kiki", NotifyLevel::Fyi, kind, "完成工作🙂").await;
             assert_eq!(outcome, if fail { NotifyOutcome::SendFailed } else { NotifyOutcome::Sent });
             let rows = notices(home.path());
-            assert_eq!(rows.len(), usize::from(!fail && kind == "responsibility.notice"));
-            if !rows.is_empty() { assert_eq!(rows[0].1, "employee_notice"); }
+            assert!(rows.is_empty(), "{kind}: Telegram notice has no exact history proof");
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 1, "{kind}: no duplicate send");
+            assert_eq!(requests[0].body["text"], "完成工作🙂");
         }
     }
 
@@ -3857,8 +3901,9 @@ mod tests {
     async fn goal_progress_is_deferred_to_the_handback_not_pushed() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        begin_takeover(home, "telegram", "12345");
-        let task = goal_task_from("12345");
+        begin_takeover(home, "webhook", "12345");
+        let mut task = goal_task_from("12345");
+        task.source_channel = Some("webhook".into());
 
         let out = notify_goal_progress(
             home,
@@ -3890,8 +3935,9 @@ mod tests {
     async fn goal_progress_for_another_conversation_is_unaffected() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        begin_takeover(home, "telegram", "12345");
-        let task = goal_task_from("99999");
+        begin_takeover(home, "webhook", "12345");
+        let mut task = goal_task_from("99999");
+        task.source_channel = Some("webhook".into());
         // No bot token configured ⇒ NoTarget, i.e. it went down the normal
         // push path rather than being deferred.
         assert_eq!(
@@ -3914,9 +3960,10 @@ mod tests {
         let agent_dir = home.join("agents/alice");
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(agent_dir.join("agent.toml"),
-            "[proactive]\nnotify_channel='telegram'\nnotify_chat_id='12345'\n").unwrap();
-        begin_takeover(home, "telegram", "12345");
+            "[proactive]\nnotify_channel='webhook'\nnotify_chat_id='12345'\n").unwrap();
+        begin_takeover(home, "webhook", "12345");
         let mut task = goal_task_from("12345");
+        task.source_channel = Some("webhook".into());
         task.status = "needs_human".into();
         task.pause_reason = Some("awaiting_reply".into());
         task.pending_question_json = Some(serde_json::json!({"question":"選哪個？", "options":["甲"],
@@ -3941,12 +3988,13 @@ mod tests {
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(
             agent_dir.join("agent.toml"),
-            "[proactive]\nnotify_channel = \"telegram\"\nnotify_chat_id = \"12345\"\n",
+            "[proactive]\nnotify_channel = \"webhook\"\nnotify_chat_id = \"12345\"\n",
         )
         .unwrap();
-        begin_takeover(home, "telegram", "12345");
+        begin_takeover(home, "webhook", "12345");
 
         let mut task = goal_task_from("12345");
+        task.source_channel = Some("webhook".into());
         task.status = "needs_human".into();
         task.judge_feedback = Some("卡住了".into());
         assert_eq!(
@@ -3979,12 +4027,13 @@ mod tests {
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(
             agent_dir.join("agent.toml"),
-            "[proactive]\nnotify_channel = \"telegram\"\nnotify_chat_id = \"12345\"\n",
+            "[proactive]\nnotify_channel = \"webhook\"\nnotify_chat_id = \"12345\"\n",
         )
         .unwrap();
-        begin_takeover(home, "telegram", "12345");
+        begin_takeover(home, "webhook", "12345");
 
-        let task = goal_task_from("12345");
+        let mut task = goal_task_from("12345");
+        task.source_channel = Some("webhook".into());
         assert!(
             notify_goal_observer(home, &task, "已放棄").await,
             "a deferred push is handled, not a failure"
@@ -4069,17 +4118,43 @@ mod origin_gate_tests {
         assert!(audit.contains("origin_unproven"));
     }
 
-    // (d) A proven source is pushed (here: deferred by a takeover) with the
-    // proof on the queued copy; the drainer re-verifies it at delivery.
+    // The drainer re-verifies the proof carried by an existing queued copy.
     #[tokio::test]
     async fn proven_source_is_reverified_when_the_deferred_copy_drains() {
         let f = fixture("alice").await;
         let home = f.home.path();
-        hold(home, "googlechat", "spaces/ORIGIN");
         let mut task = ai_goal("googlechat", "spaces/ORIGIN");
         task.source_origin_proof = Some(f.proof.clone());
         assert!(matches!(goal_target(home, &task), GoalTarget::Send { ref proof, .. } if proof.is_some()));
         assert_eq!(notify_goal_progress(home, &task, GoalProgress::Reviewing).await, NotifyOutcome::Deferred);
+        // The current routed gate holds this source before queueing. Seed a
+        // legacy deferred copy through the real queue to exercise its drain check.
+        assert!(crate::notify_governance::take_due(home, after_handback()).is_empty());
+        assert!(crate::conversation_ledger::delivery::tests::notices(home).is_empty());
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let reviews: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='goal.progress' AND source_ref=?1",
+            [&task.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(reviews, 1);
+        drop(conn);
+        assert!(crate::notify_governance::enqueue(home, crate::notify_governance::DeferredNotice {
+            id: "legacy-deferred".into(),
+            agent_id: task.assigned_to.clone(),
+            channel: "googlechat".into(),
+            chat_id: "spaces/ORIGIN".into(),
+            level: "fyi".into(),
+            notify_type: "goal.progress".into(),
+            queued_at: chrono::Utc::now().to_rfc3339(),
+            deliver_after: after_handback().to_rfc3339(),
+            kind: crate::notify_governance::NoticeKind::Plain,
+            text: "Deferred copy".into(),
+            link: None,
+            no_button_hint: None,
+            decision_source: None,
+            decision_id: None,
+            origin_proof: task.source_origin_proof.clone(),
+        }));
         let due = crate::notify_governance::take_due(home, after_handback());
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].origin_proof.as_deref(), Some(f.proof.as_str()));
@@ -4092,6 +4167,79 @@ mod origin_gate_tests {
 
     // (d) A queued goal decision card (task id, no proof on the row) is
     // re-checked against the task's source gate at delivery.
+    #[tokio::test]
+    async fn rm246_legacy_discord_goal_records_one_review_reference_without_delivery() {
+        use crate::recipient_guard::origin::OriginDenial;
+
+        let home = crate::fs_safe::private_test_home().unwrap();
+        let home = home.path();
+        let sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+        let store = TaskStore::open(home).unwrap();
+        let mut goal = TaskRow::new(
+            "legacy-discord-goal".into(), "Retained title".into(), "Retained body".into(),
+            "medium".into(), "worker".into(), "goal:discord".into(),
+        );
+        goal.source_channel = Some("discord".into());
+        goal.source_chat_id = Some("123".into());
+        store.insert_task(&goal).await.unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(goal_target(home, &goal), GoalTarget::Refused(OriginDenial::NoProof));
+        }
+        let conn = sessions.acquire().await;
+        let (count, target_hash): (i64, String) = conn.query_row(
+            "SELECT COUNT(*), MIN(destination_hash) FROM routed_background_review_v1
+             WHERE kind='goal.origin' AND source_ref=?1",
+            [&goal.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(count, 1);
+        assert_ne!(target_hash, "123");
+        drop(conn);
+        let stored = store.get_task(&goal.id).await.unwrap().unwrap();
+        assert_eq!(stored.description, "Retained body");
+        assert!(stored.source_origin_proof.is_none());
+    }
+
+    #[tokio::test]
+    async fn rm246_discord_proactive_only_goal_refuses_when_review_index_is_unavailable() {
+        let home = crate::fs_safe::private_test_home().unwrap();
+        let home = home.path();
+        let dir = home.join("agents").join("alice");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agent.toml"),
+            "[proactive]\nnotify_channel = 'discord'\nnotify_chat_id = '123'\n",
+        )
+        .unwrap();
+        let mut task = ai_goal("discord", "123");
+        task.source_channel = None;
+        task.source_chat_id = None;
+
+        let database = home.join("sessions.db");
+        assert_eq!(goal_target(home, &task), GoalTarget::Refused(OriginDenial::NoProof));
+        assert!(!database.exists());
+        let sessions = crate::session::SessionManager::new(&database).unwrap();
+
+        assert_eq!(
+            notify_goal_progress(home, &task, GoalProgress::Reviewing).await,
+            NotifyOutcome::NoTarget,
+        );
+        assert_eq!(notify_goal_needs_human(home, &task).await, NotifyOutcome::NoTarget);
+        assert!(notify_goal_observer(home, &task, "Synthetic resolution").await);
+
+        let conn = sessions.acquire().await;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM routed_background_review_v1
+                 WHERE kind='goal.origin' AND source_ref=?1",
+                [&task.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
     #[tokio::test]
     async fn queued_goal_card_for_an_unproven_source_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
@@ -4190,6 +4338,55 @@ mod origin_gate_tests {
         human.created_by = "goal:telegram".into();
         assert!(matches!(goal_target(home, &human), GoalTarget::Send { proof: None, .. }));
     }
+}
+
+struct DiscordGoalTransport {
+    home: std::path::PathBuf,
+    agent: String,
+    chat: String,
+    proof: String,
+    app: String,
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for DiscordGoalTransport {
+    async fn valid(&self) -> bool {
+        let home = self.home.clone();
+        let agent = self.agent.clone();
+        let chat = self.chat.clone();
+        let proof = self.proof.clone();
+        let app = self.app.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::recipient_guard::origin::discord_delivery_route(&home, &agent, &chat, &proof)
+                .is_ok_and(|route| {
+                    route.account() == app
+                        && crate::session::routed_takeover::ordinary_delivery_allowed(&home, &route)
+                })
+        }).await.unwrap_or(false)
+    }
+}
+
+/// Resolve the saved Discord route and verify the selected token's actual app.
+/// The transport layer repeats live origin admission after intermediate awaits.
+pub(crate) async fn with_goal_transport<F: std::future::Future<Output = bool>>(
+    home: &Path, http: &reqwest::Client, agent: &str, channel: &str, token: &str,
+    chat: &str, proof: Option<&str>, request: F,
+) -> bool {
+    if channel != "discord" {
+        return request.await;
+    }
+    let Some(proof) = proof else { return false; };
+    let Ok(route) = crate::recipient_guard::origin::discord_delivery_route(home, agent, chat, proof)
+    else { return false; };
+    let app = route.account().to_owned();
+    if crate::discord::application_for_token(http, token).await.as_deref() != Some(app.as_str()) {
+        return false;
+    }
+    let check = std::sync::Arc::new(DiscordGoalTransport {
+        home: home.to_owned(), agent: agent.into(), chat: chat.into(),
+        proof: proof.into(), app,
+    });
+    crate::channel_routes::check_transport(check, request).await
 }
 
 async fn send_goal_text(

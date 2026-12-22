@@ -8,6 +8,16 @@ fn engine(home: &Path) -> AutopilotEngine {
         Arc::new(TaskStore::open(home).unwrap()), None, rx)
 }
 
+fn assert_review(home: &Path) {
+    let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='autopilot.notify' AND source_ref='autopilot'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(count, 1);
+    assert!(notices(home).is_empty());
+}
+
 #[tokio::test]
 async fn notify_records_success_but_not_failure_takeover_or_disabled_history() {
     for mode in ["success", "failure", "takeover", "disabled"] {
@@ -22,17 +32,37 @@ async fn notify_records_success_but_not_failure_takeover_or_disabled_history() {
                 conversation: "telegram:42".into(), agent_id: "bot".into(), holder_user_id: "99".into(), holder_display: "Manager".into(),
             }, &duduclaw_core::takeover_state::TakeoverConfig::default(), chrono::Utc::now()).unwrap();
         }
-        let result = engine(home.path()).send_notify("telegram", "42", "進度🙂").await;
-        assert_eq!(result.is_ok(), matches!(mode, "success" | "disabled"), "{mode}");
+        let error = engine(home.path()).send_notify("telegram", "42", "進度🙂").await.unwrap_err();
+        assert_eq!(error, crate::session::routed_takeover::BACKGROUND_REVIEW, "{mode}");
+        assert!(provider.requests().is_empty(), "{mode}");
+        assert_review(home.path());
+
+        // A completed receipt can still be recorded by the history layer
+        // against a supported landing, independently of an unverified push.
+        if mode == "takeover" {
+            continue;
+        }
+        seed(home.path(), "bot", "discord:42").await;
+        let landing = crate::conversation_ledger::resolve_landing(
+            home.path(), "discord", "42", None, None, "bot", None,
+        ).await.ok();
+        assert_eq!(landing.is_none(), mode == "disabled");
+        let receipt = crate::conversation_ledger::delivery::record_delivery(
+            home.path(), landing.as_ref(), "discord",
+            crate::session_notice::NoticeKind::EmployeeNotice, "autopilot", "",
+            async {
+                if mode == "failure" { Err("provider failure") } else { Ok("進度🙂".into()) }
+            },
+        ).await;
+        assert_eq!(receipt.is_ok(), mode != "failure", "{mode}");
         let rows = notices(home.path());
         assert_eq!(rows.len(), usize::from(mode == "success"), "{mode}");
         if mode == "success" {
+            assert_eq!(rows[0].0, "discord:42");
             assert_eq!(rows[0].1, "employee_notice");
             assert!(rows[0].2.contains("source=\"autopilot\""));
-            assert!(rows[0].2.contains("進度🙂"));
-            assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), "〔由 autopilot 送出〕\n進度🙂");
+            assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), "進度🙂");
         }
-        if mode == "takeover" { assert!(provider.requests().is_empty()); }
     }
 }
 
@@ -51,11 +81,9 @@ async fn notify_agent_candidate_records_in_its_bucket_and_partial_never_falls_ba
     seed(home.path(), "b", "telegram:42#agent:b").await;
     provider.enqueue_response("sendMessage", serde_json::json!({"ok":true,"result":{}}));
     provider.enqueue_response("sendMessage", serde_json::json!({"__status":403,"ok":false}));
-    assert!(engine(home.path()).send_notify("telegram", "42", &"a".repeat(6000)).await.is_err());
+    let error = engine(home.path()).send_notify("telegram", "42", &"a".repeat(6000)).await.unwrap_err();
+    assert_eq!(error, crate::session::routed_takeover::BACKGROUND_REVIEW);
+    assert!(provider.requests().is_empty());
     assert!(fallback.requests().is_empty());
-    let rows = notices(home.path());
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, "telegram:42#agent:a");
-    assert!(rows[0].2.contains("from=\"a\""));
-    assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), provider.requests()[0].body["text"].as_str().unwrap());
+    assert_review(home.path());
 }

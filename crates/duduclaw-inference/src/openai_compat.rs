@@ -31,6 +31,8 @@
 //!   - System prompt must be byte-identical including whitespace.
 //! Both engines benefit from DuDuClaw's frozen SystemPromptSnapshot.
 
+use std::{future::Future, sync::Arc};
+
 use async_trait::async_trait;
 use duduclaw_llm::providers::{ChoiceLogprobs, OpenAiCompatProvider};
 use duduclaw_llm::{
@@ -57,6 +59,34 @@ const PREFIX_HASH_HEADER: &str = "X-DuDuClaw-Prefix-Hash";
 /// small box regularly runs past two minutes, and a timeout there reads to the
 /// router as an unavailable backend.
 const LOCAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+pub(crate) type ModelSelectionCheck = Arc<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>;
+
+tokio::task_local! {
+    static MODEL_SELECTION_CHECKS: Vec<ModelSelectionCheck>;
+}
+
+/// Retain host policy when the local router selects a different model.
+/// These checks only narrow the existing model and autonomy authority.
+pub fn scope_model_selection_check<F: Future>(
+    check: impl Fn(&str) -> std::result::Result<(), String> + Send + Sync + 'static,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    let mut checks = capture_model_selection_checks();
+    checks.push(Arc::new(check));
+    restore_model_selection_checks(checks, future)
+}
+
+pub(crate) fn capture_model_selection_checks() -> Vec<ModelSelectionCheck> {
+    MODEL_SELECTION_CHECKS.try_with(Clone::clone).unwrap_or_default()
+}
+
+pub(crate) fn restore_model_selection_checks<F: Future>(
+    checks: Vec<ModelSelectionCheck>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    MODEL_SELECTION_CHECKS.scope(checks, Box::pin(future))
+}
 
 /// Backend that calls an OpenAI-compatible HTTP API.
 pub struct OpenAiCompatBackend {
@@ -266,11 +296,25 @@ impl InferenceBackend for OpenAiCompatBackend {
         chat.logprobs = request.params.capture_logprobs.then_some(true);
         chat.top_logprobs = request.params.capture_top_logprobs.then_some(2);
 
-        let (resp, logprobs) = self
-            .provider()
-            .complete_with_logprobs(&chat)
-            .await
-            .map_err(|e| InferenceError::Http(e.to_string()))?;
+        let provider = self.provider();
+        let checks = capture_model_selection_checks();
+        let selected = model.to_owned();
+        let (resp, logprobs) = duduclaw_core::autonomy_handoff::scope_foreground_model_check(
+            move || {
+                let checks = checks.clone();
+                let selected = selected.clone();
+                Box::pin(async move {
+                    for check in checks {
+                        check(&selected)?;
+                    }
+                    Ok(())
+                })
+            },
+            provider.complete_with_logprobs(&chat),
+        ).await.map_err(|error| match error {
+            duduclaw_llm::LlmError::InvalidRequest(message) => InferenceError::Other(message),
+            other => InferenceError::Http(other.to_string()),
+        })?;
 
         let text = resp.text();
         let mean_logprob = logprobs.as_ref().and_then(mean_logprob_of);
@@ -427,6 +471,34 @@ mod loaded_model_tests {
             api_key_enc: None,
             model: model.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn detached_request_checks_the_actual_local_model_before_transport() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = cfg("model/default");
+        config.base_url = "http://127.0.0.1:0/v1".into();
+        let backend = OpenAiCompatBackend::new_with_home(config, home.path()).await;
+        let request = InferenceRequest {
+            system_prompt: String::new(),
+            user_prompt: "Synthetic request".into(),
+            params: Default::default(),
+            model_id: Some("models/strong".into()),
+        };
+        let checks = scope_model_selection_check(
+            |actual| {
+                assert_eq!(actual, "models/strong");
+                Err("synthetic model authorization refusal".into())
+            },
+            async { capture_model_selection_checks() },
+        ).await;
+        let result = tokio::spawn(restore_model_selection_checks(checks, async move {
+            backend.generate(&request).await
+        })).await.unwrap();
+        assert!(matches!(
+            result,
+            Err(InferenceError::Other(message)) if message == "synthetic model authorization refusal"
+        ));
     }
 
     /// WP-D regression: a configured HTTP endpoint is usable on its own.

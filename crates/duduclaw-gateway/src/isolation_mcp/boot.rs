@@ -364,6 +364,7 @@ pub struct LaunchInput {
     pub caller: Option<EmployeeId>,
     pub turn: Option<super::authority::HostTurn>,
     pub authenticated_epoch: Option<u64>,
+    pub(super) attendance: Option<super::runtime::HostAttendance>,
 }
 struct BootOwner {
     generation: duduclaw_isolation::ids::Sha256Digest,
@@ -614,7 +615,7 @@ fn human_authorization_with(home: PathBuf, agent: String, employee: EmployeeId,
         task: None, principal, binding: lifecycle.binding.clone(), lane, tools: signed_tools,
         resources: List::new(resources).map_err(|_| VerificationError::Invalid)?,
         policy_revision: current.policy_epoch, not_before: now, expires_at }, roots: Arc::new(roots),
-        origin: WaitOrigin::Gateway, caller: None, turn: Some(turn), authenticated_epoch: Some(epoch) };
+        origin: WaitOrigin::Gateway, caller: None, turn: Some(turn), authenticated_epoch: Some(epoch), attendance: None };
     // Task/schedule runs are task-limited (no EmployeeScope, PublicOrigins or
     // NewTask) with the record Task grant (H8); `select` has already refused a
     // task the employee no longer owns.
@@ -794,8 +795,8 @@ pub async fn prepare_launch(mut input: LaunchInput) -> Result<Arc<dyn duduclaw_e
             .map_err(|_| VerificationError::Unavailable)?;
         return match (&owner.product_authority, prepared) {
             (Some(authority), Some(prepared)) => Ok(Arc::new(super::launch::AuthorizedLaunch::new(
-                launch, authority.clone(), prepared))),
-            (None, None) => Ok(launch),
+                launch, authority.clone(), prepared, input.attendance))),
+            (None, None) if input.attendance.is_none() => Ok(launch),
             _ => Err(VerificationError::Unavailable),
         };
     }

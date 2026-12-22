@@ -628,3 +628,41 @@ async fn channel_upload_content_mismatch_never_reaches_transport() {
         assert!(recorded.lock().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn channel_file_requests_recheck_inherited_transport_authority() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Policy(AtomicBool);
+    #[async_trait::async_trait]
+    impl crate::channel_routes::LiveTransportCheck for Policy {
+        async fn valid(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    let policy = Arc::new(Policy(AtomicBool::new(true)));
+    let (mut transport, recorded) = fake(FakeReply::Ok(200, br#"{"id":"fixture"}"#.to_vec()));
+    let upload = WriteCall::ChannelFileUpload {
+        folder: id(),
+        name: "report.pdf".into(),
+        content: Bytes::from_static(b"%PDF-synthetic"),
+        mime: ChannelFileMime::parse("application/pdf").unwrap(),
+    };
+    let share = WriteCall::ChannelFileReader {
+        file_id: id(),
+        email: ReaderEmail::new("member@example.test").unwrap(),
+    };
+    crate::channel_routes::check_transport(policy.clone(), async {
+        assert!(matches!(transport.send(&upload).await, WriteResult::Ok(_)));
+        policy.0.store(false, Ordering::SeqCst);
+        for call in [&share, &upload] {
+            assert!(matches!(
+                transport.send(call).await,
+                WriteResult::NotSent(NotSentReason::BoundaryUnavailable)
+            ));
+        }
+    })
+    .await;
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+}

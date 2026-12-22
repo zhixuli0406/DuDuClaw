@@ -41,8 +41,13 @@ export const SERVER_TRIGGER_EVENTS = [
   'tick',
   'security_event',
   'odoo_event',
+  'odoo_assignee',
   'mcp_event',
   'drive_file',
+  'approval_created',
+  'approval_resolved',
+  'vendor_budget_reached',
+  'delivery_failed',
 ] as const;
 
 /**
@@ -61,6 +66,10 @@ export type AutopilotTriggerEvent =
 
 /** Triggers the rule form offers. */
 export const FORM_TRIGGER_EVENTS: readonly AutopilotCreateTriggerEvent[] = SERVER_TRIGGER_EVENTS;
+
+export function isProtectedRuleTrigger(trigger: string): boolean {
+  return trigger === 'odoo_assignee' || trigger === 'approval_created' || trigger === 'approval_resolved' || trigger === 'vendor_budget_reached' || trigger === 'delivery_failed';
+}
 
 export const CONDITION_OPS = [
   'eq',
@@ -92,7 +101,7 @@ export type AutopilotCondition =
   | null;
 
 /** Action types the server accepts (`proactive_notify` is not offered in the form). */
-export type AutopilotActionType = 'delegate' | 'notify' | 'run_skill' | 'proactive_notify';
+export type AutopilotActionType = 'delegate' | 'notify' | 'run_skill' | 'proactive_notify' | 'create_task' | 'draft_mail' | 'webhook';
 
 export interface AutopilotAction {
   type: AutopilotActionType | string;
@@ -119,7 +128,16 @@ export interface ParamDraft {
   value: string;
   type: 'text' | 'number' | 'id' | 'date';
 }
+export interface WebhookDestination {
+  destination: string;
+  revision: string;
+  fields: string[];
+  event: string;
+  private: boolean;
+}
+
 export interface BuildContext {
+  webhooks?: readonly WebhookDestination[];
   driveWatchIds?: readonly string[];
   companyZone?: string | null;
   templateFields?: readonly string[];
@@ -171,13 +189,17 @@ export interface AutopilotUpdateFields {
 
 // ── Form vocabulary ─────────────────────────────────────────
 
-export const FORM_ACTION_TYPES = ['delegate', 'notify', 'run_skill'] as const;
-export type FormActionType = (typeof FORM_ACTION_TYPES)[number];
+export const FORM_ACTION_TYPES = ['delegate', 'notify', 'run_skill', 'create_task', 'draft_mail'] as const;
+export type FormActionType = (typeof FORM_ACTION_TYPES)[number] | 'webhook';
+export const PROTECTED_TRIGGER_ACTION_TYPES = ['delegate', 'run_skill', 'wait'] as const;
 
 export const ACTION_REQUIRED_FIELDS: Record<FormActionType, readonly string[]> = {
   delegate: ['target_agent', 'prompt'],
   notify: ['channel', 'chat_id', 'text'],
   run_skill: ['target_agent', 'skill_name'],
+  create_task: ['target_agent', 'title'],
+  draft_mail: ['target_agent', 'provider', 'mailbox', 'to', 'subject', 'body'],
+  webhook: [],
 };
 
 /** Every key the form owns on an action object; anything else is kept as-is. */
@@ -185,6 +207,7 @@ const FORM_OWNED_ACTION_KEYS = new Set([
   'type',
   'agent_id',
   'prompt_template',
+  'description',
   'require_approval',
   'minutes',
   'params',
@@ -220,6 +243,11 @@ export const TRIGGER_FIELD_SUGGESTIONS: Record<AutopilotTriggerEvent, readonly s
   security_event: ['severity', 'event_type', 'agent_id', 'source'],
   odoo_event: ['event_type', 'model', 'record_id'],
   drive_file: ['watch_id', 'kind', 'mime_type', 'file_id', 'name', 'modified_time', 'web_link'],
+  approval_created: ['status', 'agent_id', 'approval_id', 'event_id'],
+  approval_resolved: ['status', 'agent_id', 'approval_id', 'event_id'],
+  odoo_assignee: ['model', 'record_id', 'kind', 'company_id', 'write_date'],
+  vendor_budget_reached: ['vendor', 'month_key', 'event_id'],
+  delivery_failed: ['source', 'event_id'],
   mcp_event: ['server', 'name', 'agent_id', 'lane', 'suspicious'],
 };
 
@@ -253,6 +281,7 @@ export interface RuleFormState {
   actionLocked: boolean;
   /** Event-sequence rules: trigger and conditions are not the form's to change. */
   sequenceRule: boolean;
+  sequenceContentEvent?: string;
   steps: StepDraft[];
   /** Preserve the existing envelope and extensions even with a single step. */
   stepsEnvelope: boolean;
@@ -263,8 +292,18 @@ export interface RuleFormState {
 }
 
 export interface StepDraft {
+  destination?: string;
+  revision?: string;
+  fields?: string[];
   actionType: FormActionType | 'wait';
   targetAgent: string;
+  provider: string;
+  mailbox: string;
+  to: string;
+  subject: string;
+  body: string;
+  taskTitle: string;
+  taskDescription: string;
   prompt: string;
   skillName: string;
   channel: string;
@@ -280,8 +319,9 @@ export interface StepDraft {
 
 export function emptyStep(actionType: StepDraft['actionType'] = 'delegate', defaultAgent = ''): StepDraft {
   return {
-    actionType, targetAgent: defaultAgent, prompt: '', skillName: '',
-    channel: 'telegram', chatId: '', text: '', minutes: 1, requireApproval: false, params: [],
+    provider: 'codrive', mailbox: '', to: '', subject: '', body: '',
+    actionType, targetAgent: defaultAgent, taskTitle: '', taskDescription: '', prompt: '', skillName: '',
+    channel: 'telegram', chatId: '', text: '', minutes: 1, requireApproval: actionType === 'draft_mail', params: [],
   };
 }
 
@@ -295,7 +335,33 @@ export function emptyRuleForm(defaultAgent = ''): RuleFormState {
 
 // ── Value parsing ───────────────────────────────────────────
 
+function sequenceContentEvent(sequence: unknown): string | undefined {
+  if (!sequence || typeof sequence !== 'object') return undefined;
+  const spec = sequence as Record<string, unknown>;
+  if (spec.negate !== undefined && typeof spec.negate !== 'boolean') return undefined;
+  const step = spec.negate ? spec.first : spec.then;
+  if (!step || typeof step !== 'object' || !('event' in step) || typeof step.event !== 'string') return undefined;
+  return step.event;
+}
+
+export function taskDescriptionLimit(state: RuleFormState): number {
+  // Keep the largest fixed notice reserved for a malformed legacy sequence.
+  return taskDescriptionBytes(state.sequenceRule ? state.sequenceContentEvent ?? 'mcp_event' : state.triggerEvent);
+}
+
+// Fixed UTF-8 bytes including both newlines, mirrored from the gateway.
+// Dynamic perception warnings and expanded templates are checked at execution.
+const utf8 = new TextEncoder();
+export function taskDescriptionBytes(event: string): number {
+  if (event === 'mcp_event') return 16_000 - 173;
+  if (['drive_file', 'channel_message', 'odoo_event', 'task_created', 'task_updated',
+    'task_status_changed', 'activity_new', 'tick'].includes(event)) return 16_000 - 168;
+  return 16_000;
+}
+
 export type BuildIssue =
+  | { kind: 'mailContent'; step: number }
+  | { kind: 'taskContent'; step: number }
   | { kind: 'driveWatch' | 'driveKinds' | 'driveMime' }
   | { kind: 'windowTime' | 'windowDays' | 'windowZone' | 'windowZoneInvalid' }
   | { kind: 'paramCount' | 'paramName' | 'paramDuplicate' | 'paramSyntax' | 'paramLength'; step: number; row: number }
@@ -303,6 +369,8 @@ export type BuildIssue =
   | { kind: 'paramFieldsUnavailable'; step: number; row: number }
   | { kind: 'missing'; field: string; step?: number }
   | { kind: 'stepCount' | 'waitDuration' | 'waitOrder'; steps: number[] }
+  | { kind: 'webhook' | 'approvalQueueStep'; step: number }
+  | { kind: 'budgetScreen' | 'deliveryScreen' | 'odooAssignment' }
   | { kind: 'conditionField'; row: number }
   | { kind: 'conditionValue'; row: number }
   | { kind: 'conditionNumber'; row: number };
@@ -455,6 +523,10 @@ export function buildAction(
 ): { action: AutopilotAction; issues: BuildIssue[] } {
   const issues: BuildIssue[] = [];
   const drafts = state.steps;
+  const assignment = state.triggerEvent === 'odoo_assignee';
+  if (assignment && state.sequenceRule) {
+    issues.push({ kind: 'odooAssignment' });
+  }
   if (drafts.length < 1 || drafts.length > 5) {
     issues.push({ kind: 'stepCount', steps: drafts.map((_, i) => i).filter(i => i >= 5) });
   }
@@ -467,16 +539,54 @@ export function buildAction(
 
   const steps = drafts.map((step, index): AutopilotAction => {
     if (step.actionType === 'wait') return { type: 'wait', minutes: step.minutes };
-    const rest = Object.fromEntries(Object.entries(step.original ?? {}).filter(([key]) => !FORM_OWNED_ACTION_KEYS.has(key)));
+    if (isProtectedRuleTrigger(state.triggerEvent) && (!PROTECTED_TRIGGER_ACTION_TYPES.some(type => type === step.actionType) || (!assignment && step.requireApproval))) {
+      issues.push({ kind: 'approvalQueueStep', step: index });
+    }
+    if (step.actionType === 'webhook') {
+      const { destination, revision, fields = [] } = step;
+      const approved = context.webhooks?.find(d => d.destination === destination && d.revision === revision && d.event === state.triggerEvent);
+      if (!approved || state.sequenceRule || step.requireApproval || !fields.length || fields.length > 32
+        || fields.length !== new Set(fields).size || fields.some(field => !approved.fields.includes(field))) {
+        issues.push({ kind: 'webhook', step: index });
+      }
+      return { type: 'webhook', destination, revision, fields };
+    }
+    const rest = Object.fromEntries(Object.entries(step.original ?? {}).filter(([key]) => {
+      if (['provider', 'mailbox', 'to', 'subject', 'body'].includes(key)) {
+        return step.actionType !== 'draft_mail' && step.original?.type !== 'draft_mail';
+      }
+      if (key === 'title' || key === 'description') {
+        return step.actionType !== 'create_task' && step.original?.type !== 'create_task';
+      }
+      return !FORM_OWNED_ACTION_KEYS.has(key);
+    }));
     const values: Record<string, string> = {
-      target_agent: step.targetAgent, prompt: step.prompt, skill_name: step.skillName,
-      channel: step.channel, chat_id: step.chatId, text: step.text,
+      provider: step.provider, mailbox: step.mailbox, to: step.to, subject: step.subject, body: step.body,
+      target_agent: assignment ? '$odoo_assignee' : step.targetAgent === '$odoo_assignee' ? '' : step.targetAgent, prompt: step.prompt, skill_name: step.skillName,
+      channel: step.channel, chat_id: step.chatId, text: step.text, title: step.taskTitle,
     };
     const action: AutopilotAction = { ...rest, type: step.actionType };
     for (const key of ACTION_REQUIRED_FIELDS[step.actionType]) {
       // Keep untouched wire strings exact, including whitespace.
       action[key] = step.original?.[key] === values[key] ? values[key] : values[key].trim();
       if (!values[key].trim()) issues.push({ kind: 'missing', field: key, step: index });
+    }
+    if (step.actionType === 'draft_mail') {
+      const address = (value: string) => value.length <= 254 && /^[a-zA-Z0-9._+-]+@[a-zA-Z0-9_+-]+(?:\.[a-zA-Z0-9_+-]+)+$/u.test(value);
+      if (!step.requireApproval || !['codrive', 'gmail'].includes(step.provider)
+        || !address(step.mailbox) || !address(step.to) || /\p{Cc}/u.test(step.subject)
+        || /\p{Cc}/u.test(step.body.replace(/[\n\t]/gu, ''))
+        || Array.from(step.subject).length > 300 || Array.from(step.body).length > 20_000) {
+        issues.push({ kind: 'mailContent', step: index });
+      }
+      action.require_approval = true;
+    }
+    if (step.actionType === 'create_task') {
+      if (/\p{Cc}/u.test(step.taskTitle) || utf8.encode(step.taskTitle).length > 400
+        || utf8.encode(step.taskDescription).length > taskDescriptionLimit(state)) {
+        issues.push({ kind: 'taskContent', step: index });
+      }
+      if (step.taskDescription || step.original?.description !== undefined) action.description = step.taskDescription;
     }
     if (step.actionType === 'run_skill') {
       const rows = step.params;
@@ -503,10 +613,15 @@ export function buildAction(
           row.value.includes('{{') || row.type !== 'text' ? { template: row.value, type: row.type } : row.value]));
       } else action.params = step.original.params;
     }
-    if (step.requireApproval || step.original?.require_approval === false) action.require_approval = step.requireApproval;
+    if (step.actionType !== 'draft_mail' && (step.requireApproval || step.original?.require_approval === false)) action.require_approval = step.requireApproval;
     return action;
   });
-  const useEnvelope = state.stepsEnvelope || steps.length !== 1 || steps[0]?.type === 'wait'
+  if (state.screen !== undefined) {
+    if (state.triggerEvent === 'vendor_budget_reached') issues.push({ kind: 'budgetScreen' });
+    if (state.triggerEvent === 'delivery_failed') issues.push({ kind: 'deliveryScreen' });
+  }
+  const useEnvelope = assignment || state.stepsEnvelope || state.triggerEvent === 'delivery_failed' || steps.length !== 1 || steps[0]?.type === 'wait'
+    || steps[0]?.type === 'create_task' || steps[0]?.type === 'draft_mail' || steps[0]?.type === 'webhook'
     || drafts.some(s => s.requireApproval || s.original?.require_approval !== undefined || s.original?.params != null || s.params.length > 0)
     || state.active_window != null || state.run_policy != null;
   if (!useEnvelope) return { action: steps[0], issues };
@@ -650,11 +765,18 @@ export function formStateFromRule(rule: AutopilotRule, defaultAgent = ''): RuleF
   const action = rule.action ?? ({ type: '' } as AutopilotAction);
   const wireSteps = action.type === 'steps' ? action.steps : [action];
   const editable = Array.isArray(wireSteps) && wireSteps.every(step => step && typeof step === 'object'
-    && [...FORM_ACTION_TYPES, 'wait'].includes(step.type));
+    && ([...FORM_ACTION_TYPES, 'wait'].includes(step.type) || (step.type === 'webhook' && action.type === 'steps'
+      && Object.keys(step).every(key => ['type', 'destination', 'revision', 'fields'].includes(key))
+      && typeof step.destination === 'string' && /^[a-z0-9_]{1,64}$/.test(step.destination)
+      && typeof step.revision === 'string' && /^[0-9a-f]{64}$/.test(step.revision)
+      && Array.isArray(step.fields) && step.fields.every((field: unknown) => typeof field === 'string' && /^[a-z0-9_]{1,64}$/.test(field)))));
   const str = (v: unknown) => (typeof v === 'string' ? v : '');
   const steps: StepDraft[] = editable ? (wireSteps as AutopilotAction[]).map(step => ({
     ...emptyStep(step.type as StepDraft['actionType'], defaultAgent),
     targetAgent: str(step.target_agent) || str(step.agent_id) || defaultAgent,
+    provider: str(step.provider), mailbox: str(step.mailbox), to: str(step.to), subject: str(step.subject), body: str(step.body),
+    ...(step.type === 'webhook' ? { destination: str(step.destination), revision: str(step.revision), fields: step.fields as string[] } : {}),
+    taskTitle: str(step.title), taskDescription: str(step.description),
     prompt: str(step.prompt) || str(step.prompt_template), skillName: str(step.skill_name),
     channel: str(step.channel) || 'telegram', chatId: str(step.chat_id), text: str(step.text),
     minutes: typeof step.minutes === 'number' ? step.minutes : 1,
@@ -672,6 +794,7 @@ export function formStateFromRule(rule: AutopilotRule, defaultAgent = ''): RuleF
     conditions: parsed?.rows ?? [],
     conditionsLocked: parsed === null,
     sequenceRule,
+    sequenceContentEvent: sequenceContentEvent(rule.sequence),
     actionLocked: !editable,
     steps,
     stepsEnvelope: action.type === 'steps',

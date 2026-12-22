@@ -114,12 +114,12 @@ async fn discord_status_disables_mentions_and_uses_a_spoiler() {
 async fn slack_status_uses_a_context_block_in_the_thread() {
     let provider = TestChannelProvider::start().await;
     provider.enqueue_response("chat.postMessage", serde_json::json!({"ok": true, "ts": "171.1"}));
-    let surface = SlackStatus {
-        http: reqwest::Client::new(),
-        token: provider.token.clone(),
-        channel: "C1".into(),
-        thread_ts: Some("170.0".into()),
-    };
+    let surface = SlackStatus::new(
+        reqwest::Client::new(),
+        provider.token.clone(),
+        "C1".into(),
+        Some("170.0".into()),
+    );
     let p = ChannelThinking::new("slack", false, Lang::En, Some(Arc::new(surface)));
     run(&p, ShowThinking::Summary).await;
     let reqs = provider.requests();
@@ -130,4 +130,68 @@ async fn slack_status_uses_a_context_block_in_the_thread() {
     assert_eq!(last.body["ts"], "171.1");
     assert_eq!(last.body["blocks"][1]["type"], "context");
     assert!(last.body["text"].as_str().unwrap().starts_with("💭 Thought for"));
+}
+
+#[tokio::test]
+async fn thinking_status_revocation_blocks_post_and_edit_but_allows_owned_cleanup() {
+    use crate::channel_reply::entry_gate_test_helpers::{bind_and_require_fixture_route, owned_channel};
+    use crate::channel_routes::{TurnStatus, bind_turn_status};
+    use crate::thinking::channel_status::RoutedStatusSurface;
+    use duduclaw_mcp_boundary::io_authority;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (home, ctx, _runtime, _calls) =
+        owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+    let ctx = Arc::new(ctx);
+    let conversation = "slack:thread:C1:170.0";
+    let sender = "U1";
+    let route = bind_and_require_fixture_route(
+        &ctx, "slack", "status-bot", conversation, sender, "worker",
+    ).await;
+    let isolation_live = Arc::new(AtomicBool::new(true));
+    let turn = io_authority::scope(
+        crate::isolation_io_test_support::context(isolation_live.clone()),
+        TurnStatus::new(ctx.clone(), Some(route.clone()), conversation, sender, None),
+    ).await;
+    let provider = TestChannelProvider::start().await;
+    let surface = || RoutedStatusSurface {
+        inner: SlackStatus::new(
+            reqwest::Client::new(), provider.token.clone(), "C1".into(), Some("170.0".into()),
+        ),
+        turn: turn.clone(),
+    };
+    let status = surface();
+    let pending_status = surface();
+    let view = StatusView { done: false, seconds: 1, line: None, summary: None, lang: Lang::En };
+
+    assert_eq!(status.post(&view).await, PostOutcome::Failed);
+    assert!(provider.requests().is_empty());
+    let session = route.session_id();
+    let opened = route.open_turn_session(&ctx, conversation).await.unwrap();
+    turn.scope(async { bind_turn_status(&route, &session, &opened.created_at) }).await;
+
+    provider.enqueue_response("chat.postMessage", json!({"ok": true, "ts": "171.1"}));
+    provider.enqueue_response("chat.postMessage", json!({"ok": true, "ts": "171.2"}));
+    assert_eq!(status.post(&view).await, PostOutcome::Posted("171.1".into()));
+    let other_status = surface();
+    assert_eq!(other_status.post(&view).await, PostOutcome::Posted("171.2".into()));
+    status.edit("171.1", &view).await;
+    assert_eq!(provider.requests().len(), 3);
+    assert!(provider.requests()[2].path.ends_with("chat.update"));
+
+    duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap()
+        .unbind_channel_identity("slack", sender).unwrap();
+    assert_eq!(pending_status.post(&view).await, PostOutcome::Failed);
+    status.edit("171.1", &view).await;
+    status.delete("171.2").await;
+    assert_eq!(provider.requests().len(), 3);
+
+    status.delete("171.1").await;
+    status.delete("171.1").await;
+    isolation_live.store(false, Ordering::SeqCst);
+    other_status.delete("171.2").await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].path.ends_with("chat.delete"));
+    assert_eq!(requests[3].body, json!({"channel": "C1", "ts": "171.1"}));
 }

@@ -1470,6 +1470,18 @@ pub async fn gmail_read_via(
     }
 }
 
+/// Verify the actual mailbox using the same token retained for the draft.
+pub(crate) async fn verified_draft_mailbox(backend: &GoogleBackend) -> Result<String, String> {
+    let GoogleBackend::Direct(token) = backend else {
+        return Err("a verifiable direct Gmail account is required".into());
+    };
+    let profile = google_request(token, reqwest::Method::GET,
+        "https://gmail.googleapis.com/gmail/v1/users/me/profile", &[], None)
+        .await.map_err(|_| "cannot verify Gmail mailbox")?;
+    profile["emailAddress"].as_str().filter(|s| !s.is_empty())
+        .map(str::to_owned).ok_or_else(|| "missing Gmail mailbox".into())
+}
+
 /// Create a draft through whichever backend is configured.
 pub async fn gmail_create_draft_via(
     backend: &GoogleBackend,

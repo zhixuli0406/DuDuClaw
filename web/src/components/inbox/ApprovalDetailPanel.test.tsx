@@ -1,5 +1,6 @@
+import { useLayoutEffect } from 'react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { screen, fireEvent, render, waitFor, within } from '@testing-library/react';
+import { act, screen, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { renderWithProviders } from '@/test/render';
 import { IntlProvider } from 'react-intl';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
@@ -27,6 +28,34 @@ import { diffRows } from './AgentFileChangeFacts';
 import { client } from '@/lib/ws-client';
 import type { ApprovalItem } from '@/lib/api';
 import { parseDiscoveryApproval } from './discovery-approval-payload';
+
+it('binds an org approval to the reach digest as soon as the review is rendered', async () => {
+  const approval: ApprovalItem = {
+    id: 'org-reach-on-mount', agent_id: 'employee', kind: 'org_change',
+    summary: 'Move employee', created_at: new Date().toISOString(), ttl_seconds: 86400,
+    payload: {
+      before: { reports_to: '', department: 'Sales' },
+      after: { reports_to: '', department: 'Support' },
+      reach: [],
+      reach_digest: 'rendered-reach-review',
+    },
+  };
+  const onApprove = vi.fn();
+  function ApproveOnCommit() {
+    useLayoutEffect(() => {
+      expect(screen.getByText('No managers will gain or lose management access.')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    }, []);
+    return null;
+  }
+  await act(async () => {
+    renderWithProviders(<>
+      <ApprovalDetailPanel approval={approval} onApprove={onApprove} onReject={vi.fn()} />
+      <ApproveOnCommit />
+    </>);
+  });
+  expect(onApprove).toHaveBeenCalledExactlyOnceWith(undefined, 'rendered-reach-review');
+});
 
 describe('disconnect memory approval', () => {
   it('shows per-employee counts and the completion boundary for a disconnect batch', () => {
@@ -212,6 +241,59 @@ describe('<ApprovalDetailPanel> autopilot_action (v1.82 H1)', () => {
       expect(view).toHaveTextContent(fact);
     }
     expect(screen.getByTestId('autopilot-latest-execution')).toHaveTextContent(/\d/);
+  });
+
+  it('shows the full title and description before approving an automation task', () => {
+    const owner_user_id = 'editor-1';
+    const onApprove = vi.fn();
+    const title = 'Follow up on the order';
+    const description = 'Review one item.\n'.repeat(300) + 'Final instruction';
+    renderWithProviders(
+      <ApprovalDetailPanel
+        approval={autopilotApproval({ type: 'create_task', owner_user_id, target_agent: 'plain', title, description })}
+        onApprove={onApprove}
+        onReject={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('autopilot-action-content').textContent).toBe(
+      JSON.stringify({ owner_user_id, title, description }, null, 2),
+    );
+    expect(screen.getByTestId('autopilot-action-view')).toHaveTextContent('plain');
+    expect(screen.getByText(en['approval.autopilot.content.create_task'])).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    expect(onApprove).toHaveBeenCalledWith('d'.repeat(64));
+  });
+
+  it('escapes invisible task fields and binds the decision to the displayed digest', () => {
+    const onApprove = vi.fn();
+    const action = { type: 'create_task', target_agent: 'plain', owner_user_id: 'editor',
+      title: '追蹤\u200b', description: '內容\u202e' };
+    renderWithProviders(<ApprovalDetailPanel approval={autopilotApproval(action, { digest: 'b'.repeat(64) })}
+      onApprove={onApprove} onReject={vi.fn()} />);
+    const content = screen.getByTestId('autopilot-action-content').textContent;
+    expect(content).toContain('追蹤\\u{200B}');
+    expect(content).toContain('內容\\u{202E}');
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    expect(onApprove).toHaveBeenCalledWith('b'.repeat(64));
+    expect(onApprove).not.toHaveBeenCalledWith('d'.repeat(64));
+  });
+
+  it.each([{ owner_user_id: undefined }, { owner_user_id: 'system' }, { description: 42 }, { title: 'a\nb' }])(
+    'blocks malformed task cards %j', patch => {
+      const action = { type: 'create_task', target_agent: 'plain', owner_user_id: 'editor',
+        title: '追蹤', description: '', ...patch };
+      renderWithProviders(<ApprovalDetailPanel approval={autopilotApproval(action)}
+        onApprove={vi.fn()} onReject={vi.fn()} />);
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    },
+  );
+
+  it('blocks a task without a review digest', () => {
+    const action = { type: 'create_task', target_agent: 'plain', owner_user_id: 'editor',
+      title: '追蹤', description: '' };
+    renderWithProviders(<ApprovalDetailPanel approval={autopilotApproval(action, { digest: null })}
+      onApprove={vi.fn()} onReject={vi.fn()} />);
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
   });
 
   it('shows the full skill body for run_skill and the destination for notify', () => {
@@ -1151,4 +1233,25 @@ describe('processed execution receipts', () => {
     renderWithProviders(<ApprovalDetailPanel approval={genericApproval({ status: 'approved', decided_at })} onApprove={vi.fn()} onReject={vi.fn()} />);
     expect(screen.queryByText('Decision time')).not.toBeInTheDocument();
   });
+});
+
+describe('per-message draft review', () => {
+  const draft = { target_agent: 'sales', owner_user_id: 'user-1', provider: 'gmail',
+    mailbox: 'sales@example.test', to: 'client@example.test', subject: 'Review',
+    body: '完整內容\n'.repeat(85) + 'Last line', identity_digest: 'a'.repeat(64), run_id: 'run-1', step_index: 0 };
+  it.each(['codrive', 'gmail'])('displays the full %s draft and submits its decision digest', provider => {
+    const onApprove = vi.fn();
+    const action = { type: 'draft_mail', draft: { ...draft, provider } };
+    renderWithProviders(<ApprovalDetailPanel approval={autopilotApproval(action)} onApprove={onApprove} onReject={vi.fn()} />);
+    expect(screen.getByTestId('autopilot-action-content').textContent).toBe(JSON.stringify(action.draft, null, 2));
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    expect(onApprove).toHaveBeenCalledWith('d'.repeat(64));
+  });
+  it.each([{ provider: 'other' }, { mailbox: '' }, { identity_digest: 'wrong' }, { subject: 'a\nb' },
+    { to: 'client@example.test,other@example.test' }, { body: null }, { send: true }, { owner_user_id: 'system' }])(
+    'blocks malformed mail cards %j', patch => {
+      const action = { type: 'draft_mail', draft: { ...draft, ...patch } };
+      renderWithProviders(<ApprovalDetailPanel approval={autopilotApproval(action)} onApprove={vi.fn()} onReject={vi.fn()} />);
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    });
 });

@@ -160,3 +160,36 @@ async fn a_head_that_never_runs_gives_the_folded_messages_back() {
     stale.lease_id = Some("other".into());
     assert_eq!(s.unfold(&stale, &merged).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn folding_stops_at_a_different_webhook_admission_and_restore_keeps_the_stamp() {
+    let stamped = |id, destination, revision, text| {
+        let mut row = accepted(id, "c", "same-worker-route", text);
+        row.payload = serde_json::json!({
+            "destination": destination, "route_revision": revision, "event": text_event(text)
+        }).to_string();
+        row
+    };
+    for (destination, stamp) in [("D", "2:3"), ("other-bot", "1:3")] {
+        let (_d, s) = store_with(&[
+            stamped("head", "D", "1:3", "head"),
+            stamped("match", "D", "1:3", "same"),
+            stamped("changed", destination, stamp, "different"),
+            stamped("later", "D", "1:3", "too late"),
+        ]).await;
+        let head = s.claim(10).await.unwrap().unwrap();
+        let merged = s.absorb_followers(&head, &plain).await.unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].event["message"]["text"], "same");
+        assert_eq!(status_of(&s, "changed").await, "ready");
+        assert_eq!(status_of(&s, "later").await, "ready");
+        assert_eq!(s.unfold(&head, &merged).await.unwrap(), 1);
+        s.transition(&head, "claimed", "failed_before_dispatch", Some("late_reply_expired")).await.unwrap();
+        let restored = s.claim(10).await.unwrap().unwrap();
+        assert_eq!(restored.event_id, "match");
+        let restored: serde_json::Value = serde_json::from_str(restored.payload.as_deref().unwrap()).unwrap();
+        assert_eq!(restored["destination"], "D");
+        assert_eq!(restored["route_revision"], "1:3");
+        assert_eq!(restored["event"]["message"]["text"], "same");
+    }
+}

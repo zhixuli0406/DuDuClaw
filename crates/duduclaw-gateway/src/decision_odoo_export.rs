@@ -5,12 +5,8 @@
 //!
 //! 1. **Per-agent credentials.** The connector is built from the agent's own
 //!    `agent.toml [odoo]` override merged over the global `config.toml [odoo]`,
-//!    with the same precedence the `OdooConnectorPool` uses (override wins
-//!    field by field, api-key preferred over password). No new global
-//!    credential path is introduced — the decryption goes through the existing
-//!    [`crate::config_crypto::decrypt_config_field_async`], so a `secret://`
-//!    reference resolves exactly as it does everywhere else and is never sent
-//!    to Odoo as a literal.
+//!    using the same effective scope and credential source as the gateway's
+//!    employee connection test. Resolution uses the selected field only.
 //! 2. **The pilot contract type.** `SupportPilotExport` lives in this crate,
 //!    so the final assembly — including the canonical `source_version_hashes`
 //!    digest the importer recomputes — happens here.
@@ -26,11 +22,13 @@ use std::path::Path;
 use duduclaw_odoo::support_export::{
     SupportModel, SupportQueueExtract, build_extract, fetch_rows, folded_stage_ids, model_available,
 };
-use duduclaw_odoo::{AgentOdooConfig, OdooConfig, OdooConnector};
+use duduclaw_odoo::OdooConnector;
+use duduclaw_security::secret_ref::Secret;
 use serde::{Deserialize, Serialize};
 
 use crate::decision_ingest::{DailyStaffing, SupportPilotExport, TicketEvent};
 use crate::decision_task_board_export::canonical_source_sha256;
+use crate::handlers::{OdooCredentialSource, agent_connection_source};
 
 /// Lineage prefix stamped on every Odoo-derived pilot, so the dashboard can
 /// tell it from a synthetic demo the same way it tells a task-board pilot.
@@ -69,9 +67,7 @@ fn limitations() -> Vec<String> {
     ]
 }
 
-/// Merge the global `[odoo]` block with an agent's `agent.toml [odoo]`
-/// override and resolve the credential — the gateway-side twin of
-/// `OdooConnectorPool::merge_credentials`.
+/// Resolve an approved export's exact agent profile and selected credential.
 async fn connect_for_agent(
     home_dir: &Path,
     agent_id: &str,
@@ -85,8 +81,6 @@ async fn connect_for_agent(
     let global_table = global_raw
         .parse::<toml::Table>()
         .map_err(|_| "config.toml is malformed".to_string())?;
-    let mut config = OdooConfig::from_toml(&global_table);
-
     let agent_toml_path =
         crate::outcome_spec::agent_work_dir(home_dir, agent_id).join("agent.toml");
     // A missing agent.toml means "no override"; any other read failure must
@@ -96,51 +90,12 @@ async fn connect_for_agent(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(_) => return Err(duduclaw_odoo::ODOO_UNREADABLE.to_string()),
     };
-    let agent_override = AgentOdooConfig::parse_agent_toml(&agent_raw)?;
-    if let (Some(requested), Some(cfg)) = (profile, agent_override.as_ref()) {
-        // An explicit `--profile` must name the agent's actual profile; it is
-        // an assertion by the caller, not a selector that silently falls back
-        // to somebody else's credentials.
-        if cfg.profile_or_default() != requested {
-            return Err("requested profile does not match this agent's [odoo] profile".into());
-        }
-    }
-    if let Some(cfg) = agent_override.as_ref() {
-        // Same merge (and url/db validation) as the connector pool and
-        // `odoo.agent_test`.
-        cfg.apply_to(&mut config)?;
-    }
-
-    // Resolve the credential from whichever file actually supplied it, so an
-    // agent override with its own `api_key_enc` is decrypted against the
-    // agent's own table (and its `secret://` reference resolved) rather than
-    // the global one.
-    let agent_table = agent_raw.parse::<toml::Table>().unwrap_or_default();
-    let override_has_key = agent_override
-        .as_ref()
-        .is_some_and(|c| c.api_key_enc.is_some() || c.password_enc.is_some());
-    let (table, field) = if override_has_key {
-        let field = if agent_override
-            .as_ref()
-            .and_then(|c| c.api_key_enc.as_ref())
-            .is_some()
-        {
-            "api_key"
-        } else {
-            "password"
-        };
-        (&agent_table, field)
-    } else if !config.api_key_enc.is_empty() {
-        (&global_table, "api_key")
-    } else if !config.password_enc.is_empty() {
-        (&global_table, "password")
-    } else {
-        return Err("no Odoo credential configured for this agent".into());
-    };
-    let credential =
-        crate::config_crypto::decrypt_config_field_async(table, "odoo", field, home_dir)
-            .await
-            .ok_or_else(|| "Odoo credential could not be resolved".to_string())?;
+    let agent_table = agent_raw
+        .parse::<toml::Table>()
+        .map_err(|_| duduclaw_odoo::ODOO_UNREADABLE)?;
+    let (config, agent_override, source) =
+        agent_connection_source(&global_table, &agent_table, profile)?;
+    let credential = resolve_export_credential(home_dir, config.credential_fields()?, source).await?;
     let mut connector = OdooConnector::connect(&config, credential.expose()).await?;
     if let Some(cfg) = agent_override.as_ref() {
         if !cfg.company_ids.is_empty() {
@@ -149,6 +104,53 @@ async fn connect_for_agent(
         }
     }
     Ok(connector)
+}
+
+async fn resolve_export_credential(
+    home_dir: &Path,
+    (plain_field, encrypted_field): (&str, &str),
+    source: OdooCredentialSource<'_>,
+) -> Result<Secret, String> {
+    let (table, allow_plaintext) = match source {
+        OdooCredentialSource::Agent(table) => (table, true),
+        // Company exports already require a configured encrypted credential.
+        OdooCredentialSource::Company(table) => (table, false),
+    };
+    let read = |field: &str| -> Result<Option<&toml::Value>, &'static str> {
+        table
+            .get("odoo")
+            .and_then(|section| section.get(field))
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                    .map(|_| value)
+                    .ok_or("Invalid selected Odoo credential field")
+            })
+            .transpose()
+    };
+
+    let plain = read(plain_field)?;
+    let encrypted = read(encrypted_field)?;
+    let (slot, value) = match (encrypted, plain) {
+        (Some(value), _) => (encrypted_field, value),
+        (None, Some(value)) if allow_plaintext => (plain_field, value),
+        _ => return Err("no Odoo credential configured for this agent's connection".into()),
+    };
+
+    // The general resolver tries a plaintext twin after failed decryption.
+    // Pass only the selected value so an explicit credential failure ends here.
+    let mut credentials = toml::Table::new();
+    credentials.insert(slot.into(), value.clone());
+    let mut selected = toml::Table::new();
+    selected.insert("odoo".into(), toml::Value::Table(credentials));
+    if let Some(manager) = table.get("secret_manager") {
+        selected.insert("secret_manager".into(), manager.clone());
+    }
+    crate::config_crypto::decrypt_config_field_async(&selected, "odoo", plain_field, home_dir)
+        .await
+        .filter(|credential| !credential.expose().trim().is_empty())
+        .ok_or_else(|| "The selected Odoo credential could not be resolved".to_string())
 }
 
 /// Wrap a queue extract in the pilot contract type, computing the canonical
@@ -476,6 +478,107 @@ mod tests {
             .err()
             .expect("a mismatched profile must fail");
         assert!(err.contains("requested profile"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn approved_export_uses_only_selected_credential_in_its_scope() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/{*path}",
+            post(move |uri: axum::http::Uri, Json(body): Json<serde_json::Value>| {
+                let observed = Arc::clone(&observed);
+                async move {
+                    let params = &body["params"];
+                    let is_legacy = uri.path() == "/jsonrpc";
+                    let (service, method) = (params["service"].as_str(), params["method"].as_str());
+                    observed.lock().unwrap().push((is_legacy, service == Some("common")
+                        && method == Some("authenticate"), params["args"].clone()));
+                    let result = match (is_legacy, service, method) {
+                        (true, Some("common"), Some("authenticate")) => json!(7),
+                        (true, Some("common"), Some("version")) => json!({"server_version": "18.0"}),
+                        (true, Some("object"), Some("execute_kw")) => json!([]),
+                        _ => json!(null),
+                    };
+                    Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let home = tempfile::tempdir().unwrap();
+        let company = crate::config_crypto::encrypt_value("company-fixture", home.path()).unwrap();
+        let own = crate::config_crypto::encrypt_value("agent-encrypted-fixture", home.path()).unwrap();
+        let section = format!(
+            "[odoo]\nurl='http://{address}'\ndb='demo'\nusername='shared'\nallow_private_network=true\n"
+        );
+        let legacy = format!("{section}auth_method='password'\npassword_enc='{company}'\n");
+        let json2 = format!("{section}protocol='json2'\nauth_method='api_key'\napi_key_enc='{company}'\n");
+        let global_path = home.path().join("config.toml");
+        let directory = crate::outcome_spec::agent_work_dir(home.path(), "agent");
+        std::fs::create_dir_all(&directory).unwrap();
+        let agent_path = directory.join("agent.toml");
+        let encrypted_with_residue =
+            format!("[odoo]\npassword_enc='{own}'\npassword='old-fixture'\n");
+
+        for (case, global, agent, profile, db, login, expected) in [
+            ("own plaintext at the company scope", &legacy,
+                "[odoo]\npassword='agent-fixture'\n", None, "demo", "shared", "agent-fixture"),
+            ("own plaintext at a different scope", &legacy,
+                "[odoo]\nprofile='support'\ndb='agent_db'\nusername='agent'\npassword='agent-fixture'\n",
+                Some("support"), "agent_db", "agent", "agent-fixture"),
+            ("own legacy API key with a JSON-2 company", &json2,
+                "[odoo]\nusername='agent'\napi_key='agent-fixture'\n",
+                None, "demo", "agent", "agent-fixture"),
+            ("own legacy password with a JSON-2 company", &json2,
+                "[odoo]\nusername='agent'\npassword='agent-fixture'\n",
+                None, "demo", "agent", "agent-fixture"),
+            ("selected ciphertext with legacy residue", &legacy, encrypted_with_residue.as_str(),
+                None, "demo", "shared", "agent-encrypted-fixture"),
+            ("same-scope company inheritance", &legacy, "", Some("default"),
+                "demo", "shared", "company-fixture"),
+        ] {
+            std::fs::write(&global_path, global).unwrap();
+            std::fs::write(&agent_path, agent).unwrap();
+            let connector = connect_for_agent(home.path(), "agent", profile).await
+                .unwrap_or_else(|_| panic!("connection should succeed for {case}"));
+            assert!(!connector.uses_json2(), "{case}");
+            let requests = std::mem::take(&mut *calls.lock().unwrap());
+            assert!(requests.iter().all(|(legacy, _, _)| *legacy), "{case}");
+            let mut auth = requests.iter().filter(|(_, auth, _)| *auth);
+            assert!(
+                auth.next().is_some_and(|(_, _, args)| *args == json!([db, login, expected, {}]))
+                    && auth.next().is_none(),
+                "expected exactly one authentication with the selected scope and credential for {case}"
+            );
+        }
+
+        let company_plaintext = format!("{section}auth_method='password'\npassword='company-fixture'\n");
+        for (case, global, agent, profile) in [
+            ("empty plaintext", &legacy, "[odoo]\npassword=''\n", None),
+            ("blank plaintext", &legacy, "[odoo]\npassword='  '\n", None),
+            ("wrong plaintext type", &legacy, "[odoo]\npassword=4\n", None),
+            ("blank ciphertext", &legacy, "[odoo]\npassword_enc='  '\n", None),
+            ("wrong ciphertext type", &legacy, "[odoo]\npassword_enc=4\n", None),
+            ("failed ciphertext with plaintext residue", &legacy,
+                "[odoo]\npassword_enc='invalid-ciphertext'\npassword='agent-fixture'\n", None),
+            ("database change without the selected credential", &legacy,
+                "[odoo]\ndb='agent_db'\nauth_method='password'\napi_key='unused-fixture'\n", None),
+            ("partial legacy override over JSON-2", &json2,
+                "[odoo]\nusername='agent'\napi_key='  '\n", None),
+            ("missing declared profile", &legacy, "", Some("support")),
+            ("company plaintext without an encrypted slot", &company_plaintext, "", None),
+        ] {
+            std::fs::write(&global_path, global).unwrap();
+            std::fs::write(&agent_path, agent).unwrap();
+            assert!(connect_for_agent(home.path(), "agent", profile).await.is_err(), "{case}");
+            assert!(calls.lock().unwrap().is_empty(), "unexpected Odoo request for {case}");
+        }
+        server.abort();
     }
 
     #[test]

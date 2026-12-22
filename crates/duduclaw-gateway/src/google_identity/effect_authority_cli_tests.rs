@@ -472,8 +472,15 @@ fn assert_real_mac(home: &Path, exchange: &SignedExchange) {
     );
 }
 
-#[tokio::test]
-async fn d1_cli_composed_approved_ask_restores_and_consumes_one_real_host_claim() {
+#[test]
+fn d1_cli_composed_approved_ask_restores_and_consumes_one_real_host_claim() {
+    crate::test_support::run_on_big_stack(
+        d1_cli_composed_approved_ask_restores_and_consumes_one_real_host_claim_body,
+        false,
+    );
+}
+
+async fn d1_cli_composed_approved_ask_restores_and_consumes_one_real_host_claim_body() {
     for home in [false, true] {
         let f = Composed::new(home, true).await;
         let call = f.start_call();
@@ -727,8 +734,15 @@ async fn d1_cli_composed_public_principal_or_wrong_bearer_cannot_create_a_receip
     f.shutdown().await;
 }
 
-#[tokio::test]
-async fn d1_cli_composed_missing_owned_native_fixture_refuses_after_real_execute() {
+#[test]
+fn d1_cli_composed_missing_owned_native_fixture_refuses_after_real_execute() {
+    crate::test_support::run_on_big_stack(
+        d1_cli_composed_missing_owned_native_fixture_refuses_after_real_execute_body,
+        false,
+    );
+}
+
+async fn d1_cli_composed_missing_owned_native_fixture_refuses_after_real_execute_body() {
     for home in [false, true] {
         let f = Composed::new(home, false).await;
         let call = f.start_call();

@@ -79,6 +79,17 @@ pub(crate) fn var(key: impl AsRef<OsStr>) -> Result<String, VarError> {
     value.ok_or(VarError::NotPresent)
 }
 
+pub(crate) fn routed_cron_context_tool(name: &str) -> bool {
+    let mut words = name.split('_');
+    let shared_context = match words.next() {
+        Some("memory" | "wiki") => true,
+        Some("working") => words.next() == Some("state"),
+        _ => false,
+    };
+    shared_context && var(duduclaw_core::ENV_DISPATCH_SESSION).ok().as_deref()
+        .is_some_and(duduclaw_gateway::cron_scheduler::is_routed_run_session)
+}
+
 pub(crate) fn var_os(key: impl AsRef<OsStr>) -> Option<OsString> {
     if crate::mcp_isolation::current().is_none() { return std::env::var_os(key); }
     var(key).ok().map(OsString::from)
@@ -231,11 +242,23 @@ mod tests {
                 assert_eq!(var(duduclaw_core::egress_guard::ENV_TURN_ALIAS).unwrap(), "host-execution");
                 assert_eq!(var(duduclaw_core::ENV_DISPATCH_SESSION).unwrap(), "cron:one");
                 assert_eq!(var(duduclaw_core::ENV_DISPATCH_RUN_ID).unwrap(), "registered-run");
+                assert!(!routed_cron_context_tool("memory_search"));
                 assert_eq!(var(duduclaw_core::ENV_UPSTREAM_UNKNOWN).unwrap(), "1");
                 let duduclaw_memory::lineage::Provenance::Sources(sources) =
                     crate::mcp_memory_handlers::mcp_write_provenance("one").unwrap() else { panic!("missing sources") };
                 assert!(sources.iter().any(|source| source.kind == duduclaw_memory::SourceKind::DispatchRun));
                 assert!(sources.iter().any(|source| source.kind == duduclaw_memory::SourceKind::UpstreamUnknown));
+            })).await.unwrap();
+        let resolver = Resolver { session: None, metadata: RunMetadata {
+            dispatch_run: Some(("routed-cron:occurrence".into(), "routed-run".into())),
+            ..RunMetadata::root() } };
+        duduclaw_gateway::isolation_egress::scope(home.path(), "one", &context, Some(Arc::new(resolver)),
+            ISOLATED_CALL.scope(call.clone(), async {
+                assert!(routed_cron_context_tool("memory_search"));
+                assert!(routed_cron_context_tool("wiki_write"));
+                assert!(routed_cron_context_tool("working_state_set"));
+                assert!(!routed_cron_context_tool("working_groups_list"));
+                assert!(!routed_cron_context_tool("calendar_list_events"));
             })).await.unwrap();
         let resolver = Resolver { session: Some("conversation".into()), metadata: RunMetadata {
             user_message: Some((7, "2026-11-05T00:00:00Z".into())), ..RunMetadata::root() } };

@@ -23,7 +23,11 @@ impl TaskStore {
         connection.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;")
             .map_err(|e| format!("configure task store: {e}"))?;
         verify_live_io()?;
-        let tx = connection.unchecked_transaction().map_err(|e| format!("begin task schema: {e}"))?;
+        // Schema inspection and backfills share one writer reservation. A deferred read
+        // snapshot cannot be upgraded after a concurrent WAL commit, even with busy_timeout.
+        let tx = rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin task schema: {e}"))?;
+        verify_live_io()?;
         let conn = &tx;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS tasks (
@@ -112,6 +116,7 @@ impl TaskStore {
         Self::init_responsibility_schema(conn)?;
         // ── Scheduled assignments (new table only) ──
         Self::init_assign_schedule_schema(conn)?;
+        Self::init_autopilot_task_schema(conn)?;
         Self::init_a2a_schema(conn)?;
         // ── v1.81 P1e: link legacy goal_created rows once (no title matching) ──
         Self::backfill_goal_creators(conn)?;

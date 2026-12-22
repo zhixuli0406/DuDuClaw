@@ -12,6 +12,12 @@ async fn concurrent_publications_of_different_messages_all_publish() {
     let users_home = test_users_home();
     let users_file = NamedTempFile::new_in(users_home.path()).unwrap();
     let mgr = Arc::new(SessionManager::new(sessions_file.path()).unwrap());
+    // This fixture measures lock contention, not the storage device's
+    // per-commit fsync. Keep real WAL writers without serial disk flushes.
+    // The separate timeout test keeps the default durability settings.
+    for slot in &mgr.pool {
+        slot.lock().await.pragma_update(None, "synchronous", "NORMAL").unwrap();
+    }
     // Two pools on one users.db: both the in-process slots and SQLite's
     // cross-connection write reservation are contended.
     let users = [Arc::new(UserDb::new(users_file.path()).unwrap()), Arc::new(UserDb::new(users_file.path()).unwrap())];

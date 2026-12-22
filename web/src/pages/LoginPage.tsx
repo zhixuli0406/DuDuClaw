@@ -15,6 +15,7 @@ import { ProductMascot as DuDu } from '@/components/brand/ProductLogo';
 import { CompanyLogo, useCompanyName } from '@/components/brand/CompanyLogo';
 import { useCompanyStore } from '@/stores/company-store';
 import { useEffectiveName } from '@/lib/product-identity';
+import { PushRevocationNotice } from '@/components/PushRevocationNotice';
 
 type Mode = 'password' | 'otp';
 type OtpStep = 'email' | 'code';
@@ -42,6 +43,11 @@ const googleResultKeys = new Map([
 ]);
 
 export function LoginPage() {
+  const pushRevocationPending = useAuthStore((state) => state.pushRevocationPending);
+  return pushRevocationPending ? <PushRevocationNotice /> : <LoginForm />;
+}
+
+function LoginForm() {
   const intl = useIntl();
   const navigate = useNavigate();
   const location = useLocation();

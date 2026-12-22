@@ -732,7 +732,7 @@ port = 18889
 # [odoo]
 # url = ""                     # Empty counts as "not configured"
 # db = ""
-# protocol = "jsonrpc"         # Only jsonrpc; "xmlrpc" is refused when saved (v1.68.0)
+# protocol = "jsonrpc"         # Use "json2" for Odoo 19 read-only company and personal connections
 # auth_method = "api_key"
 # username = ""
 # api_key_enc = ""             # Written encrypted by the dashboard

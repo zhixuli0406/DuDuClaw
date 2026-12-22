@@ -11,6 +11,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use crate::isolation_http::LiveRequest;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use duduclaw_core::truncate_bytes;
@@ -204,11 +205,11 @@ fn slash_command_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent",
-            "description": "Switch active agent",
+            "description": "Save the server AI preference without changing conversation routes",
             "type": 1,
             "options": [{
                 "name": "name",
-                "description": "Agent name to switch to",
+                "description": "Allowed AI employee to save as the server preference",
                 "type": 3,
                 "required": true
             }]
@@ -1387,14 +1388,20 @@ fn discord_reply_context(data: &Value, bot_id: &str) -> Option<String> {
 /// thread. The caller has already passed the incoming guild/channel policy.
 #[allow(clippy::too_many_arguments)]
 async fn prepare_discord_attachments(
-    data: &Value, token: &str, ctx: &Arc<ReplyContext>, storage_agent: Option<&str>,
+    data: &Value, token: &str, ctx: &Arc<ReplyContext>, _storage_agent: Option<&str>,
     selected: Option<&str>, session: &str, sender: &str, text: &str,
     combined: &str, policy: &crate::channel_reply::UserAccessPolicy,
+    admission: Option<&crate::channel_routes::InboundRoute>,
 ) -> Result<String, String> {
-    match crate::channel_reply::attachment_gate::check(
-        ctx, session, session, sender, text, selected, Some(policy),
+    match crate::channel_reply::attachment_gate::check_with_route(
+        ctx, session, session, sender, text, selected, Some(policy), admission,
     ).await {
-        crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {}
+        crate::channel_reply::attachment_gate::AttachmentEntry::Proceed => {
+            let Some(route) = admission else { return Ok(combined.to_string()); };
+            if !route.prepare_session(ctx, session).await {
+                return Err(crate::channel_reply::SELECTED_AGENT_UNAVAILABLE.into());
+            }
+        }
         crate::channel_reply::attachment_gate::AttachmentEntry::SkipFiles => return Ok(combined.to_string()),
         crate::channel_reply::attachment_gate::AttachmentEntry::DropFilesAndContinue(command) => return Ok(command),
         crate::channel_reply::attachment_gate::AttachmentEntry::Refuse(reply) => return Err(reply),
@@ -1405,8 +1412,6 @@ async fn prepare_discord_attachments(
     // too); download failures degrade to a plain URL reference.
     let mut attachment_lines: Vec<String> = Vec::new();
     if let Some(arr) = data["attachments"].as_array() {
-        let attach_base =
-            crate::channel_reply::resolve_attachment_base(ctx.as_ref(), storage_agent).await;
         for att in arr {
             let Some(url) = att["url"].as_str() else {
                 continue;
@@ -1420,6 +1425,7 @@ async fn prepare_discord_attachments(
             attachment_download_probe::record(token);
             // F5-C (review F4-M1): bounded, so one slow attachment cannot
             // hold an ordinary permit indefinitely.
+            if !crate::channel_routes::current(ctx, admission).await { return Err(String::new()); }
             let download = tokio::time::timeout(
                 DISCORD_ATTACHMENT_TIMEOUT,
                 crate::media::download_url(
@@ -1433,7 +1439,8 @@ async fn prepare_discord_attachments(
             match download
             {
                 Ok(bytes) => {
-                    match crate::media::save_attachment_in_base(&attach_base, &bytes, filename)
+
+                    match crate::media::save_routed_attachment(ctx, admission, &bytes, filename)
                         .await
                     {
                         Ok(path) => {
@@ -1485,19 +1492,13 @@ async fn handle_message_create(
     // after removing this bot's mention) takes no permit until its sender has
     // passed the channel lookup and access check below, then takes one from
     // the decision pool and is answered before any attachment is touched.
-    // Everything else takes an ordinary permit first, as before.
+    // Ordinary turns take a general permit after checking their route.
     let content = data["content"].as_str().unwrap_or("");
     let decision_text = strip_bot_mention(content, bot_id);
     let decision_shaped = crate::channel_decision_route::DiscordLane::for_message(&decision_text)
         == crate::channel_decision_route::DiscordLane::Decision;
     let permits = crate::channel_decision_route::current_discord_permits();
-    let mut _permit = if decision_shaped {
-        None
-    } else {
-        permits
-            .acquire(crate::channel_decision_route::DiscordLane::General)
-            .await
-    };
+    let mut _permit = None;
 
     let channel_id = data["channel_id"].as_str().unwrap_or("");
     let guild_id = match data.get("guild_id") {
@@ -1520,18 +1521,59 @@ async fn handle_message_create(
     };
     // The authoritative lookup precedes the fresh SQL read and all session,
     // command, attachment and auto-thread mutations for this inbound turn.
-    let Ok(user_access_policy) = crate::decision_notify::read_trusted_channel_access(
+    let access_scope = crate::decision_notify::DecisionAccessScope {
+        channel_id: (!guild_id.is_empty()).then_some(channel_id),
+        guild_id: (!guild_id.is_empty()).then_some(guild_id),
+        session_id: Some(current_session_id),
+    };
+    let mut status_parent = None;
+    let user_access_policy = match crate::decision_notify::read_trusted_channel_access(
         ctx,
         &decision_context,
-        crate::decision_notify::DecisionAccessScope {
-            channel_id: (!guild_id.is_empty()).then_some(channel_id),
-            guild_id: (!guild_id.is_empty()).then_some(guild_id),
-            session_id: Some(current_session_id),
-        },
+        access_scope,
     )
     .await
-    else {
-        return;
+    {
+        Ok(policy) => policy,
+        Err(_) if !decision_shaped && current_channel.is_thread => {
+            let Some(parent) = current_channel.context_group.as_deref() else {
+                return;
+            };
+            let Some(route) =
+                crate::channel_routes::admit(ctx, "discord", app_id, current_session_id, author_id)
+                    .await
+            else {
+                return;
+            };
+            if !crate::channel_routes::discord_threads::verified_source(
+                &ctx.home_dir,
+                &route,
+                parent,
+                guild_id,
+            ) {
+                return;
+            }
+            let Ok(mut policy) = crate::decision_notify::read_trusted_channel_access(
+                ctx,
+                &decision_context,
+                crate::decision_notify::DecisionAccessScope {
+                    channel_id: Some(parent),
+                    ..access_scope
+                },
+            )
+            .await
+            else {
+                return;
+            };
+            inherit_discord_parent_access(
+                &mut policy,
+                &format!("discord:{parent}"),
+                current_session_id,
+            );
+            status_parent = Some(parent.to_owned());
+            policy
+        }
+        Err(_) => return,
     };
     if user_access_policy
         .blocked
@@ -1547,7 +1589,7 @@ async fn handle_message_create(
     let author_name = author
         .and_then(|a| a["username"].as_str())
         .unwrap_or("someone");
-    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(ctx, current_channel.context_group.is_some(), "discord", scope_id, current_channel.context_group.as_deref().unwrap_or(""), is_thread.then_some(channel_id), message_id, user_id, author_name, if content.is_empty() { "[附件]" } else { content }).await;
+
 
     if decision_shaped {
         let scope = crate::decision_notify::DecisionAccessScope {
@@ -1600,11 +1642,6 @@ async fn handle_message_create(
     if content.is_empty() && !has_attachments {
         return;
     }
-
-    // W2-7: cache channel->guild before any filtering below returns early —
-    // maximizes the chance the mapping is already known by the time a
-    // same-channel `/goal` command or approval fan-out needs it.
-    record_channel_guild(&ctx.home_dir, channel_id, guild_id);
 
     // Check if bot is mentioned
     let mentions = data["mentions"].as_array();
@@ -1702,15 +1739,63 @@ async fn handle_message_create(
         }
     }
 
+    let admission = crate::channel_routes::admit(ctx, "discord", app_id, current_session_id, user_id).await
+        .map(|route| route.with_provider_event(data["id"].as_str().map(str::to_owned)));
+    let mut reserved_owner_text = false;
+    if let Some(route) = &admission
+        && let Some(direct) = crate::channel_reply::route_request::decide(
+            ctx, route, current_session_id, &gate_text, agent_name,
+        ).await
+    {
+        // Owner answers are data. Defer only a pending answer on a provider-
+        // verified private surface, without accepting media or quoted history.
+        reserved_owner_text = guild_id.is_empty()
+            && matches!(crate::owner_ask::chat::reserves_decision_text(&ctx.home_dir, &decision_context), Ok(true))
+            && discord_private_mail_chat(http, token, channel_id).await;
+        if !reserved_owner_text {
+            let reply = crate::channel_reply::route_request::reply(
+                ctx, route, current_session_id, user_id, direct,
+            ).await;
+            if !reply.text.is_empty() {
+                let _ = crate::channel_routes::transport(Some(&reply), send_discord_message(
+                    http, token, channel_id, json!({"content": reply.text, "allowed_mentions": {"parse": []}}),
+                )).await;
+            }
+            return;
+        }
+    }
+    let has_attachments = has_attachments && !reserved_owner_text;
+    let admission = admission.filter(|route| agent_name.is_none_or(|selected| selected == route.agent()));
+    if admission.is_none() && !crate::channel_routes::control(&gate_text) {
+        if !app_id.is_empty() && (guild_id.is_empty() || bot_mentioned || replied_to_bot)
+            && crate::trigger_route::allow_direct_reply("discord", current_session_id, user_id, crate::trigger_route::turn::ReplyKind::Refusal)
+        {
+            let _ = send_discord_message(http, token, channel_id, json!({"content": crate::channel_routes::SETUP_NOTICE})).await;
+        }
+        return;
+    }
+    if let Some(route) = &admission {
+        _permit = permits.acquire(crate::channel_decision_route::DiscordLane::General).await;
+        if !route.current(ctx).await { return; }
+        record_channel_guild(&ctx.home_dir, channel_id, guild_id);
+    }
+    let auto_thread = current_channel.can_start_thread
+        && settings.get_bool("discord", scope_id, keys::AUTO_THREAD, false).await;
+
+
     // Strip bot mention from content and append attachment info
     let stripped = strip_bot_mention(content, bot_id);
     let stripped = stripped.trim();
 
     // ── Quoted-reply context ──
-    let combined = match discord_reply_context(data, bot_id) {
-        Some(quote_block) if stripped.is_empty() => quote_block,
-        Some(quote_block) => format!("{quote_block}\n{stripped}"),
-        None => stripped.to_string(),
+    let combined = if reserved_owner_text {
+        stripped.to_string()
+    } else {
+        match discord_reply_context(data, bot_id) {
+            Some(quote_block) if stripped.is_empty() => quote_block,
+            Some(quote_block) => format!("{quote_block}\n{stripped}"),
+            None => stripped.to_string(),
+        }
     };
 
     // Commands act on the incoming conversation and never create a thread.
@@ -1718,23 +1803,8 @@ async fn handle_message_create(
     // channel and thread bindings can select different employees.
     let command_with_files = has_attachments
         && crate::chat_commands::parse_command(combined.trim(), None).is_some();
-    let combined = if command_with_files {
-        match agent_selection::explicit_agent(ctx, agent_name, guild_id).await {
-            Ok(selected) => {
-                match prepare_discord_attachments(data, token, ctx, agent_name,
-                    selected.as_deref(), current_session_id, user_id,
-                    stripped, &combined, &user_access_policy).await {
-                    Ok(text) => text,
-                    Err(reply) => {
-                        let _ = send_discord_message(http, token, channel_id, json!({ "content": reply })).await;
-                        return;
-                    }
-                }
-            }
-            // No download; preserve the existing command intercept's answer.
-            Err(()) => combined,
-        }
-    } else { combined };
+    // Control commands consume their original text without downloading files.
+    let combined = if command_with_files { stripped.to_string() } else { combined };
     let clean_content = combined.trim();
     if clean_content.is_empty() && !has_attachments {
         return;
@@ -1745,12 +1815,6 @@ async fn handle_message_create(
         truncate_bytes(&duduclaw_security::credential_detect::mask(&clean_content), 80)
     );
 
-    // ── Auto-thread ──
-    // Default to true in guilds so conversations are organized into threads
-    let auto_thread_default = !guild_id.is_empty();
-    let auto_thread = settings
-        .get_bool("discord", scope_id, keys::AUTO_THREAD, auto_thread_default)
-        .await;
     if discord_bound_text(clean_content) {
         if let Some(outcome) = crate::decision_notify::route_trusted_decision_fastlane_with_scope(
             ctx,
@@ -1788,52 +1852,14 @@ async fn handle_message_create(
     if crate::chat_commands::is_command(clean_content) {
         if let Some(cmd) = crate::chat_commands::parse_command(clean_content, None) {
             let session_id = current_session_id;
-            // Auto-thread mode: session-scoped commands issued in a MAIN
-            // channel target `discord:{channel_id}` while the conversations
-            // live in `discord:thread:{tid}` — an empty result there is just
-            // confusing, so guide the user into the thread instead.
-            // (In-thread behavior unchanged; stateless commands still work.)
-            if !is_thread
-                && auto_thread
-                && !guild_id.is_empty()
-                && matches!(
-                    cmd,
-                    crate::chat_commands::ChatCommand::Undo(_)
-                        | crate::chat_commands::ChatCommand::Rollback
-                        | crate::chat_commands::ChatCommand::Handoff(_)
-                        | crate::chat_commands::ChatCommand::New
-                        | crate::chat_commands::ChatCommand::Compact
-                )
-                && ctx
-                    .session_manager
-                    .get_messages(&session_id)
-                    .await
-                    .map(|m| m.is_empty())
-                    .unwrap_or(true)
-            {
-                let _ = send_discord_message(
-                    http,
-                    token,
-                    channel_id,
-                    json!({ "content": "此頻道的對話都在各自的對話串內進行，請在對話串內使用此指令。" }),
-                )
-                .await;
+            if auto_thread && admission.is_some() && discord_thread_command(&cmd) {
+                let _ = send_discord_message(http, token, channel_id,
+                    json!({"content":"請在已開通的對話串內執行這個指令。"})).await;
                 return;
             }
-            let explicit = match agent_selection::explicit_agent(ctx, agent_name, guild_id).await {
-                Ok(selected) => selected,
-                Err(()) => {
-                    let _ = send_discord_message(http, token, channel_id, json!({"content":crate::channel_reply::SELECTED_AGENT_UNAVAILABLE})).await;
-                    return;
-                }
-            };
-            let agent_id = match agent_selection::command_agent(ctx, explicit.as_deref(), session_id, user_id).await {
-                Ok(name) => name,
-                Err(()) => {
-                    let _ = send_discord_message(http, token, channel_id, json!({"content":crate::channel_reply::SELECTED_AGENT_UNAVAILABLE})).await;
-                    return;
-                }
-            };
+
+            let agent_id = admission.as_ref().map(|route| route.agent()).unwrap_or_default();
+            if let Some(route) = &admission && !route.allows_session(ctx, session_id).await { return; }
             // A guild channel/thread is shared by its members: only a
             // verified Admin/Manager may clear it (DMs reset as before).
             if let Some(refusal) = crate::chat_commands::shared_reset_refusal(
@@ -1846,6 +1872,18 @@ async fn handle_message_create(
                 let _ = send_discord_message(http, token, channel_id, json!({ "content": refusal })).await;
                 return;
             }
+            if matches!(cmd, crate::chat_commands::ChatCommand::New) {
+                let Some(admission) = admission else { return; };
+                let reset = Arc::new(RoutedInteraction {
+                    ctx: ctx.clone(),
+                    admission,
+                    access: StatusAccess::new(app_id, channel_id, user_id, guild_id, status_parent),
+                    session: session_id.to_owned(),
+                    shared: !guild_id.is_empty(),
+                });
+                Box::pin(reset.reset_message(http, token)).await;
+                return;
+            }
             // Real per-channel admin status (fail-closed) — never hardcoded.
             let is_admin =
                 crate::channel_reply::is_channel_admin(ctx, "discord", &[user_id, &session_id])
@@ -1856,7 +1894,7 @@ async fn handle_message_create(
                 sender: user_id, text: clean_content, shared: !guild_id.is_empty(),
             };
             if let Some(refusal) = crate::chat_commands::command_entry_refusal(
-                &cmd, ctx, &origin, &agent_id,
+                &cmd, ctx, &origin, agent_id,
             ).await {
                 if !refusal.is_empty() {
                     let _ = send_discord_message(http, token, channel_id, json!({ "content": refusal })).await;
@@ -1867,7 +1905,7 @@ async fn handle_message_create(
                 &cmd,
                 ctx,
                 &session_id,
-                &agent_id,
+                agent_id,
                 is_admin,
                 &caller,
             )
@@ -1878,65 +1916,54 @@ async fn handle_message_create(
         }
     }
 
-    // Select once after the existing sender gates, before any thread is made.
-    // Unspecified stays None so the shared default + trigger route still runs.
-    let effective_agent = match agent_selection::explicit_agent(ctx, agent_name, guild_id).await {
-        Ok(selected) => selected,
-        Err(()) => {
-            let _ = send_discord_message(http, token, channel_id, json!({"content":crate::channel_reply::SELECTED_AGENT_UNAVAILABLE})).await;
-            return;
-        }
-    };
-
-    // A media-only message has no local file reference yet. Use a temporary
-    // nonempty title; after admission/download restore the usual final title.
-    let thread_seed = if clean_content.is_empty() { "附件" } else { clean_content };
-    let initial_thread_name = discord_thread_name(thread_seed);
-    // Track whether we created a new thread (for guide message later)
+    let parent_admission = admission.clone();
+    let mut admission = admission;
+    let mut user_access_policy = user_access_policy;
+    let mut session_id = current_session_id.clone();
+    let mut reply_channel_id = channel_id.to_string();
     let mut created_thread = false;
-    let reply_channel_id = if auto_thread && !is_thread && !guild_id.is_empty() {
-        // Create a thread from this message
-        // 通道→行為「討論串自動封存時間」 (per guild, else global; v1.68.0).
-        let archive_minutes = thread_archive_minutes(
-            &settings
-                .get_with_fallback("discord", scope_id, keys::THREAD_ARCHIVE_MINUTES, "1440")
-                .await,
-        );
-        match create_thread(
-            http,
-            token,
-            channel_id,
-            message_id,
-            thread_seed,
-            archive_minutes,
-        )
-        .await
+    if auto_thread {
+        let Some(parent) = parent_admission.as_ref() else { return; };
         {
-            Some(thread_id) => {
-                created_thread = true;
-                thread_id
-            }
-            None => channel_id.to_string(), // Fallback to main channel
+            let registry = ctx.registry.read().await;
+            if crate::entry_gate::resolve_and_check(&ctx.home_dir, &registry, parent.agent()).is_err() { return; }
         }
-    } else {
-        channel_id.to_string()
-    };
-
-    // A successful server-created thread has a new identity; otherwise the
-    // inbound identity is reused byte-for-byte by the normal dispatch.
-    let session_id = if created_thread {
-        format!("discord:thread:{reply_channel_id}")
-    } else {
-        current_session_id.clone()
-    };
-
-    let combined = if has_attachments && !command_with_files {
-        match prepare_discord_attachments(data, token, ctx, agent_name,
-            effective_agent.as_deref(), &session_id, user_id,
-            stripped, clean_content, &user_access_policy).await {
+        if has_attachments && !command_with_files
+            && !matches!(crate::channel_reply::attachment_gate::check_with_route(
+                ctx, current_session_id, current_session_id, user_id, clean_content,
+                Some(parent.agent()), Some(&user_access_policy), Some(parent),
+            ).await, crate::channel_reply::attachment_gate::AttachmentEntry::Proceed)
+        { return; }
+        let Some((child_id, child_session, child, policy)) = open_authorized_message_thread(
+            ctx, http, token, app_id, bot_id, guild_id, channel_id, message_id, user_id,
+            agent_name, parent,
+        ).await else {
+            if parent.current(ctx).await && bot_mentioned
+                && crate::trigger_route::allow_direct_reply("discord", current_session_id, user_id, crate::trigger_route::turn::ReplyKind::Refusal)
+            {
+                let _ = send_discord_message(http, token, channel_id,
+                    json!({"content":"這則訊息的對話串尚未開通。請在已綁定的對話串內傳訊，或請管理員調整自動建串設定。"})).await;
+            }
+            return;
+        };
+        reply_channel_id = child_id;
+        session_id = child_session;
+        admission = Some(child);
+        user_access_policy = policy;
+        status_parent = Some(channel_id.to_owned());
+        created_thread = true;
+    }
+    let is_thread = is_thread || created_thread;
+    let effective_agent = admission.as_ref().map(|route| route.agent().to_owned());
+    let combined = if has_attachments && !command_with_files && admission.is_some() {
+        match prepare_discord_attachments(data, token, ctx, effective_agent.as_deref(),
+            effective_agent.as_deref(), &session_id, user_id, stripped, clean_content,
+            &user_access_policy, admission.as_ref()).await {
             Ok(text) => text,
             Err(reply) => {
-                let _ = send_discord_message(http, token, &reply_channel_id, json!({ "content": reply })).await;
+                if !reply.is_empty() {
+                    let _ = send_discord_message(http, token, &reply_channel_id, json!({ "content": reply })).await;
+                }
                 return;
             }
         }
@@ -1946,6 +1973,11 @@ async fn handle_message_create(
     // Dropping files also removes quoted context. An exempt command that
     // was hidden by that context now needs its command handler, rather than
     // entering the ordinary model pipeline after the earlier intercept.
+    let group_turn = crate::channel_reply::group_buffer::GroupTurn::capture(
+        ctx, current_channel.context_group.is_some() && crate::channel_routes::allows_adapter_effect(ctx, admission.as_ref(), &session_id, user_id, Some(&user_access_policy)).await, "discord", scope_id,
+        current_channel.context_group.as_deref().unwrap_or(""), is_thread.then_some(reply_channel_id.as_str()),
+        message_id, user_id, author_name, if content.is_empty() { "[附件]" } else { content },
+    ).await;
     if has_attachments && !command_with_files
         && let Some(cmd) = crate::chat_commands::parse_command(clean_content, None)
         && crate::entry_gate::command_is_exempt(&cmd)
@@ -1968,47 +2000,45 @@ async fn handle_message_create(
         }
         return;
     }
-    if created_thread && has_attachments {
-        let name = discord_thread_name(clean_content);
-        if name != initial_thread_name {
-            let url = format!("{DISCORD_API}/channels/{reply_channel_id}");
-            #[cfg(test)]
-            let url = crate::test_channel_provider::url(token, &url);
-            let renamed = http.patch(url).header("Authorization", format!("Bot {token}"))
-                .json(&json!({ "name": name })).send().await;
-            if !matches!(renamed, Ok(response) if response.status().is_success()) {
-                warn!("Discord: failed to restore the attachment thread title");
-            }
-        }
-    }
-
     #[cfg(test)]
     if ordinary_dispatch_probe::record_if_installed(token, &session_id) {
         return;
     }
+
+    let status_context = crate::approval::DecisionContext {
+        channel: "discord".into(),
+        account_id: app_id.into(),
+        conversation_id: reply_channel_id.clone(),
+        principal_id: user_id.into(),
+    };
+    let turn_status = crate::channel_routes::TurnStatus::new(
+        ctx.clone(), admission.clone(), &session_id, user_id,
+        Some(StatusAccess { context: status_context, guild: guild_id.to_owned(), parent: status_parent }),
+    ).await;
 
     // ── Typing indicator (RAII guard ensures cleanup on panic/early return) ──
     let typing_guard = {
         let typing_http = http.clone();
         let typing_token = token.to_string();
         let typing_channel = reply_channel_id.clone();
+        let typing_status = turn_status.clone();
         #[cfg(test)]
         let typing_home = ctx.home_dir.clone();
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let flag_clone = flag.clone();
         // F6fb item 9: helper tasks of a handler stop with the bot.
         let handle = crate::isolation_label_bots::spawn_scoped(async move {
+            if !typing_status.wait_until_bound().await {
+                return;
+            }
             let mut consecutive_failures = 0u32;
             while flag_clone.load(Ordering::Relaxed) {
                 let url = format!("{DISCORD_API}/channels/{typing_channel}/typing");
                 #[cfg(test)]
                 let url = routing_test_transport::url(&typing_home, &typing_token, &url);
-                match typing_http
-                    .post(&url)
-                    .header("Authorization", format!("Bot {typing_token}"))
-                    .send()
-                    .await
-                {
+                let request = typing_http.post(&url)
+                    .header("Authorization", format!("Bot {typing_token}"));
+                match typing_status.transport(async { request.send_authorized().await }).await {
                     Ok(resp) if resp.status().as_u16() == 429 => {
                         // Rate limited — back off and stop
                         warn!("Discord typing rate limited, stopping indicator");
@@ -2031,20 +2061,20 @@ async fn handle_message_create(
     };
 
     // ── Progress callback (edit-in-place to avoid flooding) ──
-    let progress_http = http.clone();
-    let progress_token = token.to_string();
-    let progress_channel = reply_channel_id.clone();
-    #[cfg(test)]
-    let progress_home = ctx.home_dir.clone();
     let last_progress = Arc::new(std::sync::Mutex::new(
         std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(60))
             .unwrap_or_else(std::time::Instant::now),
     ));
-    // Shared message ID so we can EDIT the same progress message instead of creating new ones
-    let progress_msg_id: Arc<std::sync::Mutex<Option<String>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let progress_msg_id_cb = progress_msg_id.clone();
+    let progress_tracker = Arc::new(DiscordProgressTracker::new(
+        http.clone(),
+        token.to_string(),
+        reply_channel_id.clone(),
+        #[cfg(test)]
+        ctx.home_dir.clone(),
+        turn_status.clone(),
+    ));
+    let progress_tracker_cb = progress_tracker.clone();
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
         // Allowlist (thinking display, 2026-10): Discord had no event filter
         // at all, so dashboard-only events (Step / ModelInfo) were posted as
@@ -2065,67 +2095,24 @@ async fn handle_message_create(
         drop(last);
 
         let msg_text = event.to_display();
-        let c = progress_http.clone();
-        let t = progress_token.clone();
-        let ch = progress_channel.clone();
-        let mid = progress_msg_id_cb.clone();
-        #[cfg(test)]
-        let home = progress_home.clone();
+        let tracker = progress_tracker_cb.clone();
         crate::isolation_label_bots::spawn_scoped(async move {
-            let existing_id = match mid.lock() {
-                Ok(g) => g.clone(),
-                Err(e) => e.into_inner().clone(),
-            };
-            if let Some(msg_id) = existing_id {
-                // Edit the existing progress message
-                let url = format!("{DISCORD_API}/channels/{ch}/messages/{msg_id}");
-                #[cfg(test)]
-                let url = routing_test_transport::url(&home, &t, &url);
-                let _ = c
-                    .patch(&url)
-                    .header("Authorization", format!("Bot {t}"))
-                    .json(&json!({ "content": msg_text }))
-                    .send()
-                    .await;
-            } else {
-                // Send the first progress message and save its ID
-                let url = format!("{DISCORD_API}/channels/{ch}/messages");
-                #[cfg(test)]
-                let url = routing_test_transport::url(&home, &t, &url);
-                let resp = c
-                    .post(&url)
-                    .header("Authorization", format!("Bot {t}"))
-                    .json(&json!({ "content": msg_text }))
-                    .send()
-                    .await;
-                if let Ok(r) = resp {
-                    if let Ok(body) = r.json::<serde_json::Value>().await {
-                        if let Some(id) = body["id"].as_str() {
-                            match mid.lock() {
-                                Ok(mut g) => *g = Some(id.to_string()),
-                                Err(e) => *e.into_inner() = Some(id.to_string()),
-                            };
-                        }
-                    }
-                }
-            }
+            tracker.update(msg_text).await;
         });
     });
-    let cleanup_http = http.clone();
-    let cleanup_token = token.to_string();
-    let cleanup_channel = reply_channel_id.clone();
-    #[cfg(test)]
-    let cleanup_home = ctx.home_dir.clone();
     // Thinking display: one editable status message (spoiler summary for
     // senders allowed to see it; mentions disabled).
     let thinking = crate::thinking::channel_presenter::ChannelThinking::new(
         "discord",
         !guild_id.is_empty(),
         crate::trigger_route::texts::lang_for(&ctx.home_dir),
-        Some(Arc::new(crate::thinking::channel_surfaces::DiscordStatus {
-            http: http.clone(),
-            token: token.to_string(),
-            channel_id: reply_channel_id.clone(),
+        Some(Arc::new(crate::thinking::channel_status::RoutedStatusSurface {
+            inner: crate::thinking::channel_surfaces::DiscordStatus {
+                http: http.clone(),
+                token: token.to_string(),
+                channel_id: reply_channel_id.clone(),
+            },
+            turn: turn_status.clone(),
         })),
     );
     let on_progress = thinking.wrap(on_progress);
@@ -2151,14 +2138,14 @@ async fn handle_message_create(
             .with_chat_type(private_mail_chat.then_some("1"))
             .with_user_access_policy(user_access_policy)
             .with_decision_access_scope(crate::decision_notify::DecisionAccessScope {
-                channel_id: (!guild_id.is_empty()).then_some(channel_id),
+                channel_id: (!guild_id.is_empty()).then_some(reply_channel_id.as_str()),
                 guild_id: (!guild_id.is_empty()).then_some(guild_id),
                 session_id: Some(&session_id),
             })
     });
-    let guarded = crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(
+    let guarded = turn_status.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(
         private_mail_chat.then(|| crate::ccr_runtime::OneToOneAttestation::discord_dm(channel_id, user_id)).flatten(),
-        group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, user_id, false, thinking.scope(crate::approval::scope_trusted_reply(target, async {
+        group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, user_id, false, thinking.scope(crate::channel_routes::guarded(ctx, admission.as_ref(), app_id, crate::approval::scope_trusted_reply(target, async {
         if let Some(agent) = &effective_agent {
             build_guarded_reply_for_agent(
                 clean_content,
@@ -2179,7 +2166,7 @@ async fn handle_message_create(
             )
             .await
         }
-    })))))
+    })))))))
     .await;
     // Default routing may have selected a bound or explicitly called employee.
     // Attribute the reply to that actual selection instead of guessing main.
@@ -2187,6 +2174,9 @@ async fn handle_message_create(
 
     // Stop typing (explicit drop; also runs automatically on panic via Drop)
     drop(typing_guard);
+
+    // The interim message belongs to this completed turn.
+    progress_tracker.finish().await;
 
     // WP1.3: 📎DELIVER: outbound — upload any generated files to Discord and
     // strip the marker. Byte-identical no-op when no marker is present.
@@ -2247,7 +2237,7 @@ async fn handle_message_create(
     // 1. We just created a new thread (original message is in the parent channel)
     // 2. The reply target channel differs from the original message's channel
     //    (can happen when thread detection missed or gateway state is stale)
-    if !created_thread && reply_channel_id == channel_id {
+    if reply_channel_id == channel_id {
         if let Some(obj) = payloads.first_mut().and_then(|p| p.as_object_mut()) {
             obj.insert(
                 "message_reference".to_string(),
@@ -2267,8 +2257,9 @@ async fn handle_message_create(
     // consumed nonce degrades to the ordinary buttons; the text menu
     // embedded in `reply` still works fine on its own.
     let buttons = if crate::goal_intent::reply_has_confirmation_menu(&reply) {
-        crate::goal_intent::pending_button_nonce(&session_id)
-            .map(|nonce| channel_format::discord_gintent_buttons(&nonce, crate::trigger_route::texts::lang_for(&ctx.home_dir)))
+        admission.as_ref().and_then(|route| {
+            crate::goal_intent::discord_button_nonce(&route.session_id(), &turn_status)
+        }).map(|nonce| channel_format::discord_gintent_buttons(nonce, crate::trigger_route::texts::lang_for(&ctx.home_dir)))
             .unwrap_or_else(|| channel_format::discord_conversation_buttons(&session_id))
     } else {
         channel_format::discord_conversation_buttons(&session_id)
@@ -2277,34 +2268,14 @@ async fn handle_message_create(
         obj.insert("components".to_string(), json!([buttons]));
     }
 
-    // ── Delete progress message now that we have the real reply ──
-    let pmid_val = match progress_msg_id.lock() {
-        Ok(mut g) => g.take(),
-        Err(e) => e.into_inner().take(),
-    };
-    if let Some(pmid) = pmid_val {
-        let c = cleanup_http;
-        let t = cleanup_token;
-        let ch = cleanup_channel;
-        crate::isolation_label_bots::spawn_scoped(async move {
-            let url = format!("{DISCORD_API}/channels/{ch}/messages/{pmid}");
-            #[cfg(test)]
-            let url = routing_test_transport::url(&cleanup_home, &t, &url);
-            let _ = c
-                .delete(&url)
-                .header("Authorization", format!("Bot {t}"))
-                .send()
-                .await;
-        });
-    }
-
     // ── Send every message (long replies span several; nothing is dropped) ──
-    let delivery = group_turn.delivery(ctx, guarded.answered_by.as_ref(), (is_thread || created_thread).then_some(reply_channel_id.as_str()));
+    let delivery = group_turn.delivery(ctx, guarded.answered_by.as_ref(), is_thread.then_some(reply_channel_id.as_str()));
+    let mut sent = false;
     for payload in payloads {
         if !guarded.still_valid().await {
             return;
         }
-        if let Err(e) = delivery.scope(send_discord_message(http, token, &reply_channel_id, payload)).await {
+        if let Err(e) = delivery.scope(crate::channel_routes::transport(Some(&guarded), send_discord_message(http, token, &reply_channel_id, payload))).await {
             warn!(
                 channel_id = %e.channel_id,
                 status = ?e.status,
@@ -2325,56 +2296,199 @@ async fn handle_message_create(
             }
             break; // don't spam retries for the remaining chunks of one reply
         }
+        sent = true;
     }
 
 
     // ── Guide message in original channel when a new thread was created ──
     // Users may not notice the thread indicator on their message, so send a
     // brief pointer in the channel (as a reply) that auto-deletes after 30s.
-    if created_thread {
-        let guide_http = http.clone();
-        let guide_token = token.to_string();
-        let guide_channel = channel_id.to_string();
-        let guide_msg_id = message_id.to_string();
-        #[cfg(test)]
-        let guide_home = ctx.home_dir.clone();
+    if created_thread && sent && guarded.still_valid().await
+        && let Some(parent) = parent_admission
+    {
+        let authority = duduclaw_mcp_boundary::io_authority::capture();
+        let access = Arc::new(RoutedInteraction {
+            ctx: ctx.clone(),
+            admission: parent,
+            access: StatusAccess::new(app_id, channel_id, user_id, guild_id, None),
+            session: current_session_id.to_owned(),
+            shared: true,
+        });
+        let http = http.clone();
+        let token = token.to_owned();
+        let message_id = message_id.to_owned();
         crate::isolation_label_bots::spawn_scoped(async move {
-            let guide = json!({
-                "content": "💬 已在對話串中回覆 ↓",
-                "message_reference": {
-                    "message_id": guide_msg_id,
-                    "channel_id": guide_channel,
-                    "fail_if_not_exists": false,
-                },
-            });
-            let url = format!("{DISCORD_API}/channels/{guide_channel}/messages");
-            #[cfg(test)]
-            let url = routing_test_transport::url(&guide_home, &guide_token, &url);
-            let resp = guide_http
-                .post(&url)
-                .header("Authorization", format!("Bot {guide_token}"))
-                .json(&guide)
-                .send()
+            authority
+                .scope(send_thread_guide(&http, &token, access, &message_id))
                 .await;
-            // Auto-delete the guide message after 30 seconds to keep channel clean
-            if let Ok(r) = resp {
-                if let Ok(body) = r.json::<serde_json::Value>().await {
-                    if let Some(mid) = body["id"].as_str() {
-                        let mid = mid.to_string();
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                        let url = format!("{DISCORD_API}/channels/{guide_channel}/messages/{mid}");
-                        #[cfg(test)]
-                        let url = routing_test_transport::url(&guide_home, &guide_token, &url);
-                        let _ = guide_http
-                            .delete(&url)
-                            .header("Authorization", format!("Bot {guide_token}"))
-                            .send()
+        });
+    }
+}
+
+async fn send_thread_guide(
+    http: &reqwest::Client,
+    token: &str,
+    access: Arc<RoutedInteraction>,
+    message_id: &str,
+) {
+    let channel = &access.access.context.conversation_id;
+    let url = format!("{DISCORD_API}/channels/{channel}/messages");
+    #[cfg(test)]
+    let url = routing_test_transport::url(&access.ctx.home_dir, token, &url);
+    let request = http
+        .post(&url)
+        .header("Authorization", format!("Bot {token}"))
+        .json(&json!({
+            "content": "💬 已在對話串中回覆 ↓",
+            "message_reference": {
+                "message_id": message_id,
+                "channel_id": channel,
+                "fail_if_not_exists": false,
+            },
+        }));
+    let Some(id) =
+        crate::channel_routes::check_transport(access.clone(), post_discord_transient(request))
+            .await
+    else {
+        return;
+    };
+
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    let url = format!("{DISCORD_API}/channels/{channel}/messages/{id}");
+    #[cfg(test)]
+    let url = routing_test_transport::url(&access.ctx.home_dir, token, &url);
+    let request = http
+        .delete(&url)
+        .header("Authorization", format!("Bot {token}"));
+    let _ =
+        crate::channel_routes::check_transport(access, async { request.send_authorized().await })
+            .await;
+}
+
+#[derive(Default)]
+struct DiscordProgressState {
+    id: Option<String>,
+    finished: bool,
+}
+
+struct DiscordProgressTracker {
+    http: reqwest::Client,
+    token: String,
+    channel: String,
+    #[cfg(test)]
+    home: std::path::PathBuf,
+    status: Arc<crate::channel_routes::TurnStatus>,
+    finished: std::sync::atomic::AtomicBool,
+    state: tokio::sync::Mutex<DiscordProgressState>,
+}
+
+impl DiscordProgressTracker {
+    fn new(
+        http: reqwest::Client,
+        token: String,
+        channel: String,
+        #[cfg(test)] home: std::path::PathBuf,
+        status: Arc<crate::channel_routes::TurnStatus>,
+    ) -> Self {
+        Self {
+            http,
+            token,
+            channel,
+            #[cfg(test)]
+            home,
+            status,
+            finished: std::sync::atomic::AtomicBool::new(false),
+            state: tokio::sync::Mutex::new(DiscordProgressState::default()),
+        }
+    }
+
+    async fn update(&self, msg_text: String) {
+        let mut state = self.state.lock().await;
+        if state.finished || self.finished.load(Ordering::Acquire) {
+            return;
+        }
+        match state.id.as_deref() {
+            Some(msg_id) => {
+                let url = format!("{DISCORD_API}/channels/{}/messages/{msg_id}", self.channel);
+                #[cfg(test)]
+                let url = routing_test_transport::url(&self.home, &self.token, &url);
+                self.status
+                    .transport(async {
+                        let _ = self
+                            .http
+                            .patch(&url)
+                            .header("Authorization", format!("Bot {}", self.token))
+                            .json(&json!({ "content": msg_text }))
+                            .send_authorized()
                             .await;
+                    })
+                    .await;
+            }
+            None => {
+                let url = format!("{DISCORD_API}/channels/{}/messages", self.channel);
+                #[cfg(test)]
+                let url = routing_test_transport::url(&self.home, &self.token, &url);
+                let posted = self
+                    .status
+                    .transport(async {
+                        let request = self
+                            .http
+                            .post(&url)
+                            .header("Authorization", format!("Bot {}", self.token))
+                            .json(&json!({ "content": msg_text }));
+                        post_discord_transient(request).await
+                    })
+                    .await;
+                if let Some(id) = posted {
+                    if self.finished.load(Ordering::Acquire) {
+                        self.delete_message(&id).await;
+                    } else {
+                        state.id = Some(id);
                     }
                 }
             }
-        });
+        }
     }
+
+    async fn finish(&self) {
+        self.finished.store(true, Ordering::Release);
+        let pmid = {
+            let mut state = self.state.lock().await;
+            state.finished = true;
+            state.id.take()
+        };
+        if let Some(pmid) = pmid {
+            self.delete_message(&pmid).await;
+        }
+    }
+
+    async fn delete_message(&self, msg_id: &str) {
+        let url = format!("{DISCORD_API}/channels/{}/messages/{msg_id}", self.channel);
+        #[cfg(test)]
+        let url = routing_test_transport::url(&self.home, &self.token, &url);
+        let _ = self
+            .status
+            .cleanup(async {
+                self.http
+                    .delete(&url)
+                    .header("Authorization", format!("Bot {}", self.token))
+                    .send_authorized()
+                    .await
+            })
+            .await;
+    }
+}
+
+async fn post_discord_transient(request: reqwest::RequestBuilder) -> Option<String> {
+    let response = request.send_authorized().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    body["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(str::to_owned)
 }
 
 /// Strip `<@BOT_ID>` mentions from message content.
@@ -2407,6 +2521,514 @@ fn discord_thread_name(content: &str) -> String {
     } else {
         name
     }
+}
+
+fn discord_thread_command(command: &crate::chat_commands::ChatCommand) -> bool {
+    use crate::chat_commands::ChatCommand;
+    matches!(command, ChatCommand::Undo(_) | ChatCommand::Rollback | ChatCommand::Handoff(_)
+        | ChatCommand::New | ChatCommand::Compact | ChatCommand::Usage)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rm246_discord_child_creation_requires_exact_parent_actor_and_verified_child() {
+    let (home, ctx, _runtime, _calls) = crate::channel_reply::entry_gate_test_helpers::owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+    let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+    let user = db.create_user("discord@example.test", "Synthetic", "Synthetic-234567", duduclaw_auth::UserRole::Employee).unwrap();
+    db.bind_agent(&user.id, "worker", duduclaw_auth::AccessLevel::Operator).unwrap();
+    db.bind_channel_identity(&user.id, "discord", "42", true).unwrap();
+    ctx.channel_settings.set("discord", "500", keys::AUTO_THREAD, "true").await.unwrap();
+    let parent = ("discord", "app", "discord:100", "42", user.id.as_str(), "worker");
+    let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "discord-parent", &[parent]);
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+    let live = crate::channel_routes::admit(&ctx, "discord", "app", "discord:100", "42")
+        .await
+        .unwrap();
+    let api = crate::test_channel_provider::TestChannelProvider::start().await;
+    let http = reqwest::Client::new();
+    let open = |message| open_authorized_message_thread(&ctx, &http, &api.token, "app", "bot", "500", "100", message, "42", None, &live);
+    assert!(crate::channel_routes::admit(&ctx, "discord", "app", "discord:thread:200", "42").await.is_none());
+    ctx.channel_settings.set("discord", "500", keys::AUTO_THREAD, "false").await.unwrap();
+    assert!(open("200").await.is_none());
+    ctx.channel_settings.set("discord", "500", keys::AUTO_THREAD, "true").await.unwrap();
+    assert!(api.requests().is_empty());
+    api.enqueue_response("/channels/201", json!({"__status":404}));
+    api.enqueue_response("/channels/100/messages/201/threads", json!({"id":"201"}));
+    api.enqueue_response(
+        "/channels/201",
+        json!({"id":"201","guild_id":"500","type":11,"parent_id":"999"}),
+    );
+    assert!(open("201").await.is_none());
+    assert!(open("201").await.is_none());
+    assert!(
+        crate::channel_routes::admit(&ctx, "discord", "app", "discord:thread:201", "42")
+            .await
+            .is_none()
+    );
+    api.enqueue_response("/channels/200", json!({"__status":404}));
+    api.enqueue_response("/channels/100/messages/200/threads", json!({"id":"200"}));
+    api.enqueue_response("/channels/200", json!({"id":"200","guild_id":"500","type":11,"parent_id":"100"}));
+    let (id, session, admitted, _) = open("200").await.unwrap();
+    assert_eq!((id.as_str(), session.as_str()), ("200", "discord:thread:200"));
+    assert!(crate::channel_routes::admit(&ctx, "discord", "app", &session, "43").await.is_none());
+    assert!(admitted.matches("discord", "app", &session, "42"));
+    let (plan, digest) = crate::channel_routes::fixture_plan(home.path(), "discord-revoked", &[]);
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+    assert!(!admitted.current(&ctx).await);
+    assert!(
+        crate::channel_routes::admit(&ctx, "discord", "app", &session, "42")
+            .await
+            .is_none()
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rm246_discord_compensation_archives_only_the_verified_thread() {
+    let api = crate::test_channel_provider::TestChannelProvider::start().await;
+    let http = reqwest::Client::new();
+    api.enqueue_response("/channels/123", json!({"id":"123","guild_id":"456","type":11,"parent_id":"999","owner_id":"bot","name":"synthetic-thread"}));
+    assert!(!compensate_discord_thread(&http, &api.token, "123", "456", "789", "bot", "synthetic-thread").await);
+    assert_eq!(api.requests().len(), 1);
+    api.enqueue_response("/channels/123", json!({"id":"123","guild_id":"456","type":11,"parent_id":"789","owner_id":"bot","name":"synthetic-thread"}));
+    api.enqueue_response("/channels/123", json!({"id":"123","thread_metadata":{"archived":true}}));
+    assert!(compensate_discord_thread(&http, &api.token, "123", "456", "789", "bot", "synthetic-thread").await);
+    let requests = api.requests();
+    let archived = requests.iter().filter(|request| request.method == "PATCH").collect::<Vec<_>>();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].body["archived"], true);
+}
+
+#[derive(Clone)]
+pub(crate) struct StatusAccess {
+    context: crate::approval::DecisionContext,
+    guild: String,
+    parent: Option<String>,
+}
+
+impl StatusAccess {
+    pub(crate) fn new(app: &str, channel: &str, sender: &str, guild: &str, parent: Option<String>) -> Self {
+        Self {
+            context: crate::approval::DecisionContext {
+                channel: "discord".into(),
+                account_id: app.into(),
+                conversation_id: channel.into(),
+                principal_id: sender.into(),
+            },
+            guild: guild.into(),
+            parent,
+        }
+    }
+
+    pub(crate) fn goal_source(&self) -> (&str, Option<&str>) {
+        (&self.context.conversation_id, (!self.guild.is_empty()).then_some(self.guild.as_str()))
+    }
+
+    pub(crate) async fn read(
+        &self,
+        ctx: &ReplyContext,
+        route: &crate::channel_routes::InboundRoute,
+        session: &str,
+    ) -> Option<crate::channel_reply::UserAccessPolicy> {
+        self.read_snapshot(ctx, route, session).await.map(|(policy, _)| policy)
+    }
+
+    async fn read_snapshot(
+        &self,
+        ctx: &ReplyContext,
+        route: &crate::channel_routes::InboundRoute,
+        session: &str,
+    ) -> Option<(
+        crate::channel_reply::UserAccessPolicy,
+        crate::decision_notify::ChannelAccessSnapshot,
+    )> {
+        let guild = (!self.guild.is_empty()).then_some(self.guild.as_str());
+        let channel = self.parent.as_deref().unwrap_or(self.context.conversation_id.as_str());
+        let scope = crate::decision_notify::DecisionAccessScope {
+            channel_id: guild.map(|_| channel),
+            guild_id: guild,
+            session_id: Some(session),
+        };
+        let (mut policy, rows) = crate::decision_notify::read_trusted_channel_access_snapshot(
+            ctx, &self.context, scope,
+        ).await.ok()?;
+        if let Some(parent) = &self.parent {
+            if !crate::channel_routes::discord_threads::verified_source(
+                &ctx.home_dir, route, parent, &self.guild,
+            ) {
+                return None;
+            }
+            let parent_session = format!("discord:{parent}");
+            if crate::channel_reply::check_command_access_with_policy(
+                ctx, &parent_session, &self.context.principal_id, "", &policy,
+            ).await.is_some() {
+                return None;
+            }
+            inherit_discord_parent_access(&mut policy, &parent_session, session);
+        }
+        Some((policy, rows))
+    }
+}
+
+/// Application commands and component presses use the same exact provider
+/// subject. These controls do not open a conversation or start a model.
+struct RoutedInteraction {
+    ctx: Arc<ReplyContext>,
+    admission: crate::channel_routes::InboundRoute,
+    access: StatusAccess,
+    session: String,
+    shared: bool,
+}
+
+impl RoutedInteraction {
+    async fn admit(
+        ctx: &Arc<ReplyContext>,
+        mut access: StatusAccess,
+        session: String,
+        dedicated: Option<&str>,
+        shared: bool,
+    ) -> Option<Arc<Self>> {
+        let admission = crate::channel_routes::admit(
+            ctx, "discord", &access.context.account_id, &session, &access.context.principal_id,
+        ).await?;
+        if dedicated.is_some_and(|agent| agent != admission.agent()) {
+            return None;
+        }
+        access.parent = access.parent.filter(|parent| {
+            crate::channel_routes::discord_threads::verified_source(
+                &ctx.home_dir, &admission, parent, &access.guild,
+            )
+        });
+        // Use the child policy first. A ready, verified thread can also use
+        // its parent's authorized access without changing its route target.
+        let parent = access.parent.take();
+        if access.read(ctx, &admission, &session).await.is_none() {
+            access.parent = parent;
+        }
+        Some(Arc::new(Self { ctx: ctx.clone(), admission, access, session, shared }))
+    }
+
+    fn reset_role_refused(&self) -> bool {
+        self.shared && crate::decision_notify::bound_shared_reset_refused(
+            &self.ctx.home_dir, "discord", &self.access.context.principal_id,
+        )
+    }
+
+    /// Ordinary /new uses the route already admitted for MESSAGE_CREATE.
+    async fn reset_message(self: Arc<Self>, http: &reqwest::Client, token: &str) {
+        let home = &self.ctx.home_dir;
+        let sender = &self.access.context.principal_id;
+        if !self.admission.matches("discord", &self.access.context.account_id, &self.session, sender)
+            || self.reset_role_refused()
+        {
+            return;
+        }
+        let exact_session = self.admission.session_id();
+        let owner = self.admission.owner_digest();
+        let generation = {
+            let conn = self.ctx.session_manager.acquire().await;
+            crate::session_origin::store::inbound_identity(&conn, &exact_session).ok().flatten()
+                .filter(|(agent, _, digest)| {
+                    agent == self.admission.agent() && digest.as_deref() == Some(owner.as_str())
+                })
+                .map(|(_, generation, _)| generation)
+        };
+        let Some(generation) = generation else { return; };
+        let Some((policy, rows)) = self.access.read_snapshot(
+            &self.ctx, &self.admission, &self.session,
+        ).await else { return; };
+        if crate::channel_reply::check_command_access_with_policy(
+            &self.ctx, &self.session, sender, "", &policy,
+        ).await.is_some() {
+            return;
+        }
+        let takeover = crate::session::routed_takeover::ordinary_delivery_lease(
+            home, self.admission.clone(),
+        ).await;
+        if !takeover.still_valid().await {
+            return;
+        }
+        let change = self.ctx.session_manager.clear_routed_history(
+            home, &self.admission, &exact_session, false, false,
+            || {
+                duduclaw_mcp_boundary::io_authority::verify_before_io()
+                    .map_err(|error| error.to_string())?;
+                // The session transaction reserves the same database that
+                // holds the current room ACL and the takeover state.
+                let conn = crate::session_origin::store::open_existing_sessions(
+                    home, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                let scope = if self.shared { self.access.guild.as_str() } else { "global" };
+                let mut statement = conn.prepare(
+                    "SELECT scope_id,key,value FROM channel_settings WHERE channel_type='discord'
+                     AND scope_id IN ('global',?1) ORDER BY scope_id,key",
+                ).map_err(|error| error.to_string())?;
+                let live_rows = statement.query_map([scope], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                }).map_err(|error| error.to_string())?
+                    .collect::<rusqlite::Result<Vec<_>>>().map_err(|error| error.to_string())?;
+                let same_generation = crate::session_origin::store::inbound_identity(&conn, &exact_session)
+                    .map_err(|error| error.to_string())?
+                    .is_some_and(|(agent, epoch, digest)| {
+                        agent == self.admission.agent() && epoch == generation
+                            && digest.as_deref() == Some(owner.as_str())
+                    });
+                if live_rows != rows || !same_generation || self.reset_role_refused()
+                    || !crate::session::routed_takeover::ordinary_delivery_allowed(home, &self.admission)
+                {
+                    return Err("Discord /new authorization changed".into());
+                }
+                Ok(())
+            },
+        ).await;
+        if !matches!(change, Ok(Ok(crate::session::RoutedHistoryChange::Cleared))) {
+            return;
+        }
+        self.ctx.voice_failure_notices.lock().await.remove(&exact_session);
+        let check = Arc::new(MessageResetReply { reset: self.clone(), takeover, exact_session });
+        let _ = crate::channel_routes::check_transport(check, send_discord_message(
+            http, token, &self.access.context.conversation_id,
+            json!({ "content": "✅ Session cleared. Starting fresh!" }),
+        )).await;
+    }
+
+    async fn reset(&self, payload: &str) -> Option<&'static str> {
+        use crate::channel_routes::LiveTransportCheck;
+
+        // Older buttons carry a session hint. It can only narrow the
+        // interaction's authenticated room; the writer always uses the route.
+        if !payload.is_empty() && !self.admission.covers_session(payload) {
+            return None;
+        }
+        if !self.valid().await {
+            return None;
+        }
+        if self.reset_role_refused() {
+            return Some(crate::chat_commands::GROUP_RESET_REFUSED);
+        }
+        let session = self.admission.session_id();
+        let change = self.ctx.session_manager.clear_routed_history(
+            &self.ctx.home_dir, &self.admission, &session, false, false,
+            || {
+                duduclaw_mcp_boundary::io_authority::verify_before_io()
+                    .map_err(|error| error.to_string())?;
+                if self.reset_role_refused() {
+                    return Err(crate::chat_commands::GROUP_RESET_REFUSED.into());
+                }
+                Ok(())
+            },
+        ).await;
+        if !matches!(change, Ok(Ok(crate::session::RoutedHistoryChange::Cleared))) {
+            return None;
+        }
+        self.ctx.voice_failure_notices.lock().await.remove(&session);
+        Some("✅ 已開啟新的對話")
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for RoutedInteraction {
+    async fn valid(&self) -> bool {
+        let Some(policy) = self.access.read(&self.ctx, &self.admission, &self.session).await else {
+            return false;
+        };
+        self.admission.current(&self.ctx).await
+            && self.admission.matches_reply_session(&self.session, &self.access.context.principal_id)
+            && crate::channel_reply::check_command_access_with_policy(
+                &self.ctx, &self.session, &self.access.context.principal_id, "", &policy,
+            ).await.is_none()
+    }
+}
+
+struct MessageResetReply {
+    reset: Arc<RoutedInteraction>,
+    takeover: duduclaw_llm::CcrDeliveryGuards,
+    exact_session: String,
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for MessageResetReply {
+    async fn valid(&self) -> bool {
+        if !crate::channel_routes::LiveTransportCheck::valid(self.reset.as_ref()).await || self.reset.reset_role_refused() || !self.takeover.still_valid().await {
+            return false;
+        }
+        let conn = self.reset.ctx.session_manager.acquire().await;
+        // A reopened generation must not receive the old command's reply.
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [&self.exact_session],
+            |row| row.get::<_, bool>(0)).is_ok_and(|exists| !exists)
+    }
+}
+
+fn inherit_discord_parent_access(
+    policy: &mut crate::channel_reply::UserAccessPolicy,
+    parent: &str,
+    child: &str,
+) {
+    if let Some(allowed) = &mut policy.allowed
+        && allowed.iter().any(|entry| entry == parent)
+    {
+        allowed.push(child.to_owned());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_authorized_message_thread(
+    ctx: &ReplyContext, http: &reqwest::Client, token: &str, app: &str, bot: &str, guild: &str,
+    parent_id: &str, message_id: &str, actor: &str, dedicated: Option<&str>,
+    parent: &crate::channel_routes::InboundRoute,
+) -> Option<(String, String, crate::channel_routes::InboundRoute, crate::channel_reply::UserAccessPolicy)> {
+    // Discord's Start Thread from Message creates a child with the source
+    // message ID. Only this message can inherit this actor's parent grant.
+    if message_id.is_empty() || !message_id.bytes().all(|byte| byte.is_ascii_digit())
+        || guild.is_empty() || bot.is_empty()
+        || dedicated.is_some_and(|agent| parent.agent() != agent)
+        || !parent.matches("discord", app, &format!("discord:{parent_id}"), actor)
+    { return None; }
+    let planned = format!("discord:thread:{message_id}");
+    if crate::channel_routes::admit(ctx, "discord", app, &planned, actor).await
+        .is_some_and(|child| child.agent() != parent.agent()) { return None; }
+    let decision = crate::approval::DecisionContext { channel: "discord".into(), account_id: app.into(),
+        conversation_id: message_id.into(), principal_id: actor.into() };
+    let scope = crate::decision_notify::DecisionAccessScope {
+        channel_id: Some(message_id), guild_id: Some(guild), session_id: Some(&planned),
+    };
+    let parent_session = format!("discord:{parent_id}");
+    let parent_context = crate::approval::DecisionContext { conversation_id: parent_id.into(), ..decision.clone() };
+    let parent_scope = crate::decision_notify::DecisionAccessScope {
+        channel_id: Some(parent_id), guild_id: Some(guild), session_id: Some(&parent_session),
+    };
+    let allowed = || async {
+        let source =
+            crate::decision_notify::read_trusted_channel_access(ctx, &parent_context, parent_scope)
+                .await
+                .ok()?;
+        let mut child = crate::decision_notify::read_trusted_channel_access(
+            ctx,
+            &decision,
+            crate::decision_notify::DecisionAccessScope {
+                channel_id: Some(parent_id),
+                ..scope
+            },
+        )
+        .await
+        .ok()?;
+        inherit_discord_parent_access(&mut child, &parent_session, &planned);
+        if crate::channel_reply::check_user_access_gate_with_policy(
+            ctx, &planned, actor, "", &child,
+        )
+        .await
+        .is_some()
+            || crate::channel_reply::check_user_access_gate_with_policy(
+                ctx,
+                &parent_session,
+                actor,
+                "",
+                &source,
+            )
+            .await
+            .is_some()
+            || !ctx
+                .channel_settings
+                .get_bool("discord", guild, keys::AUTO_THREAD, false)
+                .await
+            || !parent.current(ctx).await
+        {
+            return None;
+        }
+        Some(child)
+    };
+    allowed().await?;
+    let minutes = thread_archive_minutes(
+        &ctx.channel_settings
+            .get_with_fallback("discord", guild, keys::THREAD_ARCHIVE_MINUTES, "1440")
+            .await,
+    );
+    // Provider retries can race old threads. Only an observed 404 before
+    // POST permits this operation to compensate the resulting resource.
+    if !matches!(discord_thread_probe(http, token, message_id).await, Some(None))
+        || allowed().await.is_none()
+    { return None; }
+    let receipts = &ctx.home_dir;
+    let title = format!("AI 對話 · {}", uuid::Uuid::new_v4().simple());
+    let operation =
+        crate::channel_routes::discord_threads::reserve(receipts, parent, guild, message_id, &title)
+            .ok()?;
+    let created = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        create_thread(http, token, parent_id, message_id, &title, minutes),
+    )
+    .await
+    .ok()
+    .flatten();
+    let verified = async {
+        let id = created.as_deref().filter(|id| *id == message_id)?;
+        let actual = discord_verified_message_identity(http, token, id, guild).await?;
+        if !actual.is_thread
+            || actual.session_id != planned
+            || actual.context_group.as_deref() != Some(parent_id)
+        {
+            return None;
+        }
+        allowed().await
+    }
+    .await;
+    if let Some(policy) = verified {
+        let published = crate::channel_routes::commit_local(receipts, parent, || {
+            crate::channel_routes::discord_threads::record(receipts, &operation, created.as_deref(), true)
+        });
+        if published.is_ok()
+            && let Some(child) = crate::channel_routes::admit(ctx, "discord", app, &planned, actor)
+                .await.filter(|route| parent.same_owner(route))
+            && parent.current(ctx).await && child.current(ctx).await
+        {
+            return Some((created?, planned, child.with_provider_event(Some(message_id.to_owned())), policy));
+        }
+    }
+    // Refuse local inheritance before attempting provider compensation.
+    let _ = crate::channel_routes::discord_threads::record(receipts, &operation, Some(message_id), false);
+    if (created.is_none() || created.as_deref() == Some(message_id))
+        && compensate_discord_thread(http, token, message_id, guild, parent_id, bot, &title).await
+    {
+        let _ = crate::channel_routes::discord_threads::record_compensated(receipts, &operation, message_id);
+    }
+    None
+}
+
+async fn discord_thread_probe(http: &reqwest::Client, token: &str, thread: &str) -> Option<Option<Value>> {
+    let url = format!("{DISCORD_API}/channels/{thread}");
+    #[cfg(test)]
+    let url = crate::test_channel_provider::url(token, &url);
+    let response = http.get(url).header("Authorization", format!("Bot {token}"))
+        .timeout(std::time::Duration::from_secs(2)).send().await.ok()?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND { return Some(None); }
+    Some(Some(response.error_for_status().ok()?.json().await.ok()?))
+}
+
+async fn compensate_discord_thread(
+    http: &reqwest::Client, token: &str, thread: &str, guild: &str, parent: &str, bot: &str, title: &str,
+) -> bool {
+    for _ in 0..2 {
+        let Some(Some(actual)) = discord_thread_probe(http, token, thread).await else { continue; };
+        if actual["id"].as_str() != Some(thread) || actual["guild_id"].as_str() != Some(guild)
+            || actual["parent_id"].as_str() != Some(parent) || actual["owner_id"].as_str() != Some(bot)
+            || actual["name"].as_str() != Some(title)
+            || actual["type"].as_u64().and_then(discord_thread_kind) != Some(true)
+        { return false; }
+        if actual.pointer("/thread_metadata/archived").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        let url = format!("{DISCORD_API}/channels/{thread}");
+        #[cfg(test)]
+        let url = crate::test_channel_provider::url(token, &url);
+        if let Ok(response) = http.patch(url).header("Authorization", format!("Bot {token}"))
+            .json(&json!({"archived": true})).timeout(std::time::Duration::from_secs(2)).send().await
+            && response.status().is_success()
+            && let Ok(body) = response.json::<Value>().await
+            && body["id"].as_str() == Some(thread)
+            && body.pointer("/thread_metadata/archived").and_then(Value::as_bool) == Some(true)
+        { return true; }
+    }
+    false
 }
 
 async fn create_thread(
@@ -2504,6 +3126,9 @@ async fn send_raw(
     let url = format!("{DISCORD_API}/channels/{channel_id}/messages");
     #[cfg(test)]
     let url = crate::test_channel_provider::url(token, &url);
+    if !crate::channel_routes::before_transport().await {
+        return Err(DiscordSendError { status: None, detail: "channel route changed".into(), channel_id: channel_id.into() });
+    }
     match http
         .post(&url)
         .header("Authorization", format!("Bot {token}"))
@@ -2527,6 +3152,9 @@ async fn send_raw(
                 let mut fallback = cleaned.clone();
                 if let Some(obj) = fallback.as_object_mut() {
                     obj.remove("message_reference");
+                }
+                if !crate::channel_routes::before_transport().await {
+                    return Err(DiscordSendError { status: None, detail: "channel route changed".into(), channel_id: channel_id.into() });
                 }
                 match http
                     .post(&url)
@@ -2703,6 +3331,20 @@ pub(crate) mod attachment_download_probe {
     }
 }
 
+/// Outbound route proofs identify the application, never a token or the
+/// employee selected by a generic notification fallback.
+pub(crate) async fn application_for_token(http: &reqwest::Client, token: &str) -> Option<String> {
+    let url = format!("{DISCORD_API}/applications/@me");
+    #[cfg(test)]
+    let url = crate::test_channel_provider::url(token, &url);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let response = http.get(url).header("Authorization", format!("Bot {token}"))
+            .send_authorized().await.ok()?.error_for_status().ok()?;
+        let body = response.json::<Value>().await.ok()?;
+        body["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+    }).await.ok().flatten()
+}
+
 async fn discord_private_mail_chat(http: &reqwest::Client, token: &str, channel_id: &str) -> bool {
     let url = format!("{DISCORD_API}/channels/{channel_id}");
     #[cfg(test)]
@@ -2719,6 +3361,7 @@ fn discord_bound_text(text: &str) -> bool {
     crate::channel_decision_route::is_strict_decision(text)
 }
 struct DiscordCurrentChannel {
+    can_start_thread: bool,
     session_id: String,
     is_thread: bool,
     // A thread's verified parent is its group-context owner. A missing
@@ -2738,6 +3381,7 @@ async fn discord_verified_message_identity(
     // gateway envelope; it is not a client-supplied bypass flag.
     if guild_id.is_empty() {
         return Some(DiscordCurrentChannel {
+            can_start_thread: false,
             session_id: format!("discord:{channel_id}"),
             is_thread: false,
             context_group: None,
@@ -2764,6 +3408,7 @@ async fn discord_verified_message_identity(
     }
     let is_thread = discord_thread_kind(channel["type"].as_u64()?)?;
     Some(DiscordCurrentChannel {
+        can_start_thread: matches!(channel["type"].as_u64(), Some(0 | 5)),
         session_id: if is_thread {
             format!("discord:thread:{channel_id}")
         } else {
@@ -2828,12 +3473,14 @@ async fn handle_component_interaction(
     // menu / select) passes the DuDuClaw access policy on the real presser
     // first; MANAGE_GUILD checks below only narrow it further. Decision
     // buttons keep their own trusted authorization path.
-    if crate::decision_action::parse(custom_id).is_none() {
-        let presser = data["member"]["user"]["id"]
-            .as_str()
-            .or_else(|| data["user"]["id"].as_str())
-            .unwrap_or("");
-        let channel_id = data["channel_id"].as_str().unwrap_or("");
+    let routed_control = custom_id.starts_with("gintent:")
+        || custom_id.split(':').nth(1) == Some("new_session");
+    let presser = data["member"]["user"]["id"]
+        .as_str()
+        .or_else(|| data["user"]["id"].as_str())
+        .unwrap_or("");
+    let channel_id = data["channel_id"].as_str().unwrap_or("");
+    if !routed_control && crate::decision_action::parse(custom_id).is_none() {
         if let Some(reply) =
             discord_interaction_gate(ctx, app_id, guild_id, channel_id, presser, "").await
         {
@@ -2847,30 +3494,39 @@ async fn handle_component_interaction(
         }
     }
 
-    // Goal-intent confirmation buttons (P1) use a separate
-    // codec from `decision_action` below (see
-    // `channel_format`'s "Goal-intent confirmation" module doc): wire format
-    // `gintent:<choice>:<nonce>`, NOT `duduclaw:…`, so this must be checked
-    // BEFORE the `ns != "duduclaw"` gate right below — that gate would
-    // otherwise silently swallow every gintent press before it's ever
-    // decoded (custom_id.splitn(3, ':').next() would be "gintent", not
-    // "duduclaw"). Ordinary employees keep nonce-based confirmation;
-    // machine employees also require the pressing sender's verified Admin.
-    //
-    // Deferred response (type 5, "thinking…"): `handle_gintent_button`'s
-    // plan-first branch calls a live LLM (`goal_plan::generate_plan_first`),
-    // which can easily exceed Discord's 3-second interaction-ack window —
-    // same reason the `/ask` slash command defers (see `handle_slash_
-    // command`). The follow-up is a real (non-ephemeral) message so its
-    // content is visible to the whole channel, matching what typing `1`/`2`/
-    // `3` as plain text would have produced.
     if let Some((choice, nonce)) = crate::goal_intent::parse_gintent_action(custom_id) {
-        send_interaction_response(http, interaction_id, interaction_token, 5, None).await;
         let sender = data["member"]["user"]["id"].as_str()
             .or_else(|| data["user"]["id"].as_str()).unwrap_or("");
-        let outcome = crate::goal_intent::handle_gintent_button_for_sender(ctx, choice, &nonce, "discord", sender).await;
+        let channel_id = data["channel_id"].as_str().unwrap_or("");
+        let session = discord_component_session(data);
+        let route = crate::channel_routes::admit(ctx, "discord", app_id, &session, sender).await;
+        let Some(route) = route.filter(|route| agent_name.is_none_or(|agent| agent == route.agent()))
+        else {
+            send_interaction_response(http, interaction_id, interaction_token, 6, None).await;
+            return;
+        };
+        let parent = data["channel"]["parent_id"].as_str().filter(|parent| {
+            crate::channel_routes::discord_threads::verified_source(
+                &ctx.home_dir, &route, parent, guild_id,
+            )
+        }).map(str::to_owned);
+        let status = crate::channel_routes::TurnStatus::new(
+            ctx.clone(), Some(route.clone()), &session, sender,
+            Some(StatusAccess::new(app_id, channel_id, sender, guild_id, parent)),
+        ).await;
+        let defer = status.transport(send_interaction_response(
+            http, interaction_id, interaction_token, 5, None,
+        ));
+        let Some(outcome) = crate::goal_intent::handle_routed_discord_button(
+            ctx, &route.session_id(), &nonce, choice, status.clone(), defer,
+        ).await else {
+            send_interaction_response(http, interaction_id, interaction_token, 6, None).await;
+            return;
+        };
         let payload = channel_format::to_discord_message(&outcome, None, false);
-        edit_interaction_response(http, app_id, interaction_token, &payload, &ctx.home_dir).await;
+        status.transport(edit_interaction_response(
+            http, app_id, interaction_token, &payload, &ctx.home_dir,
+        )).await;
         return;
     }
 
@@ -2896,72 +3552,65 @@ async fn handle_component_interaction(
             .as_str()
             .or_else(|| data["member"]["user"]["id"].as_str())
             .unwrap_or("");
+        let access = Arc::new(DiscordDecisionReplyAccess {
+            ctx: ctx.clone(),
+            context: crate::approval::DecisionContext {
+                channel: "discord".into(),
+                account_id: app_id.into(),
+                conversation_id: channel_id.into(),
+                principal_id: discord_uid.into(),
+            },
+            guild: data["guild_id"].as_str().map(str::to_owned),
+            session: discord_component_session(data),
+        });
         let outcome = if discord_uid.is_empty() {
             Some(Err("無法識別點擊者身分".to_string()))
         } else {
             crate::decision_notify::route_verified_bound_press(
                 ctx,
-                &crate::approval::DecisionContext {
-                    channel: "discord".into(),
-                    account_id: app_id.into(),
-                    conversation_id: data["channel_id"].as_str().unwrap_or("").into(),
-                    principal_id: discord_uid.into(),
-                },
+                &access.context,
                 custom_id,
-                crate::decision_notify::DecisionAccessScope {
-                    channel_id: data["guild_id"]
-                        .as_str()
-                        .and_then(|_| data["channel_id"].as_str()),
-                    guild_id: data["guild_id"].as_str(),
-                    session_id: Some(&discord_component_session(data)),
-                },
+                access.scope(),
                 &crate::approval::chat_admin::press::PressOrigin {
                     message_id: data["message"]["id"].as_str().map(str::to_owned),
                     private: data["guild_id"].is_null() && data["channel"]["type"].as_u64() == Some(1),
                     account: crate::chat_link_intercept::account_label("discord", agent_name),
-                    dm: data["channel_id"].as_str().unwrap_or("").into(),
+                    dm: channel_id.into(),
                 },
             )
             .await.map(crate::approval::chat_admin::press::PressOutcome::into_reply)
         };
-        match outcome {
-            // Decision landed → light ephemeral ack. The persistent card
-            // (this same message) is retired in place by the decide path
-            // itself — a detached best-effort `PATCH` that clears the buttons
-            // and rewrites the card to a one-line result, decoupled from this
-            // interaction's 3-second/15-minute response window (see
-            // `decision_card::collapse_all`).
-            Some(Ok(m)) => {
-                send_interaction_response(
-                    http,
-                    interaction_id,
-                    interaction_token,
-                    4,
-                    Some(ephemeral(m)),
+        // The decision path retires the persistent card separately. Fence
+        // only callbacks carrying the outcome; fixed acknowledgements carry
+        // no data from the card or decision store.
+        let content = match outcome {
+            Some(Ok(message)) => Ok(message),
+            Some(Err(_)) if discord_uid.is_empty() => Err("⚠️ 無法識別點擊者身分"),
+            Some(Err(error)) if access.current().await => Ok(format!("⚠️ {error}")),
+            Some(Err(_)) => Err("⚠️ 無法回覆此決定動作"),
+            None => Err("⚠️ 無效的決定動作"),
+        };
+        match content {
+            Ok(content) => {
+                crate::channel_routes::check_transport(
+                    access,
+                    send_interaction_response(
+                        http,
+                        interaction_id,
+                        interaction_token,
+                        4,
+                        Some(ephemeral(content)),
+                    ),
                 )
                 .await;
             }
-            // Unauthorized / already settled → ephemeral note; the message
-            // (and its buttons) stays for whoever IS allowed to act.
-            Some(Err(m)) => {
+            Err(fixed) => {
                 send_interaction_response(
                     http,
                     interaction_id,
                     interaction_token,
                     4,
-                    Some(ephemeral(format!("⚠️ {m}"))),
-                )
-                .await;
-            }
-            // `parse` said yes and `route_press` said no — impossible unless
-            // the two disagree; refuse rather than silently ignoring.
-            None => {
-                send_interaction_response(
-                    http,
-                    interaction_id,
-                    interaction_token,
-                    4,
-                    Some(ephemeral("⚠️ 無效的決定動作".to_string())),
+                    Some(ephemeral(fixed.to_string())),
                 )
                 .await;
             }
@@ -2971,52 +3620,25 @@ async fn handle_component_interaction(
 
     match action {
         "new_session" => {
-            let session_id = if payload.is_empty() {
-                let channel_id = data["channel_id"].as_str().unwrap_or("");
-                format!("discord:{channel_id}")
-            } else {
-                payload.to_string()
-            };
-            let presser = data["member"]["user"]["id"]
-                .as_str()
-                .or_else(|| data["user"]["id"].as_str())
-                .unwrap_or("");
-            // Same checks as a typed `/new`: the access gate (also on the
-            // target session, which only narrows the gate above), then the
-            // rule that only a verified Admin/Manager clears a guild
-            // conversation.
-            if let Some(reply) =
-                crate::channel_reply::check_command_access_gate(ctx, &session_id, presser, "").await
+            let channel = data["channel_id"].as_str().unwrap_or("");
+            let sender = data["member"]["user"]["id"].as_str()
+                .or_else(|| data["user"]["id"].as_str()).unwrap_or("");
+            let session = discord_component_session(data);
+            let parent = data["channel"]["parent_id"].as_str().map(str::to_owned);
+            let shared = !guild_id.is_empty() || data["channel"]["type"].as_u64() != Some(1);
+            let route = RoutedInteraction::admit(
+                ctx, StatusAccess::new(app_id, channel, sender, guild_id, parent),
+                session, agent_name, shared,
+            ).await;
+            if let Some(route) = route
+                && let Some(message) = route.reset(payload).await
             {
-                if reply.is_empty() {
-                    send_interaction_response(http, interaction_id, interaction_token, 6, None).await;
-                } else {
-                    send_interaction_response(http, interaction_id, interaction_token, 4,
-                        Some(ephemeral(reply))).await;
-                }
-                return;
-            }
-            let msg = if crate::chat_commands::shared_clear_refused(
-                &ctx.home_dir,
-                "discord",
-                presser,
-                !guild_id.is_empty(),
-            ) {
-                crate::chat_commands::GROUP_RESET_REFUSED.to_string()
+                crate::channel_routes::check_transport(route, send_interaction_response(
+                    http, interaction_id, interaction_token, 4, Some(ephemeral(message.into())),
+                )).await;
             } else {
-                match ctx.session_manager.delete_session(&session_id).await {
-                    Ok(()) => "✅ 已開啟新的對話".to_string(),
-                    Err(e) => format!("⚠️ 清除工作階段失敗：{e}"),
-                }
-            };
-            send_interaction_response(
-                http,
-                interaction_id,
-                interaction_token,
-                4,
-                Some(ephemeral(msg)),
-            )
-            .await;
+                send_interaction_response(http, interaction_id, interaction_token, 6, None).await;
+            }
         }
         "agent_menu" => {
             let agents = if has_manage_guild_permission(data) {
@@ -3033,19 +3655,19 @@ async fn handle_component_interaction(
                 .await;
                 return;
             }
+            let access = DiscordManagementAccess::new(ctx, app_id, guild_id, channel_id, presser);
             let menu = channel_format::discord_agent_select_menu(&agents);
-            send_interaction_response(
+            crate::channel_routes::check_transport(access, send_interaction_response(
                 http,
                 interaction_id,
                 interaction_token,
                 4,
                 Some(json!({
-                    "content": "選擇此伺服器要使用的 Agent（需要「管理伺服器」權限）：",
+                    "content": "選擇此伺服器的 AI 員工偏好。儲存後，目前的對話路由維持原設定。",
                     "components": [menu],
                     "flags": 64
                 })),
-            )
-            .await;
+            )).await;
         }
         "agent_select" => {
             let selected = cdata["values"]
@@ -3059,7 +3681,7 @@ async fn handle_component_interaction(
                     interaction_id,
                     interaction_token,
                     4,
-                    Some(ephemeral("❌ 切換 Agent 只能在伺服器中使用".to_string())),
+                    Some(ephemeral("❌ 只能在伺服器中設定 AI 員工偏好".to_string())),
                 )
                 .await;
                 return;
@@ -3071,39 +3693,20 @@ async fn handle_component_interaction(
                     interaction_token,
                     4,
                     Some(ephemeral(
-                        "❌ 需要「管理伺服器」權限才能切換 Agent".to_string(),
+                        "❌ 需要「管理伺服器」權限才能設定 AI 員工偏好".to_string(),
                     )),
                 )
                 .await;
                 return;
             }
-            let known = agent_selection::allowed_choices(ctx, guild_id).await.iter().any(|id| id == selected);
-            if !known {
-                send_interaction_response(
-                    http,
-                    interaction_id,
-                    interaction_token,
-                    4,
-                    Some(ephemeral(agent_selection::CHOICES_UNAVAILABLE.to_string())),
-                )
-                .await;
+            let access = DiscordManagementAccess::new(ctx, app_id, guild_id, channel_id, presser);
+            if !access.current().await {
                 return;
             }
-            if ctx.channel_settings.set("discord", guild_id, keys::AGENT_OVERRIDE, selected).await.is_err() {
-                send_interaction_response(http, interaction_id, interaction_token, 4,
-                    Some(ephemeral("設定未儲存，請稍後再試。".to_string()))).await;
-                return;
-            }
-            send_interaction_response(
-                http,
-                interaction_id,
-                interaction_token,
-                4,
-                Some(ephemeral(format!(
-                    "✅ 此伺服器已切換至 Agent：**{selected}**"
-                ))),
-            )
-            .await;
+            let message = agent_selection::save_guild_preference(ctx, guild_id, selected).await;
+            crate::channel_routes::check_transport(access, send_interaction_response(
+                http, interaction_id, interaction_token, 4, Some(ephemeral(message)),
+            )).await;
         }
         // Legacy button on messages sent before v1.36 (Discord replies have
         // no voice mode) — acknowledge honestly instead of silently dropping.
@@ -3185,6 +3788,106 @@ pub(crate) async fn discord_interaction_gate(
         .await
 }
 
+struct DiscordDecisionReplyAccess {
+    ctx: Arc<ReplyContext>,
+    context: crate::approval::DecisionContext,
+    guild: Option<String>,
+    session: String,
+}
+
+impl DiscordDecisionReplyAccess {
+    fn scope(&self) -> crate::decision_notify::DecisionAccessScope<'_> {
+        crate::decision_notify::DecisionAccessScope {
+            channel_id: self
+                .guild
+                .as_ref()
+                .map(|_| self.context.conversation_id.as_str()),
+            guild_id: self.guild.as_deref(),
+            session_id: Some(&self.session),
+        }
+    }
+
+    async fn current(&self) -> bool {
+        crate::decision_notify::check_trusted_decision_access(
+            &self.ctx,
+            &self.context,
+            self.scope(),
+            "",
+        )
+        .await
+        .is_ok()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for DiscordDecisionReplyAccess {
+    async fn valid(&self) -> bool {
+        self.current().await
+    }
+}
+
+/// Guild preferences use the interaction's verified actor and guild policy.
+struct DiscordManagementAccess {
+    ctx: Arc<ReplyContext>,
+    app: String,
+    guild: String,
+    channel: String,
+    actor: String,
+}
+
+impl DiscordManagementAccess {
+    fn new(ctx: &Arc<ReplyContext>, app: &str, guild: &str, channel: &str, actor: &str) -> Arc<Self> {
+        Arc::new(Self {
+            ctx: ctx.clone(),
+            app: app.into(),
+            guild: guild.into(),
+            channel: channel.into(),
+            actor: actor.into(),
+        })
+    }
+
+    async fn current(&self) -> bool {
+        !self.app.is_empty()
+            && !self.guild.is_empty()
+            && !self.channel.is_empty()
+            && !self.actor.is_empty()
+            && discord_interaction_gate(
+                &self.ctx, &self.app, &self.guild, &self.channel, &self.actor, "",
+            ).await.is_none()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for DiscordManagementAccess {
+    async fn valid(&self) -> bool {
+        self.current().await
+    }
+}
+
+// Without an admitted route, only the verified child can authorize a setup notice.
+struct AskSetupNoticeAccess {
+    ctx: Arc<ReplyContext>,
+    access: StatusAccess,
+    session: String,
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for AskSetupNoticeAccess {
+    async fn valid(&self) -> bool {
+        let guild = (!self.access.guild.is_empty()).then_some(self.access.guild.as_str());
+        crate::decision_notify::check_trusted_decision_access(
+            &self.ctx,
+            &self.access.context,
+            crate::decision_notify::DecisionAccessScope {
+                channel_id: guild.map(|_| self.access.context.conversation_id.as_str()),
+                guild_id: guild,
+                session_id: Some(&self.session),
+            },
+            "",
+        ).await.is_ok()
+    }
+}
+
 /// Check if the member has MANAGE_GUILD permission (bit 5).
 fn has_manage_guild_permission(data: &Value) -> bool {
     const MANAGE_GUILD: u64 = 1 << 5;
@@ -3202,7 +3905,7 @@ async fn handle_slash_command(
     _bot_id: &str,
     app_id: &str,
     http: &reqwest::Client,
-    _bot_token: &str,
+    bot_token: &str,
     ctx: &Arc<ReplyContext>,
     agent_name: Option<&str>,
 ) {
@@ -3235,58 +3938,152 @@ async fn handle_slash_command(
         .unwrap_or("");
     let gate_text = if cmd_name == "ask" { ask_prompt } else { "" };
     let invoker = user.and_then(|u| u["id"].as_str()).unwrap_or("");
-    if let Some(reply) =
-        discord_interaction_gate(ctx, app_id, guild_id, channel_id, invoker, gate_text).await
+    let session_subcommand = cmd_data["options"].as_array().and_then(|options| options.first())
+        .and_then(|option| option["name"].as_str()).unwrap_or("info");
+    let routed_control = matches!(cmd_name, "ask" | "status")
+        || (cmd_name == "session" && session_subcommand == "reset");
+    if !routed_control
+        && let Some(reply) =
+            discord_interaction_gate(ctx, app_id, guild_id, channel_id, invoker, gate_text).await
     {
         if !reply.is_empty() {
             send_interaction_response(http, interaction_id, interaction_token, 4,
                 Some(json!({"content": reply, "flags": 64}))).await;
         }
-        return; // blocked / unreadable policy: silence, like a message
+        return;
     }
 
     match cmd_name {
         "ask" => {
-            // Deferred response (type 5) — we'll edit it later
-            send_interaction_response(http, interaction_id, interaction_token, 5, None).await;
+            use crate::channel_routes::LiveTransportCheck;
 
-            let prompt = ask_prompt;
-            let session_id = format!("discord:{channel_id}");
-            let agent_override = match agent_selection::explicit_agent(ctx, agent_name, guild_id).await {
-                Ok(selected) => selected,
-                Err(()) => {
-                    edit_interaction_response(http, app_id, interaction_token, &json!({"content":crate::channel_reply::SELECTED_AGENT_UNAVAILABLE}), &ctx.home_dir).await;
-                    return;
+            let Some(identity) = discord_verified_message_identity(
+                http, bot_token, channel_id, guild_id,
+            ).await else { return; };
+            let parent = if identity.is_thread { identity.context_group } else { None };
+            let Some(access) = RoutedInteraction::admit(
+                ctx, StatusAccess::new(app_id, channel_id, invoker, guild_id, parent),
+                identity.session_id.clone(), agent_name, true,
+            ).await else {
+                let notice = Arc::new(AskSetupNoticeAccess {
+                    ctx: ctx.clone(),
+                    access: StatusAccess::new(app_id, channel_id, invoker, guild_id, None),
+                    session: identity.session_id,
+                });
+                if notice.valid().await {
+                    crate::channel_routes::check_transport(notice, send_interaction_response(
+                        http, interaction_id, interaction_token, 4, Some(json!({
+                            "content": crate::channel_routes::SETUP_NOTICE,
+                            "flags": 64,
+                        })),
+                    )).await;
                 }
+                return;
             };
-            let guarded = if let Some(agent) = &agent_override {
-                build_guarded_reply_for_agent(prompt, ctx, agent, &session_id, user_id, None).await
-            } else {
-                build_guarded_reply_with_session(prompt, ctx, &session_id, user_id, None).await
-            };
+            let admission = &access.admission;
+            let session_id = access.session.as_str();
+            if !access.valid().await {
+                return;
+            }
+            let Some(policy) = access.access.read(ctx, admission, session_id).await else { return; };
+            if crate::channel_reply::check_command_access_with_policy(
+                ctx, session_id, invoker, gate_text, &policy,
+            ).await.is_some() {
+                return;
+            }
+            if let Some(direct) = crate::channel_reply::route_request::decide(
+                ctx, admission, session_id, ask_prompt, agent_name,
+            ).await {
+                let reply = crate::channel_reply::route_request::reply(
+                    ctx, admission, session_id, invoker, direct,
+                ).await;
+                if !reply.text.is_empty() {
+                    crate::channel_routes::check_transport(access.clone(),
+                        crate::channel_routes::transport(Some(&reply), send_interaction_response(
+                        http, interaction_id, interaction_token, 4, Some(json!({
+                            "content": reply.text, "flags": 64, "allowed_mentions": {"parse": []},
+                        })),
+                    ))).await;
+                }
+                return;
+            }
+            let accepted = crate::channel_routes::check_transport(
+                access.clone(), send_interaction_response(http, interaction_id, interaction_token, 5, None),
+            ).await;
+            if !accepted || !access.valid().await {
+                return;
+            }
+            let Some(policy) = access.access.read(ctx, admission, session_id).await else { return; };
+            let turn_status = crate::channel_routes::TurnStatus::new(
+                ctx.clone(), Some(admission.clone()), session_id, invoker, Some(access.access.clone()),
+            ).await;
+            let target = crate::approval::TrustedReplyTarget::new(
+                access.access.context.clone(), bot_token.to_owned(), channel_id.to_owned(), None,
+            ).map(|target| target.with_user_access_policy(policy));
+            let model_status = turn_status.clone();
+            let guarded = duduclaw_core::autonomy_handoff::scope_foreground_model_check(
+                move || {
+                    let model_status = model_status.clone();
+                    Box::pin(async move {
+                        if model_status.valid().await {
+                            Ok(())
+                        } else {
+                            Err("Discord /ask route changed before model handoff".into())
+                        }
+                    })
+                },
+                turn_status.scope(crate::channel_routes::guarded(
+                    ctx, Some(admission), app_id,
+                    crate::approval::scope_trusted_reply(target,
+                        build_guarded_reply_for_agent(ask_prompt, ctx, admission.agent(), session_id, user_id, None)),
+                )),
+            ).await;
 
             let display_name = guarded.answered_by.as_ref().map(|who| who.display_name.clone());
 
-            let payload =
+            let mut payload =
                 channel_format::to_discord_message(&guarded.text, display_name.as_deref(), false);
+            if crate::goal_intent::reply_has_confirmation_menu(&guarded.text)
+                && let Some(nonce) = crate::goal_intent::discord_button_nonce(&admission.session_id(), &turn_status)
+            {
+                payload["components"] = json!([channel_format::discord_gintent_buttons(
+                    nonce, crate::trigger_route::texts::lang_for(&ctx.home_dir),
+                )]);
+            }
             if guarded.still_valid().await {
-                edit_interaction_response(http, app_id, interaction_token, &payload, &ctx.home_dir).await;
+                crate::channel_routes::check_transport(access,
+                    crate::channel_routes::transport(Some(&guarded),
+                        edit_interaction_response(http, app_id, interaction_token, &payload, &ctx.home_dir),
+                    ),
+                ).await;
             }
         }
 
         "status" => {
+            use crate::channel_routes::LiveTransportCheck;
+
+            let Some(identity) = discord_verified_message_identity(
+                http, bot_token, channel_id, guild_id,
+            ).await else { return; };
+            let parent = if identity.is_thread { identity.context_group } else { None };
+            let Some(route) = RoutedInteraction::admit(
+                ctx, StatusAccess::new(app_id, channel_id, invoker, guild_id, parent),
+                identity.session_id, agent_name, true,
+            ).await else {
+                send_interaction_response(http, interaction_id, interaction_token, 4,
+                    Some(json!({"content": crate::channel_routes::SETUP_NOTICE, "flags": 64}))).await;
+                return;
+            };
+            if !route.valid().await {
+                return;
+            }
             let agent_info = {
-                let reg = ctx.registry.read().await;
-                reg.main_agent()
-                    .map(|a| {
-                        format!(
-                            "**Agent**: {} ({})\n**Model**: {}",
-                            a.config.agent.display_name,
-                            a.config.agent.name,
-                            a.config.model.preferred
-                        )
-                    })
-                    .unwrap_or_else(|| "No agent configured".to_string())
+                let registry = ctx.registry.read().await;
+                let Some(agent) = registry.get(route.admission.agent()) else { return; };
+                format!(
+                    "**Agent**: {} ({})\n**Model**: {}",
+                    agent.config.agent.display_name, agent.config.agent.name, agent.config.model.preferred,
+                )
             };
 
             let settings = &ctx.channel_settings;
@@ -3308,6 +4105,7 @@ async fn handle_slash_command(
 
             let product = crate::distributor_brand::product_name().replace('@', "@\u{200b}");
             let embed = json!({
+                "flags": 64,
                 "embeds": [{
                     "title": format!("{product} Status"),
                     "description": status_text,
@@ -3315,8 +4113,9 @@ async fn handle_slash_command(
                     "footer": { "text": product }
                 }]
             });
-            send_interaction_response(http, interaction_id, interaction_token, 4, Some(embed))
-                .await;
+            crate::channel_routes::check_transport(route, send_interaction_response(
+                http, interaction_id, interaction_token, 4, Some(embed),
+            )).await;
         }
 
         "config" => {
@@ -3348,11 +4147,11 @@ async fn handle_slash_command(
             let sub = cmd_data["options"].as_array().and_then(|opts| opts.first());
 
             let sub_name = sub.and_then(|s| s["name"].as_str()).unwrap_or("");
-            let scope = if guild_id.is_empty() {
-                "global"
-            } else {
-                guild_id
-            };
+            let scope = guild_id;
+            let access = DiscordManagementAccess::new(ctx, app_id, guild_id, channel_id, invoker);
+            if !access.current().await {
+                return;
+            }
 
             match sub_name {
                 "mention_only" => {
@@ -3380,14 +4179,10 @@ async fn handle_slash_command(
                             "Disabled ❌"
                         }
                     );
-                    send_interaction_response(
-                        http,
-                        interaction_id,
-                        interaction_token,
-                        4,
+                    crate::channel_routes::check_transport(access, send_interaction_response(
+                        http, interaction_id, interaction_token, 4,
                         Some(json!({"content": msg, "flags": 64})),
-                    )
-                    .await;
+                    )).await;
                 }
                 "auto_thread" => {
                     let enabled = sub
@@ -3414,14 +4209,10 @@ async fn handle_slash_command(
                             "Disabled ❌"
                         }
                     );
-                    send_interaction_response(
-                        http,
-                        interaction_id,
-                        interaction_token,
-                        4,
+                    crate::channel_routes::check_transport(access, send_interaction_response(
+                        http, interaction_id, interaction_token, 4,
                         Some(json!({"content": msg, "flags": 64})),
-                    )
-                    .await;
+                    )).await;
                 }
                 "show" => {
                     let all = ctx.channel_settings.get_all("discord", scope).await;
@@ -3433,14 +4224,10 @@ async fn handle_slash_command(
                             .collect::<Vec<_>>()
                             .join("\n")
                     };
-                    send_interaction_response(
-                        http,
-                        interaction_id,
-                        interaction_token,
-                        4,
+                    crate::channel_routes::check_transport(access, send_interaction_response(
+                        http, interaction_id, interaction_token, 4,
                         Some(json!({"content": text, "flags": 64})),
-                    )
-                    .await;
+                    )).await;
                 }
                 _ => {
                     send_interaction_response(
@@ -3456,63 +4243,75 @@ async fn handle_slash_command(
         }
 
         "session" => {
-            let sub_name = cmd_data["options"]
-                .as_array()
-                .and_then(|opts| opts.first())
-                .and_then(|s| s["name"].as_str())
-                .unwrap_or("info");
-
-            let session_id = format!("discord:{channel_id}");
-
-            match sub_name {
+            match session_subcommand {
                 "info" => {
-                    let info = match crate::session_origin::ensure_turn_session(
-                        &ctx.session_manager,
-                        &session_id,
-                        "main",
-                    )
-                    .await
-                    {
-                        Ok(s) => format!(
-                            "**Session**: `{}`\n**Tokens**: {}\n**Last Active**: {}",
-                            s.id, s.total_tokens, s.last_active
-                        ),
-                        Err(_) => "No active session.".to_string(),
+                    let Some(identity) = discord_verified_message_identity(
+                        http, bot_token, channel_id, guild_id,
+                    ).await else { return; };
+                    let Some(route) = crate::channel_routes::admit(
+                        ctx, "discord", app_id, &identity.session_id, invoker,
+                    ).await else {
+                        send_interaction_response(
+                            http, interaction_id, interaction_token, 4,
+                            Some(json!({"content": crate::channel_routes::SETUP_NOTICE, "flags": 64})),
+                        ).await;
+                        return;
                     };
-                    send_interaction_response(
-                        http,
-                        interaction_id,
-                        interaction_token,
-                        4,
+                    let Ok(Some((generation, tokens, last_active))) =
+                        ctx.session_manager.existing_routed_session_status(&route).await
+                    else {
+                        send_interaction_response(
+                            http, interaction_id, interaction_token, 4,
+                            Some(json!({"content": "No active session.", "flags": 64})),
+                        ).await;
+                        return;
+                    };
+                    let status = crate::channel_routes::TurnStatus::new(
+                        ctx.clone(), Some(route.clone()), &identity.session_id, invoker,
+                        Some(StatusAccess {
+                            context: crate::approval::DecisionContext {
+                                channel: "discord".into(),
+                                account_id: app_id.into(),
+                                conversation_id: channel_id.into(),
+                                principal_id: invoker.into(),
+                            },
+                            guild: guild_id.into(),
+                            parent: None,
+                        }),
+                    ).await;
+                    let exact_session = route.session_id();
+                    status.scope(async {
+                        crate::channel_routes::bind_turn_status(&route, &exact_session, &generation);
+                    }).await;
+                    let info = format!(
+                        "**Session**: `{exact_session}`\n**Tokens**: {tokens}\n**Last Active**: {last_active}",
+                    );
+                    status.transport(send_interaction_response(
+                        http, interaction_id, interaction_token, 4,
                         Some(json!({"content": info, "flags": 64})),
-                    )
-                    .await;
+                    )).await;
                 }
                 "reset" => {
-                    // Same checks as a typed `/new`: the access gate (ran
-                    // before dispatch), then only a verified Admin/Manager
-                    // clears a guild channel.
-                    let msg = if crate::chat_commands::shared_clear_refused(
-                        &ctx.home_dir,
-                        "discord",
-                        user_id,
-                        !guild_id.is_empty(),
-                    ) {
-                        crate::chat_commands::GROUP_RESET_REFUSED.to_string()
-                    } else {
-                        match ctx.session_manager.delete_session(&session_id).await {
-                            Ok(()) => format!("✅ Session `{session_id}` cleared."),
-                            Err(e) => format!("⚠️ Failed to clear session: {e}"),
-                        }
+                    let Some(identity) = discord_verified_message_identity(
+                        http, bot_token, channel_id, guild_id,
+                    ).await else { return; };
+                    let private = guild_id.is_empty()
+                        && discord_private_mail_chat(http, bot_token, channel_id).await;
+                    let parent = if identity.is_thread { identity.context_group } else { None };
+                    let Some(route) = RoutedInteraction::admit(
+                        ctx, StatusAccess::new(app_id, channel_id, invoker, guild_id, parent),
+                        identity.session_id, agent_name, !private,
+                    ).await else {
+                        send_interaction_response(http, interaction_id, interaction_token, 4,
+                            Some(json!({"content": crate::channel_routes::SETUP_NOTICE, "flags": 64}))).await;
+                        return;
                     };
-                    send_interaction_response(
-                        http,
-                        interaction_id,
-                        interaction_token,
-                        4,
-                        Some(json!({"content": msg, "flags": 64})),
-                    )
-                    .await;
+                    if let Some(message) = route.reset("").await {
+                        crate::channel_routes::check_transport(route, send_interaction_response(
+                            http, interaction_id, interaction_token, 4,
+                            Some(json!({"content": message, "flags": 64})),
+                        )).await;
+                    }
                 }
                 _ => {
                     send_interaction_response(
@@ -3528,7 +4327,7 @@ async fn handle_slash_command(
         }
 
         "agent" => {
-            // DMs cannot switch agent (would affect global scope)
+            // This preference is scoped to a guild.
             if guild_id.is_empty() {
                 send_interaction_response(
                     http,
@@ -3540,7 +4339,7 @@ async fn handle_slash_command(
                 .await;
                 return;
             }
-            // Require MANAGE_GUILD to switch agent
+            // Saving the preference still requires MANAGE_GUILD.
             if !has_manage_guild_permission(data) {
                 send_interaction_response(
                     http,
@@ -3548,7 +4347,7 @@ async fn handle_slash_command(
                     interaction_token,
                     4,
                     Some(
-                        json!({"content": "❌ 需要「管理伺服器」權限才能切換 Agent", "flags": 64}),
+                        json!({"content": "❌ 需要「管理伺服器」權限才能設定 AI 員工偏好", "flags": 64}),
                     ),
                 )
                 .await;
@@ -3561,17 +4360,15 @@ async fn handle_slash_command(
                 .and_then(|o| o["value"].as_str())
                 .unwrap_or("");
 
-            let allowed = agent_selection::allowed_choices(ctx, guild_id).await;
-            let msg = if allowed.iter().any(|id| id == agent_name) {
-                match ctx.channel_settings.set("discord", guild_id, keys::AGENT_OVERRIDE, agent_name).await {
-                    Ok(()) => format!("此伺服器已切換至 AI 員工：**{agent_name}**"),
-                    Err(_) => "設定未儲存，請稍後再試。".to_string(),
-                }
-            } else {
-                agent_selection::CHOICES_UNAVAILABLE.to_string()
-            };
-            send_interaction_response(http, interaction_id, interaction_token, 4,
-                Some(json!({"content": msg, "flags": 64}))).await;
+            let access = DiscordManagementAccess::new(ctx, app_id, guild_id, channel_id, invoker);
+            if !access.current().await {
+                return;
+            }
+            let msg = agent_selection::save_guild_preference(ctx, guild_id, agent_name).await;
+            crate::channel_routes::check_transport(access, send_interaction_response(
+                http, interaction_id, interaction_token, 4,
+                Some(json!({"content": msg, "flags": 64})),
+            )).await;
         }
 
         _ => {
@@ -3597,7 +4394,7 @@ async fn send_interaction_response(
     interaction_token: &str,
     response_type: u8,
     data: Option<Value>,
-) {
+) -> bool {
     let body = json!({
         "type": response_type,
         "data": data.unwrap_or(json!({}))
@@ -3606,8 +4403,16 @@ async fn send_interaction_response(
     let url = format!("{DISCORD_API}/interactions/{interaction_id}/{interaction_token}/callback");
     #[cfg(test)]
     let url = crate::test_channel_provider::url(interaction_token, &url);
-    if let Err(e) = http.post(&url).json(&body).send().await {
-        error!("Discord interaction response error: {e}");
+    match http.post(&url).json(&body).send_authorized().await {
+        Ok(response) if response.status().is_success() => true,
+        Ok(response) => {
+            debug!(status = %response.status(), "Discord declined interaction response");
+            false
+        }
+        Err(error) => {
+            error!("Discord interaction response error: {error}");
+            false
+        }
     }
 }
 
@@ -3625,7 +4430,7 @@ async fn edit_interaction_response(
     let url = format!("{DISCORD_API}/webhooks/{app_id}/{interaction_token}/messages/@original");
     #[cfg(test)]
     let url = routing_test_transport::url(_home, interaction_token, &url);
-    match http.patch(&url).json(&cleaned).send().await {
+    match http.patch(&url).json(&cleaned).send_authorized().await {
         Ok(resp) if !resp.status().is_success() => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -3916,10 +4721,310 @@ mod thread_archive_tests {
 }
 
 #[cfg(test)]
+mod transient_receipt_tests {
+    use super::*;
+    use crate::decision_notify::native_loop_fixture::NativeCuFixture;
+    use crate::test_channel_provider::TestChannelProvider;
+
+    #[tokio::test]
+    async fn discord_transient_receipt_requires_success_before_adopting_message_id() {
+        let provider = TestChannelProvider::start().await;
+        let http = reqwest::Client::new();
+        let path = "/channels/9001/messages";
+        let url =
+            crate::test_channel_provider::url(&provider.token, &format!("{DISCORD_API}{path}"));
+        for (status, id, expected) in [
+            (429, "9002", None),
+            (503, "9002", None),
+            (200, "", None),
+            (200, "9002", Some("9002")),
+        ] {
+            provider.enqueue_response(path, json!({"__status": status, "id": id}));
+            let received =
+                post_discord_transient(http.post(&url).json(&json!({"content": "progress"}))).await;
+            assert_eq!(received.as_deref(), expected);
+        }
+        assert_eq!(provider.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn discord_parent_guide_requires_route_at_post_and_delete_and_successful_id() {
+        for mode in [
+            "allowed",
+            "missing_route",
+            "failed_post",
+            "revoked_after_post",
+        ] {
+            let provider = TestChannelProvider::start().await;
+            let fixture = NativeCuFixture::new(&provider.token).await;
+            fixture
+                .bind_channel_routes("discord", "A1", "H1", &["discord:9001"])
+                .await;
+            let (token, _transport) =
+                routing_test_transport::install(fixture.home.path(), &provider.token);
+            let route =
+                crate::channel_routes::admit(&fixture.ctx, "discord", "A1", "discord:9001", "H1")
+                    .await
+                    .unwrap();
+            let access = Arc::new(RoutedInteraction {
+                ctx: fixture.ctx.clone(),
+                admission: route,
+                access: StatusAccess::new("A1", "9001", "H1", "G1", None),
+                session: "discord:9001".into(),
+                shared: true,
+            });
+            let revoke_route = || {
+                duduclaw_auth::UserDb::new(&fixture.home.path().join("users.db"))
+                    .unwrap()
+                    .unbind_channel_identity("discord", "H1")
+                    .unwrap();
+            };
+            let path = "/api/v10/channels/9001/messages";
+            let status = if mode == "failed_post" { 503 } else { 200 };
+            provider.enqueue_response(path, json!({"__status": status, "id": "9002"}));
+            let http = reqwest::Client::new();
+            let guide = send_thread_guide(&http, &token, access, "9000");
+            match mode {
+                "missing_route" => {
+                    revoke_route();
+                    guide.await;
+                }
+                "revoked_after_post" => {
+                    let (arrived, release) = provider.hold_response(path);
+                    tokio::join!(guide, async {
+                        tokio::time::timeout(std::time::Duration::from_secs(3), arrived)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        revoke_route();
+                        release.send(()).unwrap();
+                    });
+                }
+                _ => guide.await,
+            }
+            let requests = provider.requests();
+            assert_eq!(
+                requests.len(),
+                match mode {
+                    "allowed" => 2,
+                    "missing_route" => 0,
+                    _ => 1,
+                },
+                "{mode}"
+            );
+            if let Some(post) = requests.first() {
+                assert_eq!(post.method, "POST");
+                assert_eq!(post.path, path);
+                assert_eq!(post.body["message_reference"]["channel_id"], "9001");
+                assert_eq!(post.body["message_reference"]["message_id"], "9000");
+                assert_eq!(post.authorization, Some(format!("Bot {token}")));
+            }
+            if mode == "allowed" {
+                assert_eq!(requests[1].method, "DELETE");
+                assert_eq!(requests[1].path, format!("{path}/9002"));
+                assert_eq!(requests[1].authorization, Some(format!("Bot {token}")));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_progress_cleans_up_when_turn_finishes_before_first_post_receipt() {
+        for (status, expected_requests) in [(200, 2), (503, 1)] {
+            let provider = TestChannelProvider::start().await;
+            let fixture = NativeCuFixture::new(&provider.token).await;
+            fixture
+                .bind_channel_routes("discord", "A1", "H1", &["discord:9001"])
+                .await;
+            let (token, _transport) =
+                routing_test_transport::install(fixture.home.path(), &provider.token);
+            let route =
+                crate::channel_routes::admit(&fixture.ctx, "discord", "A1", "discord:9001", "H1")
+                    .await
+                    .unwrap();
+            let turn = crate::channel_routes::TurnStatus::new(
+                fixture.ctx.clone(),
+                Some(route.clone()),
+                "discord:9001",
+                "H1",
+                Some(StatusAccess::new("A1", "9001", "H1", "G1", None)),
+            )
+            .await;
+            let bound = route
+                .open_turn_session(&fixture.ctx, "discord:9001")
+                .await
+                .unwrap();
+            turn.scope(async {
+                crate::channel_routes::bind_turn_status(
+                    &route,
+                    &route.session_id(),
+                    &bound.created_at,
+                );
+            })
+            .await;
+            let tracker = Arc::new(DiscordProgressTracker::new(
+                reqwest::Client::new(),
+                token.clone(),
+                "9001".into(),
+                fixture.home.path().to_path_buf(),
+                turn,
+            ));
+            let path = "/api/v10/channels/9001/messages";
+            provider.enqueue_response(path, json!({"__status": status, "id": "9002"}));
+            let (arrived, release) = provider.hold_response(path);
+
+            let update_tracker = tracker.clone();
+            let update_task = tokio::spawn(async move {
+                update_tracker.update("working...".into()).await;
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(3), arrived)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Revoke the route while the first POST is still in flight; cleanup
+            // must still delete a late positive receipt under original authority.
+            duduclaw_auth::UserDb::new(&fixture.home.path().join("users.db"))
+                .unwrap()
+                .unbind_channel_identity("discord", "H1")
+                .unwrap();
+
+            let finish_tracker = tracker.clone();
+            let finish_task = tokio::spawn(async move {
+                finish_tracker.finish().await;
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !tracker.finished.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            release.send(()).unwrap();
+            update_task.await.unwrap();
+            finish_task.await.unwrap();
+
+            // Late updates after turn completion must not post any orphan message.
+            tracker.update("too late".into()).await;
+
+            let state = tracker.state.lock().await;
+            assert!(state.finished);
+            assert!(state.id.is_none());
+            drop(state);
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), expected_requests, "status={status}");
+            assert_eq!(requests[0].method, "POST");
+            assert_eq!(requests[0].path, path);
+            assert_eq!(requests[0].authorization, Some(format!("Bot {token}")));
+            if status == 200 {
+                assert_eq!(requests[1].method, "DELETE");
+                assert_eq!(requests[1].path, format!("{path}/9002"));
+                assert_eq!(requests[1].authorization, Some(format!("Bot {token}")));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod native_callback_acl_tests {
     use super::*;
     use crate::decision_notify::native_loop_fixture::*;
     use crate::test_channel_provider::TestChannelProvider;
+    struct BlockDecisionSender(Arc<ReplyContext>);
+
+    #[async_trait::async_trait]
+    impl crate::channel_routes::LiveTransportCheck for BlockDecisionSender {
+        async fn valid(&self) -> bool {
+            self.0
+                .channel_settings
+                .set("discord", "global", "blocked_users", r#"["H1"]"#)
+                .await
+                .unwrap();
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_decision_callback_rechecks_original_access_at_send() {
+        for revoke in [false, true] {
+            let provider = TestChannelProvider::start().await;
+            let fixture = NativeCuFixture::new(&provider.token).await;
+            let context = crate::approval::DecisionContext {
+                channel: "discord".into(),
+                account_id: "A1".into(),
+                conversation_id: "C1".into(),
+                principal_id: "H1".into(),
+            };
+            let id = pending_native_request(&fixture, context).await;
+            let data = json!({
+                "guild_id": "G1", "channel_id": "C1",
+                "channel": {"id":"C1", "type":11, "guild_id":"G1"},
+                "member": {"user":{"id":"H1"}},
+                "data": {"custom_id": crate::decision_action::encode(
+                    crate::decision_action::DecisionSource::Approval,
+                    crate::decision_action::DecisionAct::Approve,
+                    id.as_str(),
+                )},
+            });
+            fixture
+                .ctx
+                .channel_settings
+                .set(
+                    "discord",
+                    "global",
+                    "allowed_users",
+                    r#"["discord:thread:C1","H1"]"#,
+                )
+                .await
+                .unwrap();
+            let http = reqwest::Client::new();
+            let press = handle_component_interaction(
+                &data,
+                "decision-send",
+                &provider.token,
+                "A1",
+                &http,
+                &fixture.ctx,
+                None,
+            );
+            if revoke {
+                crate::channel_routes::check_transport(
+                    Arc::new(BlockDecisionSender(fixture.ctx.clone())),
+                    press,
+                )
+                .await;
+                assert_eq!(
+                    fixture
+                        .ctx
+                        .channel_settings
+                        .get("discord", "global", "blocked_users")
+                        .await
+                        .as_deref(),
+                    Some(r#"["H1"]"#)
+                );
+            } else {
+                press.await;
+            }
+            assert_native_approved(&fixture, &id).await;
+            let requests = provider.requests();
+            let callbacks: Vec<_> = requests
+                .iter()
+                .filter(|r| r.path.ends_with("/callback"))
+                .collect();
+            assert_eq!(callbacks.len(), usize::from(!revoke));
+            if let Some(callback) = callbacks.first() {
+                assert_eq!(callback.body["type"], 4);
+                assert_eq!(callback.body["data"]["flags"], 64);
+                assert!(
+                    callback.body["data"]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("同意")
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn actual_native_callback_rechecks_sql_revocation_and_fails_closed() {
         for mode in [
@@ -4312,24 +5417,59 @@ mod ordinary_dispatch_probe {
 mod ordinary_current_channel_acl_tests {
     use super::*;
     use crate::decision_notify::native_loop_fixture::NativeCuFixture;
-    async fn seed(fixture: &NativeCuFixture) {
-        for (session, text) in [
-            ("discord:C1", "base-history"),
-            ("discord:thread:C1", "thread-history"),
-        ] {
+    async fn bind_routes(fixture: &NativeCuFixture, conversations: &[&str]) {
+        use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+
+        let home = fixture.home.path();
+        crate::trigger_route::tests::write_agent(
+            &home.join("agents"),
+            "alice",
+            "Alice",
+            "",
+            "specialist",
+            "\n[runtime]\nprovider='claude'\n",
+        );
+        fixture.ctx.registry.write().await.scan().await.unwrap();
+        let users = UserDb::new(&home.join("users.db")).unwrap();
+        let caller = users.create_user(
+            "discord-admin@example.test",
+            "Discord administrator",
+            "Synthetic-Route-23456",
+            UserRole::Admin,
+        ).unwrap();
+        users.bind_agent(&caller.id, "alice", AccessLevel::Operator).unwrap();
+        users.bind_channel_identity(&caller.id, "discord", "H1", true).unwrap();
+        let bindings: Vec<_> = conversations.iter().map(|&session| {
+            ("discord", "A1", session, "H1", caller.id.as_str(), "alice")
+        }).collect();
+        let (plan, digest) = crate::channel_routes::fixture_plan(home, "discord-current-fixture", &bindings);
+        crate::channel_routes::apply(home, &plan, &digest).unwrap();
+    }
+
+    async fn seed(fixture: &NativeCuFixture, conversations: &[&str]) -> [String; 2] {
+        bind_routes(fixture, conversations).await;
+        let mut ids = ["discord:9001".to_owned(), "discord:thread:9001".to_owned()];
+        for (id, text) in ids.iter_mut().zip([
+            "base-history",
+            "thread-history",
+        ]) {
+            if conversations.contains(&id.as_str()) {
+                let route = crate::channel_routes::admit(&fixture.ctx, "discord", "A1", id, "H1")
+                    .await.unwrap();
+                let session = route.open_turn_session(&fixture.ctx, id).await.unwrap();
+                assert_ne!(session.id, *id);
+                *id = session.id;
+            } else {
+                fixture.ctx.session_manager.get_or_create(id, "alice").await.unwrap();
+            }
             fixture
                 .ctx
                 .session_manager
-                .get_or_create(session, "alice")
-                .await
-                .unwrap();
-            fixture
-                .ctx
-                .session_manager
-                .append_message(session, "user", text, 1)
+                .append_message(id, "user", text, 1)
                 .await
                 .unwrap();
         }
+        ids
     }
     /// RM-173: `/new` moves the conversation to `{id}#cleared:{ms}` (archived,
     /// reason `user`) and leaves no row at `id`. Asserts exactly one of the
@@ -4373,8 +5513,8 @@ mod ordinary_current_channel_acl_tests {
     }
     fn message(content: &str) -> Value {
         json!({
-            "id": "ordinary-current",
-            "channel_id": "C1",
+            "id": "7001",
+            "channel_id": "9001",
             "guild_id": "G1",
             "thread": {"id":"CHILD"},
             "position": 4,
@@ -4407,7 +5547,8 @@ mod ordinary_current_channel_acl_tests {
                         let provider =
                             crate::test_channel_provider::TestChannelProvider::start().await;
                         let fixture = NativeCuFixture::new(&provider.token).await;
-                        seed(&fixture).await;
+                        let bound_session = if mode == "base_only" { "discord:9001" } else { "discord:thread:9001" };
+                        let [base_session, thread_session] = seed(&fixture, &[bound_session]).await;
                         let records = ordinary_dispatch_probe::install(&provider.token);
                         fixture
                             .ctx
@@ -4429,9 +5570,9 @@ mod ordinary_current_channel_acl_tests {
                                 "allowed_users",
                                 // F4: both the person and the conversation are listed.
                                 match mode {
-                                    "thread_allow" => r#"["discord:thread:C1","H1"]"#,
+                                    "thread_allow" => r#"["discord:thread:9001","H1"]"#,
                                     "thread_blocked" => r#"["H1"]"#,
-                                    _ => r#"["discord:C1","H1"]"#,
+                                    _ => r#"["discord:9001","H1"]"#,
                                 },
                             )
                             .await
@@ -4444,7 +5585,7 @@ mod ordinary_current_channel_acl_tests {
                                 "global",
                                 "blocked_users",
                                 if mode == "thread_blocked" {
-                                    r#"["discord:thread:C1"]"#
+                                    r#"["discord:thread:9001"]"#
                                 } else {
                                     "[]"
                                 },
@@ -4452,15 +5593,15 @@ mod ordinary_current_channel_acl_tests {
                             .await
                             .unwrap();
                         provider.enqueue_response(
-                            "/channels/C1",
-                            json!({"id":"C1","guild_id":"G1","type":kind}),
+                            "/channels/9001",
+                            json!({"id":"9001","guild_id":"G1","type":kind}),
                         );
                         invoke(&fixture, &provider, content).await;
                         let allowed = mode == "thread_allow";
                         assert_eq!(
                             *records.lock().unwrap(),
                             if allowed && content != "/new" {
-                                vec!["discord:thread:C1".to_owned()]
+                                vec!["discord:thread:9001".to_owned()]
                             } else {
                                 vec![]
                             },
@@ -4469,13 +5610,13 @@ mod ordinary_current_channel_acl_tests {
                         let base = fixture
                             .ctx
                             .session_manager
-                            .get_messages("discord:C1")
+                            .get_messages(&base_session)
                             .await
                             .unwrap();
                         // RM-173: a cleared thread's history moves with it
                         // (kept, restorable) and the thread id starts fresh.
-                        let thread_id = cleared_id(&fixture, "discord:thread:C1")
-                            .unwrap_or_else(|| "discord:thread:C1".to_owned());
+                        let thread_id = cleared_id(&fixture, &thread_session)
+                            .unwrap_or_else(|| thread_session.clone());
                         let thread = fixture
                             .ctx
                             .session_manager
@@ -4490,21 +5631,28 @@ mod ordinary_current_channel_acl_tests {
                             assert!(fixture
                                 .ctx
                                 .session_manager
-                                .get_messages("discord:thread:C1")
+                                .get_messages(&thread_session)
                                 .await
                                 .unwrap()
                                 .is_empty());
                         }
-                        assert!(!archived(&fixture, "discord:C1"));
+                        assert!(!archived(&fixture, &base_session));
                         assert_eq!(
-                            archived(&fixture, "discord:thread:C1"),
+                            archived(&fixture, &thread_session),
                             allowed && content == "/new"
                         );
                         let requests = provider.requests();
+                        if allowed && content == "/new" {
+                            let mut replies = requests.iter().filter(|request| request.method == "POST");
+                            let reply = replies.next().expect("clear acknowledges its original thread");
+                            assert!(reply.path.ends_with("/channels/9001/messages"));
+                            assert!(reply.body["content"].as_str().unwrap().contains("Session cleared"));
+                            assert!(replies.next().is_none());
+                        }
                         assert_eq!(
                             requests
                                 .iter()
-                                .filter(|r| r.path.ends_with("/channels/C1"))
+                                .filter(|r| r.path.ends_with("/channels/9001"))
                                 .count(),
                             1
                         );
@@ -4522,7 +5670,8 @@ mod ordinary_current_channel_acl_tests {
             for content in ["ordinary conversation", "/new"] {
                 let provider = crate::test_channel_provider::TestChannelProvider::start().await;
                 let fixture = NativeCuFixture::new(&provider.token).await;
-                seed(&fixture).await;
+                let [base_session, thread_session] =
+                    seed(&fixture, &["discord:9001", "discord:thread:9001"]).await;
                 let records = ordinary_dispatch_probe::install(&provider.token);
                 fixture
                     .ctx
@@ -4530,30 +5679,29 @@ mod ordinary_current_channel_acl_tests {
                     .set("discord", "G1", "auto_thread", "true")
                     .await
                     .unwrap();
-                let mut channel = json!({"id":"C1","guild_id":"G1","type":10});
+                let mut channel = json!({"id":"9001","guild_id":"G1","type":10});
                 match mode {
                     "error" => provider.refuse(),
                     "id" => channel["id"] = json!("OTHER"),
                     "guild" => channel["guild_id"] = json!("OTHER"),
                     _ => channel["type"] = json!(999),
                 }
-                provider.enqueue_response("/channels/C1", channel);
+                provider.enqueue_response("/channels/9001", channel);
                 invoke(&fixture, &provider, content).await;
                 assert!(records.lock().unwrap().is_empty());
-                for session in ["discord:C1", "discord:thread:C1"] {
+                for (session, expected) in [
+                    (&base_session, "base-history"),
+                    (&thread_session, "thread-history"),
+                ] {
+                    let history = fixture.ctx.session_manager.get_messages(session).await.unwrap();
                     assert_eq!(
-                        fixture
-                            .ctx
-                            .session_manager
-                            .get_messages(session)
-                            .await
-                            .unwrap()
-                            .len(),
+                        history.len(),
                         1
                     );
+                    assert_eq!(history[0].content, expected);
                 }
-                assert!(!archived(&fixture, "discord:C1"));
-                assert!(!archived(&fixture, "discord:thread:C1"));
+                assert!(!archived(&fixture, &base_session));
+                assert!(!archived(&fixture, &thread_session));
                 assert_eq!(
                     provider.requests().len(),
                     1,
@@ -4565,10 +5713,51 @@ mod ordinary_current_channel_acl_tests {
         }
     }
     #[tokio::test]
+    async fn message_create_new_refuses_foreign_app_and_active_takeover() {
+        for takeover in [false, true] {
+            let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+            let fixture = NativeCuFixture::new(&provider.token).await;
+            let native = "discord:thread:9001";
+            let [base, thread] = seed(&fixture, &[native]).await;
+            fixture.ctx.channel_settings.set(
+                "discord", "global", "allowed_users", r#"["discord:thread:9001","H1"]"#,
+            ).await.unwrap();
+            if takeover {
+                let path = fixture.home.path().join("config.toml");
+                let raw = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(path, format!("{raw}\n[takeover]\nenabled=true\nduration_minutes=10\n")).unwrap();
+                let route = crate::channel_routes::admit(&fixture.ctx, "discord", "A1", native, "H1")
+                    .await.unwrap();
+                crate::session::routed_takeover::with_event(
+                    Some("synthetic-control".to_owned()),
+                    crate::session::routed_takeover::intercept(&fixture.ctx, &route, "human handling"),
+                ).await.unwrap().unwrap();
+                assert!(!crate::session::routed_takeover::allows_ordinary(fixture.home.path(), &route).await);
+            }
+            let history = fixture.ctx.session_manager.get_messages(&thread).await.unwrap()
+                .into_iter().map(|row| row.content).collect::<Vec<_>>();
+            provider.enqueue_response("/channels/9001", json!({"id":"9001","guild_id":"G1","type":11}));
+            handle_message_create(
+                &message("/new"), "BOT", &reqwest::Client::new(), &provider.token,
+                &fixture.ctx, None, if takeover { "A1" } else { "OTHER-APP" },
+            ).await;
+            assert!(!archived(&fixture, &base));
+            assert!(!archived(&fixture, &thread));
+            assert_eq!(fixture.ctx.session_manager.get_messages(&base).await.unwrap()[0].content, "base-history");
+            assert_eq!(fixture.ctx.session_manager.get_messages(&thread).await.unwrap()
+                .into_iter().map(|row| row.content).collect::<Vec<_>>(), history);
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "GET");
+            assert!(requests[0].path.ends_with("/channels/9001"));
+            assert_eq!(fixture.executed.load(Ordering::SeqCst), 0);
+        }
+    }
+    #[tokio::test]
     async fn authoritative_base_channel_can_create_thread_and_dispatch_new_identity() {
         let provider = crate::test_channel_provider::TestChannelProvider::start().await;
         let fixture = NativeCuFixture::new(&provider.token).await;
-        seed(&fixture).await;
+        let [base_session, _] = seed(&fixture, &["discord:9001"]).await;
         let records = ordinary_dispatch_probe::install(&provider.token);
         fixture
             .ctx
@@ -4580,13 +5769,18 @@ mod ordinary_current_channel_acl_tests {
             .ctx
             .channel_settings
             // F4: both the person and the conversation are listed.
-            .set("discord", "global", "allowed_users", r#"["H1","discord:C1"]"#)
+            .set("discord", "global", "allowed_users", r#"["H1","discord:9001"]"#)
             .await
             .unwrap();
-        provider.enqueue_response("/channels/C1", json!({"id":"C1","guild_id":"G1","type":0}));
-        provider.enqueue_response("/threads", json!({"id":"NEW"}));
+        provider.enqueue_response("/channels/9001", json!({"id":"9001","guild_id":"G1","type":0}));
+        provider.enqueue_response("/channels/7001", json!({"__status":404}));
+        provider.enqueue_response("/threads", json!({"id":"7001"}));
+        provider.enqueue_response(
+            "/channels/7001",
+            json!({"id":"7001","guild_id":"G1","type":11,"parent_id":"9001"}),
+        );
         invoke(&fixture, &provider, "ordinary conversation").await;
-        assert_eq!(*records.lock().unwrap(), vec!["discord:thread:NEW"]);
+        assert_eq!(*records.lock().unwrap(), vec!["discord:thread:7001"]);
         assert_eq!(
             provider
                 .requests()
@@ -4595,16 +5789,9 @@ mod ordinary_current_channel_acl_tests {
                 .count(),
             1
         );
-        assert_eq!(
-            fixture
-                .ctx
-                .session_manager
-                .get_messages("discord:C1")
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        let base = fixture.ctx.session_manager.get_messages(&base_session).await.unwrap();
+        assert_eq!(base.len(), 1);
+        assert_eq!(base[0].content, "base-history");
     }
     #[tokio::test]
     async fn authoritative_base_subject_with_auto_thread_off_preserves_thread_history() {
@@ -4612,7 +5799,8 @@ mod ordinary_current_channel_acl_tests {
             for content in ["ordinary conversation", "/new"] {
                 let provider = crate::test_channel_provider::TestChannelProvider::start().await;
                 let fixture = NativeCuFixture::new(&provider.token).await;
-                seed(&fixture).await;
+                let bound_session = if mode == "thread_only" { "discord:thread:9001" } else { "discord:9001" };
+                let [base_session, thread_session] = seed(&fixture, &[bound_session]).await;
                 let records = ordinary_dispatch_probe::install(&provider.token);
                 fixture
                     .ctx
@@ -4629,9 +5817,9 @@ mod ordinary_current_channel_acl_tests {
                         "allowed_users",
                         // F4: both the person and the conversation are listed.
                         match mode {
-                            "base_allow" => r#"["discord:C1","H1"]"#,
+                            "base_allow" => r#"["discord:9001","H1"]"#,
                             "base_blocked" => r#"["H1"]"#,
-                            _ => r#"["discord:thread:C1","H1"]"#,
+                            _ => r#"["discord:thread:9001","H1"]"#,
                         },
                     )
                     .await
@@ -4644,7 +5832,7 @@ mod ordinary_current_channel_acl_tests {
                         "global",
                         "blocked_users",
                         if mode == "base_blocked" {
-                            r#"["discord:C1"]"#
+                            r#"["discord:9001"]"#
                         } else {
                             "[]"
                         },
@@ -4652,26 +5840,34 @@ mod ordinary_current_channel_acl_tests {
                     .await
                     .unwrap();
                 provider
-                    .enqueue_response("/channels/C1", json!({"id":"C1","guild_id":"G1","type":0}));
+                    .enqueue_response("/channels/9001", json!({"id":"9001","guild_id":"G1","type":0}));
                 invoke(&fixture, &provider, content).await;
                 assert_eq!(
                     *records.lock().unwrap(),
                     if mode == "base_allow" && content != "/new" {
-                        vec!["discord:C1".to_owned()]
+                        vec!["discord:9001".to_owned()]
                     } else {
                         vec![]
                     }
                 );
                 assert_eq!(
-                    archived(&fixture, "discord:C1"),
+                    archived(&fixture, &base_session),
                     mode == "base_allow" && content == "/new"
                 );
-                assert!(!archived(&fixture, "discord:thread:C1"));
+                if mode == "base_allow" && content == "/new" {
+                    let requests = provider.requests();
+                    let mut replies = requests.iter().filter(|request| request.method == "POST");
+                    let reply = replies.next().expect("clear acknowledges its original channel");
+                    assert!(reply.path.ends_with("/channels/9001/messages"));
+                    assert!(reply.body["content"].as_str().unwrap().contains("Session cleared"));
+                    assert!(replies.next().is_none());
+                }
+                assert!(!archived(&fixture, &thread_session));
                 assert_eq!(
                     fixture
                         .ctx
                         .session_manager
-                        .get_messages("discord:thread:C1")
+                        .get_messages(&thread_session)
                         .await
                         .unwrap()[0]
                         .content,
@@ -4692,6 +5888,7 @@ mod ordinary_current_channel_acl_tests {
     async fn trusted_dm_absence_uses_base_session_without_guild_lookup() {
         let provider = crate::test_channel_provider::TestChannelProvider::start().await;
         let fixture = NativeCuFixture::new(&provider.token).await;
+        bind_routes(&fixture, &["discord:9001"]).await;
         let records = ordinary_dispatch_probe::install(&provider.token);
         let mut data = message("ordinary conversation");
         data.as_object_mut().unwrap().remove("guild_id");
@@ -4705,7 +5902,7 @@ mod ordinary_current_channel_acl_tests {
             "A1",
         )
         .await;
-        assert_eq!(*records.lock().unwrap(), vec!["discord:C1"]);
+        assert_eq!(*records.lock().unwrap(), vec!["discord:9001"]);
         assert!(provider.requests().is_empty());
     }
 }
@@ -4744,11 +5941,16 @@ mod normal_pairing_acl_tests {
                 }
                 let provider = crate::test_channel_provider::TestChannelProvider::start().await;
                 let fixture = NativeCuFixture::new(&provider.token).await;
-                let session = if scope == "guild_thread" {
-                    "discord:thread:C1"
+                // The direct-refusal rate limit is process-wide, so each
+                // synthetic conversation gets its own provider id.
+                let channel_id = (uuid::Uuid::new_v4().as_u128() as u64).to_string();
+                let session_id = if scope == "guild_thread" {
+                    format!("discord:thread:{channel_id}")
                 } else {
-                    "discord:C1"
+                    format!("discord:{channel_id}")
                 };
+                let session = session_id.as_str();
+                let channel_path = format!("/channels/{channel_id}");
                 fixture
                     .ctx
                     .session_manager
@@ -4846,9 +6048,15 @@ mod normal_pairing_acl_tests {
                 let context = crate::approval::DecisionContext {
                     channel: "discord".into(),
                     account_id: "A1".into(),
-                    conversation_id: "C1".into(),
+                    conversation_id: channel_id.clone(),
                     principal_id: "H1".into(),
                 };
+                // Mint under the same employee policy that the later route
+                // fixture installs. Pairing itself still grants no route.
+                if matches!(mode, "human" | "session") {
+                    fixture.prepare_channel_agent().await;
+                }
+                let issued_policy = crate::approval::policy_revision(fixture.home.path(), "alice").unwrap();
                 let id = pending_native_request(&fixture, context).await;
                 let content = match mode {
                     "invalid" => "/pair invalid".into(),
@@ -4859,14 +6067,14 @@ mod normal_pairing_acl_tests {
                 };
                 let mut data = json!({
                     "id": "pairing",
-                    "channel_id": "C1",
+                    "channel_id": channel_id,
                     "author": {"id":"H1","bot":false},
                     "content": content
                 });
                 if scope != "dm" {
                     data["guild_id"] = json!("G1");
-                    provider.enqueue_response("/channels/C1",json!({
-                        "id": "C1",
+                    provider.enqueue_response(&channel_path,json!({
+                        "id": channel_id,
                         "guild_id": "G1",
                         "type": if scope=="guild_thread" {10} else {0}
                     }));
@@ -4942,56 +6150,113 @@ mod normal_pairing_acl_tests {
                 assert!(!archived, "unpaired /new must not archive history");
                 assert!(!requests.iter().any(|r| r.path.ends_with("/threads")));
                 if matches!(mode, "human" | "session") {
-                    // Pairing is persisted and then normal and strict entry
-                    // points may proceed under their respective gate contracts.
+                    // Pairing opens channel access without authorizing an
+                    // employee, and the native decision has its own scope.
                     let reopened = crate::access_control::AccessController::with_persistence(
                         fixture.home.path().join("access_control.json"),
                     );
                     assert!(
-                        reopened
-                            .runtime_approved_users()
-                            .await
-                            .iter()
-                            .any(|id| id == subject)
+                        reopened.runtime_approved_users().await.iter().any(|id| id == subject)
                     );
+                    let enqueue_metadata = || {
+                        if scope != "dm" {
+                            provider.enqueue_response(&channel_path, json!({
+                                "id": channel_id, "guild_id": "G1",
+                                "type": if scope == "guild_thread" {10} else {0}
+                            }));
+                        }
+                    };
+                    let home = fixture.home.path();
+                    let first_request = provider.requests().len();
+                    data["id"] = json!("paired-without-route");
                     data["content"] = json!("ordinary after pairing");
-                    if scope != "dm" {
-                        provider.enqueue_response("/channels/C1", json!({
-                            "id": "C1",
-                            "guild_id": "G1",
-                            "type": if scope=="guild_thread" {10} else {0}
-                        }));
-                    }
+                    assert!(crate::channel_routes::admit(
+                        &fixture.ctx, "discord", "A1", session, "H1",
+                    ).await.is_none());
+                    enqueue_metadata();
                     handle_message_create(
-                        &data,
-                        "BOT",
-                        &reqwest::Client::new(),
-                        &provider.token,
-                        &fixture.ctx,
-                        None,
-                        "A1",
-                    )
-                    .await;
+                        &data, "BOT", &reqwest::Client::new(), &provider.token,
+                        &fixture.ctx, None, "A1",
+                    ).await;
+                    assert!(records.lock().unwrap().is_empty());
+                    let new_requests = provider.requests();
+                    let requests = &new_requests[first_request..];
+                    if scope == "dm" {
+                        assert!(requests.iter().any(|req| req.path.ends_with("/messages")
+                            && req.body["content"].as_str().is_some_and(|text|
+                                text.starts_with(crate::channel_routes::SETUP_NOTICE))));
+                    } else {
+                        assert!(!requests.iter().any(|req| req.path.ends_with("/messages")));
+                    }
+                    assert!(!requests.iter().any(|req| req.path.ends_with("/typing")
+                        || req.path.ends_with("/threads")));
+                    assert!(!home.join(crate::artifacts::ARTIFACTS_FILE).exists());
+                    assert_eq!(fixture.ctx.session_manager.get_messages(session).await.unwrap().len(), 1);
+
+                    fixture.bind_channel_routes("discord", "A1", "H1", &[session]).await;
+                    let route = crate::channel_routes::admit(
+                        &fixture.ctx, "discord", "A1", session, "H1",
+                    ).await.expect("paired and separately granted");
+                    assert_eq!(route.agent(), "alice");
+                    assert!(route.matches("discord", "A1", session, "H1"));
+                    data["id"] = json!("paired-with-route");
+                    enqueue_metadata();
+                    handle_message_create(
+                        &data, "BOT", &reqwest::Client::new(), &provider.token,
+                        &fixture.ctx, None, "A1",
+                    ).await;
                     assert_eq!(*records.lock().unwrap(), vec![session.to_owned()]);
-                    data["content"] = json!(format!("approve {}", id.as_str()));
-                    if scope != "dm" {
-                        provider.enqueue_response("/channels/C1", json!({
-                            "id": "C1",
-                            "guild_id": "G1",
-                            "type": if scope=="guild_thread" {10} else {0}
-                        }));
-                    }
+
+                    let (plan, digest) = crate::channel_routes::fixture_plan(home, "discord-revoke", &[]);
+                    crate::channel_routes::apply(home, &plan, &digest).unwrap();
+                    assert!(!route.current(&fixture.ctx).await);
+                    assert!(reopened.runtime_approved_users().await.iter().any(|id| id == subject));
+                    data["id"] = json!("paired-after-revoke");
+                    enqueue_metadata();
                     handle_message_create(
-                        &data,
-                        "BOT",
-                        &reqwest::Client::new(),
-                        &provider.token,
-                        &fixture.ctx,
-                        None,
-                        "A1",
-                    )
-                    .await;
+                        &data, "BOT", &reqwest::Client::new(), &provider.token,
+                        &fixture.ctx, None, "A1",
+                    ).await;
+                    assert_eq!(*records.lock().unwrap(), vec![session.to_owned()]);
+                    assert_eq!(fixture.ctx.session_manager.get_messages(session).await.unwrap().len(), 1);
+
+                    assert_eq!(
+                        crate::approval::policy_revision(home, "alice").unwrap(),
+                        issued_policy,
+                        "the fixture must keep the issued policy through pairing and route revocation",
+                    );
+                    data["id"] = json!("approval");
+                    data["content"] = json!(format!("approve {}", id.as_str()));
+                    enqueue_metadata();
+                    handle_message_create(
+                        &data, "BOT", &reqwest::Client::new(), &provider.token,
+                        &fixture.ctx, None, "A2",
+                    ).await;
+                    assert_native_pending(&fixture, &id).await;
+                    let mut wrong_sender = data.clone();
+                    wrong_sender["author"]["id"] = json!("H2");
+                    enqueue_metadata();
+                    handle_message_create(
+                        &wrong_sender, "BOT", &reqwest::Client::new(), &provider.token,
+                        &fixture.ctx, None, "A1",
+                    ).await;
+                    assert_native_pending(&fixture, &id).await;
+                    let first_request = provider.requests().len();
+                    enqueue_metadata();
+                    handle_message_create(
+                        &data, "BOT", &reqwest::Client::new(), &provider.token,
+                        &fixture.ctx, None, "A1",
+                    ).await;
+                    let requests = provider.requests();
+                    let outcome: Vec<_> = requests[first_request..].iter()
+                        .filter_map(|request| request.body["content"].as_str())
+                        .collect();
+                    assert!(
+                        outcome.iter().any(|text| text.contains("已同意")),
+                        "scope={scope} mode={mode}: {outcome:?}",
+                    );
                     assert_native_approved(&fixture, &id).await;
+                    assert_eq!(*records.lock().unwrap(), vec![session.to_owned()]);
                 }
                 ordinary_dispatch_probe::remove(&provider.token);
             }

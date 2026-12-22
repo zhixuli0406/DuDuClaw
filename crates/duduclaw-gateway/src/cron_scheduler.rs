@@ -17,6 +17,9 @@ use crate::cron_store::{CronStore, CronTaskRow};
 use duduclaw_agent::registry::AgentRegistry;
 use duduclaw_core::autonomy_gate::{self, AutonomyPath};
 
+pub(crate) mod routed;
+pub use routed::is_routed_run_session;
+
 /// Re-export the DB row type under the historical name so external callers
 /// that used `cron_scheduler::CronTask` keep compiling. Prefer
 /// [`crate::cron_store::CronTaskRow`] in new code.
@@ -209,6 +212,8 @@ struct LiveTask {
     /// time — the task continues to fire in UTC instead of going silent.
     cron_tz: Option<chrono_tz::Tz>,
     last_run: Option<chrono::DateTime<Utc>>,
+    routed: bool,
+    last_routed_slot: Option<DateTime<Utc>>,
 }
 
 /// Cron scheduler that loads tasks from a [`CronStore`] and fires them on time.
@@ -223,6 +228,10 @@ pub struct CronScheduler {
     /// immediate reload. Consumed inside a `tokio::select!`.
     reload_notify: Arc<Notify>,
     workflow_service: Option<Arc<crate::workflow::WorkflowService>>,
+    reply_context: Option<Arc<crate::channel_reply::ReplyContext>>,
+    #[cfg(test)]
+    test_manual_invoker: Option<Arc<dyn AgentInvoker>>,
+    recovery: Arc<tokio::sync::Semaphore>,
 }
 
 impl CronScheduler {
@@ -240,6 +249,10 @@ impl CronScheduler {
             run_now_admission: Arc::new(run_now_admission::RunNowAdmission::default()),
             reload_notify: Arc::new(Notify::new()),
             workflow_service: None,
+            reply_context: None,
+            #[cfg(test)]
+            test_manual_invoker: None,
+            recovery: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -248,6 +261,10 @@ impl CronScheduler {
     pub fn with_workflow_service(mut self, service: Arc<crate::workflow::WorkflowService>) -> Self {
         self.workflow_service = Some(service);
         self
+    }
+
+    pub(crate) async fn requires_routed_request(&self, task_id: &str) -> Result<bool, String> {
+        self.store.has_routed_source(task_id).await
     }
 
     pub(crate) async fn run_now_metadata(&self, task_id: &str) -> Result<(String, bool), String> {
@@ -342,6 +359,22 @@ impl CronScheduler {
         self.run_now_legacy(task_id).await
     }
 
+    pub(crate) async fn run_now_as(
+        &self, task_id: &str, request_id: &str, actor: &duduclaw_auth::UserContext,
+    ) -> Result<String, String> {
+        if self.store.workflow_binding(task_id).await?.is_some() {
+            return self.run_now_with_request_id(task_id, request_id).await;
+        }
+        if request_id.is_empty() || request_id.len() > 256 || actor.user_id.is_empty() {
+            return Err("invalid cron manual launch".into());
+        }
+        if self.store.has_routed_source(task_id).await? {
+            let row = self.store.get(task_id).await?.ok_or("cron task missing")?;
+            return self.run_now_routed(row, request_id, actor, Arc::new(RealAgentInvoker)).await;
+        }
+        self.run_now_legacy(task_id).await
+    }
+
     /// Signal the run loop to reload from the store **immediately**. Safe to
     /// call from any thread; returns instantly and never blocks.
     pub fn reload_now(&self) {
@@ -376,8 +409,8 @@ impl CronScheduler {
     /// semaphore as scheduled fires. The execution is spawned in the
     /// background and this returns immediately with the task's display name;
     /// the caller (dashboard RPC) polls the run history to see the result.
-    /// Returns an error only when the id is unknown or the store is
-    /// unreadable.
+    /// Exact routed schedules require the dashboard user's authority and a
+    /// request ID. This unauthenticated helper refuses a routed launch.
     pub async fn run_now(&self, task_id: &str) -> Result<String, String> {
         // E-H4: a workflow routine's manual run is keyed by the caller's
         // request id so a retry reconnects to the same run; a fresh random id
@@ -388,6 +421,57 @@ impl CronScheduler {
         self.run_now_legacy(task_id).await
     }
 
+    /// Routed run-now returns only after the real dispatch reaches (or
+    /// refuses) runtime entry. Merely spawning a task is not a receipt.
+    pub(crate) async fn run_now_routed_member(
+        &self, row: CronTaskRow, request_id: &str, actor: &duduclaw_auth::UserContext,
+    ) -> Result<String, String> {
+        #[cfg(test)]
+        if let Some(invoker) = &self.test_manual_invoker {
+            return self.run_now_routed(row, request_id, actor, invoker.clone()).await;
+        }
+        self.run_now_routed(row, request_id, actor, Arc::new(RealAgentInvoker)).await
+    }
+
+    async fn run_now_routed(
+        &self, row: CronTaskRow, request_id: &str, actor: &duduclaw_auth::UserContext,
+        invoker: Arc<dyn AgentInvoker>,
+    ) -> Result<String, String> {
+        if request_id.is_empty() || request_id.trim() != request_id
+            || request_id.len() > 256 || request_id.chars().any(char::is_control)
+        {
+            return Err("routed Cron requires a stable request_id".into());
+        }
+        let ctx = self.reply_context.clone().ok_or("Cron gateway context unavailable")?;
+        let schedule_revision = routed::check_manual_actor(&ctx, &self.store, &row, actor).await?;
+        let admission = self.run_now_admission.admit(&actor.user_id, &row.id, &self.semaphore)?;
+        let principal = format!("user:{}", actor.user_id);
+        let launch = routed::Launch {
+            ctx,
+            trigger: routed::Trigger::Manual {
+                request: request_id.into(),
+                actor: actor.user_id.clone(),
+                credential_epoch: actor.credential_epoch,
+                schedule_revision,
+            },
+        };
+        let (reply, accepted) = tokio::sync::oneshot::channel();
+        let name = row.name.clone();
+        let home = self.home_dir.clone();
+        let store = self.store.clone();
+        let registry = self.registry.clone();
+        tokio::spawn(async move {
+            let _admission = admission;
+            routed::START_REPLY.scope(std::cell::RefCell::new(Some(reply)), Box::pin(
+                with_routed_launch(Some(launch), dispatch_cron_task_checked(
+                    &home, &store, &registry, &row, invoker.as_ref(), None, Some(&principal),
+                )),
+            )).await;
+        });
+        accepted.await.map_err(|_| "Cron run was not admitted to the runtime".to_string())??;
+        Ok(name)
+    }
+
     /// Admit before spawning; scoped manual work never waits in a semaphore queue.
     /// The dispatched snapshot is checked again immediately before execution.
     pub(crate) async fn run_now_scoped(&self, row: CronTaskRow, principal: &str) -> Result<String, String> {
@@ -396,6 +480,9 @@ impl CronScheduler {
 
     /// Trial runs share manual-run admission; the flag never grants send authority.
     pub(crate) async fn run_now_scoped_mode(&self, row: CronTaskRow, principal: &str, trial: bool) -> Result<String, String> {
+        if !trial && self.store.has_routed_source(&row.id).await? {
+            return Err("routed Cron requires an authenticated caller and request_id".into());
+        }
         if trial { self.validate_mail_trial(&row, principal)?; }
         if self.store.workflow_binding(&row.id).await
             .map_err(|_| "Automation admission unavailable; try again later")?.is_some() {
@@ -433,13 +520,23 @@ impl CronScheduler {
             .get(task_id)
             .await?
             .ok_or_else(|| format!("找不到排程任務：{task_id}"))?;
+        if self.store.has_routed_source(&row.id).await? {
+            return Err("routed Cron requires an authenticated caller and request_id".into());
+        }
+        if row.notify_channel.as_deref() == Some("googlechat") {
+            crate::session::routed_takeover::hold_unverified_background(
+                &self.home_dir, "cron.launch", "googlechat",
+                row.notify_chat_id.as_deref().unwrap_or(""), &row.id,
+            );
+            return Err("Google Chat Cron has no verified original route; held for review".into());
+        }
         let name = row.name.clone();
         let home = self.home_dir.clone();
         let registry = self.registry.clone();
         let store = self.store.clone();
         let sem = self.semaphore.clone();
         tokio::spawn(async move {
-            let _permit = sem.acquire().await;
+            let Ok(_permit) = sem.acquire().await else { return; };
             info!(id = %row.id, name = %row.name, "cron task run-now triggered (manual test execution)");
             dispatch_cron_task(&home, &store, &registry, &row, &RealAgentInvoker).await;
         });
@@ -467,6 +564,8 @@ impl CronScheduler {
             .filter_map(|lt| lt.last_run.map(|lr| (lt.task.id.clone(), lr)))
             .collect();
 
+        let old_slots: std::collections::HashMap<_, _> = live.iter()
+            .filter_map(|lt| lt.last_routed_slot.map(|slot| (lt.task.id.clone(), slot))).collect();
         let mut new_live = Vec::with_capacity(raw_tasks.len());
         for task in raw_tasks {
             if !scoped_schedule_admitted(&self.home_dir, &self.store, &task).await { continue; }
@@ -490,12 +589,15 @@ impl CronScheduler {
                         (Some(mem), None) => Some(mem),
                         (None, db) => db,
                     };
-                    new_live.push(LiveTask {
-                        task,
-                        schedule,
-                        cron_tz,
-                        last_run,
-                    });
+                    let routed = match self.store.has_routed_source(&task.id).await {
+                        Ok(bound) => bound,
+                        Err(error) => {
+                            warn!(id=%task.id, %error, "cron routed schedule state unavailable");
+                            continue;
+                        }
+                    };
+                    let last_routed_slot = old_slots.get(&task.id).copied();
+                    new_live.push(LiveTask { task, schedule, cron_tz, last_run, routed, last_routed_slot });
                 }
                 Err(e) => {
                     warn!(id = %task.id, cron = %task.cron, "invalid cron expression: {e}");
@@ -536,6 +638,22 @@ impl CronScheduler {
 
             if let Err(error) = self.tick_at(Utc::now()).await {
                 warn!("workflow routine tick refused: {error}");
+            }
+            if let Some(ctx) = &self.reply_context
+                && duduclaw_core::gateway_instance::held(&self.home_dir)
+            {
+                let ctx = ctx.clone();
+                let store = self.store.clone();
+                // One bounded recovery loop. Ready rows can be claimed by
+                // the live path too; CAS makes those paths interchangeable.
+                if let Ok(permit) = self.recovery.clone().try_acquire_owned() {
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(error) = routed::recover(&ctx, &store).await {
+                            warn!(%error, "cron ready receipt scan failed");
+                        }
+                    });
+                }
             }
 
             // Scheduled assignments (`assign_schedule`): due rows become
@@ -578,12 +696,12 @@ impl CronScheduler {
             {
                 let mut tasks = self.tasks.write().await;
                 for lt in tasks.iter_mut() {
-                    let should_fire = duduclaw_core::should_fire_in_tz(
-                        &lt.schedule,
-                        lt.last_run,
-                        now,
-                        lt.cron_tz,
-                    );
+                    let slot = lt.routed.then(|| routed_due_slot(
+                        &lt.schedule, lt.cron_tz, lt.last_routed_slot, &lt.task.created_at, now,
+                    )).flatten();
+                    let should_fire = if lt.routed { slot.is_some() } else {
+                        duduclaw_core::should_fire_in_tz(&lt.schedule, lt.last_run, now, lt.cron_tz)
+                    };
 
                     if should_fire {
                         // Cadence is due. For `time` tasks this fires directly;
@@ -598,24 +716,78 @@ impl CronScheduler {
                             trigger_kind = %lt.task.trigger_kind,
                             "cron task cadence due — dispatching"
                         );
-                        lt.last_run = Some(now);
-                        to_spawn.push(lt.task.clone());
+                        let delivery_slot = if lt.routed {
+                            lt.last_routed_slot = slot;
+                            None
+                        } else {
+                            // Keep the Telegram receipt tied to an actual UTC
+                            // occurrence, including across a delayed tick.
+                            let start = lt.last_run.unwrap_or(now - chrono::Duration::hours(1))
+                                .max(now - chrono::Duration::hours(1));
+                            let delivery_slot = latest_delivery_slot(lt, start, now);
+                            lt.last_run = Some(now);
+                            delivery_slot
+                        };
+                        to_spawn.push((lt.task.clone(), slot, delivery_slot));
                     }
                 }
             } // write lock released
 
-            for task in to_spawn {
+            for (task, slot, delivery_slot) in to_spawn {
                 let home = self.home_dir.clone();
                 let registry = self.registry.clone();
                 let store = self.store.clone();
                 let sem = self.semaphore.clone();
+                let launch = self.reply_context.clone().zip(slot)
+                    .map(|(ctx, slot)| routed::Launch { ctx, trigger: routed::Trigger::Slot(slot) });
                 tokio::spawn(async move {
-                    let _permit = sem.acquire().await;
-                    dispatch_cron_task(&home, &store, &registry, &task, &RealAgentInvoker).await;
+                    let Ok(_permit) = sem.acquire().await else { return; };
+                    with_routed_launch(launch, dispatch_cron_task_inner(
+                        &home, &store, &registry, &task, &RealAgentInvoker, None, None, delivery_slot,
+                    )).await;
                 });
             }
         }
     }
+}
+
+struct DeliveryOccurrence {
+    slot: DateTime<Utc>,
+    generation: String,
+}
+
+fn latest_delivery_slot(task: &LiveTask, start: DateTime<Utc>, now: DateTime<Utc>) -> Option<DeliveryOccurrence> {
+    let generation = delivery_failure_generation(&task.task)?;
+    let slot = match task.cron_tz {
+        Some(tz) => task.schedule.after(&start.with_timezone(&tz))
+            .map(|time| time.with_timezone(&Utc)).take_while(|time| *time <= now).last(),
+        None => task.schedule.after(&start).take_while(|time| *time <= now).last(),
+    }?;
+    Some(DeliveryOccurrence { slot, generation })
+}
+
+async fn with_routed_launch<T>(launch: Option<routed::Launch>, fire: impl std::future::Future<Output=T>) -> T {
+    let fire = Box::pin(fire);
+    match launch {
+        Some(launch) => routed::LAUNCH.scope(launch, fire).await,
+        None => fire.await,
+    }
+}
+
+/// Stable UTC occurrence independent of the tick's wall-clock timestamp.
+/// Coalesce missed slots within the existing one-hour first-fire horizon.
+fn routed_due_slot(
+    schedule: &Schedule, zone: Option<chrono_tz::Tz>, last: Option<DateTime<Utc>>,
+    created: &str, now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let created = DateTime::parse_from_rfc3339(created).ok()?.with_timezone(&Utc);
+    let anchor = now.checked_sub_signed(chrono::Duration::hours(1))?
+        .max(last.unwrap_or(created)).max(created);
+    let now = DateTime::<Utc>::from_timestamp(now.timestamp(), 0)?;
+    let timezone = zone.unwrap_or(chrono_tz::UTC);
+    let probe = now.checked_add_signed(chrono::Duration::seconds(1))?.with_timezone(&timezone);
+    schedule.after(&probe).rev().map(|slot| slot.with_timezone(&Utc))
+        .find(|slot| *slot <= now).filter(|slot| *slot > anchor)
 }
 
 /// Routine timezone and schedule, failing closed on anything unparseable.
@@ -805,9 +977,19 @@ pub(crate) async fn dispatch_cron_task_checked(
     home_dir:&std::path::Path,store:&Arc<CronStore>,registry:&Arc<RwLock<AgentRegistry>>,
     task:&CronTaskRow,invoker:&dyn AgentInvoker,slot:Option<String>, scoped_principal:Option<&str>,
 ) {
+    dispatch_cron_task_inner(home_dir, store, registry, task, invoker, slot, scoped_principal, None).await;
+}
+
+async fn dispatch_cron_task_inner(
+    home_dir: &Path, store: &Arc<CronStore>, registry: &Arc<RwLock<AgentRegistry>>,
+    task: &CronTaskRow, invoker: &dyn AgentInvoker, slot: Option<String>,
+    scoped_principal: Option<&str>, delivery_slot: Option<DeliveryOccurrence>,
+) {
     // Cached schedules must not run an older prompt without a newly stored origin.
     let mut task = match store.get(&task.id).await {
-        Ok(Some(row)) if scoped_principal.is_some() && serde_json::to_value(&row).ok() != serde_json::to_value(task).ok() => return,
+        Ok(Some(row)) if scoped_principal.is_some()
+            && routed::START_REPLY.try_with(|_| ()).is_err()
+            && serde_json::to_value(&row).ok() != serde_json::to_value(task).ok() => return,
         // A paused cached occurrence must not run; explicit manual runs may
         // start from a row that was already disabled when the caller read it.
         Ok(Some(row)) if task.enabled && !row.enabled => return,
@@ -830,8 +1012,11 @@ pub(crate) async fn dispatch_cron_task_checked(
     }
     if let Some(principal) = scoped_principal {
         if !matches!(store.workflow_binding(&task.id).await, Ok(None)) { return; }
-        // A trial must attest the stored revision, not an ephemeral owner rewrite.
-        if !MAIL_TRIAL.try_with(|trial| *trial).unwrap_or(false) {
+        // Routed launches and trials attest the stored material exactly.
+        // The authenticated manual actor is checked separately below.
+        if !MAIL_TRIAL.try_with(|trial| *trial).unwrap_or(false)
+            && routed::START_REPLY.try_with(|_| ()).is_err()
+        {
             task.on_behalf_of = Some(principal.into());
             task.scoped_by_user_id = principal.strip_prefix("user:").map(str::to_string);
         }
@@ -877,13 +1062,16 @@ pub(crate) async fn dispatch_cron_task_checked(
         home_dir, "cron", &effective_task.id, &effective_task.agent_id,
         effective_task.on_behalf_of.as_deref(), &material, crate::autonomous_runtime::scope(
         home_dir, &effective_task.agent_id, &[],
-        dispatch_effective_cron_task(home_dir, store, registry, &effective_task, invoker, slot),
+        dispatch_effective_cron_task(
+            home_dir, store, registry, &effective_task, invoker, slot, delivery_slot.as_ref(),
+        ),
     )))).await;
 }
 
 async fn dispatch_effective_cron_task(
     home_dir: &Path, store: &Arc<CronStore>, registry: &Arc<RwLock<AgentRegistry>>,
     task: &CronTaskRow, invoker: &dyn AgentInvoker, slot: Option<String>,
+    delivery_slot: Option<&DeliveryOccurrence>,
 ) {
     if crate::isolation_background::approval_pending() {
         let _ = store.record_autonomy_skip(&task.id, "背景工作正在等候管理員核准。").await;
@@ -939,8 +1127,6 @@ async fn dispatch_effective_cron_task(
             return;
         },
     }
-    use crate::condition_eval::{TriggerKind, evaluate_condition, evaluate_on_exit};
-
     // ── P3 runaway guard: cross-process circuit breaker on the cron feedback
     //    path (paper 2607.01641). A misconfigured cron (e.g. `* * * * *` that
     //    re-arms faster than the task completes) or a cron→delegate→cron cycle
@@ -965,14 +1151,44 @@ async fn dispatch_effective_cron_task(
         }
     }
 
+    let occurrence = match routed::begin(home_dir, store, task).await {
+        Ok(routed::Admission::Claimed(launch, occurrence)) => Some((launch, occurrence)),
+        Ok(routed::Admission::Legacy) => None,
+        Ok(routed::Admission::AlreadyRecorded) => {
+            routed::finish_admission(Err("this Cron request was already recorded".into()));
+            return;
+        }
+        Err(error) => {
+            routed::finish_admission(Err(error.clone()));
+            crate::session::routed_takeover::hold_unverified_background(
+                home_dir, "cron.launch", task.notify_channel.as_deref().unwrap_or(""),
+                task.notify_chat_id.as_deref().unwrap_or(""), &task.id,
+            );
+            warn!(id=%task.id, %error, "cron routed launch withheld");
+            return;
+        }
+    };
+    routed::ACTIVE.scope(
+        occurrence.clone(),
+        Box::pin(evaluate_cron_trigger(home_dir, store, registry, task, invoker, delivery_slot)),
+    ).await;
+    if let Some((_, occurrence)) = occurrence {
+        occurrence.seal_unstaged(home_dir).await;
+    }
+}
+
+async fn evaluate_cron_trigger(
+    home_dir: &Path, store: &Arc<CronStore>, registry: &Arc<RwLock<AgentRegistry>>,
+    task: &CronTaskRow, invoker: &dyn AgentInvoker, delivery_slot: Option<&DeliveryOccurrence>,
+) {
+    use crate::condition_eval::{TriggerKind, evaluate_condition, evaluate_on_exit};
     if crate::owner_ask::schedule::current_resume().is_some() {
-        execute_cron_task(home_dir, store, registry, task, None, invoker).await;
+        execute_cron_task(home_dir, store, registry, task, None, invoker, None).await;
         return;
     }
-
     match TriggerKind::from_db(&task.trigger_kind) {
         TriggerKind::Time => {
-            execute_cron_task(home_dir, store, registry, task, None, invoker).await;
+            execute_cron_task(home_dir, store, registry, task, None, invoker, delivery_slot).await;
         }
         TriggerKind::Condition => {
             let script = match task.condition_script.as_deref() {
@@ -1011,6 +1227,7 @@ async fn dispatch_effective_cron_task(
                     task,
                     outcome.message.as_deref(),
                     invoker,
+                    None,
                 )
                 .await;
             } else {
@@ -1032,7 +1249,7 @@ async fn dispatch_effective_cron_task(
 
             if evaluate_on_exit(watch).await {
                 info!(id = %task.id, name = %task.name, "on_exit trigger 觸發（監看指令退出 0），執行任務");
-                execute_cron_task(home_dir, store, registry, task, None, invoker).await;
+                execute_cron_task(home_dir, store, registry, task, None, invoker, None).await;
             } else {
                 info!(id = %task.id, name = %task.name, "on_exit trigger 未觸發（跳過）");
             }
@@ -1143,6 +1360,7 @@ async fn execute_cron_task(
     task: &CronTaskRow,
     trigger_message: Option<&str>,
     invoker: &dyn AgentInvoker,
+    delivery_slot: Option<&DeliveryOccurrence>,
 ) {
     let mut resolved_task = task.clone();
     resolved_task.agent_id = match crate::recipient_guard::scheduled_agent(registry, &task.agent_id).await {
@@ -1168,7 +1386,8 @@ async fn execute_cron_task(
     // text itself is the operator's instruction and is left as written.
     // Fail closed: a redaction error skips this run.
     let redaction = crate::redaction_sources::current(home_dir);
-    let redaction_session = format!("cron:{}", task.id);
+    let redaction_session = routed::current_execution().map(|identity| identity.session)
+        .unwrap_or_else(|| format!("cron:{}", task.id));
     let prompt_result: Result<String, String> = match trigger_message {
         Some(m) if !m.trim().is_empty() => crate::redaction_sources::redact_text(
             &redaction,
@@ -1220,14 +1439,21 @@ async fn execute_cron_task(
     // own top-level response still goes through `deliver_cron_result`
     // (a direct channel POST) as before — this scope only affects nested
     // sub-agent replies.
-    let reply_channel_override = cron_reply_channel_string(task);
+    // Routed Cron can only publish through its persisted occurrence.
+    let routed_notification = task.notify_channel.as_deref()
+        .is_some_and(crate::session::routed_takeover::is_routed_channel);
+    let reply_channel_override = (!routed_notification).then(|| cron_reply_channel_string(task)).flatten();
 
     // Best-effort typing indicator on the notify target for the duration
     // of the CLI call — cron tasks can run for minutes with no visible
     // sign of life otherwise. Cosmetic only: any resolution failure
     // (no notify target, non-Telegram channel, missing token) yields
     // `None` and does not affect dispatch.
-    let typing_guard = build_cron_typing_guard(home_dir, task).await;
+    let typing_guard = if routed_notification {
+        None
+    } else {
+        build_cron_typing_guard(home_dir, task).await
+    };
 
     if record_autonomy_skip(home_dir, store, task).await {
         return;
@@ -1239,6 +1465,7 @@ async fn execute_cron_task(
         if !store.get(&task.id).await.ok().flatten().as_ref()
             .is_some_and(|row| crate::owner_ask::schedule::matches_current(&run, row)) { return; }
     }
+    if !routed::before_model(home_dir, store).await { return; }
     let attempt = match &prompt_result {
         Ok(prompt) => match crate::owner_ask::schedule::start(home_dir, task, prompt) {
             Ok(attempt) => attempt,
@@ -1252,6 +1479,14 @@ async fn execute_cron_task(
     let dispatch_fut = crate::claude_runner::DELEGATION_ENV.scope(delegation_env, async {
         match prompt_result {
             Ok(prompt) => {
+                if !routed::before_model(home_dir, store).await {
+                    let error = "cron launch authorization changed before runtime entry";
+                    routed::finish_admission(Err(error.into()));
+                    return Err(error.into());
+                }
+                if !routed::finish_admission(Ok(())) {
+                    return Err("cron caller disconnected before runtime entry".into());
+                }
                 invoker
                     .invoke(home_dir, registry, &task.agent_id, &prompt)
                     .await
@@ -1310,14 +1545,20 @@ async fn execute_cron_task(
             if task.has_notify_target() {
                 // Tokens minted for the trigger context go back to their
                 // real values for the operator's own channel.
-                let delivered = crate::redaction_sources::restore_for_user(
-                    redaction.manager().ok().flatten(),
-                    &task.agent_id,
-                    Some(&redaction_session),
-                    response.clone(),
-                );
-                let delivery = deliver_cron_result_with_registry(home_dir, task, &delivered, Some(registry)).await;
+                let delivery = match routed::stage_and_deliver(store, &task.name, &response).await {
+                    Some(Ok(routed::Delivery::Sent)) => Ok(()),
+                    Some(Ok(routed::Delivery::Pending)) => Err(CronDeliveryError::Failed("cron route receipt pending".into())),
+                    Some(Ok(routed::Delivery::Review)) => Err(CronDeliveryError::Failed("cron route result requires review".into())),
+                    Some(Err(error)) => Err(CronDeliveryError::Failed(error)),
+                    None => {
+                        let delivered = crate::redaction_sources::restore_for_user(
+                            redaction.manager().ok().flatten(), &task.agent_id, Some(&redaction_session), response.clone(),
+                        );
+                        deliver_cron_message(home_dir, task, &delivered, Some(registry), None, delivery_slot).await
+                    },
+                };
                 delivery_outcome = Some(match &delivery {
+                    Err(CronDeliveryError::AlreadyClaimed) => return,
                     Ok(()) => crate::cron_store::DeliveryOutcome::Delivered,
                     // H2: a refused turn origin is recorded with its closed
                     // reason; nothing was sent anywhere else.
@@ -1348,12 +1589,15 @@ async fn execute_cron_task(
             // Shadow mode: log + audit, do not flip record_run to
             // failure. Enforce mode can be enabled later by setting
             // `last_status = "partial"` when hallucinations > 0.
-            let hallucinations = duduclaw_security::action_claim_verifier::detect_hallucinations(
-                home_dir,
-                &task.agent_id,
-                &response,
-                &dispatch_start_time,
-            );
+            // The old verifier looks up evidence by employee and time.
+            // An occurrence must not use another route's tool calls as evidence.
+            let hallucinations = if routed::current_execution().is_some() {
+                Vec::new()
+            } else {
+                duduclaw_security::action_claim_verifier::detect_hallucinations(
+                    home_dir, &task.agent_id, &response, &dispatch_start_time,
+                )
+            };
             if !hallucinations.is_empty() {
                 warn!(
                     id = %task.id,
@@ -1441,20 +1685,15 @@ async fn deliver_schedule_question(home: &Path, registry: &Arc<RwLock<AgentRegis
 /// External results are chunked within the channel limit without truncation.
 /// WebChat keeps its separate bounded history delivery policy.
 #[cfg(test)]
+#[cfg(test)]
 async fn deliver_cron_result(home_dir: &Path, task: &CronTaskRow, response: &str) -> Result<(), CronDeliveryError> {
-    deliver_cron_result_with_registry(home_dir, task, response, None).await
-}
-
-async fn deliver_cron_result_with_registry(
-    home_dir: &Path, task: &CronTaskRow, response: &str,
-    registry: Option<&Arc<RwLock<AgentRegistry>>>,
-) -> Result<(), CronDeliveryError> {
-    deliver_cron_message(home_dir, task, response, registry, None).await
+    deliver_cron_message(home_dir, task, response, None, None, None).await
 }
 
 async fn deliver_cron_message(
     home_dir: &Path, task: &CronTaskRow, response: &str,
     registry: Option<&Arc<RwLock<AgentRegistry>>>, question: Option<&crate::owner_ask::store::Ask>,
+    delivery_slot: Option<&DeliveryOccurrence>,
 ) -> Result<(), CronDeliveryError> {
     let channel = task
         .notify_channel
@@ -1484,9 +1723,10 @@ async fn deliver_cron_message(
     // moment it ran (「今天的待辦」at 09:00), and the next occurrence supersedes
     // it — replaying stale routine output an hour later is noise, not recovery.
     // The run itself already recorded its result, so nothing is lost.
-    if crate::takeover::is_target_paused(home_dir, channel, &effective_chat_id) {
-        crate::takeover::log_skip("cron.deliver", channel, &effective_chat_id, &task.id);
-        return Ok(());
+    if crate::session::routed_takeover::hold_unverified_background(
+        home_dir, "cron.deliver", channel, &effective_chat_id, &task.id,
+    ) {
+        return Err(crate::session::routed_takeover::BACKGROUND_REVIEW.into());
     }
 
     // WeCom / DingTalk have no single `<channel>_bot_token` — their senders
@@ -1582,12 +1822,42 @@ async fn deliver_cron_message(
             if channel == "telegram" {
                 crate::product_policy::require_channel(home_dir, channel).map_err(CronDeliveryError::Failed)?;
                 let prefix = format!("⏰ [{}] ", task.name);
-                crate::telegram_send::send_cron_in_thread(&reqwest::Client::new(),
+                use crate::autopilot_store::delivery_failures;
+                let thread = task.notify_thread_id.as_deref().map(str::parse).transpose()
+                    .map_err(|_| CronDeliveryError::Failed("invalid Telegram thread id".into()))?;
+                let claim = if let Some(occurrence) = delivery_slot.filter(|occurrence|
+                    delivery_failure_generation(task).as_deref() == Some(occurrence.generation.as_str()))
+                {
+                    let origin = telegram_delivery_origin(home_dir, task).map_err(CronDeliveryError::Refused)?;
+                    if same_telegram_thread(task, &origin) {
+                        if !duduclaw_core::gateway_instance::held(home_dir)
+                            || delivery_failure_owner(home_dir, &task.id, &occurrence.generation)
+                                .map_err(CronDeliveryError::Failed)?.is_none()
+                        {
+                            return Err(CronDeliveryError::Failed("scheduled delivery authority changed".into()));
+                        }
+                        let id = delivery_failures::claim_cron(home_dir, &task.id, &occurrence.generation, occurrence.slot.timestamp())
+                            .map_err(CronDeliveryError::Failed)?;
+                        Some(id.ok_or(CronDeliveryError::AlreadyClaimed)?)
+                    } else {
+                        // The existing send policy applies to the chat. A
+                        // chat-level proof cannot authorize a thread receipt.
+                        None
+                    }
+                } else {
+                    None
+                };
+                let result = crate::telegram_send::send_cron_in_thread(&reqwest::Client::new(),
                     &crate::telegram::telegram_poll_api_base(&token), &effective_chat_id,
                     body.strip_prefix(&prefix).unwrap_or(&body), &task.name, &task.id, home_dir,
-                    task.notify_thread_id.as_deref().map(str::parse).transpose()
-                        .map_err(|_| CronDeliveryError::Failed("invalid Telegram thread id".into()))?)
-                    .await.map_err(|e| CronDeliveryError::Failed(e.to_string()))?;
+                    thread).await;
+                if let Some(id) = claim {
+                    let rejected = result.as_ref().is_err_and(|error| error.confirmed_rejection());
+                    if let Err(error) = delivery_failures::complete_cron(home_dir, &id, rejected) {
+                        warn!(%error, "scheduled delivery receipt could not be settled");
+                    }
+                }
+                result.map_err(|e| CronDeliveryError::Failed(e.to_string()))?;
                 Ok(body.clone())
             } else {
                 send_cron_chunks(sender.as_ref(), channel, &body, &task.id,
@@ -1597,11 +1867,67 @@ async fn deliver_cron_message(
         })).await
 }
 
+pub(crate) fn delivery_failure_generation(task: &CronTaskRow) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let chat = task.notify_chat_id.as_deref()?;
+    let proof = task.notify_origin_proof.as_deref()?;
+    let recipient = duduclaw_core::recipient_policy::channel_recipient("telegram", chat)?;
+    if !task.enabled || task.trigger_kind != "time" || task.notify_channel.as_deref() != Some("telegram")
+        || task.notify_origin.as_deref() != Some(recipient.as_str())
+        || task.notify_thread_id.as_ref().is_some_and(|thread|
+            !thread.parse::<i64>().is_ok_and(|id| id > 0 && id.to_string() == thread.as_str()))
+    {
+        return None;
+    }
+    let mut projection = serde_json::json!([
+        task.id, task.created_at, task.updated_at, task.agent_id, task.cron, task.cron_timezone,
+        task.on_behalf_of, recipient, proof,
+    ]);
+    // Preserve the established claim identity for non-threaded jobs.
+    if let Some(thread) = &task.notify_thread_id {
+        projection.as_array_mut()?.push(serde_json::json!(thread));
+    }
+    Some(format!("{:x}", Sha256::digest(projection.to_string())))
+}
+
+pub(crate) const DELIVERY_ORIGIN_UNREADABLE: &str = "cron_delivery_origin_unreadable";
+
+pub(crate) fn delivery_failure_owner(home: &Path, id: &str, generation: &str) -> Result<Option<(String, String)>, String> {
+    let Some(task) = CronStore::read_delivery_schedule(home, id)? else { return Ok(None); };
+    if delivery_failure_generation(&task).as_deref() != Some(generation) { return Ok(None); }
+    let origin = match telegram_delivery_origin(home, &task) {
+        Ok(origin) => origin,
+        Err(crate::recipient_guard::origin::OriginDenial::Unreadable) => {
+            return Err(DELIVERY_ORIGIN_UNREADABLE.into());
+        }
+        Err(_) => return Ok(None),
+    };
+    Ok(same_telegram_thread(&task, &origin).then_some((origin.user_id, task.agent_id)))
+}
+
+fn telegram_delivery_origin(
+    home: &Path, task: &CronTaskRow,
+) -> Result<crate::recipient_guard::origin::OriginProof, crate::recipient_guard::origin::OriginDenial> {
+    use crate::recipient_guard::origin::{OriginDenial, verify_read_only};
+    let recipient = task.notify_origin.as_deref().ok_or(OriginDenial::NoProof)?;
+    verify_read_only(home, &task.agent_id, recipient, task.notify_origin_proof.as_deref())
+}
+
+fn same_telegram_thread(task: &CronTaskRow, origin: &crate::recipient_guard::origin::OriginProof) -> bool {
+    task.notify_thread_id.as_ref().is_none_or(|thread| {
+        // Recipient policy intentionally normalizes a topic to its chat.
+        // The persisted live turn still contains the exact topic coordinate.
+        origin.channel == "telegram"
+            && duduclaw_core::session_conversation(&origin.session) == format!("{}:{thread}", origin.recipient)
+    })
+}
+
 /// Why a cron result was not delivered: a closed fire-time refusal of the
 /// stored turn origin (recorded as `delivery_refused` + its code, never sent
 /// elsewhere) or any other failure (`delivery_failed`).
 #[derive(Debug)]
 enum CronDeliveryError {
+    AlreadyClaimed,
     Refused(crate::recipient_guard::origin::OriginDenial),
     Failed(String),
 }
@@ -1609,6 +1935,7 @@ enum CronDeliveryError {
 impl std::fmt::Display for CronDeliveryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::AlreadyClaimed => f.write_str("scheduled notification already claimed"),
             Self::Refused(denial) => write!(f, "{denial}"),
             Self::Failed(message) => f.write_str(message),
         }
@@ -1698,6 +2025,7 @@ pub(crate) async fn deliver_cron_result_for_test(
     home_dir: &Path, task: &CronTaskRow, response: &str,
 ) -> Result<(), String> {
     deliver_cron_result(home_dir, task, response).await.map_err(|error| match error {
+        CronDeliveryError::AlreadyClaimed => "already_claimed".into(),
         CronDeliveryError::Refused(denial) => denial.code().to_owned(),
         CronDeliveryError::Failed(message) => message,
     })
@@ -1736,6 +2064,7 @@ async fn deliver_cron_result_webchat(
     };
     if let Err(error) = &result {
         match error {
+            CronDeliveryError::AlreadyClaimed => (),
             CronDeliveryError::Refused(denial) =>
                 crate::recipient_guard::origin::audit_refusal(home_dir, &task.agent_id, "cron", &task.id, *denial),
             CronDeliveryError::Failed(reason) =>
@@ -1896,12 +2225,15 @@ pub fn normalise_cron(expr: &str) -> String {
 /// Start the cron scheduler as a background task. Returns the join handle
 /// **and** a shared handle to the scheduler so other components
 /// (dashboard handlers, MCP bridge) can call [`CronScheduler::reload_now`].
-pub fn start_cron_scheduler(
+pub(crate) fn start_cron_scheduler(
     home_dir: PathBuf,
     store: Arc<CronStore>,
     registry: Arc<RwLock<AgentRegistry>>,
+    reply_context: Arc<crate::channel_reply::ReplyContext>,
 ) -> (tokio::task::JoinHandle<()>, Arc<CronScheduler>) {
-    let scheduler = Arc::new(CronScheduler::new(home_dir, store, registry));
+    let mut scheduler = CronScheduler::new(home_dir, store, registry);
+    scheduler.reply_context = Some(reply_context);
+    let scheduler = Arc::new(scheduler);
     let handle = {
         let sched = scheduler.clone();
         tokio::spawn(async move {
@@ -2025,6 +2357,20 @@ mod principal_tests;
 mod tests {
     use super::*;
     mod owner_ask { include!("cron_owner_ask_tests.rs"); }
+
+    #[test]
+    fn routed_cron_tick_selects_the_same_slot_for_distinct_wakes() {
+        let schedule = normalise_cron("*/15 * * * *").parse().unwrap();
+        let datetime = |value| DateTime::parse_from_rfc3339(value).unwrap().with_timezone(&Utc);
+        let created = "2026-01-01T00:00:01Z";
+        let first = datetime("2026-01-01T00:30:04Z");
+        let next = datetime("2026-01-01T00:30:28Z");
+        let expected = datetime("2026-01-01T00:30:00Z");
+        assert_eq!(routed_due_slot(&schedule, None, None, created, first), Some(expected));
+        assert_eq!(routed_due_slot(&schedule, None, None, created, next), Some(expected));
+        assert_eq!(routed_due_slot(&schedule, None, Some(first), created, next), None);
+        assert_eq!(routed_due_slot(&schedule, None, None, "2026-01-01T00:30:02Z", next), None);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn real_cron_invoker_refuses_bad_employee_before_model_call() {
@@ -2324,24 +2670,62 @@ mod tests {
                 provider.enqueue_response("sendMessage", serde_json::json!({"__status":403,"ok":false,"description":"Forbidden"}));
             }
             let text = format!("{}未送出的尾端", "貓🙂".repeat(if mode == "capped" { 15000 } else { 1200 }));
-            let result = deliver_cron_result(home.path(), &task, &text).await;
-            assert_eq!(result.is_ok(), matches!(mode, "success" | "disabled" | "capped"), "{mode}");
+            let error = deliver_cron_result(home.path(), &task, &text).await.unwrap_err();
+            assert_eq!(error.to_string(), crate::session::routed_takeover::BACKGROUND_REVIEW, "{mode}");
+            assert!(provider.requests().is_empty(), "{mode}");
+            assert!(notices(home.path()).is_empty(), "{mode}");
+            let conn = rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='cron.deliver' AND source_ref=?1",
+                [&task.id], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, 1, "{mode}");
+            drop(conn);
+            if mode == "refused" {
+                continue;
+            }
+
+            // The routed entry point cannot reach Telegram without verified
+            // authority. Check accepted chunks directly at the sender boundary.
+            let (sent, accepted) = crate::telegram_send::track_delivered(
+                crate::telegram_send::send_cron_in_thread(
+                    &reqwest::Client::new(), &crate::telegram::telegram_poll_api_base(&provider.token),
+                    "42", &text, &task.name, &task.id, home.path(), Some(7),
+                ),
+            ).await;
+            assert_eq!(sent.is_ok(), matches!(mode, "success" | "disabled" | "capped"), "{mode}");
+            let requests = provider.requests();
+            assert!(!requests.is_empty(), "{mode}");
+            assert!(requests.iter().all(|r| r.body["message_thread_id"] == 7), "{mode}");
+            let accepted_requests = match mode { "failure" => 0, "partial" => 1, _ => requests.len() };
+            let sent_body: String = requests.iter().take(accepted_requests)
+                .map(|r| r.body["text"].as_str().unwrap()).collect();
+            assert_eq!(accepted, sent_body, "{mode}");
+            if matches!(mode, "partial" | "capped") {
+                assert!(!accepted.contains("未送出的尾端"), "{mode}");
+            }
+            seed(home.path(), "agnes", "discord:42").await;
+            let landing = crate::conversation_ledger::resolve_landing(
+                home.path(), "discord", "42", None, None, "agnes", None,
+            ).await.ok();
+            assert_eq!(landing.is_none(), mode == "disabled", "{mode}");
+            if !accepted.is_empty() {
+                crate::conversation_ledger::delivery::record_delivery(
+                    home.path(), landing.as_ref(), "discord",
+                    crate::session_notice::NoticeKind::ScheduledResult, "cron", &task.name,
+                    async { Ok::<_, String>(accepted.clone()) },
+                ).await.unwrap();
+            }
             let rows = notices(home.path());
-            if matches!(mode, "failure" | "disabled" | "refused") {
+            if matches!(mode, "failure" | "disabled") {
                 assert!(rows.is_empty(), "{mode}");
             } else {
                 assert_eq!(rows.len(), 1, "{mode}");
-                assert_eq!(rows[0].0, "telegram:42:7");
+                assert_eq!(rows[0].0, "discord:42");
                 assert_eq!(rows[0].1, "scheduled_result");
                 assert_eq!(crate::session_notice::notice_name(&rows[0].2).as_deref(), Some("每天摘要"));
-                let requests = provider.requests();
-                assert!(requests.iter().all(|r| r.body["message_thread_id"] == 7));
-                let sent: String = requests.iter().take(if mode == "partial" { 1 } else { requests.len() })
-                    .map(|r| r.body["text"].as_str().unwrap()).collect();
-                assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), sent);
-                if matches!(mode, "partial" | "capped") { assert!(!rows[0].2.contains("未送出的尾端")); }
+                assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), accepted);
             }
-            if mode == "refused" { assert!(provider.requests().is_empty()); }
         }
     }
 
@@ -2428,18 +2812,23 @@ mod tests {
     #[tokio::test]
     async fn cron_delivery_is_skipped_while_a_human_holds_the_conversation() {
         let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let _sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        std::fs::write(home.join("config.toml"), format!("[channels]\ntelegram_bot_token={:?}\n", provider.token)).unwrap();
         let task = task_with_notify(Some("telegram"), Some("12345"), None);
-
-        // Baseline: with no takeover and no configured token, delivery fails
-        // loudly — that is the signal we are actually reaching the send path.
-        let err = deliver_cron_result(dir.path(), &task, "結果").await;
-        assert!(err.is_err(), "control: unconfigured delivery must error");
-
-        begin_takeover(dir.path(), "telegram", "12345");
-        assert!(
-            deliver_cron_result(dir.path(), &task, "結果").await.is_ok(),
-            "a held conversation short-circuits before any send attempt"
-        );
+        let deliver = || deliver_cron_result(home, &task, "結果");
+        assert_eq!(deliver().await.unwrap_err().to_string(), crate::session::routed_takeover::BACKGROUND_REVIEW);
+        begin_takeover(home, "telegram", "12345");
+        assert_eq!(deliver().await.unwrap_err().to_string(), crate::session::routed_takeover::BACKGROUND_REVIEW);
+        assert!(provider.requests().is_empty());
+        assert!(crate::conversation_ledger::delivery::tests::notices(home).is_empty());
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='cron.deliver' AND source_ref=?1",
+            [&task.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]
@@ -2458,11 +2847,26 @@ mod tests {
     #[tokio::test]
     async fn cron_discord_thread_delivery_respects_a_thread_takeover() {
         let dir = tempfile::tempdir().unwrap();
-        // Discord threads are addressed by the thread id, so the takeover is
-        // keyed on it — not on the parent channel.
-        begin_takeover(dir.path(), "discord", "thread-42");
-        let task = task_with_notify(Some("discord"), Some("parent"), Some("thread-42"));
-        assert!(deliver_cron_result(dir.path(), &task, "結果").await.is_ok());
+        let home = dir.path();
+        let _sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        std::fs::write(home.join("config.toml"), format!("[channels]\ndiscord_bot_token={:?}\n", provider.token)).unwrap();
+        begin_takeover(home, "discord", "thread-42");
+        let mut task = task_with_notify(Some("discord"), Some("parent"), Some("thread-42"));
+        assert_eq!(deliver_cron_result(home, &task, "結果").await.unwrap_err().to_string(),
+            crate::session::routed_takeover::BACKGROUND_REVIEW);
+        task.notify_chat_id = Some("thread-42".into());
+        task.notify_thread_id = None;
+        assert_eq!(deliver_cron_result(home, &task, "結果").await.unwrap_err().to_string(),
+            crate::session::routed_takeover::BACKGROUND_REVIEW);
+        let conn = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM routed_background_review_v1 WHERE kind='cron.deliver' AND source_ref=?1",
+            [&task.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1, "both spellings address the same held thread");
+        assert!(provider.requests().is_empty());
+        assert!(crate::conversation_ledger::delivery::tests::notices(home).is_empty());
     }
 
     // ── RM-124: schedules created from WebChat report back into it. ──

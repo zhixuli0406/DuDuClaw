@@ -73,11 +73,12 @@ async fn deliver_persisted(f: &Fixture) {
             assert_eq!(after.delivered_surface.as_deref(), Some(f.session.as_str()));
         }
         "schedule" => {
-            assert_eq!(targets[0].chat, "123");
-            let _ = channel::deliver(f.home.path(), &before).await;
+            assert!(targets.is_empty(), "the legacy schedule has no routed delivery proof");
+            assert!(channel::deliver(f.home.path(), &before).await.is_err());
             let after = f.store.get(&before.id).unwrap().unwrap();
             assert_eq!(after.id, before.id);
             assert_eq!(after.question, before.question);
+            assert!(after.delivered_surface.is_none());
         }
         "goal" => {
             let _ = channel::deliver(f.home.path(), &before).await;

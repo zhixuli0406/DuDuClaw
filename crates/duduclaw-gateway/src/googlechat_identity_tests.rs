@@ -639,3 +639,104 @@ async fn the_dashboard_list_shows_the_google_derived_identity() {
     h.link_google(&[(&alice, "13579", "suspended")]);
     assert_eq!(google_account_chat_user(h.path(), &alice).unwrap(), None);
 }
+
+#[tokio::test]
+async fn rm246_googlechat_identity_http_dm_blocks_conflict_and_runs_when_consistent() {
+    use crate::agent_channels::{e2e_gchat_tests as chat, e2e_seam, e2e_tests};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let h = Home::new();
+    let home = h.path();
+    let fake = chat::start_fake().await;
+    let account = format!("route-{}@fixture.invalid", uuid::Uuid::new_v4().simple());
+    let service_account = chat::service_account(&fake, &account);
+    let encrypted = crate::config_crypto::encrypt_value(&service_account, home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[google]\nchat_identity_from_account = true\n[channels]\ngooglechat_project_number = '888888888'\ngooglechat_service_account_json_enc = '{encrypted}'\n"
+        ),
+    ).unwrap();
+    crate::trigger_route::tests::write_agent(
+        &home.join("agents"),
+        "worker",
+        "Worker",
+        "@worker",
+        "specialist",
+        "",
+    );
+    let session = "googlechat:spaces/IdentityDM";
+    chat::install_googlechat_routes(home, &[(&account, session, "worker")]);
+    let member =
+        h.db.find_verified_user_id_by_channel(CHANNEL, "users/42")
+            .unwrap()
+            .unwrap();
+    let other = h.user("other-http@example.test", UserRole::Employee);
+    h.link_google(&[(&other, "42", "connected")]);
+
+    let ctx = e2e_tests::reply_ctx(home).await;
+    let app = crate::googlechat::start_googlechat_webhook(home, ctx.clone())
+        .await
+        .unwrap();
+    e2e_seam::arm(home);
+    let space = "spaces/IdentityDM";
+    let post = |id: &str| {
+        let mut event = chat::message_event(space, "Please review the figures.");
+        let dm = serde_json::json!({
+            "name":space, "spaceType":"DIRECT_MESSAGE", "singleUserBotDm":true,
+        });
+        event["space"] = dm.clone();
+        event["message"]["space"] = dm;
+        event["message"]["name"] = serde_json::json!(format!("{space}/messages/{id}"));
+        let app = app.clone();
+        async move {
+            let request = Request::post("/webhook/googlechat")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", chat::chat_jwt("888888888")),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(event.to_string()))
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), app.oneshot(request))
+                .await
+                .unwrap()
+                .unwrap()
+                .status()
+        }
+    };
+
+    assert_eq!(post("first").await, StatusCode::OK);
+    let bearer = format!("Bearer tok-{account}");
+    assert_eq!(
+        chat::texts_with_bearer(&fake, &bearer),
+        vec![crate::channel_routes::SETUP_NOTICE],
+        "only the existing authenticated DM setup notice",
+    );
+    assert!(e2e_seam::take_attendance(home).is_empty());
+    assert!(
+        ctx.session_manager
+            .list_sessions(None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!home.join("googlechat_inbox.db").exists());
+
+    h.link_google(&[(&member, "42", "connected")]);
+    let route = crate::channel_reply::entry_gate_test_helpers::require_fixture_route(
+        &ctx, CHANNEL, &account, session, "users/42", "worker",
+    )
+    .await;
+    assert_eq!(route.scoped_takeover_person(), member);
+    assert_eq!(post("second").await, StatusCode::OK);
+    chat::wait_text(&fake, &bearer, "OWN_BOT_REPLY agent=worker").await;
+    let observations = e2e_seam::take_attendance(home);
+    assert_eq!(observations.len(), 1, "{observations:?}");
+    assert_eq!(observations[0].agent, "worker");
+    assert_eq!(observations[0].session, route.session_id());
+}

@@ -2974,7 +2974,7 @@ export interface NewMemberInput {
   email: string;
   role: 'employee' | 'manager' | 'admin';
   department?: string;
-  primary_agent_id: string;
+  primary_agent_id?: string | null;
   avatar_agent_id?: string | null;
   bindings: Array<{ agent_name: string; access_level: 'operator' | 'viewer' }>;
   invite: boolean;
@@ -4599,8 +4599,9 @@ export interface MailDraft {
   subject: string;
   body: string;
   created_at: string;
-  /** `pending` is the only state in which nothing has left the building. */
-  status: 'pending' | 'sent' | 'rejected' | 'failed';
+  /** Only pending messages can be approved for transmission. */
+  status: 'draft' | 'pending' | 'sent' | 'rejected' | 'failed';
+  draft_mailbox?: string | null;
   approval_id: string;
   in_reply_to?: string | null;
   /** Why it was rejected, or the transport error behind a `failed`. */
@@ -7842,6 +7843,8 @@ export interface MyOdooStatus {
   odoo_name: string | null;
   server: string | null;
   database: string | null;
+  protocol?: 'json2';
+  requires_new_key?: boolean;
   verified_at: string | null;
   last_used_at: string | null;
 }
@@ -10611,7 +10614,7 @@ export const api = {
         client.call('autopilot.runs.cancel', { run_id: runId }) as Promise<{ cancelled: true; run_id: string }>,
     },
     list: () =>
-      client.call('autopilot.list') as Promise<{ rules: AutopilotRule[] }>,
+      client.call('autopilot.list') as Promise<{ rules: AutopilotRule[]; webhook_destinations?: import('./autopilot-rules').WebhookDestination[] }>,
     create: (params: AutopilotCreateParams) =>
       client.call('autopilot.create', { ...params }) as Promise<{ rule: AutopilotRule }>,
     update: (ruleId: string, fields: AutopilotUpdateFields) =>
@@ -10883,6 +10886,11 @@ export const api = {
   },
   myOdoo: {
     status: odooStatus,
+    assignmentList: () => client.call('me.odoo.assignment_list', {}) as Promise<Array<{
+      rule_id: string; generation: string; digest: string; allowed: boolean; preview: Record<string, unknown> | null;
+    }>>,
+    assignmentSet: (params: { rule_id: string; generation: string; digest: string; allow: boolean }) =>
+      client.call('me.odoo.assignment_set', params) as Promise<{ allowed: boolean }>,
     connect: (params: { login: string; api_key: string }) => client.call('me.odoo.connect', params) as Promise<MyOdooStatus>,
     test: () => client.call('me.odoo.test', {}) as Promise<MyOdooStatus>,
     disconnect: () => client.call('me.odoo.disconnect', {}) as Promise<{ disconnected: true }>,

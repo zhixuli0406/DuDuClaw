@@ -32,6 +32,10 @@ If the gateway restarts during a reply, it attempts to change the existing “�
 
 Rendering has not been verified on a real Google Chat client (尚未在真實 Google Chat 用戶端驗證). Check desktop and mobile table lists, Chinese bold boundaries, multiline bold and placeholder replacement.
 
+## Verify a Google Chat account
+
+A verified manual binding is required even when Google account discovery is enabled. DuDuClaw stops processing when identity records conflict. The following v1.85 section preserves the setup instructions for that version.
+
 ## Share one Chat app across AI employees (v1.85)
 
 In **Channels → Google Chat → Behavior**, an administrator can enable **Route by sender (shared Chat app)**. It is off by default and applies only to the company app, not an employee's own app. Saving takes effect on the next message without restarting the gateway.

@@ -287,7 +287,7 @@ impl Store {
     /// Claim delivery without granting an answer. Answers and timeouts can win
     /// while the network send is in flight; finishing delivery cannot reopen it.
     pub fn begin_sending(&self, id: &str) -> Result<bool> {
-        self.connection()?.execute("UPDATE owner_asks SET state='sending' WHERE id=?1 AND state='waiting'",
+        self.connection()?.execute("UPDATE owner_asks SET state='sending' WHERE id=?1 AND state='waiting' AND delivered_surface IS NULL",
             [id]).map(|n| n == 1).map_err(sql_error)
     }
 

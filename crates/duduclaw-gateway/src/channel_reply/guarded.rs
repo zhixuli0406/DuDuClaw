@@ -53,23 +53,36 @@ pub(super) async fn build_reply_with_session_inner_capturing_operator_result(
     TurnBuildRollback,
     Option<(String, Option<&'static str>)>,
 ) {
+    let route_notice = match crate::channel_routes::scoped_route().flatten() {
+        Some(route) => Box::pin(super::route_request::decide(
+            ctx, &route, session_id, text, agent_override,
+        )).await.is_some(),
+        None => false,
+    };
     // P10: one model-free status line if this turn stays silent too long
     // (off by default; external channel sessions only).
-    let (on_progress, interim) = super::interim::arm(
-        &ctx.home_dir,
-        match agent_override {
-            _ if !super::interim::wanted(&ctx.home_dir, session_id) => None,
-            Some(a) => Some(a.to_string()),
-            None => Some(resolve_agent_for_restore(ctx, session_id).await),
-        },
-        session_id,
-        on_progress,
-    );
+    let (on_progress, interim) = if route_notice {
+        (on_progress, None)
+    } else {
+        super::interim::arm(
+            &ctx.home_dir,
+            match agent_override {
+                _ if !super::interim::wanted(&ctx.home_dir, session_id) => None,
+                Some(a) => Some(a.to_string()),
+                None => Some(resolve_agent_for_restore(ctx, session_id).await),
+            },
+            session_id,
+            on_progress,
+        )
+    };
     // Thinking display: one sink per turn, installed AFTER the interim wrap
     // so the watcher sees `Thinking` events (and can say "thinking"). No
     // sink at all for public visitors.
-    let (on_progress, thinking_sink) =
-        arm_thinking(ctx, agent_override, session_id, user_id, on_progress).await;
+    let (on_progress, thinking_sink) = if route_notice {
+        (on_progress, None)
+    } else {
+        arm_thinking(ctx, agent_override, session_id, user_id, on_progress).await
+    };
     let collector: std::sync::Arc<std::sync::Mutex<Vec<crate::runtime::NativeToolEvent>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let ccr_collector = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -87,7 +100,11 @@ pub(super) async fn build_reply_with_session_inner_capturing_operator_result(
     // and the sources the reply cites.
     let inbound = crate::knowledge::turn_requesters::InboundContent {
         text: text.to_owned(),
-        attachment_hashes: crate::knowledge::chat_attachments::claim_current(session_id, user_id, text),
+        attachment_hashes: if route_notice {
+            Vec::new()
+        } else {
+            crate::knowledge::chat_attachments::claim_current(session_id, user_id, text)
+        },
     };
     let requester =
         crate::knowledge::requester_map::requester_for_reply(&ctx.home_dir, session_id, user_id)
@@ -335,6 +352,11 @@ async fn build_guarded_reply_for_agent_inner(
         Box::pin(super::health::finish(&ctx.home_dir, health_outcome, true, &reply)).await;
         return reply;
     };
+    if delivery.route_notice_only.load(std::sync::atomic::Ordering::SeqCst) {
+        let reply = attach_turn_rollback(raw, None, guards, delivery, ctx).await;
+        build_rollback.disarm();
+        return reply;
+    }
     // RM-191: a fixed notice returned before the session existed takes the
     // whole output pipeline below (contract, sanitising, language); only
     // secret restore is skipped. Its FINAL text is bound as the live-only
@@ -446,6 +468,11 @@ async fn build_guarded_reply_with_session_inner(
     // contract or pending operator notice — there is no employee to take
     // them from); WebChat delivers it without a stored row
     // (`GuardedReply::persist_webchat`).
+    if delivery.route_notice_only.load(std::sync::atomic::Ordering::SeqCst) {
+        let reply = attach_turn_rollback(raw, None, guards, delivery, ctx).await;
+        build_rollback.disarm();
+        return reply;
+    }
     if delivery.no_responder_notice.load(std::sync::atomic::Ordering::SeqCst) {
         let text = append_product_footer(raw, session_id);
         let reply = attach_turn_rollback(text, None, guards, delivery, ctx).await
@@ -605,7 +632,23 @@ pub async fn build_guarded_reply_for_agent(
     agent_name: &str,
     session_id: &str, user_id: &str, on_progress: Option<ProgressCallback>,
 ) -> GuardedReply {
-    super::observe_turn(ctx, Box::pin(build_guarded_reply_for_agent_inner(text, ctx, agent_name, session_id, user_id, on_progress))).await
+    let ordinary_fence = if is_messaging_session(session_id)
+        && !crate::channel_routes::control(text)
+        && crate::chat_commands::parse_safety_word_with_config(text, &ctx.killswitch.safety_words).is_none()
+        && let Some(route) = crate::channel_routes::scoped_route().flatten()
+    {
+        Some(crate::session::routed_takeover::ordinary_delivery_lease(&ctx.home_dir, route).await)
+    } else {
+        None
+    };
+    let mut reply = super::observe_turn(ctx, Box::pin(build_guarded_reply_for_agent_inner(text, ctx, agent_name, session_id, user_id, on_progress))).await;
+    if is_messaging_session(session_id) {
+        reply.guards.push(crate::channel_routes::delivery_lease(&ctx.home_dir));
+        if let Some(guard) = ordinary_fence {
+            reply.guards.push(guard);
+        }
+    }
+    reply
 }
 
 /// Observe the complete adapter, including contract enforcement, on every channel.
@@ -613,7 +656,23 @@ pub async fn build_guarded_reply_with_session(
     text: &str, ctx: &ReplyContext,
     session_id: &str, user_id: &str, on_progress: Option<ProgressCallback>,
 ) -> GuardedReply {
-    super::observe_turn(ctx, Box::pin(build_guarded_reply_with_session_inner(text, ctx, session_id, user_id, on_progress))).await
+    let ordinary_fence = if is_messaging_session(session_id)
+        && !crate::channel_routes::control(text)
+        && crate::chat_commands::parse_safety_word_with_config(text, &ctx.killswitch.safety_words).is_none()
+        && let Some(route) = crate::channel_routes::scoped_route().flatten()
+    {
+        Some(crate::session::routed_takeover::ordinary_delivery_lease(&ctx.home_dir, route).await)
+    } else {
+        None
+    };
+    let mut reply = super::observe_turn(ctx, Box::pin(build_guarded_reply_with_session_inner(text, ctx, session_id, user_id, on_progress))).await;
+    if is_messaging_session(session_id) {
+        reply.guards.push(crate::channel_routes::delivery_lease(&ctx.home_dir));
+        if let Some(guard) = ordinary_fence {
+            reply.guards.push(guard);
+        }
+    }
+    reply
 }
 
 /// DELIVER lines are internal transport instructions, consumed by the document
