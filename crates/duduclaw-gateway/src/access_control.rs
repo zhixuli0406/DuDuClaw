@@ -46,6 +46,19 @@ pub enum AccessDecision {
     RequirePairing,
 }
 
+pub(crate) enum PairingVerificationOutcome {
+    VerifiedPersisted,
+    VerifiedInMemory,
+    InvalidCode,
+    SaveFailed,
+    Unavailable,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static PAIRING_VERIFICATION_CALLS: std::cell::Cell<usize>;
+}
+
 /// A pending pairing code (persisted; code stored as SHA-256 hex digest).
 ///
 /// Two counters (a bug in the never-compiled original used one, which froze
@@ -70,6 +83,18 @@ struct PersistState {
     approved: Vec<String>,
     /// Pending pairing codes keyed by subject.
     pending: HashMap<String, PendingCode>,
+}
+
+impl PersistState {
+    fn is_approved(&self, user_id: &str, subject: &str) -> bool {
+        self.approved.iter().any(|a| a == subject || a == user_id)
+    }
+}
+
+fn is_blocked(user_id: &str, subject: &str, blocked_users: &[String]) -> bool {
+    blocked_users
+        .iter()
+        .any(|b| b == user_id || pairing_subject(b) == subject)
 }
 
 /// Constant-time string comparison to prevent timing attacks.
@@ -158,27 +183,34 @@ impl AccessController {
 
     /// Persist the current state to disk atomically under a file lock.
     async fn save(&self) {
-        if !live_io_allowed() { return; }
-        if let Some(path) = &self.persist_path {
-            let snapshot = self.state.read().await.clone();
-            let path = path.clone();
-            let res = duduclaw_core::with_file_lock(&path, || {
-                duduclaw_mcp_boundary::io_authority::verify_before_io()
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                let json = serde_json::to_string_pretty(&snapshot)
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                let tmp = path.with_extension("json.tmp");
-                std::fs::write(&tmp, json)?;
-                if let Err(error) = duduclaw_mcp_boundary::io_authority::verify_before_io() {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(std::io::Error::other(error.to_string()));
-                }
-                std::fs::rename(&tmp, &path)
-            });
-            if let Err(e) = res {
-                warn!(%e, "access_control state persist failed");
-            }
+        if !live_io_allowed() || self.persist_path.is_none() {
+            return;
         }
+        let snapshot = self.state.read().await.clone();
+        if let Err(e) = self.try_save(&snapshot) {
+            warn!(%e, "access_control state persist failed");
+        }
+    }
+
+    fn try_save(&self, snapshot: &PersistState) -> std::io::Result<()> {
+        let path = self.persist_path.as_ref().ok_or_else(|| {
+            std::io::Error::other("access_control persistence is not configured")
+        })?;
+        duduclaw_mcp_boundary::io_authority::verify_before_io()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        duduclaw_core::with_file_lock(path, || {
+            duduclaw_mcp_boundary::io_authority::verify_before_io()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let json = serde_json::to_string_pretty(snapshot)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, json)?;
+            if let Err(error) = duduclaw_mcp_boundary::io_authority::verify_before_io() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(std::io::Error::other(error.to_string()));
+            }
+            std::fs::rename(&tmp, path)
+        })
     }
 
     /// Check whether a subject is allowed to interact with the agent.
@@ -195,10 +227,7 @@ impl AccessController {
         let subject = pairing_subject(user_id);
         // 1. Blocked users are always denied (the raw form, the subject, or
         //    a blocked entry naming one of the conversation's buckets).
-        if blocked_users
-            .iter()
-            .any(|b| b == user_id || pairing_subject(b) == subject)
-        {
+        if is_blocked(user_id, subject, blocked_users) {
             return AccessDecision::Blocked;
         }
 
@@ -212,7 +241,7 @@ impl AccessController {
         // only that raw bucket id, which no access gate checks — the gates run
         // on the conversation itself). Normalising it would admit the whole
         // conversation, which it never did.
-        let runtime_approved = state.approved.iter().any(|a| a == subject || a == user_id);
+        let runtime_approved = state.is_approved(user_id, subject);
 
         // 2. If allowlist exists, check it (plus runtime-approved users)
         if let Some(allowed) = allowed_users {
@@ -276,6 +305,48 @@ impl AccessController {
         AccessDecision::RequirePairing
     }
 
+    /// Check both pairing subjects using the configured state source under one lock.
+    pub(crate) async fn try_check_pairing_access(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        blocked_users: &[String],
+    ) -> std::io::Result<AccessDecision> {
+        let mut state = self.state.write().await;
+        duduclaw_mcp_boundary::io_authority::verify_before_io()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let fresh = match &self.persist_path {
+            Some(path) => Some(match std::fs::read_to_string(path) {
+                Ok(data) => parse_state(&data)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => PersistState::default(),
+                Err(e) => return Err(e),
+            }),
+            None => None,
+        };
+        duduclaw_mcp_boundary::io_authority::verify_before_io()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+        let snapshot = fresh.as_ref().unwrap_or(&*state);
+        let user_subject = pairing_subject(user_id);
+        let session_subject = pairing_subject(session_id);
+        let decision = if is_blocked(user_id, user_subject, blocked_users)
+            || is_blocked(session_id, session_subject, blocked_users)
+        {
+            AccessDecision::Blocked
+        } else if snapshot.is_approved(user_id, user_subject)
+            || snapshot.is_approved(session_id, session_subject)
+        {
+            AccessDecision::Allowed
+        } else {
+            AccessDecision::RequirePairing
+        };
+        if let Some(fresh) = fresh {
+            *state = fresh;
+        }
+        Ok(decision)
+    }
+
     /// Generate a 6-digit pairing code for a subject (valid for 5 minutes).
     ///
     /// Returns `None` if the cumulative failed attempt count across all
@@ -334,50 +405,73 @@ impl AccessController {
     /// was generated for, so a code made for one member (`users/<id>`) can
     /// never be redeemed by another member's `/pair`.
     pub async fn verify_pairing_code(&self, user_id: &str, code: &str) -> bool {
+        use PairingVerificationOutcome::*;
+        matches!(
+            self.verify_pairing_code_persisted(user_id, code).await,
+            VerifiedPersisted | VerifiedInMemory
+        )
+    }
+
+    pub(crate) async fn verify_pairing_code_persisted(
+        &self,
+        user_id: &str,
+        code: &str,
+    ) -> PairingVerificationOutcome {
+        use PairingVerificationOutcome::*;
+
+        #[cfg(test)]
+        let _ = PAIRING_VERIFICATION_CALLS.try_with(|calls| calls.set(calls.get() + 1));
+
         let user_id = pairing_subject(user_id);
         self.reload().await;
-        let verified = {
-            let mut state = self.state.write().await;
-            if !live_io_allowed() { return false; }
-            let matches = match state.pending.get(user_id) {
-                None => return false,
-                Some(p) if p.failed_attempts >= 5 => {
-                    warn!(user_id, "Pairing code locked — too many failed attempts");
-                    return false;
-                }
-                Some(p) => {
-                    constant_time_eq_str(&p.code_sha256, &sha256_hex(code))
-                        && Utc::now() < p.expires_at
-                }
-            };
-            if matches {
-                state.pending.remove(user_id);
-                if !state.approved.iter().any(|u| u == user_id) {
-                    state.approved.push(user_id.to_string());
-                }
-                true
-            } else {
-                if let Some(p) = state.pending.get_mut(user_id) {
-                    p.failed_attempts += 1;
-                    p.cumulative_failures += 1;
-                    warn!(
-                        user_id,
-                        attempts = p.failed_attempts,
-                        cumulative = p.cumulative_failures,
-                        "Pairing code verification failed"
-                    );
-                }
-                false
-            }
-        };
-        // Persist both outcomes: success moves the subject to approved;
-        // failure must record the incremented attempt counter, or a
-        // cross-process attacker gets a fresh 5 attempts per request.
-        self.save().await;
-        if verified {
-            info!(user_id, "Pairing verified — user approved");
+        let mut state = self.state.write().await;
+        if !live_io_allowed() {
+            return Unavailable;
         }
-        verified
+        let Some(pending) = state.pending.get_mut(user_id) else {
+            return InvalidCode;
+        };
+        if pending.failed_attempts >= 5 {
+            warn!(user_id, "Pairing code locked — too many failed attempts");
+            return InvalidCode;
+        }
+        if !constant_time_eq_str(&pending.code_sha256, &sha256_hex(code))
+            || Utc::now() >= pending.expires_at
+        {
+            pending.failed_attempts += 1;
+            pending.cumulative_failures += 1;
+            warn!(
+                user_id,
+                attempts = pending.failed_attempts,
+                cumulative = pending.cumulative_failures,
+                "Pairing code verification failed"
+            );
+            if self.persist_path.is_some() {
+                if let Err(e) = self.try_save(&state) {
+                    warn!(%e, "access_control state persist failed");
+                }
+            }
+            return InvalidCode;
+        }
+
+        // Save the exact redemption before exposing it to other local callers.
+        let mut verified = state.clone();
+        verified.pending.remove(user_id);
+        if !verified.approved.iter().any(|u| u == user_id) {
+            verified.approved.push(user_id.to_string());
+        }
+        let outcome = if self.persist_path.is_some() {
+            if let Err(e) = self.try_save(&verified) {
+                warn!(%e, "access_control state persist failed");
+                return SaveFailed;
+            }
+            VerifiedPersisted
+        } else {
+            VerifiedInMemory
+        };
+        *state = verified;
+        info!(user_id, "Pairing verified — user approved");
+        outcome
     }
 
     /// Get the list of approved subjects.
@@ -434,20 +528,23 @@ fn load_state(path: &std::path::Path) -> PersistState {
     let Ok(data) = std::fs::read_to_string(path) else {
         return PersistState::default();
     };
-    if let Ok(state) = serde_json::from_str::<PersistState>(&data) {
+    if let Ok(state) = parse_state(&data) {
         return state;
-    }
-    if let Ok(approved) = serde_json::from_str::<Vec<String>>(&data) {
-        return PersistState {
-            approved,
-            pending: HashMap::new(),
-        };
     }
     warn!(
         ?path,
         "access_control state file is corrupt — starting empty"
     );
     PersistState::default()
+}
+
+fn parse_state(data: &str) -> serde_json::Result<PersistState> {
+    serde_json::from_str(data).or_else(|_| {
+        serde_json::from_str::<Vec<String>>(data).map(|approved| PersistState {
+            approved,
+            pending: HashMap::new(),
+        })
+    })
 }
 
 // ── Tests ───────────────────────────────────────────────────────
@@ -504,6 +601,87 @@ mod tests {
             ctrl.check_access("user1", None, &[], true).await,
             AccessDecision::RequirePairing
         );
+    }
+
+    #[tokio::test]
+    async fn strict_pairing_uses_in_memory_approvals() {
+        let ctrl = AccessController::new();
+        let user = "user1";
+        let session = "slack:group:C42";
+
+        ctrl.approve_user(user).await;
+        assert_eq!(
+            ctrl.try_check_pairing_access(user, session, &[])
+                .await
+                .unwrap(),
+            AccessDecision::Allowed
+        );
+        ctrl.revoke_user(user).await;
+        ctrl.approve_user(session).await;
+        assert_eq!(
+            ctrl.try_check_pairing_access(user, session, &[])
+                .await
+                .unwrap(),
+            AccessDecision::Allowed
+        );
+        for blocked in [user, session] {
+            assert_eq!(
+                ctrl.try_check_pairing_access(user, session, &[blocked.to_string()])
+                    .await
+                    .unwrap(),
+                AccessDecision::Blocked
+            );
+        }
+
+        ctrl.revoke_user(session).await;
+        assert_eq!(
+            ctrl.try_check_pairing_access(user, session, &[])
+                .await
+                .unwrap(),
+            AccessDecision::RequirePairing
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_pairing_read_errors_preserve_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access_control.json");
+        let ctrl = AccessController::with_persistence(path.clone());
+        let user = "user1";
+        let session = "slack:group:C42";
+        ctrl.approve_user(user).await;
+        assert_eq!(
+            ctrl.try_check_pairing_access(user, session, &[])
+                .await
+                .unwrap(),
+            AccessDecision::Allowed
+        );
+
+        std::fs::write(&path, b"{").unwrap();
+        let error = ctrl
+            .try_check_pairing_access(user, session, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(ctrl.state.read().await.approved, vec![user.to_string()]);
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            ctrl.try_check_pairing_access(user, session, &[])
+                .await
+                .is_err()
+        );
+        assert_eq!(ctrl.state.read().await.approved, vec![user.to_string()]);
+
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(
+            ctrl.try_check_pairing_access(user, session, &[])
+                .await
+                .unwrap(),
+            AccessDecision::RequirePairing
+        );
+        assert!(ctrl.state.read().await.approved.is_empty());
     }
 
     #[tokio::test]

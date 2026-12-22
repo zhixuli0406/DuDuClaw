@@ -1,5 +1,119 @@
 use super::*;
 
+fn append_reply_log(path: &std::path::Path, record: &str) -> std::io::Result<()> {
+    duduclaw_core::with_file_lock(path, || {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        write_reply_record(std::io::BufWriter::new(file), record)
+    })
+}
+
+fn write_reply_record(mut writer: impl std::io::Write, record: &str) -> std::io::Result<()> {
+    writer.write_all(format!("{record}\n").as_bytes())?;
+    writer.flush()
+}
+
+async fn write_reply_log(path: std::path::PathBuf, record: String) {
+    let log_path = path.clone();
+    match tokio::task::spawn_blocking(move || append_reply_log(&path, &record)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            warn!(path = %log_path.display(), %error, "Reply log append or flush failed");
+        }
+        Err(error) => {
+            warn!(path = %log_path.display(), %error, "Reply log writer failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod reply_log_tests {
+    use super::append_reply_log;
+    use serde_json::json;
+
+    #[test]
+    fn reply_jsonl_serializes_large_records_under_the_shared_lock() {
+        let home = tempfile::tempdir().unwrap();
+        for name in ["skill_extraction_audit.jsonl", "feedback.jsonl"] {
+            let path = home.path().join(name);
+            let guard = duduclaw_core::fs_lock::lock_exclusive(&path).unwrap();
+            let denied = duduclaw_core::fs_lock::with_lock_deadline(
+                std::time::Instant::now() + std::time::Duration::from_millis(25),
+                || append_reply_log(&path, "{}"),
+            );
+            assert_eq!(denied.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            assert!(!path.exists());
+            drop(guard);
+
+            std::thread::scope(|scope| {
+                for writer in 0..4 {
+                    let path = &path;
+                    scope.spawn(move || {
+                        let record = json!({"writer": writer, "data": "a".repeat(128 * 1024)});
+                        append_reply_log(path, &record.to_string()).unwrap();
+                    });
+                }
+            });
+            let data = std::fs::read_to_string(path).unwrap();
+            let mut writers: Vec<_> = data
+                .lines()
+                .map(|line| {
+                    let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(row["data"].as_str().unwrap().len(), 128 * 1024);
+                    row["writer"].as_u64().unwrap()
+                })
+                .collect();
+            writers.sort_unstable();
+            assert_eq!(writers, [0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn reply_log_append_propagates_open_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("feedback.jsonl");
+        std::fs::create_dir(&path).unwrap();
+        assert!(append_reply_log(&path, "{}").is_err());
+    }
+
+    #[test]
+    fn reply_log_record_propagates_write_and_flush_failures() {
+        use std::io::{self, Write};
+
+        struct FailedSink(bool);
+        impl Write for FailedSink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 {
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "write failed"))
+                } else {
+                    Ok(bytes.len())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "flush failed",
+                ))
+            }
+        }
+
+        for (fail_on_write, expected) in [
+            (true, io::ErrorKind::BrokenPipe),
+            (false, io::ErrorKind::PermissionDenied),
+        ] {
+            assert_eq!(
+                super::write_reply_record(FailedSink(fail_on_write), "{}")
+                    .unwrap_err()
+                    .kind(),
+                expected,
+            );
+        }
+    }
+}
+
 /// Fixed refusal for a removed explicit target, without naming private agents.
 pub(crate) const SELECTED_AGENT_UNAVAILABLE: &str =
     "⚠️ 指定的 AI 員工目前無法使用，請檢查頻道設定或重新選擇。";
@@ -1377,18 +1491,11 @@ async fn build_reply_with_session_inner_impl(
                             "timestamp": chrono::Utc::now().to_rfc3339(),
                         });
                         duduclaw_security::credential_detect::mask_json(&mut audit_entry);
-                        if let Ok(audit_line) = serde_json::to_string(&audit_entry) {
-                            let audit_path = ctx.home_dir.join("skill_extraction_audit.jsonl");
-                            if let Ok(mut f) = tokio::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&audit_path)
-                                .await
-                            {
-                                use tokio::io::AsyncWriteExt;
-                                let _ = f.write_all(format!("{audit_line}\n").as_bytes()).await;
-                            }
-                        }
+                        write_reply_log(
+                            ctx.home_dir.join("skill_extraction_audit.jsonl"),
+                            audit_entry.to_string(),
+                        )
+                        .await;
                     }
                 }
                 debug!(
@@ -2513,12 +2620,11 @@ async fn build_reply_with_session_inner_impl(
         }
         Err(error) => {
             let diagnostic=error.audit();
-            let log_line=format!("[{}] reply runtime failure: {diagnostic}\n",chrono::Utc::now());
-            let _ = tokio::fs::OpenOptions::new().create(true).append(true)
-                .open(ctx.home_dir.join("debug.log")).await.map(|mut file| {
-                    use tokio::io::AsyncWriteExt;
-                    tokio::spawn(async move { let _=file.write_all(duduclaw_security::credential_detect::mask(&log_line).as_bytes()).await; });
-                });
+            let log_line = format!("[{}] reply runtime failure: {diagnostic}", chrono::Utc::now());
+            tokio::spawn(write_reply_log(
+                ctx.home_dir.join("debug.log"),
+                duduclaw_security::credential_detect::mask(&log_line),
+            ));
             warn!(diagnostic=%diagnostic,"Reply runtime unavailable");
             last_cli_error=Some(error);
             None
@@ -2659,18 +2765,11 @@ async fn build_reply_with_session_inner_impl(
                     }
                     Err(e) => {
                         let diagnostic = ReplyFailure::simple(ReplyOrigin::AnthropicApi,e.clone()).audit();
-                        let log_line = format!("[{}] direct API failure: {diagnostic}\n", chrono::Utc::now());
-                        let _ = tokio::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(ctx.home_dir.join("debug.log"))
-                            .await
-                            .map(|mut f| {
-                                use tokio::io::AsyncWriteExt;
-                                tokio::spawn(async move {
-                                    let _ = f.write_all(duduclaw_security::credential_detect::mask(&log_line).as_bytes()).await;
-                                });
-                            });
+                        let log_line = format!("[{}] direct API failure: {diagnostic}", chrono::Utc::now());
+                        tokio::spawn(write_reply_log(
+                            ctx.home_dir.join("debug.log"),
+                            duduclaw_security::credential_detect::mask(&log_line),
+                        ));
                         warn!(diagnostic=%diagnostic,"Direct API unavailable");
                         // Only overwrite if we don't already have a more specific CLI error.
                         if let Some(primary)=last_cli_error.as_mut() {
@@ -3769,26 +3868,11 @@ async fn build_reply_with_session_inner_impl(
                                     "channel": "skill_synthesis",
                                     "timestamp": chrono::Utc::now().to_rfc3339(),
                                 });
-                                let feedback_path = home_for_pred.join("feedback.jsonl");
-                                let feedback_clone = feedback_path.clone();
                                 duduclaw_security::credential_detect::mask_json(&mut signal);
-                                let signal_str = signal.to_string();
-                                // Non-blocking write to avoid stalling async runtime
-                                tokio::task::spawn_blocking(move || {
-                                    use std::io::Write;
-                                    if let Err(e) = std::fs::OpenOptions::new()
-                                        .create(true)
-                                        .append(true)
-                                        .open(&feedback_clone)
-                                        .and_then(|mut f| writeln!(f, "{}", signal_str))
-                                    {
-                                        tracing::warn!(
-                                            path = %feedback_clone.display(),
-                                            error = %e,
-                                            "Failed to write synthesis trigger to feedback.jsonl"
-                                        );
-                                    }
-                                });
+                                tokio::spawn(write_reply_log(
+                                    home_for_pred.join("feedback.jsonl"),
+                                    signal.to_string(),
+                                ));
 
                                 // Mark topic as pending to prevent re-triggering during
                                 // async synthesis. The follow-through below calls

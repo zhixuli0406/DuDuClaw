@@ -281,8 +281,15 @@ async fn rm148_bound_mentions_and_pending_use_only_the_manual_access() {
     ).await, Route::Unbound(googlechat_shared::DEFAULT_UNBOUND_REPLY.into()));
 }
 
-#[tokio::test]
-async fn rm148_mentions_win_groups_and_unknown_spaces_never_select_avatar() {
+#[test]
+fn rm148_mentions_win_groups_and_unknown_spaces_never_select_avatar() {
+    crate::test_support::run_on_big_stack(
+        rm148_mentions_win_groups_and_unknown_spaces_never_select_avatar_body,
+        false,
+    );
+}
+
+async fn rm148_mentions_win_groups_and_unknown_spaces_never_select_avatar_body() {
     let f = shared_fixture().await;
     enabled(&f, true).await;
     let mention = "googlechat:spaces/MENTION";

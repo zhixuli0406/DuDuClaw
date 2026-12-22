@@ -454,6 +454,8 @@ pub async fn download_url(
     auth_header: Option<(&str, &str)>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    use crate::isolation_http::LiveRequest;
+
     let parsed = crate::web_fetch::validate_url(url).map_err(|e| format!("URL blocked: {e}"))?;
     let client = pinned_download_client(&parsed).await?;
     let mut req = client
@@ -465,7 +467,7 @@ pub async fn download_url(
         req = req.header(key, value);
     }
     let resp = req
-        .send()
+        .send_authorized()
         .await
         .map_err(|e| format!("Download failed: {e}"))?;
 
@@ -801,6 +803,73 @@ mod tests {
         // Literal internal addresses stay refused by the pattern gate.
         assert!(download_url("http://127.0.0.1:1/x", None, 1024).await.is_err());
         assert!(download_url("http://169.254.169.254/latest", None, 1024).await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_url_evaluates_live_transport_fence_at_get_handoff() {
+        struct ToggleFence(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+        #[async_trait::async_trait]
+        impl crate::channel_routes::LiveTransportCheck for ToggleFence {
+            async fn valid(&self) -> bool {
+                self.0.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+
+        let (local, requests, server) = spawn_fixture(|index, _| {
+            if index == 0 {
+                vec![
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload"
+                        .to_vec(),
+                ]
+            } else {
+                vec![
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec(),
+                ]
+            }
+        })
+        .await;
+        let host = format!("m5-auth-handoff-{}.example.net", local.port());
+        crate::web_fetch::test_dns::answer_unvetted(&host, vec![local]);
+        let url = format!("http://{host}:{}/file", local.port());
+
+        let allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let revoked_err = crate::channel_routes::check_transport(
+            std::sync::Arc::new(ToggleFence(allowed.clone())),
+            download_url(&url, Some(("Authorization", "Bearer tok")), 1024),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            revoked_err.contains("channel reply authority changed"),
+            "{revoked_err}"
+        );
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "revoked fence must block before any GET is transmitted"
+        );
+
+        allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let bytes = crate::channel_routes::check_transport(
+            std::sync::Arc::new(ToggleFence(allowed.clone())),
+            download_url(&url, Some(("Authorization", "Bearer tok")), 1024),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, b"payload");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let status_err = crate::channel_routes::check_transport(
+            std::sync::Arc::new(ToggleFence(allowed)),
+            download_url(&url, Some(("Authorization", "Bearer tok")), 1024),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status_err, "附件下載失敗，伺服器未回傳成功狀態。");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
         server.abort();
     }
 

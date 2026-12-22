@@ -88,6 +88,7 @@ jobs:
         with:
           context: .
           file: container/Dockerfile.computer-use
+          labels: org.opencontainers.image.revision=${{ needs.delivery-gate.outputs.commit }}
           platforms: ${{ matrix.platform }}
           load: true
           tags: duduclaw-computer-use:smoke
@@ -177,16 +178,27 @@ jobs:
         with:
           context: .
           file: container/Dockerfile.computer-use
+          labels: org.opencontainers.image.revision=${{ needs.delivery-gate.outputs.commit }}
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=computer-use-${{ matrix.arch }}
           cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=min,scope=computer-use-{0},ignore-error=true', matrix.arch) || '' }}
 
       - name: Export digest
+        shell: bash
+        env:
+          DUDUCLAW_RELEASE_ASSET_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}
+          BUILD_ARCH: ${{ matrix.arch }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
+          set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/digests"
-          digest="${{ steps.build.outputs.digest }}"
-          touch "${RUNNER_TEMP}/digests/${digest#sha256:}"
+          if [[ -n "$DUDUCLAW_RELEASE_ASSET_TAG" ]]; then
+            [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf '%s\n' "$IMAGE_DIGEST" > "${RUNNER_TEMP}/digests/$BUILD_ARCH"
+          else
+            touch "${RUNNER_TEMP}/digests/${IMAGE_DIGEST#sha256:}"
+          fi
 
       - name: Upload digest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
@@ -199,7 +211,7 @@ jobs:
   merge:
     name: Merge manifest and tag
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build, delivery-gate]
     steps:
       - name: Resolve image tag
         id: meta
@@ -216,6 +228,11 @@ jobs:
           pattern: computer-use-digest-*
           merge-multiple: true
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        if: needs.delivery-gate.outputs.asset_guard_tag != ''
+        with:
+          ref: ${{ needs.delivery-gate.outputs.commit }}
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
 
@@ -227,6 +244,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create multi-arch manifest
+        if: needs.delivery-gate.outputs.asset_guard_tag == ''
         working-directory: ${{ runner.temp }}/digests
         run: |
           set -eu
@@ -235,6 +253,19 @@ jobs:
             -t "${IMAGE}:${{ steps.meta.outputs.tag }}" \
             -t "${IMAGE}:latest" \
             $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Tag the two verified image digests
+        if: needs.delivery-gate.outputs.asset_guard_tag != ''
+        shell: bash
+        env:
+          DUDUCLAW_RELEASE_ASSET_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}
+        run: |
+          set -euo pipefail
+          checked="$(python3 -I -B scripts/release_asset_guards.py image-digests "$RUNNER_TEMP/digests")"
+          mapfile -t digests <<< "$checked"
+          [[ ${#digests[@]} -eq 2 ]]
+          docker buildx imagetools create -t "${IMAGE}:$DUDUCLAW_RELEASE_ASSET_TAG" -t "${IMAGE}:latest" \
+            "${IMAGE}@${digests[0]}" "${IMAGE}@${digests[1]}"
 
       - name: Inspect
         run: |

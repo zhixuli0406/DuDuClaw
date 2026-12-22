@@ -118,14 +118,17 @@ def verify_npm_pack(archive, directory):
         if stat.S_ISDIR(mode):
             continue
         with regular(path).open("rb") as source:
-            expected[f"package/{path.relative_to(directory).as_posix()}"] = digest(source)
+            expected[f"package/{path.relative_to(directory).as_posix()}"] = (digest(source), mode & 0o111)
     with tarfile.open(archive, "r:gz") as package:
         for member in package:
             if member.isdir():
                 continue
-            checksum = expected.pop(member.name, None)
-            if checksum is None or not member.isreg():
+            checked = expected.pop(member.name, None)
+            if checked is None or not member.isreg():
                 raise ValueError(f"unexpected or duplicate npm member: {member.name}")
+            checksum, executable = checked
+            if (member.mode & executable) != executable:
+                raise ValueError(f"npm payload is missing executable permissions: {member.name}")
             with package.extractfile(member) as source:
                 if digest(source) != checksum:
                     raise ValueError(f"npm payload differs from verified staging: {member.name}")

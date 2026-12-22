@@ -238,6 +238,17 @@ class ReleaseWorkflowGuardsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "could not establish"):
             GUARD.npm_registry_status(archive, response, 1)
 
+    def test_computer_use_manifest_requires_named_guarded_archives(self):
+        image = (ROOT / ".github/workflows/computer-use-image.yml").read_text()
+        merge = image.split("  merge:", 1)[1]
+        self.assertIn("needs: [build, delivery-gate]", merge)
+        self.assertIn('> "${RUNNER_TEMP}/digests/$BUILD_ARCH"', image)
+        self.assertIn("ref: ${{ needs.delivery-gate.outputs.commit }}", merge)
+        self.assertIn("if: needs.delivery-gate.outputs.asset_guard_tag == ''",
+                      merge.split("- name: Create multi-arch manifest", 1)[1].split("- name:", 1)[0])
+        self.assertLess(merge.index("release_asset_guards.py image-digests"),
+                        merge.index('imagetools create -t "${IMAGE}:$DUDUCLAW_RELEASE_ASSET_TAG"'))
+
     def test_workflows_guard_the_consumed_inputs_before_signing_and_publication(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         build, sign, release, npm = (workflow.split("  sign:", 1)[0],

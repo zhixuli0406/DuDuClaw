@@ -219,9 +219,28 @@ class CiWorkflowTests(unittest.TestCase):
                  if s.get("name") == "Test distributor release tooling"]
         self.assertNotIn("if", step)
         self.assertNotIn("continue-on-error", step)
-        for pattern in ("test_release_workflow_guards.py", "test_managed_webhook_release.py"):
+        for pattern in (
+            "test_release_workflow_guards.py",
+            "test_managed_webhook_release.py",
+            "test_npm_pack_permissions.py",
+        ):
             command = f"python3 -m unittest discover -s scripts/tests -p '{pattern}' -v"
             self.assertEqual(step["run"].splitlines().count(command), 1)
+
+    def test_python_install_passes_minimum_versions_to_pip(self):
+        step = next(step for step in self.jobs["python"]["steps"]
+                    if step.get("name") == "Install dev dependencies")
+        fake_pip = """pip() { printf '%s\n' "$@"; }"""
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run(
+                ["bash", "-e", "-c", fake_pip + "\n" + step["run"]],
+                cwd=folder, capture_output=True, text=True, check=True,
+            )
+            self.assertCountEqual(result.stdout.splitlines(), [
+                "install", "pytest==8.3.4", "pytest-asyncio==0.24.0",
+                "ruff==0.8.6", "pyyaml>=6.0", "httpx>=0.27", "anthropic>=0.40",
+            ])
+            self.assertEqual(list(Path(folder).iterdir()), [])
 
     def test_python_checks_embedded_paths_on_every_pr(self):
         steps = self.jobs["python"]["steps"]

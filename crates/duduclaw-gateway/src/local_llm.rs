@@ -82,7 +82,10 @@ impl LocalChatProvider {
             // Empty key ⇒ OpenAiCompatProvider sends no Authorization header
             // (keyless local servers), matching the engine's own behavior.
             let auth = ApiAuth::new(ep.api_key.unwrap_or_default());
-            let provider = OpenAiCompatProvider::new(LOCAL_PROVIDER_ID, auth, ep.base_url);
+            // Match the bare inference adapter: a slash may be part of the
+            // model name registered on the local server.
+            let provider = OpenAiCompatProvider::new(LOCAL_PROVIDER_ID, auth, ep.base_url)
+                .with_verbatim_model_id();
             return Some((
                 Self {
                     inner: Inner::Compat(provider),
@@ -348,17 +351,18 @@ async fn probe_context_window(provider: &LocalChatProvider) -> Option<u64> {
         .trim_end_matches("/v1")
         .to_string();
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .ok()?;
-    let v: serde_json::Value = client
-        .get(format!("{root}/props"))
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
+    let admission = crate::autonomous_runtime::admit_model_metadata_probe().await.ok()?;
+    duduclaw_core::model_handoff::revalidate().ok()?;
+    let response = client.get(format!("{root}/props")).send().await.ok()?;
+    drop(admission);
+    if !response.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = response.json().await.ok()?;
     let n_ctx = v
         .get("default_generation_settings")
         .and_then(|d| d.get("n_ctx"))
@@ -379,6 +383,7 @@ async fn probe_context_window(provider: &LocalChatProvider) -> Option<u64> {
 ///   would otherwise re-seed `req.tools` from the *unfiltered* registry);
 /// - the loop errored or produced empty text.
 pub(crate) async fn try_local_tool_loop(
+    home_dir: &std::path::Path,
     engine: &Arc<InferenceEngine>,
     prompt: &str,
     system_prompt: &str,
@@ -390,6 +395,20 @@ pub(crate) async fn try_local_tool_loop(
     if !tools_capable {
         return None;
     }
+    let model = model_id
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| provider.model())
+        .to_string();
+    // The local compat provider uses the same verbatim model on the wire.
+    if model.trim().is_empty() {
+        return None;
+    }
+    let permit = crate::model_tier::require(
+        home_dir,
+        Some(agent_id),
+        &format!("local:{model}"),
+        crate::model_tier::TierSite::Primary,
+    ).ok()?;
     let registry = crate::claude_runner::build_mcp_tool_registry(agent_id).await?;
     let tools = crate::claude_runner::filter_tool_defs(registry.tool_defs(), capabilities);
     if tools.is_empty() {
@@ -406,7 +425,7 @@ pub(crate) async fn try_local_tool_loop(
     // answered `HTTP 400 … exceeds the available context size`). llama.cpp
     // publishes the window on `/props`; when it is known, trim tools and
     // system prompt to fit instead of failing every round.
-    let context_window = probe_context_window(&provider).await;
+    let context_window = permit.clone().scope(probe_context_window(&provider)).await;
     let (system_prompt, tools) = match context_window {
         Some(n_ctx) => {
             let fit = fit_request_to_context(system_prompt, prompt, tools, n_ctx);
@@ -426,10 +445,6 @@ pub(crate) async fn try_local_tool_loop(
     };
     let system_prompt = system_prompt.as_str();
 
-    let model = model_id
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| provider.model())
-        .to_string();
     // Cloned because `model` is still needed after `req` is moved into the
     // tool loop (WP-6E probe attribution).
     let mut req = ChatRequest::new(model.clone());
@@ -464,7 +479,7 @@ pub(crate) async fn try_local_tool_loop(
             return None;
         }
     };
-    let loop_result = duduclaw_llm::run_tool_loop_with_provenance_and_ccr(
+    let loop_result = permit.scope(duduclaw_llm::run_tool_loop_with_provenance_and_ccr(
         &provider,
         req,
         &guarded,
@@ -472,8 +487,7 @@ pub(crate) async fn try_local_tool_loop(
         duduclaw_llm::ProvenanceConfig::default(),
         interceptor,
         crate::ccr_runtime::for_agent(&duduclaw_core::duduclaw_home(), agent_id),
-    )
-    .await;
+    )).await;
     match loop_result {
         Ok(outcome) => {
             let resp = outcome.response;
@@ -708,6 +722,81 @@ model = "qwen3-8b"
         assert_eq!(provider.model(), "qwen3-8b");
         assert_eq!(provider.id(), "local");
         assert!(matches!(provider.inner, Inner::Compat(_)));
+    }
+
+    #[tokio::test]
+    async fn compat_tool_provider_transmits_the_complete_local_model_name() {
+        let server = crate::test_channel_provider::TestChannelProvider::start().await;
+        let base = crate::test_channel_provider::url(&server.token, "https://fixture.invalid/v1");
+        server.enqueue_response("/v1/chat/completions", serde_json::json!({
+            "id": "fixture",
+            "model": "models/local-test",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop"
+            }]
+        }));
+        let (_home, engine) = engine_with_toml(&format!(
+            "enabled = true\n[openai_compat]\nbase_url = {base:?}\nmodel = \"models/local-test\"\n",
+        )).await;
+        let (provider, tools_capable) = LocalChatProvider::from_engine(&engine).await.unwrap();
+        assert!(tools_capable);
+        let mut req = ChatRequest::new(provider.model());
+        req.messages.push(ChatMessage::user("synthetic local request"));
+        // SAFETY: this host scope is confined to the loopback provider fixture.
+        let host = unsafe {
+            duduclaw_core::model_handoff::HostCallPermit::at_trusted_host_boundary(
+                Arc::new(|| Ok(())),
+            )
+        };
+        host.scope(provider.complete(&req)).await.unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/v1/chat/completions");
+        assert_eq!(requests[0].body["model"], "models/local-test");
+    }
+
+    #[tokio::test]
+    async fn local_model_metadata_probe_rechecks_live_authority() {
+        let server = crate::test_channel_provider::TestChannelProvider::start().await;
+        let base = crate::test_channel_provider::url(&server.token, "https://fixture.invalid/v1");
+        server.enqueue_response("/props", serde_json::json!({
+            "default_generation_settings": {"n_ctx": 8192}
+        }));
+        let (_home, engine) = engine_with_toml(&format!(
+            "enabled = true\n[openai_compat]\nbase_url = {base:?}\nmodel = \"models/local-test\"\n",
+        )).await;
+        let (provider, _) = LocalChatProvider::from_engine(&engine).await.unwrap();
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let check = allowed.clone();
+        // SAFETY: the test authority is confined to this loopback fixture.
+        let host = unsafe {
+            duduclaw_core::model_handoff::HostCallPermit::at_trusted_host_boundary(
+                Arc::new(|| Ok(())),
+            )
+        };
+        host.scope(duduclaw_core::autonomy_handoff::scope_foreground_model_check(
+            move || {
+                let check = check.clone();
+                Box::pin(async move {
+                    if check.load(std::sync::atomic::Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err("synthetic model route revoked".into())
+                    }
+                })
+            },
+            async {
+                assert_eq!(probe_context_window(&provider).await, Some(8192));
+                allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(probe_context_window(&provider).await, None);
+            },
+        )).await;
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/props");
     }
 
     #[tokio::test]

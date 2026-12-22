@@ -2061,21 +2061,20 @@ async fn handle_message_create(
     };
 
     // ── Progress callback (edit-in-place to avoid flooding) ──
-    let progress_http = http.clone();
-    let progress_token = token.to_string();
-    let progress_channel = reply_channel_id.clone();
-    #[cfg(test)]
-    let progress_home = ctx.home_dir.clone();
     let last_progress = Arc::new(std::sync::Mutex::new(
         std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(60))
             .unwrap_or_else(std::time::Instant::now),
     ));
-    // Shared message ID so we can EDIT the same progress message instead of creating new ones
-    let progress_msg_id: Arc<std::sync::Mutex<Option<String>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let progress_msg_id_cb = progress_msg_id.clone();
-    let progress_status = turn_status.clone();
+    let progress_tracker = Arc::new(DiscordProgressTracker::new(
+        http.clone(),
+        token.to_string(),
+        reply_channel_id.clone(),
+        #[cfg(test)]
+        ctx.home_dir.clone(),
+        turn_status.clone(),
+    ));
+    let progress_tracker_cb = progress_tracker.clone();
     let on_progress: crate::channel_reply::ProgressCallback = Box::new(move |event| {
         // Allowlist (thinking display, 2026-10): Discord had no event filter
         // at all, so dashboard-only events (Step / ModelInfo) were posted as
@@ -2096,60 +2095,11 @@ async fn handle_message_create(
         drop(last);
 
         let msg_text = event.to_display();
-        let c = progress_http.clone();
-        let t = progress_token.clone();
-        let ch = progress_channel.clone();
-        let mid = progress_msg_id_cb.clone();
-        #[cfg(test)]
-        let home = progress_home.clone();
-        let status = progress_status.clone();
+        let tracker = progress_tracker_cb.clone();
         crate::isolation_label_bots::spawn_scoped(async move {
-            status.transport(async {
-                let existing_id = match mid.lock() {
-                    Ok(g) => g.clone(),
-                    Err(e) => e.into_inner().clone(),
-                };
-                if let Some(msg_id) = existing_id {
-                    // Edit the existing progress message
-                    let url = format!("{DISCORD_API}/channels/{ch}/messages/{msg_id}");
-                    #[cfg(test)]
-                    let url = routing_test_transport::url(&home, &t, &url);
-                    let _ = c
-                        .patch(&url)
-                        .header("Authorization", format!("Bot {t}"))
-                        .json(&json!({ "content": msg_text }))
-                        .send_authorized()
-                        .await;
-                } else {
-                    // Send the first progress message and save its ID
-                    let url = format!("{DISCORD_API}/channels/{ch}/messages");
-                    #[cfg(test)]
-                    let url = routing_test_transport::url(&home, &t, &url);
-                    let resp = c
-                        .post(&url)
-                        .header("Authorization", format!("Bot {t}"))
-                        .json(&json!({ "content": msg_text }))
-                        .send_authorized()
-                        .await;
-                    if let Ok(r) = resp {
-                        if let Ok(body) = r.json::<serde_json::Value>().await {
-                            if let Some(id) = body["id"].as_str() {
-                                match mid.lock() {
-                                    Ok(mut g) => *g = Some(id.to_string()),
-                                    Err(e) => *e.into_inner() = Some(id.to_string()),
-                                };
-                            }
-                        }
-                    }
-                }
-            }).await;
+            tracker.update(msg_text).await;
         });
     });
-    let cleanup_http = http.clone();
-    let cleanup_token = token.to_string();
-    let cleanup_channel = reply_channel_id.clone();
-    #[cfg(test)]
-    let cleanup_home = ctx.home_dir.clone();
     // Thinking display: one editable status message (spoiler summary for
     // senders allowed to see it; mentions disabled).
     let thinking = crate::thinking::channel_presenter::ChannelThinking::new(
@@ -2226,27 +2176,7 @@ async fn handle_message_create(
     drop(typing_guard);
 
     // The interim message belongs to this completed turn.
-    let pmid_val = match progress_msg_id.lock() {
-        Ok(mut g) => g.take(),
-        Err(e) => e.into_inner().take(),
-    };
-    if let Some(pmid) = pmid_val {
-        let c = cleanup_http;
-        let t = cleanup_token;
-        let ch = cleanup_channel;
-        let status = turn_status.clone();
-        crate::isolation_label_bots::spawn_scoped(async move {
-            let url = format!("{DISCORD_API}/channels/{ch}/messages/{pmid}");
-            #[cfg(test)]
-            let url = routing_test_transport::url(&cleanup_home, &t, &url);
-            let _ = status.cleanup(async {
-                c.delete(&url)
-                    .header("Authorization", format!("Bot {t}"))
-                    .send_authorized()
-                    .await
-            }).await;
-        });
-    }
+    progress_tracker.finish().await;
 
     // WP1.3: 📎DELIVER: outbound — upload any generated files to Discord and
     // strip the marker. Byte-identical no-op when no marker is present.
@@ -2374,54 +2304,191 @@ async fn handle_message_create(
     // Users may not notice the thread indicator on their message, so send a
     // brief pointer in the channel (as a reply) that auto-deletes after 30s.
     if created_thread && sent && guarded.still_valid().await
-        && crate::channel_routes::current(ctx, parent_admission.as_ref()).await
+        && let Some(parent) = parent_admission
     {
-        let guide_http = http.clone();
-        let guide_token = token.to_string();
-        let guide_channel = channel_id.to_string();
-        let guide_msg_id = message_id.to_string();
-        let guide_route = parent_admission.clone();
-        let guide_context = ctx.clone();
-        #[cfg(test)]
-        let guide_home = ctx.home_dir.clone();
+        let authority = duduclaw_mcp_boundary::io_authority::capture();
+        let access = Arc::new(RoutedInteraction {
+            ctx: ctx.clone(),
+            admission: parent,
+            access: StatusAccess::new(app_id, channel_id, user_id, guild_id, None),
+            session: current_session_id.to_owned(),
+            shared: true,
+        });
+        let http = http.clone();
+        let token = token.to_owned();
+        let message_id = message_id.to_owned();
         crate::isolation_label_bots::spawn_scoped(async move {
-            if !crate::channel_routes::current(&guide_context, guide_route.as_ref()).await { return; }
-            let guide = json!({
-                "content": "💬 已在對話串中回覆 ↓",
-                "message_reference": {
-                    "message_id": guide_msg_id,
-                    "channel_id": guide_channel,
-                    "fail_if_not_exists": false,
-                },
-            });
-            let url = format!("{DISCORD_API}/channels/{guide_channel}/messages");
-            #[cfg(test)]
-            let url = routing_test_transport::url(&guide_home, &guide_token, &url);
-            let resp = guide_http
-                .post(&url)
-                .header("Authorization", format!("Bot {guide_token}"))
-                .json(&guide)
-                .send()
+            authority
+                .scope(send_thread_guide(&http, &token, access, &message_id))
                 .await;
-            // Auto-delete the guide message after 30 seconds to keep channel clean
-            if let Ok(r) = resp {
-                if let Ok(body) = r.json::<serde_json::Value>().await {
-                    if let Some(mid) = body["id"].as_str() {
-                        let mid = mid.to_string();
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                        let url = format!("{DISCORD_API}/channels/{guide_channel}/messages/{mid}");
-                        #[cfg(test)]
-                        let url = routing_test_transport::url(&guide_home, &guide_token, &url);
-                        let _ = guide_http
-                            .delete(&url)
-                            .header("Authorization", format!("Bot {guide_token}"))
-                            .send()
+        });
+    }
+}
+
+async fn send_thread_guide(
+    http: &reqwest::Client,
+    token: &str,
+    access: Arc<RoutedInteraction>,
+    message_id: &str,
+) {
+    let channel = &access.access.context.conversation_id;
+    let url = format!("{DISCORD_API}/channels/{channel}/messages");
+    #[cfg(test)]
+    let url = routing_test_transport::url(&access.ctx.home_dir, token, &url);
+    let request = http
+        .post(&url)
+        .header("Authorization", format!("Bot {token}"))
+        .json(&json!({
+            "content": "💬 已在對話串中回覆 ↓",
+            "message_reference": {
+                "message_id": message_id,
+                "channel_id": channel,
+                "fail_if_not_exists": false,
+            },
+        }));
+    let Some(id) =
+        crate::channel_routes::check_transport(access.clone(), post_discord_transient(request))
+            .await
+    else {
+        return;
+    };
+
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    let url = format!("{DISCORD_API}/channels/{channel}/messages/{id}");
+    #[cfg(test)]
+    let url = routing_test_transport::url(&access.ctx.home_dir, token, &url);
+    let request = http
+        .delete(&url)
+        .header("Authorization", format!("Bot {token}"));
+    let _ =
+        crate::channel_routes::check_transport(access, async { request.send_authorized().await })
+            .await;
+}
+
+#[derive(Default)]
+struct DiscordProgressState {
+    id: Option<String>,
+    finished: bool,
+}
+
+struct DiscordProgressTracker {
+    http: reqwest::Client,
+    token: String,
+    channel: String,
+    #[cfg(test)]
+    home: std::path::PathBuf,
+    status: Arc<crate::channel_routes::TurnStatus>,
+    finished: std::sync::atomic::AtomicBool,
+    state: tokio::sync::Mutex<DiscordProgressState>,
+}
+
+impl DiscordProgressTracker {
+    fn new(
+        http: reqwest::Client,
+        token: String,
+        channel: String,
+        #[cfg(test)] home: std::path::PathBuf,
+        status: Arc<crate::channel_routes::TurnStatus>,
+    ) -> Self {
+        Self {
+            http,
+            token,
+            channel,
+            #[cfg(test)]
+            home,
+            status,
+            finished: std::sync::atomic::AtomicBool::new(false),
+            state: tokio::sync::Mutex::new(DiscordProgressState::default()),
+        }
+    }
+
+    async fn update(&self, msg_text: String) {
+        let mut state = self.state.lock().await;
+        if state.finished || self.finished.load(Ordering::Acquire) {
+            return;
+        }
+        match state.id.as_deref() {
+            Some(msg_id) => {
+                let url = format!("{DISCORD_API}/channels/{}/messages/{msg_id}", self.channel);
+                #[cfg(test)]
+                let url = routing_test_transport::url(&self.home, &self.token, &url);
+                self.status
+                    .transport(async {
+                        let _ = self
+                            .http
+                            .patch(&url)
+                            .header("Authorization", format!("Bot {}", self.token))
+                            .json(&json!({ "content": msg_text }))
+                            .send_authorized()
                             .await;
+                    })
+                    .await;
+            }
+            None => {
+                let url = format!("{DISCORD_API}/channels/{}/messages", self.channel);
+                #[cfg(test)]
+                let url = routing_test_transport::url(&self.home, &self.token, &url);
+                let posted = self
+                    .status
+                    .transport(async {
+                        let request = self
+                            .http
+                            .post(&url)
+                            .header("Authorization", format!("Bot {}", self.token))
+                            .json(&json!({ "content": msg_text }));
+                        post_discord_transient(request).await
+                    })
+                    .await;
+                if let Some(id) = posted {
+                    if self.finished.load(Ordering::Acquire) {
+                        self.delete_message(&id).await;
+                    } else {
+                        state.id = Some(id);
                     }
                 }
             }
-        });
+        }
     }
+
+    async fn finish(&self) {
+        self.finished.store(true, Ordering::Release);
+        let pmid = {
+            let mut state = self.state.lock().await;
+            state.finished = true;
+            state.id.take()
+        };
+        if let Some(pmid) = pmid {
+            self.delete_message(&pmid).await;
+        }
+    }
+
+    async fn delete_message(&self, msg_id: &str) {
+        let url = format!("{DISCORD_API}/channels/{}/messages/{msg_id}", self.channel);
+        #[cfg(test)]
+        let url = routing_test_transport::url(&self.home, &self.token, &url);
+        let _ = self
+            .status
+            .cleanup(async {
+                self.http
+                    .delete(&url)
+                    .header("Authorization", format!("Bot {}", self.token))
+                    .send_authorized()
+                    .await
+            })
+            .await;
+    }
+}
+
+async fn post_discord_transient(request: reqwest::RequestBuilder) -> Option<String> {
+    let response = request.send_authorized().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    body["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(str::to_owned)
 }
 
 /// Strip `<@BOT_ID>` mentions from message content.
@@ -3408,12 +3475,12 @@ async fn handle_component_interaction(
     // buttons keep their own trusted authorization path.
     let routed_control = custom_id.starts_with("gintent:")
         || custom_id.split(':').nth(1) == Some("new_session");
+    let presser = data["member"]["user"]["id"]
+        .as_str()
+        .or_else(|| data["user"]["id"].as_str())
+        .unwrap_or("");
+    let channel_id = data["channel_id"].as_str().unwrap_or("");
     if !routed_control && crate::decision_action::parse(custom_id).is_none() {
-        let presser = data["member"]["user"]["id"]
-            .as_str()
-            .or_else(|| data["user"]["id"].as_str())
-            .unwrap_or("");
-        let channel_id = data["channel_id"].as_str().unwrap_or("");
         if let Some(reply) =
             discord_interaction_gate(ctx, app_id, guild_id, channel_id, presser, "").await
         {
@@ -3485,72 +3552,65 @@ async fn handle_component_interaction(
             .as_str()
             .or_else(|| data["member"]["user"]["id"].as_str())
             .unwrap_or("");
+        let access = Arc::new(DiscordDecisionReplyAccess {
+            ctx: ctx.clone(),
+            context: crate::approval::DecisionContext {
+                channel: "discord".into(),
+                account_id: app_id.into(),
+                conversation_id: channel_id.into(),
+                principal_id: discord_uid.into(),
+            },
+            guild: data["guild_id"].as_str().map(str::to_owned),
+            session: discord_component_session(data),
+        });
         let outcome = if discord_uid.is_empty() {
             Some(Err("無法識別點擊者身分".to_string()))
         } else {
             crate::decision_notify::route_verified_bound_press(
                 ctx,
-                &crate::approval::DecisionContext {
-                    channel: "discord".into(),
-                    account_id: app_id.into(),
-                    conversation_id: data["channel_id"].as_str().unwrap_or("").into(),
-                    principal_id: discord_uid.into(),
-                },
+                &access.context,
                 custom_id,
-                crate::decision_notify::DecisionAccessScope {
-                    channel_id: data["guild_id"]
-                        .as_str()
-                        .and_then(|_| data["channel_id"].as_str()),
-                    guild_id: data["guild_id"].as_str(),
-                    session_id: Some(&discord_component_session(data)),
-                },
+                access.scope(),
                 &crate::approval::chat_admin::press::PressOrigin {
                     message_id: data["message"]["id"].as_str().map(str::to_owned),
                     private: data["guild_id"].is_null() && data["channel"]["type"].as_u64() == Some(1),
                     account: crate::chat_link_intercept::account_label("discord", agent_name),
-                    dm: data["channel_id"].as_str().unwrap_or("").into(),
+                    dm: channel_id.into(),
                 },
             )
             .await.map(crate::approval::chat_admin::press::PressOutcome::into_reply)
         };
-        match outcome {
-            // Decision landed → light ephemeral ack. The persistent card
-            // (this same message) is retired in place by the decide path
-            // itself — a detached best-effort `PATCH` that clears the buttons
-            // and rewrites the card to a one-line result, decoupled from this
-            // interaction's 3-second/15-minute response window (see
-            // `decision_card::collapse_all`).
-            Some(Ok(m)) => {
-                send_interaction_response(
-                    http,
-                    interaction_id,
-                    interaction_token,
-                    4,
-                    Some(ephemeral(m)),
+        // The decision path retires the persistent card separately. Fence
+        // only callbacks carrying the outcome; fixed acknowledgements carry
+        // no data from the card or decision store.
+        let content = match outcome {
+            Some(Ok(message)) => Ok(message),
+            Some(Err(_)) if discord_uid.is_empty() => Err("⚠️ 無法識別點擊者身分"),
+            Some(Err(error)) if access.current().await => Ok(format!("⚠️ {error}")),
+            Some(Err(_)) => Err("⚠️ 無法回覆此決定動作"),
+            None => Err("⚠️ 無效的決定動作"),
+        };
+        match content {
+            Ok(content) => {
+                crate::channel_routes::check_transport(
+                    access,
+                    send_interaction_response(
+                        http,
+                        interaction_id,
+                        interaction_token,
+                        4,
+                        Some(ephemeral(content)),
+                    ),
                 )
                 .await;
             }
-            // Unauthorized / already settled → ephemeral note; the message
-            // (and its buttons) stays for whoever IS allowed to act.
-            Some(Err(m)) => {
+            Err(fixed) => {
                 send_interaction_response(
                     http,
                     interaction_id,
                     interaction_token,
                     4,
-                    Some(ephemeral(format!("⚠️ {m}"))),
-                )
-                .await;
-            }
-            // `parse` said yes and `route_press` said no — impossible unless
-            // the two disagree; refuse rather than silently ignoring.
-            None => {
-                send_interaction_response(
-                    http,
-                    interaction_id,
-                    interaction_token,
-                    4,
-                    Some(ephemeral("⚠️ 無效的決定動作".to_string())),
+                    Some(ephemeral(fixed.to_string())),
                 )
                 .await;
             }
@@ -3595,8 +3655,9 @@ async fn handle_component_interaction(
                 .await;
                 return;
             }
+            let access = DiscordManagementAccess::new(ctx, app_id, guild_id, channel_id, presser);
             let menu = channel_format::discord_agent_select_menu(&agents);
-            send_interaction_response(
+            crate::channel_routes::check_transport(access, send_interaction_response(
                 http,
                 interaction_id,
                 interaction_token,
@@ -3606,8 +3667,7 @@ async fn handle_component_interaction(
                     "components": [menu],
                     "flags": 64
                 })),
-            )
-            .await;
+            )).await;
         }
         "agent_select" => {
             let selected = cdata["values"]
@@ -3639,15 +3699,14 @@ async fn handle_component_interaction(
                 .await;
                 return;
             }
+            let access = DiscordManagementAccess::new(ctx, app_id, guild_id, channel_id, presser);
+            if !access.current().await {
+                return;
+            }
             let message = agent_selection::save_guild_preference(ctx, guild_id, selected).await;
-            send_interaction_response(
-                http,
-                interaction_id,
-                interaction_token,
-                4,
-                Some(ephemeral(message)),
-            )
-            .await;
+            crate::channel_routes::check_transport(access, send_interaction_response(
+                http, interaction_id, interaction_token, 4, Some(ephemeral(message)),
+            )).await;
         }
         // Legacy button on messages sent before v1.36 (Discord replies have
         // no voice mode) — acknowledge honestly instead of silently dropping.
@@ -3727,6 +3786,82 @@ pub(crate) async fn discord_interaction_gate(
     };
     crate::channel_reply::check_command_access_with_policy(ctx, &session_id, invoker, text, &access)
         .await
+}
+
+struct DiscordDecisionReplyAccess {
+    ctx: Arc<ReplyContext>,
+    context: crate::approval::DecisionContext,
+    guild: Option<String>,
+    session: String,
+}
+
+impl DiscordDecisionReplyAccess {
+    fn scope(&self) -> crate::decision_notify::DecisionAccessScope<'_> {
+        crate::decision_notify::DecisionAccessScope {
+            channel_id: self
+                .guild
+                .as_ref()
+                .map(|_| self.context.conversation_id.as_str()),
+            guild_id: self.guild.as_deref(),
+            session_id: Some(&self.session),
+        }
+    }
+
+    async fn current(&self) -> bool {
+        crate::decision_notify::check_trusted_decision_access(
+            &self.ctx,
+            &self.context,
+            self.scope(),
+            "",
+        )
+        .await
+        .is_ok()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for DiscordDecisionReplyAccess {
+    async fn valid(&self) -> bool {
+        self.current().await
+    }
+}
+
+/// Guild preferences use the interaction's verified actor and guild policy.
+struct DiscordManagementAccess {
+    ctx: Arc<ReplyContext>,
+    app: String,
+    guild: String,
+    channel: String,
+    actor: String,
+}
+
+impl DiscordManagementAccess {
+    fn new(ctx: &Arc<ReplyContext>, app: &str, guild: &str, channel: &str, actor: &str) -> Arc<Self> {
+        Arc::new(Self {
+            ctx: ctx.clone(),
+            app: app.into(),
+            guild: guild.into(),
+            channel: channel.into(),
+            actor: actor.into(),
+        })
+    }
+
+    async fn current(&self) -> bool {
+        !self.app.is_empty()
+            && !self.guild.is_empty()
+            && !self.channel.is_empty()
+            && !self.actor.is_empty()
+            && discord_interaction_gate(
+                &self.ctx, &self.app, &self.guild, &self.channel, &self.actor, "",
+            ).await.is_none()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::channel_routes::LiveTransportCheck for DiscordManagementAccess {
+    async fn valid(&self) -> bool {
+        self.current().await
+    }
 }
 
 // Without an admitted route, only the verified child can authorize a setup notice.
@@ -4012,11 +4147,11 @@ async fn handle_slash_command(
             let sub = cmd_data["options"].as_array().and_then(|opts| opts.first());
 
             let sub_name = sub.and_then(|s| s["name"].as_str()).unwrap_or("");
-            let scope = if guild_id.is_empty() {
-                "global"
-            } else {
-                guild_id
-            };
+            let scope = guild_id;
+            let access = DiscordManagementAccess::new(ctx, app_id, guild_id, channel_id, invoker);
+            if !access.current().await {
+                return;
+            }
 
             match sub_name {
                 "mention_only" => {
@@ -4044,14 +4179,10 @@ async fn handle_slash_command(
                             "Disabled ❌"
                         }
                     );
-                    send_interaction_response(
-                        http,
-                        interaction_id,
-                        interaction_token,
-                        4,
+                    crate::channel_routes::check_transport(access, send_interaction_response(
+                        http, interaction_id, interaction_token, 4,
                         Some(json!({"content": msg, "flags": 64})),
-                    )
-                    .await;
+                    )).await;
                 }
                 "auto_thread" => {
                     let enabled = sub
@@ -4078,14 +4209,10 @@ async fn handle_slash_command(
                             "Disabled ❌"
                         }
                     );
-                    send_interaction_response(
-                        http,
-                        interaction_id,
-                        interaction_token,
-                        4,
+                    crate::channel_routes::check_transport(access, send_interaction_response(
+                        http, interaction_id, interaction_token, 4,
                         Some(json!({"content": msg, "flags": 64})),
-                    )
-                    .await;
+                    )).await;
                 }
                 "show" => {
                     let all = ctx.channel_settings.get_all("discord", scope).await;
@@ -4097,14 +4224,10 @@ async fn handle_slash_command(
                             .collect::<Vec<_>>()
                             .join("\n")
                     };
-                    send_interaction_response(
-                        http,
-                        interaction_id,
-                        interaction_token,
-                        4,
+                    crate::channel_routes::check_transport(access, send_interaction_response(
+                        http, interaction_id, interaction_token, 4,
                         Some(json!({"content": text, "flags": 64})),
-                    )
-                    .await;
+                    )).await;
                 }
                 _ => {
                     send_interaction_response(
@@ -4237,9 +4360,15 @@ async fn handle_slash_command(
                 .and_then(|o| o["value"].as_str())
                 .unwrap_or("");
 
+            let access = DiscordManagementAccess::new(ctx, app_id, guild_id, channel_id, invoker);
+            if !access.current().await {
+                return;
+            }
             let msg = agent_selection::save_guild_preference(ctx, guild_id, agent_name).await;
-            send_interaction_response(http, interaction_id, interaction_token, 4,
-                Some(json!({"content": msg, "flags": 64}))).await;
+            crate::channel_routes::check_transport(access, send_interaction_response(
+                http, interaction_id, interaction_token, 4,
+                Some(json!({"content": msg, "flags": 64})),
+            )).await;
         }
 
         _ => {
@@ -4592,10 +4721,310 @@ mod thread_archive_tests {
 }
 
 #[cfg(test)]
+mod transient_receipt_tests {
+    use super::*;
+    use crate::decision_notify::native_loop_fixture::NativeCuFixture;
+    use crate::test_channel_provider::TestChannelProvider;
+
+    #[tokio::test]
+    async fn discord_transient_receipt_requires_success_before_adopting_message_id() {
+        let provider = TestChannelProvider::start().await;
+        let http = reqwest::Client::new();
+        let path = "/channels/9001/messages";
+        let url =
+            crate::test_channel_provider::url(&provider.token, &format!("{DISCORD_API}{path}"));
+        for (status, id, expected) in [
+            (429, "9002", None),
+            (503, "9002", None),
+            (200, "", None),
+            (200, "9002", Some("9002")),
+        ] {
+            provider.enqueue_response(path, json!({"__status": status, "id": id}));
+            let received =
+                post_discord_transient(http.post(&url).json(&json!({"content": "progress"}))).await;
+            assert_eq!(received.as_deref(), expected);
+        }
+        assert_eq!(provider.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn discord_parent_guide_requires_route_at_post_and_delete_and_successful_id() {
+        for mode in [
+            "allowed",
+            "missing_route",
+            "failed_post",
+            "revoked_after_post",
+        ] {
+            let provider = TestChannelProvider::start().await;
+            let fixture = NativeCuFixture::new(&provider.token).await;
+            fixture
+                .bind_channel_routes("discord", "A1", "H1", &["discord:9001"])
+                .await;
+            let (token, _transport) =
+                routing_test_transport::install(fixture.home.path(), &provider.token);
+            let route =
+                crate::channel_routes::admit(&fixture.ctx, "discord", "A1", "discord:9001", "H1")
+                    .await
+                    .unwrap();
+            let access = Arc::new(RoutedInteraction {
+                ctx: fixture.ctx.clone(),
+                admission: route,
+                access: StatusAccess::new("A1", "9001", "H1", "G1", None),
+                session: "discord:9001".into(),
+                shared: true,
+            });
+            let revoke_route = || {
+                duduclaw_auth::UserDb::new(&fixture.home.path().join("users.db"))
+                    .unwrap()
+                    .unbind_channel_identity("discord", "H1")
+                    .unwrap();
+            };
+            let path = "/api/v10/channels/9001/messages";
+            let status = if mode == "failed_post" { 503 } else { 200 };
+            provider.enqueue_response(path, json!({"__status": status, "id": "9002"}));
+            let http = reqwest::Client::new();
+            let guide = send_thread_guide(&http, &token, access, "9000");
+            match mode {
+                "missing_route" => {
+                    revoke_route();
+                    guide.await;
+                }
+                "revoked_after_post" => {
+                    let (arrived, release) = provider.hold_response(path);
+                    tokio::join!(guide, async {
+                        tokio::time::timeout(std::time::Duration::from_secs(3), arrived)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        revoke_route();
+                        release.send(()).unwrap();
+                    });
+                }
+                _ => guide.await,
+            }
+            let requests = provider.requests();
+            assert_eq!(
+                requests.len(),
+                match mode {
+                    "allowed" => 2,
+                    "missing_route" => 0,
+                    _ => 1,
+                },
+                "{mode}"
+            );
+            if let Some(post) = requests.first() {
+                assert_eq!(post.method, "POST");
+                assert_eq!(post.path, path);
+                assert_eq!(post.body["message_reference"]["channel_id"], "9001");
+                assert_eq!(post.body["message_reference"]["message_id"], "9000");
+                assert_eq!(post.authorization, Some(format!("Bot {token}")));
+            }
+            if mode == "allowed" {
+                assert_eq!(requests[1].method, "DELETE");
+                assert_eq!(requests[1].path, format!("{path}/9002"));
+                assert_eq!(requests[1].authorization, Some(format!("Bot {token}")));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_progress_cleans_up_when_turn_finishes_before_first_post_receipt() {
+        for (status, expected_requests) in [(200, 2), (503, 1)] {
+            let provider = TestChannelProvider::start().await;
+            let fixture = NativeCuFixture::new(&provider.token).await;
+            fixture
+                .bind_channel_routes("discord", "A1", "H1", &["discord:9001"])
+                .await;
+            let (token, _transport) =
+                routing_test_transport::install(fixture.home.path(), &provider.token);
+            let route =
+                crate::channel_routes::admit(&fixture.ctx, "discord", "A1", "discord:9001", "H1")
+                    .await
+                    .unwrap();
+            let turn = crate::channel_routes::TurnStatus::new(
+                fixture.ctx.clone(),
+                Some(route.clone()),
+                "discord:9001",
+                "H1",
+                Some(StatusAccess::new("A1", "9001", "H1", "G1", None)),
+            )
+            .await;
+            let bound = route
+                .open_turn_session(&fixture.ctx, "discord:9001")
+                .await
+                .unwrap();
+            turn.scope(async {
+                crate::channel_routes::bind_turn_status(
+                    &route,
+                    &route.session_id(),
+                    &bound.created_at,
+                );
+            })
+            .await;
+            let tracker = Arc::new(DiscordProgressTracker::new(
+                reqwest::Client::new(),
+                token.clone(),
+                "9001".into(),
+                fixture.home.path().to_path_buf(),
+                turn,
+            ));
+            let path = "/api/v10/channels/9001/messages";
+            provider.enqueue_response(path, json!({"__status": status, "id": "9002"}));
+            let (arrived, release) = provider.hold_response(path);
+
+            let update_tracker = tracker.clone();
+            let update_task = tokio::spawn(async move {
+                update_tracker.update("working...".into()).await;
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(3), arrived)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Revoke the route while the first POST is still in flight; cleanup
+            // must still delete a late positive receipt under original authority.
+            duduclaw_auth::UserDb::new(&fixture.home.path().join("users.db"))
+                .unwrap()
+                .unbind_channel_identity("discord", "H1")
+                .unwrap();
+
+            let finish_tracker = tracker.clone();
+            let finish_task = tokio::spawn(async move {
+                finish_tracker.finish().await;
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !tracker.finished.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            release.send(()).unwrap();
+            update_task.await.unwrap();
+            finish_task.await.unwrap();
+
+            // Late updates after turn completion must not post any orphan message.
+            tracker.update("too late".into()).await;
+
+            let state = tracker.state.lock().await;
+            assert!(state.finished);
+            assert!(state.id.is_none());
+            drop(state);
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), expected_requests, "status={status}");
+            assert_eq!(requests[0].method, "POST");
+            assert_eq!(requests[0].path, path);
+            assert_eq!(requests[0].authorization, Some(format!("Bot {token}")));
+            if status == 200 {
+                assert_eq!(requests[1].method, "DELETE");
+                assert_eq!(requests[1].path, format!("{path}/9002"));
+                assert_eq!(requests[1].authorization, Some(format!("Bot {token}")));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod native_callback_acl_tests {
     use super::*;
     use crate::decision_notify::native_loop_fixture::*;
     use crate::test_channel_provider::TestChannelProvider;
+    struct BlockDecisionSender(Arc<ReplyContext>);
+
+    #[async_trait::async_trait]
+    impl crate::channel_routes::LiveTransportCheck for BlockDecisionSender {
+        async fn valid(&self) -> bool {
+            self.0
+                .channel_settings
+                .set("discord", "global", "blocked_users", r#"["H1"]"#)
+                .await
+                .unwrap();
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_decision_callback_rechecks_original_access_at_send() {
+        for revoke in [false, true] {
+            let provider = TestChannelProvider::start().await;
+            let fixture = NativeCuFixture::new(&provider.token).await;
+            let context = crate::approval::DecisionContext {
+                channel: "discord".into(),
+                account_id: "A1".into(),
+                conversation_id: "C1".into(),
+                principal_id: "H1".into(),
+            };
+            let id = pending_native_request(&fixture, context).await;
+            let data = json!({
+                "guild_id": "G1", "channel_id": "C1",
+                "channel": {"id":"C1", "type":11, "guild_id":"G1"},
+                "member": {"user":{"id":"H1"}},
+                "data": {"custom_id": crate::decision_action::encode(
+                    crate::decision_action::DecisionSource::Approval,
+                    crate::decision_action::DecisionAct::Approve,
+                    id.as_str(),
+                )},
+            });
+            fixture
+                .ctx
+                .channel_settings
+                .set(
+                    "discord",
+                    "global",
+                    "allowed_users",
+                    r#"["discord:thread:C1","H1"]"#,
+                )
+                .await
+                .unwrap();
+            let http = reqwest::Client::new();
+            let press = handle_component_interaction(
+                &data,
+                "decision-send",
+                &provider.token,
+                "A1",
+                &http,
+                &fixture.ctx,
+                None,
+            );
+            if revoke {
+                crate::channel_routes::check_transport(
+                    Arc::new(BlockDecisionSender(fixture.ctx.clone())),
+                    press,
+                )
+                .await;
+                assert_eq!(
+                    fixture
+                        .ctx
+                        .channel_settings
+                        .get("discord", "global", "blocked_users")
+                        .await
+                        .as_deref(),
+                    Some(r#"["H1"]"#)
+                );
+            } else {
+                press.await;
+            }
+            assert_native_approved(&fixture, &id).await;
+            let requests = provider.requests();
+            let callbacks: Vec<_> = requests
+                .iter()
+                .filter(|r| r.path.ends_with("/callback"))
+                .collect();
+            assert_eq!(callbacks.len(), usize::from(!revoke));
+            if let Some(callback) = callbacks.first() {
+                assert_eq!(callback.body["type"], 4);
+                assert_eq!(callback.body["data"]["flags"], 64);
+                assert!(
+                    callback.body["data"]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("同意")
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn actual_native_callback_rechecks_sql_revocation_and_fails_closed() {
         for mode in [

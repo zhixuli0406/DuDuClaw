@@ -3604,6 +3604,7 @@ async fn call_local_inference_raw(
                 == duduclaw_inference::router::RoutingTier::CloudApi;
         if !router_escalates {
             if let Some(text) = crate::local_llm::try_local_tool_loop(
+                home_dir,
                 &engine,
                 prompt,
                 system_prompt,
@@ -3625,6 +3626,27 @@ async fn call_local_inference_raw(
         model_id: model_id.map(|s| s.to_string()),
     };
 
+    let authority_home = home_dir.to_path_buf();
+    let authority_agent = agent_id.map(str::to_owned);
+    let check_model = move |selected: &str| {
+        let permit = crate::model_tier::require(
+            &authority_home,
+            authority_agent.as_deref(),
+            &format!("local:{selected}"),
+            crate::model_tier::TierSite::Primary,
+        ).map_err(crate::model_tier::TierRefusal::into_error)?;
+        permit.revalidate().map_err(crate::model_tier::TierRefusal::into_error)
+    };
+    let local_error = |error: duduclaw_inference::InferenceError| {
+        if let duduclaw_inference::InferenceError::Other(reason) = &error
+            && crate::entry_gate::background_refusal_code(reason).is_some()
+        {
+            return reason.clone();
+        }
+        format!("Local inference error: {error}")
+    };
+
+    duduclaw_inference::openai_compat::scope_model_selection_check(check_model, async {
     // Use router if enabled — may escalate to Cloud API
     if engine.router_enabled() {
         match engine.route_and_generate(&request).await {
@@ -3644,16 +3666,13 @@ async fn call_local_inference_raw(
             }
             Err(e) => {
                 warn!(error = %e, "Routed local inference failed");
-                return Err(format!("Local inference error: {e}"));
+                return Err(local_error(e));
             }
         }
     }
 
     // No router — direct generation
-    let response = engine
-        .generate(&request)
-        .await
-        .map_err(|e| format!("Local inference error: {e}"))?;
+    let response = engine.generate(&request).await.map_err(local_error)?;
 
     info!(
         model = %response.model_id,
@@ -3664,6 +3683,7 @@ async fn call_local_inference_raw(
     );
 
     Ok(response.text)
+    }).await
     }.await;
     // Provider adapters may wrap transport errors; retain a typed refusal so
     // a revoked local call cannot escape into the cloud fallback path.

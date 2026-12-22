@@ -213,11 +213,52 @@ jobs:
           p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
           p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
 
+      - name: Configure Authenticode before Tauri bundles and signs the updater
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_METHOD: ${{ vars.WINDOWS_SIGN_METHOD }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          AZURE_TS_ENDPOINT: ${{ secrets.AZURE_TS_ENDPOINT }}
+          AZURE_TS_ACCOUNT: ${{ secrets.AZURE_TS_ACCOUNT }}
+          AZURE_TS_PROFILE: ${{ secrets.AZURE_TS_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          if ($env:WINDOWS_SIGN_METHOD -eq 'azure') {
+            foreach ($name in 'AZURE_TS_ENDPOINT', 'AZURE_TS_ACCOUNT', 'AZURE_TS_PROFILE', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET') {
+              if (-not [Environment]::GetEnvironmentVariable($name)) { throw "Missing $name" }
+            }
+            Install-Module -Name TrustedSigning -RequiredVersion 0.5.8 -Scope CurrentUser -Force -Repository PSGallery
+          } elseif (-not $env:WINDOWS_CERT_PFX_BASE64) {
+            Write-Host "Windows Authenticode is not configured."
+            return
+          }
+          $script = Join-Path $env:GITHUB_WORKSPACE 'scripts/desktop/sign-windows.ps1'
+          @{
+            bundle = @{ windows = @{ signCommand = @{
+              cmd = 'pwsh'
+              args = @('-NoProfile', '-NonInteractive', '-File', $script, '-Artifact', '%1')
+            } } }
+          } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath src-tauri/tauri.windows.conf.json
+          'WINDOWS_AUTHENTICODE=true' | Add-Content -LiteralPath $env:GITHUB_ENV
+
       - name: Build, sign and upload to the desktop draft (tauri-action)
+        id: tauri
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5  # v0
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          WINDOWS_SIGN_METHOD: ${{ runner.os == 'Windows' && vars.WINDOWS_SIGN_METHOD || '' }}
+          WINDOWS_CERT_PFX_BASE64: ${{ runner.os == 'Windows' && vars.WINDOWS_SIGN_METHOD != 'azure' && secrets.WINDOWS_CERT_PFX_BASE64 || '' }}
+          WINDOWS_CERT_PASSWORD: ${{ runner.os == 'Windows' && vars.WINDOWS_SIGN_METHOD != 'azure' && secrets.WINDOWS_CERT_PASSWORD || '' }}
+          AZURE_TS_ENDPOINT: ${{ runner.os == 'Windows' && vars.WINDOWS_SIGN_METHOD == 'azure' && secrets.AZURE_TS_ENDPOINT || '' }}
+          AZURE_TS_ACCOUNT: ${{ runner.os == 'Windows' && vars.WINDOWS_SIGN_METHOD == 'azure' && secrets.AZURE_TS_ACCOUNT || '' }}
+          AZURE_TS_PROFILE: ${{ runner.os == 'Windows' && vars.WINDOWS_SIGN_METHOD == 'azure' && secrets.AZURE_TS_PROFILE || '' }}
+          AZURE_TENANT_ID: ${{ runner.os == 'Windows' && vars.WINDOWS_SIGN_METHOD == 'azure' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_CLIENT_ID: ${{ runner.os == 'Windows' && vars.WINDOWS_SIGN_METHOD == 'azure' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ runner.os == 'Windows' && vars.WINDOWS_SIGN_METHOD == 'azure' && secrets.AZURE_CLIENT_SECRET || '' }}
           # macOS notarization (handled by tauri-action when these are present)
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -233,40 +274,70 @@ jobs:
           # is configured — published alongside the installers (§D4.4).
           includeUpdaterJson: true
 
-      # Windows signing — preferred: Azure Trusted Signing (cloud, ~US$10/mo,
-      # no hardware token). See docs/guides/desktop-unblock.md 關卡 C 路徑 1.
-      - name: Sign Windows installer (Azure Trusted Signing)
-        if: matrix.os == 'windows-latest' && vars.WINDOWS_SIGN_METHOD == 'azure'
-        uses: azure/trusted-signing-action@1d365fec12862c4aa68fcac418143d73f0cea293  # v0
-        with:
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-          endpoint: ${{ secrets.AZURE_TS_ENDPOINT }}
-          trusted-signing-account-name: ${{ secrets.AZURE_TS_ACCOUNT }}
-          certificate-profile-name: ${{ secrets.AZURE_TS_PROFILE }}
-          files-folder: src-tauri/target
-          files-folder-filter: msi,exe
-          files-folder-recurse: true
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-
-      # Fallback: legacy .pfx (only for old stock / HSM-exported temp certs).
-      # Enabled when repo var WINDOWS_SIGN_METHOD is unset or 'pfx'.
-      - name: Sign Windows installer (legacy .pfx)
-        if: matrix.os == 'windows-latest' && vars.WINDOWS_SIGN_METHOD != 'azure'
+      - name: Verify the uploaded Windows installer and updater metadata
+        if: runner.os == 'Windows'
         shell: pwsh
         env:
-          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
-          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          RELEASE_ID: ${{ needs.release-draft.outputs.id }}
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
         run: |
-          if (-not $env:WINDOWS_CERT_PFX_BASE64) {
-            Write-Host "No Windows signing configured — skipping (set WINDOWS_SIGN_METHOD=azure or provide a .pfx)."
-            exit 0
+          $msi = @($env:ARTIFACT_PATHS | ConvertFrom-Json | Where-Object { $_ -like '*.msi' })
+          if ($msi.Count -ne 1) { throw 'Expected one Windows MSI from Tauri' }
+          $installer = Get-Item -LiteralPath $msi[0]
+          if ($env:WINDOWS_AUTHENTICODE -eq 'true') {
+            $authenticode = Get-AuthenticodeSignature -LiteralPath $installer.FullName
+            if ($authenticode.Status -ne 'Valid' -or -not $authenticode.TimeStamperCertificate) {
+              throw 'The release MSI lacks valid timestamped Authenticode'
+            }
           }
-          Get-ChildItem -Recurse -Filter *.msi src-tauri/target |
-            ForEach-Object { ./scripts/desktop/sign-windows.ps1 -Artifact $_.FullName }
+
+          $endpoint = "repos/$env:GITHUB_REPOSITORY/releases/$env:RELEASE_ID/assets?per_page=100"
+          $lines = gh api --paginate $endpoint --jq '.[] | {id, name, digest, state, browser_download_url}'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read release draft assets' }
+          $assets = @($lines | ForEach-Object { $_ | ConvertFrom-Json })
+          $uploaded = @($assets | Where-Object { $_.name -ceq $installer.Name -and $_.state -eq 'uploaded' })
+          $manifests = @($assets | Where-Object { $_.name -ceq 'latest.json' -and $_.state -eq 'uploaded' })
+          $digest = 'sha256:' + (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($uploaded.Count -ne 1 -or $uploaded[0].digest -cne $digest -or $manifests.Count -ne 1) {
+            throw 'The uploaded MSI digest or updater manifest does not match the Windows build'
+          }
+
+          $manifest = gh api -H 'Accept: application/octet-stream' "repos/$env:GITHUB_REPOSITORY/releases/assets/$($manifests[0].id)"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot download the draft updater manifest' }
+          $update = ($manifest -join "`n") | ConvertFrom-Json
+          if ("desktop-v$($update.version)" -cne $env:RELEASE_TAG) {
+            throw 'Unexpected version in the draft updater manifest'
+          }
+          $signature = Get-Content -LiteralPath ($installer.FullName + '.sig') -Raw
+          foreach ($platform in 'windows-x86_64', 'windows-x86_64-msi') {
+            $entry = $update.platforms.$platform
+            if (-not $signature -or -not $entry.signature -or $entry.signature.Trim() -cne $signature.Trim() -or $entry.url -cne $uploaded[0].browser_download_url) {
+              throw "Updater entry $platform does not match the uploaded MSI and its signature"
+            }
+          }
+          $authenticodeStatus = 'not-configured'
+          if ($env:WINDOWS_AUTHENTICODE -eq 'true') { $authenticodeStatus = 'verified' }
+          @{
+            release_id = $env:RELEASE_ID
+            tag = $env:RELEASE_TAG
+            asset_id = $uploaded[0].id
+            digest = $digest
+            url = $uploaded[0].browser_download_url
+            updater_signature = $signature.Trim()
+            authenticode = $authenticodeStatus
+          } | ConvertTo-Json -Compress | Set-Content -LiteralPath windows-desktop-receipt.json
+          Write-Host "Verified uploaded Windows MSI $digest and matching updater entries."
+
+      - name: Preserve Windows desktop verification receipt
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: windows-desktop-receipt
+          path: windows-desktop-receipt.json
+          if-no-files-found: error
+          overwrite: true
 
   publish:
     needs: [build, build-source, release-draft]
@@ -278,6 +349,11 @@ jobs:
         with:
           ref: ${{ needs.build-source.outputs.commit }}
           persist-credentials: false
+      - name: Read verified Windows desktop receipt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: windows-desktop-receipt
+          path: verified-windows
       - name: Prepare Linux installer readers
         run: |
           set -euo pipefail
@@ -287,6 +363,11 @@ jobs:
           fi
           command -v unsquashfs
           command -v dpkg-deb
+          if ! command -v minisign >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq minisign
+          fi
+          command -v minisign
 
       - name: Verify the draft Linux installers and publish the desktop release
         env:
@@ -315,6 +396,37 @@ jobs:
           tmp=$(mktemp -d)
           jq -e 'all(.[]; .state == "uploaded") and ([.[] | select(.name == "latest.json")] | length == 1)' \
             <<<"$before" >/dev/null
+          receipt=verified-windows/windows-desktop-receipt.json
+          jq -e --arg release "$RELEASE_ID" --arg tag "$RELEASE_TAG" '
+            .release_id == $release and .tag == $tag and
+            (.digest | test("^sha256:[a-f0-9]{64}$")) and
+            (.authenticode == "verified" or .authenticode == "not-configured")
+          ' "$receipt" >/dev/null
+          jq -e --slurpfile windows "$receipt" '
+            [.[] | select(.name | endswith(".msi"))] |
+            length == 1 and .[0].id == $windows[0].asset_id and .[0].digest == $windows[0].digest
+          ' <<<"$before" >/dev/null
+          manifest_id=$(jq -er '.[] | select(.name == "latest.json") | .id' <<<"$before")
+          [[ "$manifest_id" =~ ^[0-9]+$ ]]
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$manifest_id" > "$tmp/latest.json"
+          jq -e --slurpfile windows "$receipt" '
+            ("desktop-v" + .version) == $windows[0].tag and
+            ([.platforms["windows-x86_64"], .platforms["windows-x86_64-msi"]] |
+              all(.[]; .url == $windows[0].url and
+                (.signature | gsub("^\\s+|\\s+$"; "")) == $windows[0].updater_signature))
+          ' "$tmp/latest.json" >/dev/null
+
+          windows_asset_id=$(jq -er '.asset_id' "$receipt")
+          [[ "$windows_asset_id" =~ ^[0-9]+$ ]]
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$windows_asset_id" > "$tmp/desktop.msi"
+          windows_digest=$(jq -er '.digest' "$receipt")
+          printf '%s  %s\n' "${windows_digest#sha256:}" "$tmp/desktop.msi" | sha256sum -c -
+          jq -er '.plugins.updater.pubkey | select(type == "string" and length > 0)' src-tauri/tauri.conf.json |
+            base64 --decode > "$tmp/tauri-updater.pub"
+          jq -er '.updater_signature | select(type == "string" and length > 0)' "$receipt" |
+            base64 --decode > "$tmp/desktop.msi.minisig"
+          minisign -V -m "$tmp/desktop.msi" -p "$tmp/tauri-updater.pub" -x "$tmp/desktop.msi.minisig"
+
           for suffix in deb AppImage; do
             asset=$(jq -ce --arg suffix ".$suffix" '
               [.[] | select(.name | endswith($suffix))] | select(length == 1) | .[0]

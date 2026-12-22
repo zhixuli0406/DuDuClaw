@@ -1821,13 +1821,10 @@ mod tests {
             let result = send_reminder_result(home.path(), &reqwest::Client::new(), &reminder,
                 "記得開會🙂", None, &mut prepared, &registry).await;
             assert_eq!(result.is_ok(), mode != "failure");
-            let rows = notices(home.path());
-            assert_eq!(rows.len(), usize::from(mode == "success"));
-            if mode == "success" {
-                assert_eq!(rows[0].0, "telegram:42");
-                assert_eq!(rows[0].1, "reminder");
-                assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), "記得開會🙂");
-            }
+            assert!(notices(home.path()).is_empty(), "{mode}: no exact Telegram history proof");
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 1, "{mode}: no duplicate send");
+            assert_eq!(requests[0].body["text"], "記得開會🙂");
         }
     }
 
@@ -1843,7 +1840,9 @@ mod tests {
         reminder.mode = ReminderMode::Direct;
         reminder.channel = "telegram".into();
         reminder.chat_id = "12345".into();
-        reminder.message = Some("a".repeat(6000));
+        let accepted = "a".repeat(crate::channel_format::limits::TELEGRAM_MESSAGE);
+        let rejected = "b".repeat(6000 - accepted.len());
+        reminder.message = Some(format!("{accepted}{rejected}"));
         crate::conversation_ledger::delivery::tests::seed(home.path(), "worker", "telegram:12345").await;
         let error = deliver_reminder_with(home.path(), &reqwest::Client::new(), &registry,
             &Arc::new(tokio::sync::Semaphore::new(1)), &reminder,
@@ -1852,13 +1851,50 @@ mod tests {
         let requests = provider.requests();
         assert_eq!(requests.len(), 3);
         let rows = crate::conversation_ledger::delivery::tests::notices(home.path());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, "reminder");
-        assert_eq!(crate::session_notice::strip_envelope(&rows[0].2), requests[0].body["text"].as_str().unwrap());
+        assert!(rows.is_empty(), "accepted transport content does not establish exact history proof");
+        assert_eq!(requests[0].body["text"].as_str(), Some(accepted.as_str()));
+        assert_eq!(requests[1].body["text"].as_str(), Some(rejected.as_str()));
         assert_eq!(requests.iter().filter(|r| r.body["text"] == crate::telegram_send::delivery_notice(None, true)).count(), 1);
         assert!(requests[2].body.get("parse_mode").is_none());
         let record = std::fs::read_to_string(home.path().join("channel_failures.jsonl")).unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(record.trim()).unwrap()["delivered_chunks"], 1);
+        let record: serde_json::Value = serde_json::from_str(record.trim()).unwrap();
+        assert_eq!(record["delivered_chunks"], 1);
+        assert_eq!(record["http_status"], 403);
+    }
+
+    #[tokio::test]
+    async fn telegram_reminder_transport_reports_only_the_accepted_fragment() {
+        let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+        provider.enqueue_response("sendMessage", serde_json::json!({"ok":true,"result":{}}));
+        provider.enqueue_response("sendMessage", serde_json::json!({"__status":403,"ok":false,"description":"Forbidden"}));
+        let (home, _, _, _) = principal_fixture().await;
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!("[channels]\ntelegram_bot_token = {:?}\n", provider.token),
+        ).unwrap();
+        let mut reminder = callback_reminder("worker", None);
+        reminder.mode = ReminderMode::Direct;
+        reminder.channel = "telegram".into();
+        reminder.chat_id = "12345".into();
+        let accepted = "a".repeat(crate::channel_format::limits::TELEGRAM_MESSAGE);
+        let rejected = "b".repeat(6000 - accepted.len());
+        let text = format!("{accepted}{rejected}");
+        let client = reqwest::Client::new();
+        let mut prepared = None;
+        let ((result, accepted_text), partial) = crate::telegram_send::track_partial(
+            crate::telegram_send::track_delivered(send_reminder_result_text(
+                home.path(), &client, &reminder, &text, None, &mut prepared,
+            )),
+        ).await;
+        assert!(result.is_err());
+        assert!(partial);
+        assert_eq!(accepted_text, accepted);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].body["text"].as_str(), Some(accepted.as_str()));
+        assert_eq!(requests[1].body["text"].as_str(), Some(rejected.as_str()));
+        assert_eq!(requests[2].body["text"], crate::telegram_send::delivery_notice(None, true));
+        assert!(requests[2].body.get("parse_mode").is_none());
     }
 
     #[tokio::test]

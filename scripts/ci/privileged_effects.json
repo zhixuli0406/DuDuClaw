@@ -4,6 +4,22 @@
   "identity_semantics": "identity records current execution domain; target_identity is a pending migration destination. test/operator/host_service are inventory-only domains outside the native wire contract",
   "entries": [
     {
+      "symbol": "crates/duduclaw-gateway/src/claude_runner.rs::tempfile_failure_refuses_without_argv_fallback",
+      "apis": { "platform_command_factory": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only command construction verifies temporary prompt file errors refuse before process launch or argument fallback."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/lib.rs::test_support::run_on_big_stack",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only Rust thread with a larger stack runs async fixtures without launching an operating system child process."
+    },
+    {
       "symbol": "crates/duduclaw-gateway/src/backup_restore.rs::tests::web_push_backup_excludes_credentials_at_home_and_parent_roots",
       "apis": { "command_constructor": 1, "terminal_status": 1 },
       "effects": ["process_spawn"],

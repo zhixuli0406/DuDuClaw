@@ -308,6 +308,9 @@ run_verify() {
         rc=1
     fi
 
+    # Both exact-version GHCR indexes are independent of npm and PyPI.
+    python3 -I -B "$(dirname "$0")/verify_release_images.py" "$want" || rc=1
+
     # Enterprise pro-image + offline OEM tar (commercial checkout only — the
     # build script is absent on public checkouts, and both artifacts are private).
     if [[ -x "commercial/duduclaw-pro-gateway/build-image.sh" ]] && command -v gcloud >/dev/null 2>&1; then
@@ -315,7 +318,10 @@ run_verify() {
         proj="${DUDUCLAW_GCP_PROJECT:-$(gcloud config get-value project 2>/dev/null)}"
         region="${DUDUCLAW_GCP_REGION:-asia-east1}"
         bucket="${DUDUCLAW_IMAGE_TAR_BUCKET:-duduclaw-oem-images}"
-        if [[ -n "$proj" && "$proj" != "(unset)" ]]; then
+        if ! gcloud auth print-access-token --quiet >/dev/null 2>&1; then
+            echo "  enterprise: NOT VERIFIED — gcloud authentication unavailable"
+            rc=1
+        elif [[ -n "$proj" && "$proj" != "(unset)" ]]; then
             img="${region}-docker.pkg.dev/${proj}/duduclaw/duduclaw-pro:v${want}"
             if gcloud artifacts docker images describe "$img" >/dev/null 2>&1; then
                 printf "  %-10s %-10s OK\n" "pro-image" "v$want"
@@ -378,9 +384,7 @@ run_verify() {
 
     echo "------------------------------------------------------------------"
     if [[ $rc -ne 0 ]]; then
-        echo "One or more registries are behind. The CI release.yml jobs for those"
-        echo "platforms either skipped (stale manifest + skip-existing) or lack"
-        echo "credentials (PYPI_TRUSTED_PUBLISHER / PYPI_TOKEN / NPM_TOKEN)."
+        echo "Release readback is incomplete. See the verification results above."
     fi
     return $rc
 }
@@ -391,7 +395,7 @@ if [[ $# -lt 1 ]]; then
     echo "  $0 <hotfix|minor|major> [--title \"<theme>\"] [--dry-run]"
     echo "                                       bump + sync every platform manifest"
     echo "  $0 audit                             show each platform's version + drift"
-    echo "  $0 verify [version]                  confirm PyPI/npm published <version>"
+    echo "  $0 verify [version]                  confirm published PyPI, npm, GHCR and enterprise assets"
     echo "  $0 linux-assets --target <triple>     build/package all native Linux binaries"
     echo "  $0 protected-linux-handoff --help    verify private signed candidates before publishing"
     exit 1

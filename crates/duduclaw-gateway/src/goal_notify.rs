@@ -3596,8 +3596,10 @@ mod tests {
             let outcome = notify_agent_plain(home.path(), "kiki", NotifyLevel::Fyi, kind, "完成工作🙂").await;
             assert_eq!(outcome, if fail { NotifyOutcome::SendFailed } else { NotifyOutcome::Sent });
             let rows = notices(home.path());
-            assert_eq!(rows.len(), usize::from(!fail && kind == "responsibility.notice"));
-            if !rows.is_empty() { assert_eq!(rows[0].1, "employee_notice"); }
+            assert!(rows.is_empty(), "{kind}: Telegram notice has no exact history proof");
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 1, "{kind}: no duplicate send");
+            assert_eq!(requests[0].body["text"], "完成工作🙂");
         }
     }
 

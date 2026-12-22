@@ -77,49 +77,330 @@ fn threaded(space: &str, thread: &str, dm: bool) -> crate::googlechat_conversati
 
 #[tokio::test]
 async fn rm182_group_new_requires_manager_and_clears_only_current_thread_agent() {
-    use duduclaw_auth::{UserDb, UserRole};
+    use std::sync::Arc;
+
+    use duduclaw_auth::{AccessLevel, UserDb, UserRole};
+    use serde_json::json;
+
+    use crate::googlechat::{
+        GoogleChatCreds, GoogleChatState, admit_message, process_pubsub_conversation,
+        resolve_conversation,
+    };
+    use crate::googlechat_inbox::{
+        Inbox,
+        thread_history::{Author, Scope},
+    };
+
+    const APP: &str = "rm182-command@example.invalid";
+    const AGENT: &str = "sales";
+    const OLD_MESSAGE: &str = "spaces/A/messages/previous";
+    const RESET_TIME: &str = "2026-12-20T00:00:00Z";
+
     let home = tempfile::tempdir().unwrap();
-    let ctx = reply_ctx(home.path());
-    let db = UserDb::new(&home.path().join("users.db")).unwrap();
-    let admin = db.create_user("admin@rm182.test", "Admin", "AdminPass-12345", UserRole::Admin).unwrap();
-    let manager = db.create_user("manager@rm182.test", "Manager", "ManagerPass-12345", UserRole::Manager).unwrap();
-    db.bind_channel_identity(&admin.id, "googlechat", "users/1", true).unwrap();
-    db.bind_channel_identity(&manager.id, "googlechat", "users/2", true).unwrap();
-    let a = threaded("spaces/A", "one", false);
-    let b = threaded("spaces/A", "two", false);
-    let current = a.session_for(Some("sales"));
-    let untouched = [b.session_for(Some("sales")), a.session_for(Some("hr")), "googlechat:spaces/A".into()];
-    for sid in std::iter::once(&current).chain(untouched.iter()) {
-        ctx.session_manager.get_or_create(sid, "sales").await.unwrap();
-        ctx.session_manager.append_message(sid, "user", "KEEP-ME", 1).await.unwrap();
-        ctx.session_manager.set_pinned(sid, "PIN-MARKER").await.unwrap();
-        ctx.session_manager.record_tool_reference(sid, "sales", "gmail_create_draft",
-            &serde_json::json!({"_meta":{"duduclaw_created_ref":{"id":"draft-182","label":"draft"}}})).await.unwrap();
+    let ctx = Arc::new(reply_ctx(home.path()));
+    for agent in [AGENT, "hr"] {
+        crate::trigger_route::tests::write_agent(
+            &home.path().join("agents"),
+            agent,
+            agent,
+            "",
+            "specialist",
+            "",
+        );
     }
+    ctx.registry.write().await.scan().await.unwrap();
+
+    // This credential can supply an account identity but cannot sign outbound requests.
+    let creds = GoogleChatCreds::candidate(
+        r#"{"client_email":"rm182-command@example.invalid","private_key":"not-a-key"}"#,
+    )
+    .unwrap();
+    let state = Arc::new(GoogleChatState {
+        ctx: ctx.clone(),
+        creds: Arc::new(creds),
+        agent: None,
+    });
+
+    let manager_message = json!({
+        "type": "MESSAGE",
+        "space": {"name": "spaces/A", "spaceType": "SPACE"},
+        "message": {
+            "name": "spaces/A/messages/clear",
+            "createTime": RESET_TIME,
+            "text": "/new",
+            "sender": {"name": "users/2", "type": "HUMAN"},
+            "thread": {"name": "spaces/A/threads/one"}
+        }
+    });
+    let conversation = resolve_conversation(&state, &manager_message)
+        .await
+        .unwrap();
+    assert!(conversation.allows_public_history(&manager_message["message"]));
+    assert_eq!(conversation.delivery_thread(), Some("spaces/A/threads/one"));
+    let sibling = threaded("spaces/A", "two", false);
+    let dm = threaded("spaces/DM", "one", true);
+
+    let db = UserDb::new(&home.path().join("users.db")).unwrap();
+    let admin = db
+        .create_user(
+            "admin@rm182.test",
+            "Admin",
+            "AdminPass-12345",
+            UserRole::Admin,
+        )
+        .unwrap();
+    let manager = db
+        .create_user(
+            "manager@rm182.test",
+            "Manager",
+            "ManagerPass-12345",
+            UserRole::Manager,
+        )
+        .unwrap();
+    let member = db
+        .create_user(
+            "member@rm182.test",
+            "Member",
+            "MemberPass-12345",
+            UserRole::Employee,
+        )
+        .unwrap();
+    for (sender, account) in [
+        ("users/1", &admin),
+        ("users/2", &manager),
+        ("users/3", &member),
+    ] {
+        db.bind_channel_identity(&account.id, "googlechat", sender, true)
+            .unwrap();
+        db.bind_agent(&account.id, AGENT, AccessLevel::Operator)
+            .unwrap();
+    }
+    let bindings = [
+        (
+            "googlechat",
+            APP,
+            conversation.session_key(),
+            "users/1",
+            admin.id.as_str(),
+            AGENT,
+        ),
+        (
+            "googlechat",
+            APP,
+            conversation.session_key(),
+            "users/2",
+            manager.id.as_str(),
+            AGENT,
+        ),
+        (
+            "googlechat",
+            APP,
+            conversation.session_key(),
+            "users/3",
+            member.id.as_str(),
+            AGENT,
+        ),
+        (
+            "googlechat",
+            APP,
+            sibling.session_key(),
+            "users/2",
+            manager.id.as_str(),
+            AGENT,
+        ),
+    ];
+    let (plan, digest) =
+        crate::channel_routes::fixture_plan(home.path(), "rm182-shared-reset", &bindings);
+    crate::channel_routes::apply(home.path(), &plan, &digest).unwrap();
+
+    let manager_route = admit_message(&state, &manager_message, &conversation)
+        .await
+        .unwrap();
+    let current = manager_route
+        .open_turn_session(&ctx, conversation.session_key())
+        .await
+        .unwrap()
+        .id;
+    let mut member_message = manager_message.clone();
+    member_message["message"]["name"] = json!("spaces/A/messages/refused");
+    member_message["message"]["sender"]["name"] = json!("users/3");
+    let member_route = admit_message(&state, &member_message, &conversation)
+        .await
+        .unwrap();
+    let member_session = member_route
+        .open_turn_session(&ctx, conversation.session_key())
+        .await
+        .unwrap()
+        .id;
+    assert_ne!(member_session, current);
+
+    let untouched = [
+        member_session,
+        sibling.session_for(Some(AGENT)),
+        conversation.session_for(Some("hr")),
+        conversation.gate_session().to_owned(),
+    ];
+    for sid in std::iter::once(&current).chain(untouched.iter()) {
+        ctx.session_manager.get_or_create(sid, AGENT).await.unwrap();
+        ctx.session_manager
+            .append_message(sid, "user", "KEEP-ME", 1)
+            .await
+            .unwrap();
+        ctx.session_manager
+            .set_pinned(sid, "PIN-MARKER")
+            .await
+            .unwrap();
+        ctx.session_manager
+            .record_tool_reference(
+                sid,
+                AGENT,
+                "gmail_create_draft",
+                &json!({"_meta":{"duduclaw_created_ref":{"id":"draft-182","label":"draft"}}}),
+            )
+            .await
+            .unwrap();
+    }
+
+    let inbox = Inbox::shared(home.path()).unwrap();
+    let selected = Scope::new(APP, conversation.session_key(), AGENT).unwrap();
+    let other_scopes = [
+        Scope::new(APP, sibling.session_key(), AGENT).unwrap(),
+        Scope::new(APP, conversation.session_key(), "hr").unwrap(),
+    ];
+    for scope in std::iter::once(&selected).chain(&other_scopes) {
+        inbox
+            .record_thread_message(scope, Author::Member, OLD_MESSAGE, Some(1))
+            .unwrap();
+        assert_eq!(
+            inbox.thread_messages(scope, "").unwrap().receipts[0].name,
+            OLD_MESSAGE
+        );
+    }
+
     let cmd = crate::chat_commands::parse_command("/new", None).unwrap();
     for sender in ["users/1", "users/2", "users/3"] {
-        let origin = CommandOrigin { channel: "googlechat", gate_session: a.gate_session(),
-            command_session: &current, sender, text: "/new", shared: !a.is_dm() };
+        let origin = CommandOrigin {
+            channel: "googlechat",
+            gate_session: conversation.gate_session(),
+            command_session: &current,
+            sender,
+            text: "/new",
+            shared: true,
+        };
         let refusal = crate::chat_commands::command_preflight(&cmd, &ctx, &origin).await;
         if sender == "users/3" {
-            assert_eq!(refusal.as_deref(), Some(crate::chat_commands::GROUP_RESET_REFUSED));
-        } else { assert_eq!(refusal, None); }
+            assert_eq!(
+                refusal.as_deref(),
+                Some(crate::chat_commands::GROUP_RESET_REFUSED)
+            );
+        } else {
+            assert_eq!(refusal, None);
+        }
     }
-    crate::chat_commands::handle_command_for_sender(&cmd, &ctx, "googlechat", &current, "sales", "users/2").await;
-    ctx.session_manager.get_or_create(&current, "sales").await.unwrap();
-    assert!(ctx.session_manager.history_snapshot(&current).await.unwrap().messages.is_empty());
-    assert!(ctx.session_manager.get_pinned(&current).await.unwrap().is_empty());
-    assert!(ctx.session_manager.tool_refs_context(&current).await.unwrap().is_empty());
+
+    process_pubsub_conversation(&state, &member_message, &conversation, member_route).await;
+    assert_eq!(inbox.thread_cutoff(&selected).unwrap(), None);
+    assert_eq!(
+        inbox.thread_messages(&selected, "").unwrap().receipts[0].name,
+        OLD_MESSAGE
+    );
+    assert_eq!(
+        ctx.session_manager
+            .history_snapshot(&current)
+            .await
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+
+    process_pubsub_conversation(
+        &state,
+        &manager_message,
+        &conversation,
+        manager_route.clone(),
+    )
+    .await;
+    let reset = chrono::DateTime::parse_from_rfc3339(RESET_TIME)
+        .unwrap()
+        .timestamp_nanos_opt();
+    assert_eq!(inbox.thread_cutoff(&selected).unwrap(), reset);
+    assert!(
+        inbox
+            .thread_messages(&selected, "")
+            .unwrap()
+            .receipts
+            .is_empty()
+    );
+    for scope in &other_scopes {
+        assert_eq!(inbox.thread_cutoff(scope).unwrap(), None);
+        assert_eq!(
+            inbox.thread_messages(scope, "").unwrap().receipts[0].name,
+            OLD_MESSAGE
+        );
+    }
+    manager_route
+        .open_turn_session(&ctx, conversation.session_key())
+        .await
+        .unwrap();
+    assert!(
+        ctx.session_manager
+            .history_snapshot(&current)
+            .await
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+    assert!(
+        ctx.session_manager
+            .get_pinned(&current)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        ctx.session_manager
+            .tool_refs_context(&current)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     for sid in &untouched {
-        assert_eq!(ctx.session_manager.history_snapshot(sid).await.unwrap().messages.len(), 1);
-        assert_eq!(ctx.session_manager.get_pinned(sid).await.unwrap(), "PIN-MARKER");
-        assert!(ctx.session_manager.tool_refs_context(sid).await.unwrap().contains("draft-182"));
+        assert_eq!(
+            ctx.session_manager
+                .history_snapshot(sid)
+                .await
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
+        assert_eq!(
+            ctx.session_manager.get_pinned(sid).await.unwrap(),
+            "PIN-MARKER"
+        );
+        assert!(
+            ctx.session_manager
+                .tool_refs_context(sid)
+                .await
+                .unwrap()
+                .contains("draft-182")
+        );
     }
-    let dm = threaded("spaces/DM", "one", true);
-    let dm_key = dm.session_for(Some("sales"));
-    let dm_origin = CommandOrigin { channel: "googlechat", gate_session: dm.gate_session(),
-        command_session: &dm_key, sender: "users/3", text: "/new", shared: !dm.is_dm() };
-    assert_eq!(crate::chat_commands::command_preflight(&cmd, &ctx, &dm_origin).await, None);
+
+    let dm_key = dm.session_for(Some(AGENT));
+    let dm_origin = CommandOrigin {
+        channel: "googlechat",
+        gate_session: dm.gate_session(),
+        command_session: &dm_key,
+        sender: "users/3",
+        text: "/new",
+        shared: !dm.is_dm(),
+    };
+    assert_eq!(
+        crate::chat_commands::command_preflight(&cmd, &ctx, &dm_origin).await,
+        None
+    );
 }
 
 #[tokio::test]

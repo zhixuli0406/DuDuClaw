@@ -1451,12 +1451,16 @@ pub(crate) mod tests {
         assert!(enqueue(home.path(), health));
         assert!(notices(home.path()).is_empty());
         assert_eq!(DeferredNotifyDrainer::new(home.path().to_owned()).tick().await, 2);
-        let rows = notices(home.path());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, "employee_notice");
-        assert!(rows[0].2.contains("工作進度"));
-        assert!(!rows[0].2.contains("健康告警"));
+        assert!(notices(home.path()).is_empty(), "deferred Telegram notice has no exact history proof");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        for text in ["工作進度", "不應存入的健康告警"] {
+            let rendered = format!("🌙 勿擾時段收到 1 則通知：\n{text}");
+            assert_eq!(requests.iter().filter(|r| r.body["text"].as_str() == Some(rendered.as_str())).count(), 1);
+        }
+        assert_eq!(DeferredNotifyDrainer::new(home.path().to_owned()).tick().await, 0);
         assert_eq!(provider.requests().len(), 2);
+        assert!(notices(home.path()).is_empty());
     }
 
     #[tokio::test]

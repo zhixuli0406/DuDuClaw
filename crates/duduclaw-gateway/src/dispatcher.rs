@@ -6257,20 +6257,62 @@ bot_token = "{token}"
         provider.enqueue_response("sendMessage", serde_json::json!({"ok":true,"result":{}}));
         provider.enqueue_response("sendMessage", serde_json::json!({"__status":403,"ok":false,"description":"Forbidden"}));
         let home = tempfile::tempdir().unwrap();
-        std::fs::write(home.path().join("config.toml"),
+        let home = home.path();
+        std::fs::write(home.join("config.toml"),
             format!("[channels]\ntelegram_bot_token = {:?}\n", provider.token)).unwrap();
-        setup_done_message(home.path(), "partial-forward", "worker", "responder", "report", None);
-        let conn = rusqlite::Connection::open(home.path().join("message_queue.db")).unwrap();
-        conn.execute("INSERT INTO delegation_callbacks (message_id, agent_id, channel_type, channel_id, retry_count, created_at) VALUES ('partial-forward', 'worker', 'telegram', '12345', 0, '2026-11-17')", []).unwrap();
-        forward_delegation_response(home.path(), "partial-forward", &"a".repeat(6000), "responder").await;
-        let remaining: i64 = conn.query_row("SELECT COUNT(*) FROM delegation_callbacks WHERE message_id = 'partial-forward'", [], |r| r.get(0)).unwrap();
-        assert_eq!(remaining, 0, "partially delivered callback must not be requeued");
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests.iter().filter(|r| r.body["text"] == crate::telegram_send::delivery_notice(None, true)).count(), 1);
-        assert!(requests[2].body.get("parse_mode").is_none());
-        let record = std::fs::read_to_string(home.path().join("channel_failures.jsonl")).unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(record.trim()).unwrap()["delivered_chunks"], 1);
+        let sessions = crate::session::SessionManager::new(&home.join("sessions.db")).unwrap();
+        let bucket = "telegram:12345#agent:worker";
+        sessions.get_or_create(bucket, "worker").await.unwrap();
+        sessions.append_message(bucket, "user", "Original parent history", 1).await.unwrap();
+
+        // Keep the historical selector and its would-be partial response script.
+        // A held result must never reach either response or produce a delivery notice.
+        let result = "a".repeat(6000);
+        setup_done_message(home, "partial-forward", "worker", "responder", &result, Some("telegram:12345"));
+        let queue = rusqlite::Connection::open(home.join("message_queue.db")).unwrap();
+        queue.execute(
+            "INSERT INTO delegation_callbacks (message_id, agent_id, channel_type, channel_id,
+             thread_id, retry_count, created_at, sender_agent)
+             VALUES ('partial-forward', 'worker', 'telegram', '12345', NULL, 0, '2026-11-17', 'worker')",
+            [],
+        ).unwrap();
+        drop(queue);
+
+        forward_delegation_response(home, "partial-forward", &result, "responder").await;
+        cleanup_stale_delegation_callbacks(home).await;
+        forward_delegation_response(home, "partial-forward", &result, "responder").await;
+        let queue = rusqlite::Connection::open(home.join("message_queue.db")).unwrap();
+        let counts: (i64, i64) = queue.query_row(
+            "SELECT (SELECT COUNT(*) FROM message_queue), (SELECT COUNT(*) FROM delegation_callbacks)",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(counts, (1, 1), "no duplicate callback or queued work");
+        let intact: i64 = queue.query_row(
+            "SELECT COUNT(*) FROM message_queue AS q JOIN delegation_callbacks AS c ON c.message_id=q.id
+             WHERE q.id='partial-forward' AND q.sender='worker' AND q.target='responder'
+               AND q.status='done' AND q.response=?1 AND q.reply_channel='telegram:12345'
+               AND q.retry_count=0 AND q.completed_at='2026-04-21T12:35:48'
+               AND c.agent_id='worker' AND c.channel_type='telegram' AND c.channel_id='12345'
+               AND c.thread_id IS NULL AND c.sender_agent='worker' AND c.retry_count=0
+               AND c.created_at='2026-11-17'",
+            [&result], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(intact, 1, "the original response and callback must survive intact");
+        let review = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+        let counts: (i64, i64, i64) = review.query_row(
+            "SELECT (SELECT COUNT(*) FROM routed_background_review_v1
+                     WHERE kind='dispatcher.callback' AND source_ref='partial-forward' AND length(destination_hash)>0),
+                    (SELECT COUNT(*) FROM routed_background_review_v1),
+                    (SELECT COUNT(*) FROM session_messages)",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(counts, (1, 1, 1), "one review reference and no new conversation history");
+        assert!(provider.requests().is_empty(), "held delivery must not send any fragment or notice");
+        assert!(!home.join("channel_failures.jsonl").exists(), "no partial-delivery receipt");
+        let history = sessions.get_messages(bucket).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].role, "user");
+        assert_eq!(history[0].content, "Original parent history");
     }
 
     #[tokio::test]

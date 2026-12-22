@@ -211,6 +211,8 @@ pub async fn collect_external_factors(
 
 /// Maximum feedback.jsonl file size before truncation (5 MB).
 const MAX_FEEDBACK_SIZE: u64 = 5 * 1024 * 1024;
+/// Number of trailing lines retained when truncating feedback.jsonl.
+const FEEDBACK_TRUNCATE_KEEP_LINES: usize = 1000;
 
 /// Collect user feedback from bus_queue (thumbs up/down, corrections).
 async fn collect_user_feedback(home_dir: &Path, agent_id: &str) -> Vec<FeedbackSignal> {
@@ -224,12 +226,31 @@ async fn collect_user_feedback(home_dir: &Path, agent_id: &str) -> Vec<FeedbackS
                 "feedback.jsonl exceeds {}MB — truncating old entries",
                 MAX_FEEDBACK_SIZE / 1024 / 1024
             );
-            if let Ok(content) = tokio::fs::read_to_string(&feedback_path).await {
-                let lines: Vec<&str> = content.lines().collect();
-                // Keep only the last 1000 lines
-                let keep = lines.len().saturating_sub(1000);
-                let truncated = lines[keep..].join("\n");
-                let _ = tokio::fs::write(&feedback_path, truncated).await;
+            let truncate_path = feedback_path.clone();
+            match tokio::task::spawn_blocking(move || {
+                truncate_feedback_log(
+                    &truncate_path,
+                    MAX_FEEDBACK_SIZE,
+                    FEEDBACK_TRUNCATE_KEEP_LINES,
+                )
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        path = %feedback_path.display(),
+                        %error,
+                        "Failed to truncate feedback.jsonl; keeping original file"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %feedback_path.display(),
+                        %error,
+                        "Feedback truncation task failed; keeping original file"
+                    );
+                }
             }
         }
     }
@@ -383,18 +404,316 @@ pub async fn submit_feedback(
 
     let line = serde_json::to_string(&entry).map_err(|e| format!("Serialize: {e}"))?;
 
-    tokio::task::spawn_blocking(move || {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+    let log_path = path.clone();
+    let error =
+        match tokio::task::spawn_blocking(move || append_feedback_record(&path, &line)).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => format!("Feedback append or flush failed: {error}"),
+            Err(error) => format!("Feedback writer task failed: {error}"),
+        };
+    tracing::warn!(path = %log_path.display(), %error, "Failed to write feedback record");
+    Err(error)
+}
+
+/// Keep the last `keep_lines` of `feedback.jsonl` under the shared sidecar lock
+/// whenever the re-measured file size still exceeds `max_bytes`.
+fn truncate_feedback_log(path: &Path, max_bytes: u64, keep_lines: usize) -> std::io::Result<bool> {
+    truncate_feedback_log_with(path, max_bytes, keep_lines, replace_feedback_file_atomically)
+}
+
+fn truncate_feedback_log_with(
+    path: &Path,
+    max_bytes: u64,
+    keep_lines: usize,
+    replace: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    duduclaw_core::with_file_lock(path, || {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if meta.len() <= max_bytes {
+            return Ok(false);
+        }
+        let content = std::fs::read_to_string(path)?;
+        let lines: Vec<&str> = content.lines().collect();
+        let keep = lines.len().saturating_sub(keep_lines);
+        let mut truncated = lines[keep..].join("\n");
+        if !truncated.is_empty() {
+            truncated.push('\n');
+        }
+        replace(path, truncated.as_bytes())?;
+        Ok(true)
+    })
+}
+
+fn write_feedback_bytes<W: std::io::Write>(writer: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    writer.write_all(bytes)?;
+    writer.flush()
+}
+
+fn replace_feedback_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(format!(".feedback.jsonl.tmp.{}", uuid::Uuid::new_v4()));
+    replace_feedback_file_at(path, &tmp_path, bytes, |file, data| {
+        let mut writer = std::io::BufWriter::new(file);
+        write_feedback_bytes(&mut writer, data)
+    })
+}
+
+fn replace_feedback_file_at(
+    path: &Path,
+    tmp_path: &Path,
+    bytes: &[u8],
+    write_fn: impl FnOnce(std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // Exclusively create the temp file first; if open fails we do not own
+    // `tmp_path` and must never remove whatever already exists there.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_path)?;
+    if let Err(error) = write_fn(file, bytes) {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(tmp_path, path) {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Append a complete record under the shared feedback.jsonl.lock sidecar.
+pub(crate) fn append_feedback_record(path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    duduclaw_core::with_file_lock(path, || {
+        let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&path)
-        {
-            let _ = writeln!(f, "{line}");
-        }
+            .open(path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        writer.write_all(format!("{line}\n").as_bytes())?;
+        writer.flush()
     })
-    .await
-    .map_err(|e| format!("Write: {e}"))?;
+}
 
-    Ok(())
+#[cfg(test)]
+mod feedback_write_tests {
+    use super::*;
+
+    struct FailingWriter {
+        fail_write: bool,
+        fail_flush: bool,
+    }
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail_write {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "write failed",
+                ))
+            } else {
+                Ok(buf.len())
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "flush failed",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_feedback_reports_open_failure() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("feedback.jsonl")).unwrap();
+        let error = submit_feedback(home.path(), "worker", "rating", "test", "good")
+            .await
+            .unwrap_err();
+        assert!(error.contains("Feedback append or flush failed"), "{error}");
+    }
+
+    #[test]
+    fn feedback_writer_uses_the_shared_sidecar_and_appends_complete_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("feedback.jsonl");
+        let lock = duduclaw_core::fs_lock::lock_exclusive(&path).unwrap();
+        let error = duduclaw_core::fs_lock::with_lock_deadline(
+            std::time::Instant::now() + std::time::Duration::from_millis(25),
+            || append_feedback_record(&path, "{}"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(!path.exists());
+        drop(lock);
+
+        let first = json!({"detail": "a".repeat(128 * 1024)}).to_string();
+        let second = json!({"detail": "second\nrecord"}).to_string();
+        append_feedback_record(&path, &first).unwrap();
+        append_feedback_record(&path, &second).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{first}\n{second}\n"),
+        );
+    }
+
+    #[test]
+    fn truncate_preserves_trailing_lf_so_subsequent_append_parses_line_by_line() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("feedback.jsonl");
+        for idx in 0..5 {
+            let row = json!({"seq": idx, "detail": format!("row-{idx}")}).to_string();
+            append_feedback_record(&path, &row).unwrap();
+        }
+        assert!(truncate_feedback_log(&path, 10, 3).unwrap());
+        let after_truncate = std::fs::read_to_string(&path).unwrap();
+        assert!(after_truncate.ends_with('\n'));
+        assert_eq!(after_truncate.lines().count(), 3);
+
+        let appended = json!({"seq": 5, "detail": "after-truncate"}).to_string();
+        append_feedback_record(&path, &appended).unwrap();
+        let parsed: Vec<u64> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(parsed, vec![2, 3, 4, 5]);
+        assert!(!truncate_feedback_log(&path, 1024 * 1024, 3).unwrap());
+    }
+
+    #[test]
+    fn truncate_and_append_share_sidecar_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("feedback.jsonl");
+        for idx in 0..4 {
+            append_feedback_record(&path, &json!({"seq": idx}).to_string()).unwrap();
+        }
+        let original = std::fs::read_to_string(&path).unwrap();
+        let lock = duduclaw_core::fs_lock::lock_exclusive(&path).unwrap();
+        let error = duduclaw_core::fs_lock::with_lock_deadline(
+            std::time::Instant::now() + std::time::Duration::from_millis(25),
+            || truncate_feedback_log(&path, 1, 2),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        drop(lock);
+
+        let truncated = truncate_feedback_log_with(&path, 1, 2, |target, bytes| {
+            let append_err = duduclaw_core::fs_lock::with_lock_deadline(
+                std::time::Instant::now() + std::time::Duration::from_millis(25),
+                || append_feedback_record(target, r#"{"seq":99}"#),
+            )
+            .unwrap_err();
+            assert_eq!(append_err.kind(), std::io::ErrorKind::TimedOut);
+            replace_feedback_file_atomically(target, bytes)
+        })
+        .unwrap();
+        assert!(truncated);
+        let kept_seqs: Vec<u64> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(kept_seqs, vec![2, 3]);
+    }
+
+    #[test]
+    fn truncate_create_new_collision_preserves_original_and_existing_temp_file() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("feedback.jsonl");
+        let original = "{\"seq\":0}\n{\"seq\":1}\n{\"seq\":2}\n";
+        std::fs::write(&path, original).unwrap();
+        let colliding_tmp = home.path().join(".feedback.jsonl.tmp.existing");
+        std::fs::write(&colliding_tmp, "pre-existing-content").unwrap();
+
+        let error = truncate_feedback_log_with(&path, 1, 1, |target, bytes| {
+            replace_feedback_file_at(target, &colliding_tmp, bytes, |file, data| {
+                let mut writer = std::io::BufWriter::new(file);
+                write_feedback_bytes(&mut writer, data)
+            })
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(&colliding_tmp).unwrap(),
+            "pre-existing-content"
+        );
+    }
+
+    #[test]
+    fn truncate_failure_on_write_flush_or_rename_cleans_temp_and_keeps_original() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("feedback.jsonl");
+        let original = "{\"seq\":0}\n{\"seq\":1}\n{\"seq\":2}\n";
+        std::fs::write(&path, original).unwrap();
+
+        for (fail_write, fail_flush, expected_kind, tmp_name) in [
+            (
+                true,
+                false,
+                std::io::ErrorKind::BrokenPipe,
+                ".feedback.jsonl.tmp.write-err",
+            ),
+            (
+                false,
+                true,
+                std::io::ErrorKind::PermissionDenied,
+                ".feedback.jsonl.tmp.flush-err",
+            ),
+        ] {
+            let tmp_path = home.path().join(tmp_name);
+            let error = truncate_feedback_log_with(&path, 1, 1, |target, bytes| {
+                replace_feedback_file_at(target, &tmp_path, bytes, |_file, data| {
+                    let mut writer = FailingWriter {
+                        fail_write,
+                        fail_flush,
+                    };
+                    write_feedback_bytes(&mut writer, data)
+                })
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), expected_kind);
+            assert!(!tmp_path.exists());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+
+        let dir_target = home.path().join("feedback-dir.jsonl");
+        std::fs::create_dir(&dir_target).unwrap();
+        assert!(replace_feedback_file_atomically(&dir_target, b"{\"seq\":1}\n").is_err());
+        assert!(dir_target.is_dir());
+        let leftover_temps = std::fs::read_dir(home.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".feedback.jsonl.tmp.")
+            })
+            .count();
+        assert_eq!(leftover_temps, 0);
+    }
 }

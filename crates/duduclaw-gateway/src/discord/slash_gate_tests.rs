@@ -73,6 +73,34 @@ async fn unauthorised_guild_is_refused_for_every_command() {
     assert_eq!(gate(&ctx, "G-ok", "H1").await, None);
 }
 
+#[tokio::test]
+async fn management_reply_rechecks_actor_access_but_empty_ack_can_still_complete() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = Arc::new(reply_ctx(home.path()));
+    let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+    let http = reqwest::Client::new();
+    let access = DiscordManagementAccess::new(&ctx, "A1", "G1", "C1", "H1");
+
+    let reply = || send_interaction_response(
+        &http, "first", &provider.token, 4,
+        Some(json!({"content": "Test settings", "flags": 64})),
+    );
+    assert!(crate::channel_routes::check_transport(access.clone(), reply()).await);
+    assert_eq!(provider.requests().len(), 1);
+
+    ctx.channel_settings
+        .set("discord", "global", keys::BLOCKED_USERS, r#"["H1"]"#)
+        .await
+        .unwrap();
+    assert!(!crate::channel_routes::check_transport(access, reply()).await);
+    assert_eq!(provider.requests().len(), 1);
+
+    assert!(send_interaction_response(&http, "second", &provider.token, 6, None).await);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].body, json!({"type": 6, "data": {}}));
+}
+
 /// Structural: the gate runs once before the slash-command `match` and
 /// before any component action, so no arm can be reached without it.
 #[test]

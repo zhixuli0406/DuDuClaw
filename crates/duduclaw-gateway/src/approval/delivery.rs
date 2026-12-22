@@ -2,6 +2,7 @@
 //! live only in memory, are never serializable/debuggable, and never fall back.
 use super::{CURRENT_DECISION_CONTEXT, DecisionContext};
 use crate::channel_sender::{ChannelSendError, ChannelSender};
+use crate::isolation_http::LiveRequest;
 use async_trait::async_trait;
 
 #[derive(Clone)]
@@ -351,7 +352,7 @@ impl ChannelSender for BoundDecisionSender {
         }
         req = req.json(&body);
         let response = req
-            .send()
+            .send_authorized()
             .await
             .map_err(|_| ChannelSendError("confirmation transport unavailable".into()))?;
         if !response.status().is_success() {
@@ -637,6 +638,59 @@ mod provider_roundtrip_tests {
     use super::*;
     use crate::test_channel_provider::TestChannelProvider;
     use std::sync::Arc;
+    #[tokio::test]
+    async fn slack_bound_confirmation_checks_original_io_authority_and_receipt() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let provider = TestChannelProvider::start().await;
+        let target = TrustedReplyTarget::new(
+            DecisionContext {
+                channel: "slack".into(),
+                account_id: "account".into(),
+                conversation_id: "D42:1760000000.000001".into(),
+                principal_id: "U42".into(),
+            },
+            provider.token.clone(),
+            "D42".into(),
+            Some("1760000000.000001".into()),
+        )
+        .unwrap();
+        let sender = target.sender(reqwest::Client::new());
+        let live = Arc::new(AtomicBool::new(true));
+        let send = duduclaw_mcp_boundary::io_authority::scope(
+            crate::isolation_io_test_support::context(live.clone()),
+            async {
+                live.store(false, Ordering::SeqCst);
+                sender.send_text("decision recorded").await
+            },
+        );
+        assert!(send.await.is_err());
+        assert!(provider.requests().is_empty());
+
+        for (status, ok, accepted) in [(503, true, false), (200, false, false), (200, true, true)] {
+            provider.enqueue_response(
+                "/api/chat.postMessage",
+                serde_json::json!({
+                    "__status": status, "ok": ok,
+                }),
+            );
+            assert_eq!(
+                sender.send_text("decision recorded").await.is_ok(),
+                accepted
+            );
+        }
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        for request in requests {
+            assert_eq!(request.body["channel"], "D42");
+            assert_eq!(request.body["thread_ts"], "1760000000.000001");
+            assert_eq!(
+                request.authorization,
+                Some(format!("Bearer {}", provider.token))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn interleaved_account_thread_transport_scope_never_crosses_and_error_cleans_up() {
         let a = TestChannelProvider::start().await;

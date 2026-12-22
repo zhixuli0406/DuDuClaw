@@ -236,12 +236,16 @@ mod tests {
     const COMMAND_APP: &str = "commands@example.test";
     const COMMAND_AGENT: &str = "agent-a";
 
-    async fn bind_command_routes(ctx: &ReplyContext, principals: &[(&str, &str, &str)]) {
-        let home = &ctx.home_dir;
+    async fn load_command_agent(ctx: &ReplyContext) {
         crate::trigger_route::tests::write_agent(
-            &home.join("agents"), COMMAND_AGENT, "Command employee", "", "specialist", "",
+            &ctx.home_dir.join("agents"), COMMAND_AGENT, "Command employee", "", "specialist", "",
         );
         ctx.registry.write().await.scan().await.unwrap();
+    }
+
+    async fn bind_command_routes(ctx: &ReplyContext, principals: &[(&str, &str, &str)]) {
+        load_command_agent(ctx).await;
+        let home = &ctx.home_dir;
         let db = duduclaw_auth::UserDb::new(&home.join("users.db")).unwrap();
         let bindings: Vec<_> = principals.iter().map(|&(sender, user, session)| {
             db.bind_agent(user, COMMAND_AGENT, duduclaw_auth::AccessLevel::Operator).unwrap();
@@ -296,7 +300,7 @@ mod tests {
 
     async fn run(ctx: &ReplyContext, text: &str, sender: &str, shared: bool) -> String {
         let cmd = super::super::parse_command(text, None).unwrap();
-        handle_gated_command(&cmd, ctx, &origin(sender, text, shared), "agent-a").await
+        handle_gated_command(&cmd, ctx, &origin(sender, text, shared), COMMAND_AGENT).await
     }
 
     #[tokio::test]
@@ -393,41 +397,107 @@ mod tests {
         assert!(ctx.session_manager.turn_generation(OWN).await.unwrap().is_none());
     }
 
+    async fn seed_legacy_group_history(ctx: &ReplyContext) {
+        // Compact is gated on a valid employee before checking the current route.
+        // Install only the employee; leave the caller's identity and route unchanged.
+        load_command_agent(ctx).await;
+        {
+            let registry = ctx.registry.read().await;
+            crate::entry_gate::resolve_and_check(&ctx.home_dir, &registry, COMMAND_AGENT)
+                .expect("the group fixture must have an admissible command employee");
+        }
+        let session = "googlechat:spaces/A";
+        ctx.session_manager.get_or_create(session, COMMAND_AGENT).await.unwrap();
+        ctx.session_manager.append_message(session, "user", "Original group history", 1).await.unwrap();
+    }
+
     #[tokio::test]
     async fn no_identity_system_member_in_group_may_clear() {
-        // Personal edition: no users.db at all.
+        // Retain the historical selector for the personal install with no users.db.
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
+        seed_legacy_group_history(&ctx).await;
+        assert!(!dir.path().join("users.db").exists());
         for text in ["/new", "/reset", "/compact"] {
             let reply = run(&ctx, text, "users/101", true).await;
-            assert_ne!(reply, GROUP_RESET_REFUSED, "{text}");
-            assert!(!reply.is_empty(), "{text}");
-            assert!(!shared_clear_refused(dir.path(), "googlechat", "users/101", true));
+            assert!(reply.contains("channel route unavailable"), "{text}: {reply}");
+            assert_history(&ctx, "googlechat:spaces/A", "Original group history").await;
+            assert!(!dir.path().join("users.db").exists(), "{text}");
         }
-        assert!(run(&ctx, "/new", "users/101", true).await.starts_with('✅'));
-        // The check must not conjure an identity store as a side effect.
+        assert!(run(&ctx, "/help", "users/101", true).await.contains("Available Commands"));
         assert!(!dir.path().join("users.db").exists());
     }
 
     #[tokio::test]
     async fn users_db_without_verified_approver_is_no_identity_system() {
-        // users.db exists, but no Active Admin/Manager has a verified channel
-        // identity (an employee binding and an unverified admin claim only):
-        // nobody can ever be a verified approver, so the old behaviour holds.
+        const GROUP: &str = "googlechat:spaces/A";
+        const OTHER: &str = "googlechat:spaces/B";
         let dir = tempfile::tempdir().unwrap();
-        bind(dir.path(), "users/101", duduclaw_auth::UserRole::Employee);
+        let employee = bind(dir.path(), "users/101", duduclaw_auth::UserRole::Employee);
         let db = duduclaw_auth::UserDb::new(&dir.path().join("users.db")).unwrap();
         let admin = db
             .create_user("admin@test.local", "admin", "StaffPass-12345", duduclaw_auth::UserRole::Admin)
             .unwrap();
         db.bind_channel_identity(&admin.id, "googlechat", "users/102", false).unwrap();
         let ctx = test_ctx(dir.path());
-        assert!(run(&ctx, "/new", "users/101", true).await.starts_with('✅'));
-        assert!(run(&ctx, "/new", "users/104", true).await.starts_with('✅'));
-        // Once one approver verifies a binding, the rule applies to everyone.
+        seed_legacy_group_history(&ctx).await;
+        assert!(!crate::decision_notify::has_recognisable_approver_identity(dir.path()));
+        for sender in ["users/101", "users/102", "users/104"] {
+            for text in ["/new", "/reset", "/compact"] {
+                let reply = run(&ctx, text, sender, true).await;
+                assert!(reply.contains("channel route unavailable"), "{sender} {text}: {reply}");
+                assert_history(&ctx, GROUP, "Original group history").await;
+            }
+        }
+
+        // Migrate the existing binding and admit current routes through the shared command entry.
         db.bind_channel_identity(&admin.id, "googlechat", "users/102", true).unwrap();
+        bind_command_routes(&ctx, &[
+            ("users/101", &employee, GROUP),
+            ("users/102", &admin.id, GROUP),
+            ("users/102", &admin.id, OTHER),
+        ]).await;
+        let (employee_route, employee_session) = seed_command_history(&ctx, GROUP, "users/101").await;
+        let (admin_route, admin_session) = seed_command_history(&ctx, GROUP, "users/102").await;
+        let (_, other_session) = seed_command_history(&ctx, OTHER, "users/102").await;
+        assert!(employee_route.current(&ctx).await);
+        assert!(admin_route.current(&ctx).await);
         assert_eq!(run(&ctx, "/new", "users/101", true).await, GROUP_RESET_REFUSED);
-        assert!(run(&ctx, "/new", "users/102", true).await.starts_with('✅'));
+        assert_eq!(
+            reset_routed(&ctx, Some(employee_route.clone()), "users/101", GROUP, true).await,
+            GROUP_RESET_REFUSED,
+        );
+        let compact = super::super::parse_command("/compact", None).unwrap();
+        assert_eq!(
+            crate::channel_routes::scope(
+                Some(employee_route),
+                handle_gated_command(&compact, &ctx, &origin("users/101", "/compact", true), COMMAND_AGENT),
+            ).await,
+            GROUP_RESET_REFUSED,
+        );
+        assert_history(&ctx, &employee_session, "users/101").await;
+        assert_history(&ctx, &admin_session, "users/102").await;
+        let reply = crate::channel_routes::scope(
+            Some(admin_route.clone()),
+            handle_gated_command(&compact, &ctx, &origin("users/102", "/compact", true), COMMAND_AGENT),
+        ).await;
+        assert!(reply.starts_with("🗜️ Session compressed."), "{reply}");
+        let compacted = ctx.session_manager.get_messages(&admin_session).await.unwrap();
+        assert_eq!(compacted.len(), 1);
+        assert_eq!(compacted[0].role, "system");
+        assert!(compacted[0].content.starts_with("[Session force-compressed"));
+        assert!(ctx.session_manager.turn_generation(&admin_session).await.unwrap().is_some());
+        assert_history(&ctx, GROUP, "Original group history").await;
+        assert_history(&ctx, &employee_session, "users/101").await;
+        assert_history(&ctx, &other_session, "users/102").await;
+
+        let reply = reset_routed(&ctx, Some(admin_route), "users/102", GROUP, true).await;
+        assert!(reply.starts_with('✅'), "{reply}");
+        assert!(ctx.session_manager.turn_generation(&admin_session).await.unwrap().is_none());
+        assert_history(&ctx, GROUP, "Original group history").await;
+        assert_history(&ctx, &employee_session, "users/101").await;
+        assert_history(&ctx, &other_session, "users/102").await;
+        assert!(run(&ctx, "/help", "users/101", true).await.contains("Available Commands"));
     }
 
     #[tokio::test]

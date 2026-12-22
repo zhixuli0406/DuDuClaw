@@ -72,7 +72,7 @@ fn assert_reply(request: &crate::test_channel_provider::CapturedRequest, chat: &
 async fn non_admin_cannot_clear_a_topic_group_missing_or_unknown_chat() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("config.toml"), format!(
-        "[channels]\nfeishu_app_id='{APP}'\nfeishu_verification_token='feishu-fixture-token'\n"
+        "[channels]\nfeishu_app_id='{APP}'\nfeishu_app_secret='synthetic-feishu-command-secret'\nfeishu_verification_token='feishu-fixture-token'\n"
     )).unwrap();
     crate::trigger_route::tests::write_agent(
         &home.path().join("agents"), AGENT, "Feishu commands", "", "specialist", "",
@@ -93,14 +93,14 @@ async fn non_admin_cannot_clear_a_topic_group_missing_or_unknown_chat() {
     let group_employee = seed(&ctx, TOPIC, EMPLOYEE).await;
     let group_admin = seed(&ctx, TOPIC, ADMIN).await;
     let provider = TestChannelProvider::start().await;
-    let state = Arc::new(FeishuState {
-        ctx: ctx.clone(),
-        token: RwLock::new((provider.token.clone(), std::time::Instant::now(), APP.into())),
-        http: reqwest::Client::builder().no_proxy()
-            .resolve("open.feishu.cn", "127.0.0.1:9".parse().unwrap())
-            .timeout(std::time::Duration::from_secs(1))
-            .build().unwrap(),
-    });
+    let http = reqwest::Client::builder().no_proxy()
+        .resolve("open.feishu.cn", "127.0.0.1:9".parse().unwrap())
+        .timeout(std::time::Duration::from_secs(1))
+        .build().unwrap();
+    let state = Arc::new(FeishuState::new(ctx.clone(), http));
+    let credentials = state.credentials().await.unwrap();
+    state.cache_refreshed_token(&credentials, Secret::new(provider.token.clone()).unwrap())
+        .await.unwrap();
     let submit = async |event: &str, chat: &str, sender: &str, kind: Option<&str>, command: &str| {
         let mut message = serde_json::json!({
             "chat_id": chat, "message_type": "text", "message_id": format!("om_{event}"),
@@ -174,4 +174,147 @@ async fn non_admin_cannot_clear_a_topic_group_missing_or_unknown_chat() {
     for raw in ["feishu:oc_personal", "feishu:oc_team", "feishu:oc_other"] {
         assert!(ctx.session_manager.turn_generation(raw).await.unwrap().is_none(), "{raw}");
     }
+}
+
+
+#[tokio::test]
+async fn tenant_token_rejects_same_app_secret_rotation_and_stale_refresh() {
+    let home = tempfile::tempdir().unwrap();
+    let configure = |secret| {
+        std::fs::write(home.path().join("config.toml"), format!(
+            "[channels]\nfeishu_app_id='{APP}'\nfeishu_app_secret='{secret}'\n"
+        )).unwrap();
+    };
+    configure("synthetic-first");
+    let state = FeishuState::new(Arc::new(reply_ctx(home.path())), reqwest::Client::new());
+    let original = state.credentials().await.unwrap();
+    let old_token = state.cache_refreshed_token(&original, Secret::new("old-token").unwrap())
+        .await.unwrap();
+    assert!(state.current_token(&old_token, APP).await);
+    assert!(state.cached_token(&original).await.is_some());
+
+    configure("synthetic-new");
+    let changed = state.credentials().await.unwrap();
+    assert!(state.cached_token(&changed).await.is_none());
+    assert!(!state.current_token(&old_token, APP).await);
+    assert!(state.cache_refreshed_token(&original, Secret::new("late-token").unwrap())
+        .await.is_none());
+    let new_token = state.cache_refreshed_token(&changed, Secret::new("new-token").unwrap())
+        .await.unwrap();
+    assert!(state.current_token(&new_token, APP).await);
+    configure("");
+    assert!(!state.current_token(&new_token, APP).await);
+}
+
+
+#[tokio::test]
+async fn document_message_rechecks_credentials_after_file_upload() {
+    use crate::channel_sender::ChannelSender;
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let configure = |secret: &str| {
+        std::fs::write(home.path().join("config.toml"), format!(
+            "[channels]\nfeishu_app_id='{APP}'\nfeishu_app_secret='{secret}'\n"
+        )).unwrap();
+    };
+    configure("synthetic-file-secret");
+    let state = Arc::new(FeishuState::new(Arc::new(reply_ctx(home.path())), reqwest::Client::new()));
+    let provider = TestChannelProvider::start().await;
+    let credentials = state.credentials().await.unwrap();
+    let token = state.cache_refreshed_token(
+        &credentials, Secret::new(provider.token.clone()).unwrap(),
+    ).await.unwrap();
+    let http = reqwest::Client::builder().no_proxy()
+        .resolve("open.feishu.cn", "127.0.0.1:9".parse().unwrap())
+        .timeout(std::time::Duration::from_secs(2))
+        .build().unwrap();
+    let sender = crate::channel_sender::FeishuSender {
+        home_dir: home.path().to_path_buf(),
+        access_token: provider.token.clone(),
+        chat_id: TOPIC.to_string(),
+        http,
+    };
+    let guard = || Arc::new(FeishuDocumentAccess {
+        state: state.clone(),
+        token: token.clone(),
+        source: crate::channel_reply::ReplyDeliveryFence::test_live(),
+    });
+    let send = || crate::channel_routes::check_transport(
+        guard(), sender.send_document(b"synthetic document", "test.txt", "text/plain"),
+    );
+    let path = "/open-apis/im/v1/files";
+    let message = "/open-apis/im/v1/messages";
+    provider.enqueue_response(path, json!({"code": 0, "data": {"file_key": "file_stable"}}));
+    provider.enqueue_response(message, json!({"code": 0, "data": {"message_id": "om_stable"}}));
+    send().await.unwrap();
+    let stable = provider.requests();
+    assert_eq!(stable.len(), 2);
+    assert_eq!(stable[0].path, path);
+    assert_eq!(stable[1].path, message);
+    assert_eq!(stable[1].body["receive_id"], TOPIC);
+    assert_eq!(stable[1].body["msg_type"], "file");
+    let body: serde_json::Value = serde_json::from_str(stable[1].body["content"].as_str().unwrap()).unwrap();
+    assert_eq!(body["file_key"], "file_stable");
+
+    provider.enqueue_response(path, json!({"code": 0, "data": {"file_key": "file_stale"}}));
+    let (arrived, release) = provider.hold_response(path);
+    let refresh = async {
+        arrived.await.unwrap();
+        configure("synthetic-rotated-file-secret");
+        release.send(()).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(send(), refresh)
+    }).await.unwrap();
+    assert!(result.unwrap_err().to_string().contains("channel reply authority changed"));
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].path, path);
+}
+
+
+#[tokio::test]
+async fn document_send_reports_upload_and_message_provider_failures() {
+    use crate::channel_sender::ChannelSender;
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let make_sender = |token: &str| crate::channel_sender::FeishuSender {
+        home_dir: home.path().to_path_buf(),
+        access_token: token.to_owned(),
+        chat_id: TOPIC.to_string(),
+        http: reqwest::Client::builder().no_proxy()
+            .resolve("open.feishu.cn", "127.0.0.1:9".parse().unwrap())
+            .timeout(std::time::Duration::from_secs(2))
+            .build().unwrap(),
+    };
+    let upload = "/open-apis/im/v1/files";
+    let message = "/open-apis/im/v1/messages";
+    let file_receipt = || json!({"code": 0, "data": {"file_key": "file_fixture"}});
+    let broken_http = TestChannelProvider::start().await;
+    let sender = make_sender(&broken_http.token);
+    broken_http.enqueue_response(upload, file_receipt());
+    broken_http.refuse();
+    let err = sender.send_document(b"file", "test.txt", "text/plain").await.unwrap_err();
+    assert!(err.to_string().contains("503"));
+    assert_eq!(broken_http.requests().len(), 1);
+    assert_eq!(broken_http.requests()[0].path, upload);
+
+    let provider = TestChannelProvider::start().await;
+    let sender = make_sender(&provider.token);
+    provider.enqueue_response(upload, json!({"code": 230001, "data": {"file_key": "file_ignored"}}));
+    let err = sender.send_document(b"file", "test.txt", "text/plain").await.unwrap_err();
+    assert!(err.to_string().contains("230001"));
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(provider.requests()[0].path, upload);
+
+    provider.enqueue_response(upload, file_receipt());
+    provider.enqueue_response(message, json!({"code": 230055}));
+    let err = sender.send_document(b"file", "test.txt", "text/plain").await.unwrap_err();
+    assert!(err.to_string().contains("230055"));
+    let attempts = provider.requests();
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts[1].path, upload);
+    assert_eq!(attempts[2].path, message);
 }

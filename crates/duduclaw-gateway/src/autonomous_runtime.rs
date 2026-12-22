@@ -339,6 +339,15 @@ fn check_context(context: &AdmissionContext) -> Result<(), String> {
 /// The fd lives through spawn/send. All identities are rechecked under one
 /// shared lease, so neither a target pause nor a caller pause races handoff.
 pub(crate) async fn admit_current() -> Result<Option<AdmissionGuard>, String> {
+    admit_transport(true).await
+}
+
+/// Metadata probes honour the same live scope without starting a model round.
+pub(crate) async fn admit_model_metadata_probe() -> Result<Option<AdmissionGuard>, String> {
+    admit_transport(false).await
+}
+
+async fn admit_transport(record_round_start: bool) -> Result<Option<AdmissionGuard>, String> {
     crate::isolation_readiness::check_execution()?;
     let Ok(context) = CONTEXT.try_with(Clone::clone) else {
         duduclaw_core::autonomy_handoff::check_foreground_model().await?;
@@ -352,7 +361,7 @@ pub(crate) async fn admit_current() -> Result<Option<AdmissionGuard>, String> {
     }
     .map_err(pause_refusal)?;
     check_context(&context)?;
-    if !was_handed_off() {
+    if record_round_start && !was_handed_off() {
         if let Ok((home, message)) = ROUND_MESSAGE.try_with(Clone::clone) {
             crate::responsibility::mark_round_started(&home, &message)
                 .await

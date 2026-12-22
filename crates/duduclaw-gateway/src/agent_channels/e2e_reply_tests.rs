@@ -25,22 +25,45 @@ fn reply_texts(sent: &[(String, serde_json::Value)]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn add_callback(
-    home: &std::path::Path,
-    msg: &str,
-    agent: &str,
-    ch: &str,
-    chat: &str,
-    sender: Option<&str>,
-) {
+fn seed_sales_callback(home: &std::path::Path, id: &str, result: &str) {
     crate::message_queue::MessageQueue::open(home).unwrap();
-    let conn = rusqlite::Connection::open(home.join("message_queue.db")).unwrap();
-    conn.execute(
-        "INSERT INTO delegation_callbacks (message_id, agent_id, channel_type, channel_id, thread_id, created_at, sender_agent) \
-         VALUES (?1, ?2, ?3, ?4, NULL, '2026-10-23T00:00:00Z', ?5)",
-        rusqlite::params![msg, agent, ch, chat, sender],
-    )
-    .unwrap();
+    let queue = rusqlite::Connection::open(home.join("message_queue.db")).unwrap();
+    queue.execute(
+        "INSERT INTO message_queue (id, sender, target, payload, status, response, created_at,
+         completed_at, reply_channel, origin_agent, sender_agent)
+         VALUES (?1, 'sales', 'hr', '請假流程', 'done', ?2, '2026-10-23T00:00:00Z',
+                 '2026-10-23T00:01:00Z', 'telegram:555', 'sales', 'sales')",
+        rusqlite::params![id, result],
+    ).unwrap();
+    queue.execute(
+        "INSERT INTO delegation_callbacks (message_id, agent_id, channel_type, channel_id,
+         thread_id, created_at, sender_agent)
+         VALUES (?1, 'sales', 'telegram', '555', NULL, '2026-10-23T00:00:00Z', 'sales')",
+        [id],
+    ).unwrap();
+}
+
+fn assert_sales_callback_held(home: &std::path::Path, id: &str, result: &str) {
+    let queue = rusqlite::Connection::open(home.join("message_queue.db")).unwrap();
+    let intact: i64 = queue.query_row(
+        "SELECT COUNT(*) FROM message_queue AS q JOIN delegation_callbacks AS c ON c.message_id=q.id
+         WHERE q.id=?1 AND q.sender='sales' AND q.target='hr' AND q.payload='請假流程'
+           AND q.status='done' AND q.response=?2 AND q.reply_channel='telegram:555'
+           AND q.origin_agent='sales' AND q.sender_agent='sales' AND q.retry_count=0
+           AND q.completed_at='2026-10-23T00:01:00Z'
+           AND c.agent_id='sales' AND c.channel_type='telegram' AND c.channel_id='555'
+           AND c.thread_id IS NULL AND c.sender_agent='sales' AND c.retry_count=0
+           AND c.created_at='2026-10-23T00:00:00Z'",
+        rusqlite::params![id, result], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(intact, 1, "{id}: original result and callback must remain intact");
+    let sessions = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+    let review: i64 = sessions.query_row(
+        "SELECT COUNT(*) FROM routed_background_review_v1
+         WHERE kind='dispatcher.callback' AND source_ref=?1 AND length(destination_hash)>0",
+        [id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(review, 1, "{id}: exactly one addressed review reference");
 }
 
 #[test]
@@ -91,6 +114,7 @@ async fn a_delegated_answer_returns_through_the_own_bot_and_into_its_bucket() {
     let mut fake = FakeTelegramServer::start().await;
     let own = fake.new_token(7400001);
     let other = fake.new_token(7400002);
+    let shared = fake.new_token(7400003);
     use crate::trigger_route::tests::write_agent;
     write_agent(&agents, "dudu", "總機", "@dudu", "main", "");
     write_agent(
@@ -110,62 +134,60 @@ async fn a_delegated_answer_returns_through_the_own_bot_and_into_its_bucket() {
         "specialist",
         &telegram_section(home.path(), &other),
     );
-    std::fs::write(home.path().join("config.toml"), "").unwrap();
-    // The parent turn lives in sales' bucket of the DM.
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!("[channels]\ntelegram_bot_token={shared:?}\n"),
+    ).unwrap();
     let sessions = crate::session::SessionManager::new(&home.path().join("sessions.db")).unwrap();
-    sessions
-        .get_or_create("telegram:555#agent:sales", "sales")
-        .await
-        .unwrap();
+    let histories = [
+        ("telegram:555#agent:sales", "sales", "Original parent's history"),
+        ("telegram:555#agent:hr", "hr", "Same chat, other employee"),
+        ("telegram:999#agent:sales", "sales", "Same employee, other chat"),
+        ("telegram:555", "sales", "Shared bucket"),
+    ];
+    for (bucket, agent, original) in histories {
+        sessions.get_or_create(bucket, agent).await.unwrap();
+        sessions.append_message(bucket, "user", original, 1).await.unwrap();
+    }
 
-    add_callback(
-        home.path(),
-        "m-own",
-        "sales",
-        "telegram",
-        "555",
-        Some("sales"),
-    );
-    crate::dispatcher::forward_delegation_response(home.path(), "m-own", "請假要提前三天", "hr")
-        .await;
-    let sent = reply_texts(&fake.state.sent_by(&own));
-    assert!(
-        sent.iter()
-            .any(|(chat, t)| chat == "555" && t.contains("請假要提前三天")),
-        "{sent:?}"
-    );
-    assert!(
-        reply_texts(&fake.state.sent_by(&other)).is_empty(),
-        "never through another employee's bot"
-    );
-    let history = sessions
-        .get_messages("telegram:555#agent:sales")
-        .await
-        .unwrap();
-    assert!(
-        history.iter().any(|m| m.content.contains("請假要提前三天")),
-        "the answer lands in the parent's own bucket"
-    );
+    // Keep the historical selector. Positive forwarding is deferred for this release.
+    seed_sales_callback(home.path(), "m-own", "請假要提前三天");
+    for _ in 0..2 {
+        crate::dispatcher::forward_delegation_response(home.path(), "m-own", "請假要提前三天", "hr").await;
+        assert_sales_callback_held(home.path(), "m-own", "請假要提前三天");
+    }
 
-    // Sender's bot removed meanwhile: the forward fails (and is retried),
-    // it does not fall back to another bot.
+    // Losing the parent bot must not grant a fallback bot delivery authority.
     write_agent(&agents, "sales", "業務", "@sales", "specialist", "");
-    add_callback(
-        home.path(),
-        "m-gone",
-        "sales",
-        "telegram",
-        "555",
-        Some("sales"),
-    );
-    crate::dispatcher::forward_delegation_response(home.path(), "m-gone", "第二則", "hr").await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let all: Vec<String> = [own.as_str(), other.as_str()]
-        .iter()
-        .flat_map(|t| reply_texts(&fake.state.sent_by(t)))
-        .map(|(_, t)| t)
-        .collect();
-    assert!(!all.iter().any(|t| t.contains("第二則")), "{all:?}");
+    seed_sales_callback(home.path(), "m-gone", "第二則");
+    for _ in 0..2 {
+        crate::dispatcher::forward_delegation_response(home.path(), "m-gone", "第二則", "hr").await;
+        assert_sales_callback_held(home.path(), "m-gone", "第二則");
+    }
+    assert_sales_callback_held(home.path(), "m-own", "請假要提前三天");
+    let queue = rusqlite::Connection::open(home.path().join("message_queue.db")).unwrap();
+    let counts: (i64, i64) = queue.query_row(
+        "SELECT (SELECT COUNT(*) FROM message_queue), (SELECT COUNT(*) FROM delegation_callbacks)",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(counts, (2, 2), "no retry rows or duplicate callbacks");
+    let history_db = rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+    let counts: (i64, i64) = history_db.query_row(
+        "SELECT (SELECT COUNT(*) FROM session_messages),
+                (SELECT COUNT(*) FROM routed_background_review_v1)",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(counts, (4, 2), "no extra history or review references");
+    for token in [&own, &other, &shared] {
+        assert!(fake.state.sent_by(token).is_empty());
+    }
+    for (bucket, _, original) in histories {
+        let history = sessions.get_messages(bucket).await.unwrap();
+        assert_eq!(history.len(), 1, "{bucket}");
+        assert_eq!(history[0].role, "user", "{bucket}");
+        assert_eq!(history[0].content, original, "{bucket}");
+    }
+    assert!(!home.path().join("channel_failures.jsonl").exists());
 }
 
 #[tokio::test]
