@@ -362,8 +362,15 @@ async fn rm246_telegram_stale_bind_link_refuses_despite_an_active_member_primary
     assert_eq!(route(&f, true).await.as_deref(), Some("finance"));
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn rm246_telegram_unbound_media_stops_at_the_adapter() {
+#[test]
+fn rm246_telegram_unbound_media_stops_at_the_adapter() {
+    crate::test_support::run_on_big_stack(
+        rm246_telegram_unbound_media_stops_at_the_adapter_body,
+        false,
+    );
+}
+
+async fn rm246_telegram_unbound_media_stops_at_the_adapter_body() {
     let f = fixture(false).await;
     let provider = crate::test_channel_provider::TestChannelProvider::start().await;
     f.ctx
@@ -547,8 +554,15 @@ async fn rm246_bound_dm_preserves_earlier_default_history_and_clears_only_its_ow
     assert_owned_by(&f, &conversation, "dudu", "finance").await;
 }
 
-#[tokio::test]
-async fn rm246_explicit_dm_route_change_uses_the_new_employee_bucket() {
+#[test]
+fn rm246_explicit_dm_route_change_uses_the_new_employee_bucket() {
+    crate::test_support::run_on_big_stack(
+        rm246_explicit_dm_route_change_uses_the_new_employee_bucket_body,
+        false,
+    );
+}
+
+async fn rm246_explicit_dm_route_change_uses_the_new_employee_bucket_body() {
     let f = fixture(true).await;
     bind_dm_route(&f, "finance");
     crate::agent_channels::e2e_seam::arm(f._dir.path());
@@ -570,8 +584,15 @@ async fn rm246_explicit_dm_route_change_uses_the_new_employee_bucket() {
     assert_owned_by(&f, &finance, "finance", "sales-rep").await;
 }
 
-#[tokio::test]
-async fn rm246_revoked_dm_route_never_falls_back_to_the_default_employee() {
+#[test]
+fn rm246_revoked_dm_route_never_falls_back_to_the_default_employee() {
+    crate::test_support::run_on_big_stack(
+        rm246_revoked_dm_route_never_falls_back_to_the_default_employee_body,
+        false,
+    );
+}
+
+async fn rm246_revoked_dm_route_never_falls_back_to_the_default_employee_body() {
     let f = fixture(true).await;
     bind_dm_route(&f, "finance");
     crate::agent_channels::e2e_seam::arm(f._dir.path());
@@ -705,8 +726,15 @@ async fn mention_group_turn(
     .expect("Telegram fixture must finish");
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn rm246_telegram_mention_group_runs_bound_employee_and_keeps_native_addresses() {
+#[test]
+fn rm246_telegram_mention_group_runs_bound_employee_and_keeps_native_addresses() {
+    crate::test_support::run_on_big_stack(
+        rm246_telegram_mention_group_runs_bound_employee_and_keeps_native_addresses_body,
+        false,
+    );
+}
+
+async fn rm246_telegram_mention_group_runs_bound_employee_and_keeps_native_addresses_body() {
     let topic = 17;
     let f = fixture(true).await;
     mention_group_fixture(&f).await;
@@ -777,8 +805,15 @@ async fn rm246_telegram_mention_group_runs_bound_employee_and_keeps_native_addre
     assert_owned_by(&f, &local_session, "finance", "dudu").await;
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn rm246_telegram_mention_group_refuses_unaddressed_or_out_of_scope_work() {
+#[test]
+fn rm246_telegram_mention_group_refuses_unaddressed_or_out_of_scope_work() {
+    crate::test_support::run_on_big_stack(
+        rm246_telegram_mention_group_refuses_unaddressed_or_out_of_scope_work_body,
+        false,
+    );
+}
+
+async fn rm246_telegram_mention_group_refuses_unaddressed_or_out_of_scope_work_body() {
     let topic = 20;
     let f = fixture(true).await;
     mention_group_fixture(&f).await;
@@ -1015,8 +1050,15 @@ async fn rm246_telegram_mention_group_rechecks_route_before_sending_answer_body(
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn rm246_telegram_mention_group_rejects_ambiguous_employee_name_after_utf16_entity() {
+#[test]
+fn rm246_telegram_mention_group_rejects_ambiguous_employee_name_after_utf16_entity() {
+    crate::test_support::run_on_big_stack(
+        rm246_telegram_mention_group_rejects_ambiguous_employee_name_after_utf16_entity_body,
+        false,
+    );
+}
+
+async fn rm246_telegram_mention_group_rejects_ambiguous_employee_name_after_utf16_entity_body() {
     use duduclaw_agent::trigger_match::{MentionScan, scan_mentions};
 
     let f = fixture(true).await;
