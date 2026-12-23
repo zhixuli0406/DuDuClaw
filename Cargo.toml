@@ -120,7 +120,7 @@ base64 = "0.22"
 # allowlist-based; exact pin is the patched release for RUSTSEC-2026-0533
 # (mutation XSS via embedded SVG/MathML, fixed in 4.1.9) and avoids vulnerable
 # 4.2.0-4.2.4 releases under a caret requirement (4.2.x is fixed from 4.2.5).
-ammonia = "=4.1.9"
+ammonia = "=4.1.11"
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }

@@ -1828,8 +1828,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn deliver_partial_reminder_is_not_retried_and_records_only_accepted_text() {
+    #[test]
+    fn deliver_partial_reminder_is_not_retried_and_records_only_accepted_text() {
+        crate::test_support::run_on_big_stack(
+            deliver_partial_reminder_is_not_retried_and_records_only_accepted_text_body,
+            false,
+        );
+    }
+
+    async fn deliver_partial_reminder_is_not_retried_and_records_only_accepted_text_body() {
         let provider = crate::test_channel_provider::TestChannelProvider::start().await;
         provider.enqueue_response("sendMessage", serde_json::json!({"ok":true,"result":{}}));
         provider.enqueue_response("sendMessage", serde_json::json!({"__status":403,"ok":false,"description":"Forbidden"}));
@@ -2000,8 +2007,15 @@ mod tests {
         assert!(serde_json::from_value::<Reminder>(legacy).unwrap().on_behalf_of.is_none());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn callback_restores_principal_and_keeps_admin_and_legacy_background() {
+    #[test]
+    fn callback_restores_principal_and_keeps_admin_and_legacy_background() {
+        crate::test_support::run_on_big_stack(
+            callback_restores_principal_and_keeps_admin_and_legacy_background_body,
+            true,
+        );
+    }
+
+    async fn callback_restores_principal_and_keeps_admin_and_legacy_background_body() {
         let (dir, registry, employee, admin) = principal_fixture().await;
         let http = reqwest::Client::new();
         let sem = Arc::new(tokio::sync::Semaphore::new(1));
@@ -2036,8 +2050,15 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn callback_fire_rechecks_main_default_and_changed_role() {
+    #[test]
+    fn callback_fire_rechecks_main_default_and_changed_role() {
+        crate::test_support::run_on_big_stack(
+            callback_fire_rechecks_main_default_and_changed_role_body,
+            true,
+        );
+    }
+
+    async fn callback_fire_rechecks_main_default_and_changed_role_body() {
         let (dir, registry, employee, _admin) = principal_fixture().await;
         let http = reqwest::Client::new();
         let sem = Arc::new(tokio::sync::Semaphore::new(1));
@@ -2064,8 +2085,15 @@ mod tests {
         assert!(stored[0].error.as_deref().unwrap().contains("主代理"));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn autonomy_pause_reminder_callback_defers_but_static_reminder_is_unchanged() {
+    #[test]
+    fn autonomy_pause_reminder_callback_defers_but_static_reminder_is_unchanged() {
+        crate::test_support::run_on_big_stack(
+            autonomy_pause_reminder_callback_defers_but_static_reminder_is_unchanged_body,
+            true,
+        );
+    }
+
+    async fn autonomy_pause_reminder_callback_defers_but_static_reminder_is_unchanged_body() {
         let dir = tempfile::tempdir().unwrap();
         let agent_dir = dir.path().join("agents/worker");
         std::fs::create_dir_all(&agent_dir).unwrap();
@@ -2103,8 +2131,15 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn autonomy_pause_reminder_default_alias_uses_the_main_employee() {
+    #[test]
+    fn autonomy_pause_reminder_default_alias_uses_the_main_employee() {
+        crate::test_support::run_on_big_stack(
+            autonomy_pause_reminder_default_alias_uses_the_main_employee_body,
+            true,
+        );
+    }
+
+    async fn autonomy_pause_reminder_default_alias_uses_the_main_employee_body() {
         let (dir, reg) = crate::trigger_route::tests::registry(false).await;
         let agent = reg.main_agent().unwrap().config.agent.name.clone();
         let registry = Arc::new(RwLock::new(reg));
