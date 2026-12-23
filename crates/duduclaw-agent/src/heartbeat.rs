@@ -1513,6 +1513,7 @@ fn append_proactive_notification(queue_path: &Path, line: &str) -> std::io::Resu
     duduclaw_core::with_file_lock(queue_path, || {
         let mut file = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(queue_path)?;
         duduclaw_core::platform::flock_exclusive(&file)?;

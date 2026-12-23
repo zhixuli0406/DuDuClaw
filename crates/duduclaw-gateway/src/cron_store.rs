@@ -325,6 +325,8 @@ impl CronStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             _ => return Err("scheduled delivery store unavailable".into()),
         }
+        #[cfg(target_os = "macos")]
+        let path = crate::fs_safe::sqlite::canonical_home(home)?.join("cron_tasks.db");
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)
             .map_err(|e| e.to_string())?;
         read_cron_row(&conn, id)
@@ -1210,6 +1212,41 @@ pub(crate) fn row_to_cron_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Cron
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn delivery_schedule_accepts_system_alias_and_refuses_user_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let database = home.path().join("cron_tasks.db");
+        let store = CronStore::open(home.path()).unwrap();
+        let row = CronTaskRow::new(
+            "test".into(),
+            "Test Task".into(),
+            "worker".into(),
+            "0 9 * * *".into(),
+            "report".into(),
+        );
+        store.insert(&row).await.unwrap();
+        assert_eq!(
+            CronStore::read_delivery_schedule(home.path(), &row.id)
+                .unwrap()
+                .unwrap()
+                .id,
+            row.id
+        );
+        drop(store);
+
+        let link = home.path().join("linked-home");
+        symlink(home.path(), &link).unwrap();
+        assert!(CronStore::read_delivery_schedule(&link, &row.id).is_err());
+
+        let target = home.path().join("real-cron.db");
+        std::fs::rename(&database, &target).unwrap();
+        symlink(&target, &database).unwrap();
+        assert!(CronStore::read_delivery_schedule(home.path(), &row.id).is_err());
+    }
 
     #[tokio::test]
     async fn principal_migration_preserves_old_rows_and_survives_reopen() {

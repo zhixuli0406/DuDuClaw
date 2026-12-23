@@ -305,6 +305,9 @@ pub(crate) fn open_existing_sessions(
     home: &std::path::Path,
     mode: rusqlite::OpenFlags,
 ) -> std::result::Result<Connection, String> {
+    #[cfg(target_os = "macos")]
+    let home = crate::fs_safe::sqlite::canonical_home(home)
+        .map_err(|_| "session database unavailable")?;
     let path = home.join("sessions.db");
     let meta = std::fs::symlink_metadata(&path).map_err(|_| "session database unavailable")?;
     if !meta.file_type().is_file() {
@@ -319,6 +322,35 @@ pub(crate) fn open_existing_sessions(
     }
     Connection::open_with_flags(path, mode | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)
         .map_err(|_| "session database unavailable".into())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::open_existing_sessions;
+    use rusqlite::{Connection, OpenFlags};
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn existing_sessions_accepts_system_alias_and_refuses_user_symlinks() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let database = home.path().join("sessions.db");
+        Connection::open(&database)
+            .unwrap()
+            .execute_batch("CREATE TABLE sessions (id TEXT);")
+            .unwrap();
+        let mode = OpenFlags::SQLITE_OPEN_READ_ONLY;
+        assert!(Connection::open_with_flags(&database, mode | OpenFlags::SQLITE_OPEN_NOFOLLOW).is_err());
+        assert!(open_existing_sessions(home.path(), mode).is_ok());
+
+        let link = home.path().join("linked-home");
+        symlink(home.path(), &link).unwrap();
+        assert!(open_existing_sessions(&link, mode).is_err());
+
+        let target = home.path().join("real-sessions.db");
+        std::fs::rename(&database, &target).unwrap();
+        symlink(&target, &database).unwrap();
+        assert!(open_existing_sessions(home.path(), mode).is_err());
+    }
 }
 
 pub(crate) fn inbound_generation_matches(home: &std::path::Path, session: &str, agent: &str, owner: &str, generation: &str) -> bool {

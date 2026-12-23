@@ -334,6 +334,7 @@ pub fn append_night_cache(agent_dir: &Path, entry: &NightCacheEntry) -> std::io:
     let path = agent_dir.join("night_cache.jsonl");
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&path)?;
     if let Err(e) = duduclaw_core::platform::flock_exclusive(&file) {

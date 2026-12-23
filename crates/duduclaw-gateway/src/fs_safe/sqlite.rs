@@ -120,7 +120,7 @@ pub(crate) fn open_existing_with(directory: &Path, name: &str, access: Access, b
 }
 
 #[cfg(unix)]
-fn canonical_home(home: &Path) -> Result<std::path::PathBuf, String> {
+pub(crate) fn canonical_home(home: &Path) -> Result<std::path::PathBuf, String> {
     use std::path::Component;
     let absolute = if home.is_absolute() { home.to_owned() } else {
         std::env::current_dir().map_err(|e| format!("cannot resolve database home: {e}"))?.join(home)
