@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.89.0] - 2026-12-24 - Spend-limit automation and safer messaging and approvals
+
 ### Added
 
 - 公司管理員可將廠商按量支出跨過月上限設為自動化觸發條件。排入工作時會重查權限。
