@@ -528,6 +528,50 @@ class CiWorkflowTests(unittest.TestCase):
                 for step_name in ("Install cross (Linux)", "Build frontend"):
                     self.assertIn(next(s for s in steps if s.get("name") == step_name), warm_steps)
 
+    def test_desktop_windows_draft_asset_and_updater_urls(self):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/desktop-release.yml").read_text(), Loader=yaml.BaseLoader
+        )
+        windows = next(step["run"] for step in workflow["jobs"]["build"]["steps"]
+                       if step.get("name") == "Verify the uploaded Windows installer and updater metadata")
+        self.assertIn("$_.name -ceq $installer.Name", windows)
+        self.assertIn("$uploaded[0].digest -cne $digest", windows)
+        self.assertIn('$downloadPrefix = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/"', windows)
+        self.assertIn('$expectedUrl = "$downloadPrefix$env:RELEASE_TAG/$($installer.Name)"', windows)
+        self.assertIn("$assetUrl = $uploaded[0].browser_download_url", windows)
+        self.assertIn("if ($assetUrl -cne $expectedUrl -and $assetUrl -cnotmatch $draftUrlPattern) {", windows)
+
+        # Evaluate the workflow's regex with fixture values. Python 3.12 spells .NET's strict \z as \Z.
+        pattern, = re.findall(r'^\$draftUrlPattern = "([^"]+)"$', windows, re.MULTILINE)
+        prefix = "https://github.com/zhixuli0406/DuDuClaw/releases/download/"
+        installer = "DuDuClaw_1.89.0_x64_en-US.msi"
+        expected_url = f"{prefix}desktop-v1.89.0/{installer}"
+        draft_url = f"{prefix}untagged-0123abcdef/{installer}"
+        pattern = pattern.replace("$([regex]::Escape($downloadPrefix))", re.escape(prefix))
+        pattern = pattern.replace("$([regex]::Escape($installer.Name))", re.escape(installer))
+        draft_pattern = re.compile(pattern.replace(r"\z", r"\Z"))
+        for url, accepted in (
+            (draft_url, True),
+            (expected_url, True),
+            (expected_url.replace("desktop-v1.89.0", "desktop-v1.88.0"), False),
+            (draft_url.replace("DuDuClaw/", "other-repo/"), False),
+            (draft_url.replace("github.com/", "github.com.example/"), False),
+            (draft_url.replace("https://", "http://"), False),
+            (draft_url.replace("0123abcdef", "0123abcdef/extra"), False),
+            (draft_url.replace(".msi", "Xmsi"), False),
+            (draft_url + "?download=1", False),
+            (draft_url + "\n", False),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(url == expected_url or draft_pattern.search(url) is not None, accepted)
+
+        self.assertIn("foreach ($platform in 'windows-x86_64', 'windows-x86_64-msi')", windows)
+        self.assertIn("$entry.signature.Trim() -cne $signature.Trim() -or $entry.url -cne $expectedUrl", windows)
+        self.assertRegex(windows, r"(?m)^\s+url = \$expectedUrl$")
+        self.assertNotIn("$entry.url -cne $uploaded[0].browser_download_url", windows)
+        publish = workflow["jobs"]["publish"]["steps"][-1]["run"]
+        self.assertIn(".url == $windows[0].url", publish)
+
     def test_release_toolchain_pin_is_desktop_only(self):
         workflows = {
             name: yaml.load((ROOT / f".github/workflows/{name}.yml").read_text(),
