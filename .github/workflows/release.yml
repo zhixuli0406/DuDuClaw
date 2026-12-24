@@ -241,6 +241,7 @@ jobs:
         shell: bash
         env:
           ARTIFACT: ${{ matrix.artifact }}
+          DUDUCLAW_RELEASE_ASSET_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}
         run: |
           set -euo pipefail
           case "$RUNNER_OS" in

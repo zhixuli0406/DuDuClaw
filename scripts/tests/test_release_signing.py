@@ -59,6 +59,20 @@ class ReleaseSigningTests(unittest.TestCase):
         self.assertEqual([step['name'] for step in build['steps'][-5:-3]],
                          ['Package (macOS)', 'Package (Windows)'])
 
+    def test_asset_guard_steps_use_the_verified_release_tag(self):
+        key = 'DUDUCLAW_RELEASE_ASSET_TAG'
+        callers = set()
+        for job_id, job in self.jobs.items():
+            job_tag = job.get('env', {}).get(key)
+            for step in job.get('steps', []):
+                script = step.get('run', '')
+                if 'scripts/release_asset_guards.py' in script or './npm/scripts/publish.sh' in script:
+                    callers.add(job_id)
+                    with self.subTest(job=job_id, step=step.get('name')):
+                        self.assertEqual(step.get('env', {}).get(key, job_tag),
+                                         '${{ needs.delivery-gate.outputs.asset_guard_tag }}')
+        self.assertLessEqual({'build', 'sign', 'release', 'npm-publish'}, callers)
+
     def test_sign_matrix_keeps_artifact_contract_and_publish_dependencies(self):
         sign = self.jobs['sign']
         self.assertEqual(sign['needs'], ['build', 'delivery-gate'])
