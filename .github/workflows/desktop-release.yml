@@ -304,6 +304,15 @@ jobs:
             throw 'The uploaded MSI digest or updater manifest does not match the Windows build'
           }
 
+          # GitHub may use an untagged URL for the draft asset; Tauri records the published tag URL.
+          $downloadPrefix = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/"
+          $expectedUrl = "$downloadPrefix$env:RELEASE_TAG/$($installer.Name)"
+          $draftUrlPattern = "\A$([regex]::Escape($downloadPrefix))untagged-[0-9a-f]+/$([regex]::Escape($installer.Name))\z"
+          $assetUrl = $uploaded[0].browser_download_url
+          if ($assetUrl -cne $expectedUrl -and $assetUrl -cnotmatch $draftUrlPattern) {
+            throw 'Unexpected download URL for the uploaded Windows MSI'
+          }
+
           $manifest = gh api -H 'Accept: application/octet-stream' "repos/$env:GITHUB_REPOSITORY/releases/assets/$($manifests[0].id)"
           if ($LASTEXITCODE -ne 0) { throw 'Cannot download the draft updater manifest' }
           $update = ($manifest -join "`n") | ConvertFrom-Json
@@ -313,7 +322,7 @@ jobs:
           $signature = Get-Content -LiteralPath ($installer.FullName + '.sig') -Raw
           foreach ($platform in 'windows-x86_64', 'windows-x86_64-msi') {
             $entry = $update.platforms.$platform
-            if (-not $signature -or -not $entry.signature -or $entry.signature.Trim() -cne $signature.Trim() -or $entry.url -cne $uploaded[0].browser_download_url) {
+            if (-not $signature -or -not $entry.signature -or $entry.signature.Trim() -cne $signature.Trim() -or $entry.url -cne $expectedUrl) {
               throw "Updater entry $platform does not match the uploaded MSI and its signature"
             }
           }
@@ -324,7 +333,7 @@ jobs:
             tag = $env:RELEASE_TAG
             asset_id = $uploaded[0].id
             digest = $digest
-            url = $uploaded[0].browser_download_url
+            url = $expectedUrl
             updater_signature = $signature.Trim()
             authenticode = $authenticodeStatus
           } | ConvertTo-Json -Compress | Set-Content -LiteralPath windows-desktop-receipt.json
