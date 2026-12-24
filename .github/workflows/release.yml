@@ -26,7 +26,6 @@ jobs:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     env:
-      DUDUCLAW_RELEASE_ASSET_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}
       # MSVC symbols live in separate PDBs; retain the existing Windows output.
       CARGO_PROFILE_RELEASE_STRIP: ${{ startsWith(matrix.os, 'windows') && 'none' || 'symbols' }}
       CARGO_PROFILE_RELEASE_LTO: ${{ startsWith(matrix.os, 'windows') && 'fat' || 'thin' }}
@@ -242,6 +241,7 @@ jobs:
         shell: bash
         env:
           ARTIFACT: ${{ matrix.artifact }}
+          DUDUCLAW_RELEASE_ASSET_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}
         run: |
           set -euo pipefail
           case "$RUNNER_OS" in
