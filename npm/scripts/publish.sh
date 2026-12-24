@@ -153,30 +153,45 @@ publish_pkg() {  # <name> <dir>
   fi
 }
 
-read_npm_registry() {  # <name> <checked tarball>
+read_npm_registry() {  # <name> <checked tarball> [timeout in ms]
   local npm_status=0
-  npm view "$1@$VERSION" dist.integrity --json --prefer-online --fetch-retries=0 --fetch-timeout=15000 \
+  npm view "$1@$VERSION" dist.integrity --json --prefer-online --fetch-retries=0 --fetch-timeout="${3:-15000}" \
     > "$stage/registry.json" || npm_status=$?
   python3 -I -B "$RELEASE_ASSET_GUARD" npm-registry "$2" "$stage/registry.json" "$npm_status"
 }
 
-wait_for_npm_readback() {  # <name> <checked tarball>
-  local attempt existing
-  for attempt in 1 2 3 4 5 6; do
-    existing="$(read_npm_registry "$1" "$2")" || return 1
-    if [[ "$existing" == identical ]]; then
-      printf '  Verified %s@%s matches the published tarball.\n' "$1" "$VERSION"
-      return 0
-    fi
-    [[ "$existing" == missing ]] || return 1
-    if [[ "$attempt" != 6 ]]; then sleep 3; fi
+wait_for_npm_readback() {  # <package directories...>
+  local deadline=$((SECONDS + 900)) next_poll remaining timeout dir name existing
+  local -a pending=("$@") missing
+  while (( SECONDS < deadline )); do
+    next_poll=$((SECONDS + 15))
+    missing=()
+    for dir in "${pending[@]}"; do
+      name="@duduclaw/$dir"
+      [[ "$dir" != duduclaw ]] || name=duduclaw
+      remaining=$((deadline - SECONDS))
+      (( remaining > 0 )) || break 2
+      timeout=$(( (remaining < 15 ? remaining : 15) * 1000 ))
+      existing="$(read_npm_registry "$name" "${packed[$dir]}" "$timeout")" || return 1
+      (( SECONDS < deadline )) || break 2
+      case "$existing" in
+        identical) printf '  Verified %s@%s matches the published tarball.\n' "$name" "$VERSION" ;;
+        missing) missing+=("$dir") ;;
+        *) return 1 ;;
+      esac
+    done
+    (( ${#missing[@]} != 0 )) || return 0
+    pending=("${missing[@]}")
+    remaining=$(( (next_poll < deadline ? next_poll : deadline) - SECONDS ))
+    if (( remaining > 0 )); then sleep "$remaining"; fi
   done
-  printf '  ERROR: %s@%s is still missing after publication.\n' "$1" "$VERSION" >&2
+  printf '  ERROR: npm readback timed out for v%s (unchecked: %s).\n' "$VERSION" "${pending[*]}" >&2
   return 1
 }
 
 if [[ -n "$DUDUCLAW_RELEASE_ASSET_TAG" ]]; then
-  packages=(darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 duduclaw)
+  platforms=(darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64)
+  packages=("${platforms[@]}" duduclaw)
   declare -A packed registry
   # Verify all six packages before making any publish call. npm receives the
   # exact tarball already inspected, and cannot repack its source directory.
@@ -199,20 +214,26 @@ if [[ -n "$DUDUCLAW_RELEASE_ASSET_TAG" ]]; then
       registry[$dir]="$(read_npm_registry "$name" "${packed[$dir]}")"
     done
   fi
-  for dir in "${packages[@]}"; do
+  for dir in "${platforms[@]}"; do
     name="@duduclaw/$dir"
-    [[ "$dir" != duduclaw ]] || name=duduclaw
     if [[ "${registry[$dir]:-missing}" == identical ]]; then
       echo "  SKIP: $name@$VERSION already has the checked bytes"
       continue
     fi
     publish_pkg "$name" "${packed[$dir]}"
-    # Do not publish the wrapper until each newly published platform is visible
-    # at its exact version and matches the checked tarball.
-    if [[ -z "$DRY_RUN" ]]; then
-      wait_for_npm_readback "$name" "${packed[$dir]}"
-    fi
   done
+  # Platforms propagate concurrently; the wrapper must resolve all of them.
+  if [[ -z "$DRY_RUN" ]]; then
+    wait_for_npm_readback "${platforms[@]}"
+  fi
+  if [[ "${registry[duduclaw]:-missing}" == identical ]]; then
+    echo "  SKIP: duduclaw@$VERSION already has the checked bytes"
+  else
+    publish_pkg duduclaw "${packed[duduclaw]}"
+    if [[ -z "$DRY_RUN" ]]; then
+      wait_for_npm_readback duduclaw
+    fi
+  fi
   exit 0
 fi
 

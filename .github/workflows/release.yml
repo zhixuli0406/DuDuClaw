@@ -9,6 +9,10 @@ on:
       tag:
         description: 'Release tag (e.g. v1.8.1)'
         required: true
+      npm_only:
+        description: 'Recover npm publication for an existing verified release tag'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -23,6 +27,7 @@ jobs:
 
   build:
     needs: delivery-gate
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only == true) }}
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     env:
@@ -283,6 +288,7 @@ jobs:
   # The macOS gateway bundle (.app.zip) is signed here too.
   sign:
     needs: [build, delivery-gate]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only == true) }}
     name: Sign ${{ matrix.artifact }}
     env:
       DUDUCLAW_RELEASE_ASSET_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}
@@ -404,6 +410,7 @@ jobs:
 
   release:
     needs: [sign, delivery-gate]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only == true) }}
     env:
       DUDUCLAW_RELEASE_ASSET_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}
     runs-on: ubuntu-latest
@@ -503,6 +510,7 @@ jobs:
   # file against the pins compiled into it.
   kb-model-bundles:
     needs: [release, delivery-gate]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only == true) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -541,6 +549,10 @@ jobs:
   # Publish to npm
   npm-publish:
     needs: [release, delivery-gate]
+    if: >-
+      ${{ !cancelled() && needs.delivery-gate.result == 'success' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.npm_only == true)
+           || needs.release.result == 'success') }}
     env:
       DUDUCLAW_RELEASE_ASSET_TAG: ${{ needs.delivery-gate.outputs.asset_guard_tag }}
     runs-on: ubuntu-latest
@@ -550,6 +562,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.delivery-gate.outputs.commit }}
+
+      - name: Load the npm recovery script from the workflow revision
+        if: github.event_name == 'workflow_dispatch' && inputs.npm_only == true
+        shell: bash
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.ref }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_REF" == refs/heads/main && "$REF_PROTECTED" == true ]]
+          [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$DUDUCLAW_RELEASE_ASSET_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$DUDUCLAW_RELEASE_ASSET_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,isDraft,isPrerelease,publishedAt |
+            jq -e --arg tag "$DUDUCLAW_RELEASE_ASSET_TAG" \
+              '.tagName == $tag and .isDraft == false and .isPrerelease == false
+               and (.publishedAt | type == "string" and length > 0)' >/dev/null
+          # Keep the tag's package manifests and trust anchors.
+          git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          git checkout "$WORKFLOW_SHA" -- npm/scripts/publish.sh
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7
         with:
@@ -589,6 +623,7 @@ jobs:
   # Publish Python SDK to PyPI
   pypi-publish:
     needs: [release, delivery-gate]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only == true) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
