@@ -572,6 +572,86 @@ class CiWorkflowTests(unittest.TestCase):
         publish = workflow["jobs"]["publish"]["steps"][-1]["run"]
         self.assertIn(".url == $windows[0].url", publish)
 
+    def test_desktop_release_mutations_require_the_existing_signed_tag(self):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/desktop-release.yml").read_text(), Loader=yaml.BaseLoader
+        )
+        draft = workflow["jobs"]["release-draft"]["steps"][0]
+        publish = workflow["jobs"]["publish"]["steps"][-1]
+        verify = 'bash -euo pipefail -c "$VERIFY_RELEASE_TAG"'
+        self.assertEqual(draft["env"]["VERIFY_RELEASE_TAG"], publish["env"]["VERIFY_RELEASE_TAG"])
+        self.assertIn(verify + "\ncase ", draft["run"])
+        self.assertIn("\nverify_draft\n" + verify + '\ngh api "$endpoint" --method PATCH ', publish["run"])
+        for step, method in ((draft, "POST"), (publish, "PATCH")):
+            self.assertEqual(step["run"].count("--method " + method), 1)
+            self.assertNotIn("target_commitish", step["run"])
+            self.assertIn(".draft == true and .tag_name == $tag and .body == $marker", step["run"])
+
+        # Exercise the draft job and the final publish checks against an offline API.
+        publish_script = publish["run"]
+        verify_draft = publish_script[publish_script.index("verify_draft() {"):publish_script.index("inventory() {")]
+        publish_tail = verify_draft + "verify_draft\n" + publish_script.rsplit("\nverify_draft\n", 1)[1]
+        api = r"""
+gh() {
+  printf '%s\n' "$*" >> "$API_TRACE"
+  case "$*" in
+    *" --method POST "*) printf '%s\n' "$DRAFT_JSON" ;;
+    *" --method PATCH "*) printf '{"draft":false,"tag_name":"%s"}\n' "$RELEASE_TAG" ;;
+    *"/git/ref/tags/"*) [[ -n "$REF_JSON" ]] && printf '%s\n' "$REF_JSON" ;;
+    *"/git/tags/"*) jq -ec --arg key "$2" '.[$key]' <<<"$TAG_JSON" ;;
+    *"/releases?per_page=100") printf '[[]]\n' ;;
+    *"/releases/42") printf '%s\n' "$DRAFT_JSON" ;;
+    *) return 99 ;;
+  esac
+}
+export -f gh
+"""
+        release_tag = "desktop-v1.89.0"
+        commit = "a" * 40
+        annotation = "b" * 40
+        repo = "zhixuli0406/DuDuClaw"
+        tag_ref = f"refs/tags/{release_tag}"
+        marker = f"Desktop release candidate {commit} (workflow run 123)."
+        draft_json = dict(id=42, draft=True, tag_name=release_tag, body=marker, target_commitish="main")
+        for name, object_type, sha, tag_object, diagnostic in (
+            ("lightweight", "commit", commit, None, ""),
+            ("annotated", "tag", annotation, {"type": "commit", "sha": commit}, ""),
+            ("missing ref", "", "", None, "GET /git/ref/tags/"),
+            ("moved ref", "commit", "c" * 40, None, "does not resolve"),
+            ("malformed SHA", "commit", commit + "\n", None, "Invalid Git object SHA"),
+            ("tree", "tree", commit, None, "Unexpected Git object type"),
+            ("missing annotation", "tag", annotation, None, "GET /git/tags/"),
+            ("moved annotation", "tag", annotation, {"type": "commit", "sha": "c" * 40}, "does not resolve"),
+        ):
+            ref_json = {"ref": tag_ref, "object": {"type": object_type, "sha": sha}}
+            tags = {f"repos/{repo}/git/tags/{annotation}": {"sha": annotation, "object": tag_object}} if tag_object else {}
+            for method, script, step in (("POST", draft["run"], draft), ("PATCH", publish_tail, publish)):
+                with self.subTest(case=name, method=method), tempfile.TemporaryDirectory() as directory:
+                    trace = Path(directory) / "trace"
+                    output = Path(directory) / "output"
+                    env = dict(os.environ, GITHUB_REPOSITORY=repo, RELEASE_TAG=release_tag,
+                               RELEASE_COMMIT=commit, GITHUB_RUN_ID="123", API_TRACE=str(trace),
+                               GITHUB_OUTPUT=str(output), VERIFY_RELEASE_TAG=step["env"]["VERIFY_RELEASE_TAG"],
+                               REF_JSON=json.dumps(ref_json) if object_type else "", TAG_JSON=json.dumps(tags),
+                               DRAFT_JSON=json.dumps(draft_json),
+                               endpoint=f"repos/{repo}/releases/42", marker=marker)
+                    result = subprocess.run(["bash", "-euo", "pipefail", "-c", api + script],
+                                            env=env, capture_output=True, text=True, timeout=15)
+                    requests = trace.read_text().splitlines()
+                    mutations = [request for request in requests if f"--method {method}" in request]
+                    if diagnostic:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(diagnostic, result.stderr)
+                        self.assertFalse(mutations)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(mutations, requests[-1:])
+                        self.assertIn(f"api repos/{repo}/git/ref/tags/{release_tag}", requests[:-1])
+                        if object_type == "tag":
+                            self.assertEqual(requests[-2], f"api repos/{repo}/git/tags/{annotation}")
+                        if method == "POST":
+                            self.assertEqual(output.read_text(), "id=42\n")
+
     def test_release_toolchain_pin_is_desktop_only(self):
         workflows = {
             name: yaml.load((ROOT / f".github/workflows/{name}.yml").read_text(),
