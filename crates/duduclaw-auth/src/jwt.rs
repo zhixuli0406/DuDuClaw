@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{AccessLevel, User};
 
+/// Hard lower bound on access JWT TTL (5 minutes).
+pub const MIN_ACCESS_TTL_SECS: u64 = 5 * 60;
+/// Hard upper bound on access JWT TTL (60 minutes).
+pub const MAX_ACCESS_TTL_SECS: u64 = 60 * 60;
+/// Default access JWT TTL (30 minutes).
+pub const DEFAULT_ACCESS_TTL_SECS: u64 = 30 * 60;
+
 /// JWT configuration.
 pub struct JwtConfig {
     encoding_key: EncodingKey,
@@ -53,9 +60,21 @@ impl JwtConfig {
         Self {
             encoding_key: EncodingKey::from_secret(secret),
             decoding_key: DecodingKey::from_secret(secret),
-            access_ttl_secs: 30 * 60,    // 30 minutes (C4: reduced from 8h)
+            access_ttl_secs: DEFAULT_ACCESS_TTL_SECS,
             refresh_ttl_secs: 7 * 86400, // 7 days
         }
+    }
+
+    /// Configure the access token TTL in seconds, clamped to `5..=60` minutes
+    /// so misconfiguration can never mint unbounded or permanent access JWTs.
+    pub fn with_access_ttl_secs(mut self, secs: u64) -> Self {
+        self.set_access_ttl_secs(secs);
+        self
+    }
+
+    /// Update the access token TTL in seconds, clamped to `5..=60` minutes.
+    pub fn set_access_ttl_secs(&mut self, secs: u64) {
+        self.access_ttl_secs = secs.clamp(MIN_ACCESS_TTL_SECS, MAX_ACCESS_TTL_SECS);
     }
 
     /// Load JWT secret from `~/.duduclaw/jwt_secret`, generating a random
@@ -135,6 +154,11 @@ impl JwtConfig {
 
     /// Issue a new token pair for one login. A different login always gets
     /// a different identity, even for the same person.
+    ///
+    /// Deprecated in RM-255 WP1: callers must migrate to stateful
+    /// `duduclaw_auth::api_refresh` single-transaction issuance; WP2 restricts
+    /// this helper to `#[cfg(test)]`.
+    #[deprecated(note = "RM-255: use api_refresh single-tx issuance; restricted to #[cfg(test)] in WP2")]
     pub fn issue_session_tokens(
         &self,
         user: &User,
@@ -156,6 +180,45 @@ impl JwtConfig {
         session: Option<&str>,
     ) -> Result<String, String> {
         let now = chrono::Utc::now().timestamp() as u64;
+        let (token, _) = self.issue_access_token_in_session_at(user, agent_access, session, now)?;
+        Ok(token)
+    }
+
+    /// Issue an access token at explicit Unix timestamp `now` (seconds) and
+    /// return `(jwt, exp)`. The effective TTL is always clamped to `5..=60`
+    /// minutes.
+    pub fn issue_access_token_in_session_at(
+        &self,
+        user: &User,
+        agent_access: &[(String, AccessLevel)],
+        session: Option<&str>,
+        now: u64,
+    ) -> Result<(String, u64), String> {
+        let ttl = self
+            .access_ttl_secs
+            .clamp(MIN_ACCESS_TTL_SECS, MAX_ACCESS_TTL_SECS);
+        let exp = now
+            .checked_add(ttl)
+            .ok_or_else(|| "JWT expiration overflow".to_string())?;
+        let token = self.issue_access_token_with_bounds(user, agent_access, session, now, exp)?;
+        Ok((token, exp))
+    }
+
+    /// Issue an access token with explicit `(iat, exp)` Unix timestamps
+    /// (seconds). Used on cache-miss grace retries to preserve the exact
+    /// original `grace_access_exp` without extending access lifetime.
+    /// Fails closed if `exp <= iat` or `exp - iat > MAX_ACCESS_TTL_SECS`.
+    pub fn issue_access_token_with_bounds(
+        &self,
+        user: &User,
+        agent_access: &[(String, AccessLevel)],
+        session: Option<&str>,
+        iat: u64,
+        exp: u64,
+    ) -> Result<String, String> {
+        if exp <= iat || exp.saturating_sub(iat) > MAX_ACCESS_TTL_SECS {
+            return Err("invalid access token TTL bounds".to_string());
+        }
         let bound_agents: Vec<String> = agent_access.iter().map(|(a, _)| a.clone()).collect();
         let access_levels: HashMap<String, String> = agent_access
             .iter()
@@ -169,8 +232,8 @@ impl JwtConfig {
             role: user.role.to_string(),
             bound_agents,
             access_levels,
-            exp: now + self.access_ttl_secs,
-            iat: now,
+            exp,
+            iat,
             token_type: "access".to_string(),
             jti: session.map(str::to_owned),
         };
@@ -180,6 +243,10 @@ impl JwtConfig {
     }
 
     /// Issue a refresh token (minimal claims).
+    ///
+    /// Deprecated in RM-255 WP1: callers must use stateful `api_refresh`; WP2
+    /// restricts this helper to `#[cfg(test)]`.
+    #[deprecated(note = "RM-255: use api_refresh single-tx issuance; restricted to #[cfg(test)] in WP2")]
     pub fn issue_refresh_token(&self, user_id: &str) -> Result<String, String> {
         self.issue_refresh_token_in_session(user_id, Some(&uuid::Uuid::new_v4().to_string()), 0)
     }

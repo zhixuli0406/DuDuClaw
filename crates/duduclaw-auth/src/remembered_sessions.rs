@@ -160,13 +160,121 @@ fn authentic(key: &hmac::Key, family: &str, generation: u64, mac: &[u8]) -> bool
         format!("{family}.{generation}").as_bytes(),mac).is_ok()
 }
 
-/// Read-only session gate shared with derivative viewer tickets.
+/// Read-only session gate shared with derivative viewer tickets and all
+/// gateway authentication surfaces.
 pub fn session_valid(conn: &Connection, session: Option<&str>, user: &str, now: i64) -> Result<bool> {
-    let Some(session) = session else { return Ok(true); };
-    // Unknown IDs are legacy JWT sessions. Retention covers the seven-day
-    // login refresh lifetime and the enforced one-day socket lifetime.
-    conn.query_row("SELECT f.user_id=?2 AND f.revoked=0 AND f.expires_at>?3 AND f.epoch=u.credential_epoch AND u.status='active' FROM remembered_families f LEFT JOIN users u ON u.id=f.user_id WHERE f.id=?1",
-        params![session,user,now], |r|r.get::<_,bool>(0)).optional().map(|value|value.unwrap_or(true)).map_err(|e|e.to_string())
+    session_valid_for_token(conn, session, user, None, now)
+}
+
+/// Full session validity gate checking `remembered_families`, then
+/// `api_refresh_families` (including `exchanged` secondary guard), and failing
+/// closed after `api_refresh_cutover_at` or the 7-day + 300s legacy sunset.
+pub fn session_valid_for_token(
+    conn: &Connection,
+    session: Option<&str>,
+    user: &str,
+    issued_at: Option<u64>,
+    now: i64,
+) -> Result<bool> {
+    if now < 0 {
+        return Ok(false);
+    }
+    if let Some(sid) = session {
+        let remembered: Option<bool> = conn
+            .query_row(
+                "SELECT COALESCE(
+                     f.user_id = ?2 AND f.revoked = 0 AND f.expires_at > ?3
+                     AND f.epoch = u.credential_epoch AND u.status = 'active',
+                     0
+                 )
+                   FROM remembered_families f
+                   LEFT JOIN users u ON u.id = f.user_id
+                  WHERE f.id = ?1",
+                params![sid, user, now],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(valid) = remembered {
+            return Ok(valid);
+        }
+
+        let api_row: Option<(String, bool, i64, i64, Option<i64>, bool)> = conn
+            .query_row(
+                "SELECT f.state,
+                        f.user_id = ?2,
+                        f.idle_expires_at,
+                        f.absolute_expires_at,
+                        f.access_valid_until,
+                        COALESCE(f.credential_epoch = u.credential_epoch AND u.status = 'active', 0)
+                   FROM api_refresh_families f
+                   LEFT JOIN users u ON u.id = f.user_id
+                  WHERE f.id = ?1",
+                params![sid, user],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((state, owner_ok, idle_exp, abs_exp, access_valid_until, user_ok)) = api_row {
+            let valid = match state.as_str() {
+                "active" => owner_ok && user_ok && idle_exp > now && abs_exp > now,
+                "exchanged" => {
+                    owner_ok && user_ok && access_valid_until.is_some_and(|exp| exp > now)
+                }
+                _ => false,
+            };
+            return Ok(valid);
+        }
+    }
+
+    // Unknown or missing session id: enforce post-cutover fail-closed and global sunset.
+    let cutover_at = crate::api_refresh::read_cutover_at(conn)?;
+    if issued_at.is_some_and(|iat| i64::try_from(iat).map_or(true, |ts| ts >= cutover_at)) {
+        return Ok(false);
+    }
+    let sunset_at = cutover_at.saturating_add(crate::api_refresh::LEGACY_SUNSET_SECS);
+    if now >= sunset_at {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_family_in_tx<T>(
+    tx: &Connection,
+    remember_key: &hmac::Key,
+    user_id: &str,
+    epoch: u64,
+    login_session: &str,
+    label: &str,
+    ip: Option<&str>,
+    days: u16,
+    now: i64,
+    policy_exempt: bool,
+    issue: impl FnOnce(&User, &[(String, AccessLevel)], &str) -> Result<T>,
+) -> Result<(T, String, i64)> {
+    UserDb::create_family_in_tx_body(
+        tx,
+        remember_key,
+        user_id,
+        epoch,
+        login_session,
+        label,
+        ip,
+        days,
+        now,
+        policy_exempt,
+        issue,
+    )
 }
 
 impl UserDb {
@@ -178,7 +286,41 @@ impl UserDb {
         let _authority = self.google_authority_write()?;
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
-        let user = active(&tx, user_id, epoch, policy_exempt)?;
+        // Transition any matching active API family to `exchanged` in the same transaction.
+        tx.execute(
+            "UPDATE api_refresh_families
+                SET state = 'exchanged',
+                    access_valid_until = COALESCE(access_valid_until, ?2)
+              WHERE id = ?1 AND user_id = ?3 AND state = 'active'",
+            params![login_session, now.saturating_add(crate::jwt::DEFAULT_ACCESS_TTL_SECS as i64), user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        let outcome = create_family_in_tx(
+            &tx,
+            &self.remember_key,
+            user_id,
+            epoch,
+            login_session,
+            label,
+            ip,
+            days,
+            now,
+            policy_exempt,
+            issue,
+        )?;
+        tx.commit().map_err(|e|e.to_string())?;
+        self.api_refresh_cache.evict_family(login_session);
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_family_in_tx_body<T>(
+        tx: &Connection, remember_key: &hmac::Key, user_id: &str, epoch: u64, login_session: &str,
+        label: &str, ip: Option<&str>, days: u16, now: i64, policy_exempt: bool,
+        issue: impl FnOnce(&User, &[(String, AccessLevel)], &str) -> Result<T>,
+    ) -> Result<(T, String, i64)> {
+        if uuid::Uuid::parse_str(login_session).is_err() || !(1..=365).contains(&days) || now < 0 { return Err(DENIED.into()); }
+        let user = active(tx, user_id, epoch, policy_exempt)?;
         tx.execute("DELETE FROM remembered_tokens WHERE family IN (SELECT id FROM remembered_families WHERE expires_at<=?1)", [now - 7*86400]).map_err(|e|e.to_string())?;
         tx.execute("DELETE FROM remembered_families WHERE expires_at<=?1", [now - 7*86400]).map_err(|e|e.to_string())?;
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM remembered_families WHERE user_id=?1 AND revoked=0 AND expires_at>?2", params![user_id,now], |r|r.get(0)).map_err(|e|e.to_string())?;
@@ -187,14 +329,13 @@ impl UserDb {
         if count >= 20 { return Err("已達登入裝置上限，請先登出其他裝置。".into()); }
         // Keep the authenticated session identity so its existing WebSocket is also revocable.
         let family = login_session.to_owned();
-        let secret = credential(&self.remember_key,&family,0);
-        let expires = now.checked_add(i64::from(days.min(policy::days(&tx)))*86400).ok_or(DENIED)?;
+        let secret = credential(remember_key,&family,0);
+        let expires = now.checked_add(i64::from(days.min(policy::days(tx)))*86400).ok_or(DENIED)?;
         tx.execute("INSERT INTO remembered_families(id,user_id,epoch,label,created_at,last_used_at,expires_at,ip,login_session) VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8)",
             params![family,user_id,epoch,duduclaw_core::truncate_chars(label,160),now,expires,ip,login_session]).map_err(|e|e.to_string())?;
         tx.execute("INSERT INTO remembered_tokens(hash,family) VALUES(?1,?2)", params![hash(&secret), family]).map_err(|e|e.to_string())?;
-        let result = issue(&user, &access(&tx,user_id)?, &family)?;
-        audit(&tx,user_id,"session.remembered",&family)?;
-        tx.commit().map_err(|e|e.to_string())?;
+        let result = issue(&user, &access(tx,user_id)?, &family)?;
+        audit(tx,user_id,"session.remembered",&family)?;
         Ok((result,secret,expires))
     }
 
@@ -239,6 +380,18 @@ impl UserDb {
     pub fn remember_session_valid(&self, session: Option<&str>, user: &str, now: i64) -> Result<bool> {
         session_valid(&self.conn(), session, user, now)
     }
+
+    /// Check session validity with explicit access-JWT `iat` so post-cutover
+    /// tokens without a live family row fail closed immediately.
+    pub fn remember_session_valid_for_token(
+        &self,
+        session: Option<&str>,
+        user: &str,
+        issued_at: Option<u64>,
+        now: i64,
+    ) -> Result<bool> {
+        session_valid_for_token(&self.conn(), session, user, issued_at, now)
+    }
     pub fn remember_devices(&self,user: &str, now:i64)->Result<Vec<Device>> {
         let conn=self.conn();
         let mut statement=conn.prepare("SELECT id,label,created_at,last_used_at,expires_at,ip FROM remembered_families WHERE user_id=?1 AND revoked=0 AND expires_at>?2 ORDER BY last_used_at DESC").map_err(|e|e.to_string())?;
@@ -255,7 +408,13 @@ impl UserDb {
             crate::user_row::bump_acl_generation(&tx).map_err(|e|e.to_string())?;
         }
         audit(&tx,user,"session.revoked",family.unwrap_or("all"))?;
-        tx.commit().map_err(|e|e.to_string())
+        tx.commit().map_err(|e|e.to_string())?;
+        if let Some(fid) = family {
+            self.api_refresh_cache.evict_family(fid);
+        } else {
+            self.api_refresh_cache.evict_user(user);
+        }
+        Ok(())
     }
     pub fn remember_logout(&self,secret:&str)->Result<()> {
         let (family,generation,mac) = parts(secret)?;

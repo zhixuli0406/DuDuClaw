@@ -71,7 +71,7 @@ fn clean_department(d: Option<&str>) -> Option<&str> {
     d.map(str::trim).filter(|d| !d.is_empty())
 }
 
-fn apply_update(
+pub(crate) fn apply_update(
     tx: &Connection,
     user_id: &str,
     update: &UserUpdate<'_>,

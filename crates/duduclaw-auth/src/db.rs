@@ -21,6 +21,8 @@ pub struct UserDb {
     pub(crate) home: Option<std::path::PathBuf>,
     pool: Vec<Mutex<Connection>>,
     pub(crate) remember_key: ring::hmac::Key,
+    pub(crate) api_refresh_key: ring::hmac::Key,
+    pub(crate) api_refresh_cache: crate::api_refresh::GraceAccessCache,
 }
 
 /// Exact repair preview; confirmation must match the current candidates.
@@ -233,7 +235,21 @@ impl UserDb {
             pool.push(Mutex::new(conn));
         }
         let remember_key = crate::remembered_sessions::load_key(db_path, &pool[0].lock().unwrap())?;
-        let db = Self { pool, remember_key, home, authority_home: (db_path != Path::new(":memory:")).then(|| db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned()) };
+        let api_refresh_key = crate::api_refresh::load_key(db_path, &pool[0].lock().unwrap())?;
+        let db = Self {
+            pool,
+            remember_key,
+            api_refresh_key,
+            api_refresh_cache: crate::api_refresh::GraceAccessCache::new(),
+            home,
+            authority_home: (db_path != Path::new(":memory:")).then(|| {
+                db_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."))
+                    .to_owned()
+            }),
+        };
         db.init_tables(enforced)?;
         if let Some(admission) = &admission {
             // Backfill only adds assignments: it cannot increase seats. Still
@@ -271,9 +287,40 @@ impl UserDb {
         conn.busy_timeout(READ_ONLY_BUSY_TIMEOUT)
             .map_err(|e| format!("failed to set busy timeout: {e}"))?;
         let mut key = [0u8; 32];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key)
+        let mut api_key = [0u8; 32];
+        let rng = ring::rand::SystemRandom::new();
+        ring::rand::SecureRandom::fill(&rng, &mut key)
             .map_err(|_| "failed to create an ephemeral key".to_string())?;
-        Ok(Self { home: db_path.parent().map(Path::to_path_buf), authority_home: (db_path != Path::new(":memory:")).then(|| db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned()), pool: vec![Mutex::new(conn)], remember_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key) })
+        ring::rand::SecureRandom::fill(&rng, &mut api_key)
+            .map_err(|_| "failed to create an ephemeral api refresh key".to_string())?;
+        let remember_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+        let api_refresh_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &api_key);
+        zeroize::Zeroize::zeroize(&mut key);
+        zeroize::Zeroize::zeroize(&mut api_key);
+        Ok(Self {
+            home: db_path.parent().map(Path::to_path_buf),
+            authority_home: (db_path != Path::new(":memory:")).then(|| {
+                db_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."))
+                    .to_owned()
+            }),
+            pool: vec![Mutex::new(conn)],
+            remember_key,
+            api_refresh_key,
+            api_refresh_cache: crate::api_refresh::GraceAccessCache::new(),
+        })
+    }
+
+    /// Test-only constructor backed by a single pooled connection (`pool.len() == 1`)
+    /// so unit tests can prove single-transaction issuance and handover paths
+    /// never re-enter `UserDb::conn()` (P2-R9 deadlock regression guard).
+    #[cfg(test)]
+    pub(crate) fn new_single_connection_for_test(db_path: &Path) -> Result<Self, String> {
+        let mut db = Self::new(db_path)?;
+        db.pool.truncate(1);
+        Ok(db)
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -393,6 +440,7 @@ impl UserDb {
         crate::user_invites::migrate(&conn)?;
         crate::status_tokens::migrate(&conn)?;
         crate::member_keys::migrate(&conn)?;
+        crate::api_refresh::migrate(self, &conn)?;
         crate::skill_trust::migrate(&conn)?;
         crate::chat_link::migrate(&conn)?;
         crate::odoo_credentials::migrate(&conn)?;
