@@ -12,4 +12,5 @@ export * from './preflightReuse';
 export * from './zeroExposureCapture';
 export * from './gatewayTransport';
 export * from './cdpDriver';
+export * from './tauriHeadedLauncher';
 export * from './stateMachine';

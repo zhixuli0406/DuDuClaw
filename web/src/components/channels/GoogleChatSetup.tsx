@@ -3,6 +3,7 @@ import { useIntl } from 'react-intl';
 import { Button, Input } from '@/components/mds';
 import { api } from '@/lib/api';
 import { parseTomlSubset } from '@/lib/config-toml';
+import { validateGcpProjectId } from '@/lib/google-onboarding';
 import { toast, formatError } from '@/lib/toast';
 
 export type GoogleChatConnection = 'http' | 'pubsub';
@@ -13,8 +14,18 @@ export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
 }
 
-export function bootstrapCommand(connection: GoogleChatConnection, endpoint: string, agentId?: string): string {
+export function bootstrapCommand(
+  connection: GoogleChatConnection,
+  endpoint: string,
+  agentId?: string,
+  projectId?: string | null,
+): string {
+  const safeProjectId =
+    typeof projectId === 'string' && validateGcpProjectId(projectId)
+      ? projectId.trim()
+      : '';
   return `duduclaw channels googlechat bootstrap --connection ${connection}`
+    + (safeProjectId ? ` --project-id ${shellQuote(safeProjectId)}` : '')
     + (connection === 'http' ? ` --endpoint-url ${shellQuote(endpoint || 'https://YOUR-PUBLIC-HOST/webhook/googlechat')}` : '')
     + (agentId ? ` --agent ${shellQuote(agentId)}` : '');
 }
@@ -43,6 +54,14 @@ export function GoogleChatSetup({ connection, onConnectionChange, subscription, 
   const [storedProject, setStoredProject] = useState('');
   const [email, setEmail] = useState('');
   const [loading, setLoading] = useState(false);
+  const safeSharedProjectId =
+    typeof projectId === 'string' && validateGcpProjectId(projectId)
+      ? projectId.trim()
+      : '';
+  const [reuseSharedProject, setReuseSharedProject] = useState(Boolean(safeSharedProjectId));
+  useEffect(() => {
+    setReuseSharedProject(Boolean(safeSharedProjectId));
+  }, [safeSharedProjectId]);
   const path = agentId ? `/webhook/googlechat/agents/${encodeURIComponent(agentId)}` : '/webhook/googlechat';
   const load = async () => {
     setLoading(true);
@@ -71,7 +90,13 @@ export function GoogleChatSetup({ connection, onConnectionChange, subscription, 
   // subscriptions may point elsewhere; never invent their topic from the project.
   const topic = /^projects\/[^/]+\/subscriptions\/duduclaw-chat-events-sub$/.test(subscription)
     ? `projects/${subscriptionProject}/topics/duduclaw-chat-events` : '';
-  const command = bootstrapCommand(connection, endpoint || `https://YOUR-PUBLIC-HOST${path}`, agentId);
+  const effectiveSharedProjectId = reuseSharedProject && safeSharedProjectId ? safeSharedProjectId : '';
+  const command = bootstrapCommand(
+    connection,
+    endpoint || `https://YOUR-PUBLIC-HOST${path}`,
+    agentId,
+    effectiveSharedProjectId || undefined,
+  );
   const copy = async (value: string) => {
     try { await navigator.clipboard.writeText(value); toast.success(t('copied')); }
     catch { toast.error(t('copyFailed')); }
@@ -91,6 +116,35 @@ export function GoogleChatSetup({ connection, onConnectionChange, subscription, 
   ].join('\n');
   return <div className="space-y-3 rounded-lg border border-border p-3">
     <p className="text-sm font-medium">{t('title')}</p>
+    {safeSharedProjectId && (
+      <div
+        data-testid="googlechat-shared-project-banner"
+        className="space-y-2 rounded-lg border border-brand/30 bg-brand/5 p-3 text-xs"
+      >
+        <p className="font-medium text-foreground">
+          {intl.formatMessage({ id: 'googlechat.setup.sharedProjectTitle' }, { projectId: safeSharedProjectId })}
+        </p>
+        <p className="text-muted-foreground">{t('sharedProjectHint')}</p>
+        <label className="flex items-center gap-2 text-xs text-foreground">
+          <input
+            type="checkbox"
+            checked={reuseSharedProject}
+            onChange={(e) => setReuseSharedProject(e.target.checked)}
+          />
+          {t('reuseSharedProjectToggle')}
+        </label>
+        {effectiveSharedProjectId && (
+          <a
+            className="inline-block font-medium text-brand underline"
+            target="_blank"
+            rel="noreferrer"
+            href={`https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${encodeURIComponent(effectiveSharedProjectId)}&hl=en`}
+          >
+            {t('openSharedChatConfig')}
+          </a>
+        )}
+      </div>
+    )}
     <label className="block space-y-1 text-sm">
       <span>{t('connection')}</span>
       <select className="block w-full rounded-md border border-border bg-background p-2" value={connection} onChange={e => onConnectionChange(e.target.value as GoogleChatConnection)}>

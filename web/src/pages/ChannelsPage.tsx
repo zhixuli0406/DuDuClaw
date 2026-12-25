@@ -27,6 +27,7 @@ import { GroupContextSettings } from '@/components/channels/GroupContextSettings
 import { RouteUpgradePreview } from '@/components/channels/RouteUpgradePreview';
 import { WebChatWidgetCard } from '@/components/channels/WebChatWidgetCard';
 import { AddChannelDialog, CHANNEL_TYPES, DialogField } from '@/components/channels/AddChannelDialog';
+import { validateGcpProjectId } from '@/lib/google-onboarding';
 import {
   Button,
   Card,
@@ -172,16 +173,27 @@ export function ChannelsPage() {
   /** Set when `channels.status` threw — keeps a failed load out of the empty state. */
   const [loadError, setLoadError] = useState<unknown>(null);
   const [showAddDialog, setShowAddDialog] = useState(false);
+  const [addInitialType, setAddInitialType] = useState<string | undefined>(undefined);
+  const [addInitialProjectId, setAddInitialProjectId] = useState<string | undefined>(undefined);
   const [showBindDialog, setShowBindDialog] = useState(false);
   const [showLineQr, setShowLineQr] = useState(false);
 
-  // WP1.2 First-Win deep link: /manage/channels?lineQr=1 opens the LINE QR
-  // dialog directly — used by onboarding hand-offs and docs.
+  // WP1.2 First-Win deep link (?lineQr=1) & RM-247 WP4 Enterprise Google Chat
+  // shared GCP project handoff (?channel=googlechat&projectId=<locked_id>).
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).get('lineQr') === '1') {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('lineQr') === '1') {
       setShowLineQr(true);
     }
-  }, []);
+    if (role === 'admin' && params.get('channel') === 'googlechat') {
+      const candidateProject = params.get('projectId')?.trim() ?? '';
+      setAddInitialType('googlechat');
+      setAddInitialProjectId(
+        validateGcpProjectId(candidateProject) ? candidateProject : undefined,
+      );
+      setShowAddDialog(true);
+    }
+  }, [role]);
   const [editChannel, setEditChannel] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<string | null>(null);
   // W2-2 (E1/E2) — 行為 + 存取 detail dialog, keyed by channel row name
@@ -381,7 +393,13 @@ export function ChannelsPage() {
       {/* Add Channel Dialog */}
       <AddChannelDialog
         open={showAddDialog}
-        onClose={() => setShowAddDialog(false)}
+        initialType={addInitialType}
+        initialProjectId={addInitialProjectId}
+        onClose={() => {
+          setShowAddDialog(false);
+          setAddInitialType(undefined);
+          setAddInitialProjectId(undefined);
+        }}
         onCreated={(createdType) => {
           fetchChannels();
           if (createdType === 'line') setShowLineQr(true);

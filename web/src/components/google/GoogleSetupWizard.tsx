@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
+import { useNavigate } from 'react-router';
 import {
   Hand,
   AlertTriangle,
@@ -23,6 +24,7 @@ import {
   type GoogleConnectionStageInfo,
   type GoogleExistingAppInfo,
   type OnboardingEntryMode,
+  type RedirectUriPlan,
 } from '@/lib/google-onboarding';
 import {
   tauriDesktopOnboardingDriver,
@@ -38,6 +40,7 @@ import {
 import type { BuilderState, GatewayTransport } from '@/lib/google-auto-builder';
 import { formatError } from '@/lib/toast';
 import { useAuthStore } from '@/stores/auth-store';
+import { useSystemStore } from '@/stores/system-store';
 import {
   Button,
   Checkbox,
@@ -52,6 +55,7 @@ import { GoogleSetupEntryCards } from './GoogleSetupEntryCards';
 import { GoogleDesktopAutoPanel } from './GoogleDesktopAutoPanel';
 import { GoogleExternalStepper } from './GoogleExternalStepper';
 import { GoogleConnectCard } from './GoogleConnectCard';
+import { GoogleEnterpriseHandoffCard } from './GoogleEnterpriseHandoffCard';
 import type { ImportedGoogleClientResult } from './GoogleClientJsonDropzone';
 
 export const GOOGLE_SETUP_STORAGE = 'duduclaw.google-setup.v1';
@@ -176,9 +180,11 @@ export function GoogleSetupWizard({
   gatewayTransport,
 }: GoogleSetupWizardProps) {
   const intl = useIntl();
+  const navigate = useNavigate();
   const t = (key: string) => intl.formatMessage({ id: `google.wizard.${key}` });
   const tm = (id: string, values?: Record<string, string | number>) => intl.formatMessage({ id }, values);
   const admin = useAuthStore((s) => s.user?.role === 'admin');
+  const systemEdition = useSystemStore((s) => s.status?.edition_profile);
   const guideLocale = intl.locale.startsWith('zh') ? 'zh-TW/' : intl.locale.startsWith('ja') ? 'ja-JP/' : '';
 
   const effectiveDesktopDriver = useMemo<GoogleDesktopOnboardingDriver>(() => {
@@ -208,6 +214,10 @@ export function GoogleSetupWizard({
   const [connection, setConnection] = useState<GoogleConnectionStageInfo>(EMPTY_CONNECTION);
   const [revocationLocked, setRevocationLocked] = useState(false);
   const [allowInstalledClient, setAllowInstalledClient] = useState(false);
+  const [inspectedEdition, setInspectedEdition] = useState<'personal' | 'enterprise' | null>(null);
+  const [redirectUriPlan, setRedirectUriPlan] = useState<RedirectUriPlan | null>(null);
+  const [importedRedirectUris, setImportedRedirectUris] = useState<string[]>([]);
+  const [enterpriseMemberCount, setEnterpriseMemberCount] = useState(0);
 
   // Desktop environment & WP3 native driver state (strictly non-secret)
   const isDesktop = isTauriDesktop();
@@ -260,6 +270,9 @@ export function GoogleSetupWizard({
 
     setRedirectUri('');
     setAllowInstalledClient(false);
+    setRedirectUriPlan(null);
+    setInspectedEdition(null);
+    setEnterpriseMemberCount(0);
 
     const isRpcMethodMissing = (err: unknown): boolean => {
       if (!err || typeof err !== 'object') return false;
@@ -313,10 +326,16 @@ export function GoogleSetupWizard({
       if (!active) return;
       const locked = isRevocationLocked(inspected);
       setRevocationLocked(locked);
+      setInspectedEdition(inspected.edition);
+      setRedirectUriPlan(inspected.redirect_uris);
+      setEnterpriseMemberCount(inspected.connection_status.enterprise_personal_connection_count ?? 0);
       setRedirectUri(extractHomeRedirectUri(inspected));
       setExistingApp(deriveExistingAppFromInspect(inspected));
       setConnection(deriveConnectionStageFromInspect(inspected));
       setAllowInstalledClient(isInstalledJsonAllowedForInspect(inspected));
+      if (inspected.state?.imported_redirect_uris?.length) {
+        setImportedRedirectUris(inspected.state.imported_redirect_uris);
+      }
       if (inspected.state) {
         const saved = inspected.state;
         const mappedKind = fromWp1AccountType(saved.account_type);
@@ -617,6 +636,9 @@ export function GoogleSetupWizard({
       redirect_uris_complete: result.missingRedirectUris.length === 0,
       missing_redirect_uris: result.missingRedirectUris,
     });
+    if (result.missingRedirectUris.length === 0 && redirectUri) {
+      setImportedRedirectUris([]);
+    }
     if (result.projectId && !progress.lockedProjectId) {
       setProgress((p) => ({ ...p, lockedProjectId: result.projectId!, step: 2 }));
     } else {
@@ -730,7 +752,27 @@ export function GoogleSetupWizard({
 
   if (!admin) return null;
 
+  const effectiveEdition: 'personal' | 'enterprise' =
+    inspectedEdition ?? (systemEdition === 'enterprise' ? 'enterprise' : 'personal');
   const verified = progress.path === 'bridge' ? bridgeVerified : directVerified;
+
+  const handleOpenGoogleChatHandoff = (handoffPath: string) => {
+    close();
+    navigate(handoffPath);
+  };
+
+  const handleOpenMemberConnectionsHandoff = () => {
+    close();
+    navigate('/me/connections');
+  };
+
+  const handleOpenGoogleSigninHandoff = () => {
+    close();
+    const target = document.getElementById('google-signin-admin');
+    if (target && typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
 
   const close = () => {
     ephemeralCredentialsRef.current = null;
@@ -965,6 +1007,25 @@ export function GoogleSetupWizard({
                   }}
                   onConfigureApp={() => setProgress((p) => ({ ...p, entryMode: 'external_stepper', step: 1 }))}
                 />
+
+                {effectiveEdition === 'enterprise' && existingApp.available && (
+                  <GoogleEnterpriseHandoffCard
+                    edition={effectiveEdition}
+                    isAdmin={admin}
+                    lockedProjectId={progress.lockedProjectId}
+                    authUser={progress.accountEmail}
+                    existingApp={existingApp}
+                    connection={connection}
+                    enterprisePersonalConnectionCount={enterpriseMemberCount}
+                    redirectUriPlan={redirectUriPlan}
+                    homeRedirectUri={redirectUri}
+                    importedRedirectUris={importedRedirectUris}
+                    revocationLocked={revocationLocked}
+                    onOpenGoogleChatSetup={(handoffPath) => handleOpenGoogleChatHandoff(handoffPath)}
+                    onOpenMemberConnections={handleOpenMemberConnectionsHandoff}
+                    onOpenGoogleSigninSettings={handleOpenGoogleSigninHandoff}
+                  />
+                )}
               </>
             ) : (
               <GoogleCredentialPaths
@@ -1011,11 +1072,31 @@ export function GoogleSetupWizard({
 
         {/* Step 5: Done */}
         {progress.step === 5 && (
-          <div className="space-y-2 text-sm">
-            <p>{t('finished')}</p>
-            {partial && <p>{t('partial')}</p>}
-            {account && <p>{t('account')}: {account}</p>}
-            <GoogleServiceResults probes={probes} />
+          <div className="space-y-4 text-sm">
+            <div className="space-y-2">
+              <p>{t('finished')}</p>
+              {partial && <p>{t('partial')}</p>}
+              {account && <p>{t('account')}: {account}</p>}
+              <GoogleServiceResults probes={probes} />
+            </div>
+            {effectiveEdition === 'enterprise' && isOAuth && (
+              <GoogleEnterpriseHandoffCard
+                edition={effectiveEdition}
+                isAdmin={admin}
+                lockedProjectId={progress.lockedProjectId}
+                authUser={progress.accountEmail}
+                existingApp={existingApp}
+                connection={connection}
+                enterprisePersonalConnectionCount={enterpriseMemberCount}
+                redirectUriPlan={redirectUriPlan}
+                homeRedirectUri={redirectUri}
+                importedRedirectUris={importedRedirectUris}
+                revocationLocked={revocationLocked}
+                onOpenGoogleChatSetup={(handoffPath) => handleOpenGoogleChatHandoff(handoffPath)}
+                onOpenMemberConnections={handleOpenMemberConnectionsHandoff}
+                onOpenGoogleSigninSettings={handleOpenGoogleSigninHandoff}
+              />
+            )}
           </div>
         )}
 

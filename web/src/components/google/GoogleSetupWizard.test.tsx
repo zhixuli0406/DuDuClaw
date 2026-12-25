@@ -495,4 +495,147 @@ describe('Google setup wizard — security and verification invariants', () => {
     expect(screen.getByRole('button', { name: /Copy all 3 URIs/i })).toBeDisabled();
     expect(screen.queryByText('http://localhost:3000/api/mcp/oauth/callback')).not.toBeInTheDocument();
   });
+
+  it('shows the Enterprise Shared GCP Project Handoff Card in Enterprise mode after app setup and hides it in Personal mode', async () => {
+    vi.mocked(googleOnboardingApi.inspect).mockResolvedValue({
+      edition: 'enterprise',
+      resumable: true,
+      state: {
+        schema_version: 1,
+        session_id: 'sess-ent',
+        mode: 'external',
+        step: 'connect',
+        account_type: 'workspace_internal',
+        target_email: 'admin@corp.example',
+        provisional_project_id: 'corp-shared-482913',
+        locked_project_id: 'corp-shared-482913',
+        project_id_locked_at: '2026-12-25T00:00:00Z',
+        reuse_existing_app: false,
+        include_chat_api: true,
+        include_meet_api: false,
+        publish_mode: 'production',
+        imported_client_type: 'web',
+        imported_redirect_uris: [
+          'https://claw.corp.example/api/mcp/oauth/callback',
+          'https://claw.corp.example/api/me/google/callback',
+          'https://claw.corp.example/api/login/google/callback',
+        ],
+        awaiting_human_action: null,
+        step_failures: {},
+        last_diagnostic_code: null,
+        created_at: '2026-12-25T00:00:00Z',
+        updated_at: '2026-12-25T00:00:00Z',
+      },
+      preflight: {
+        has_existing_app: true,
+        existing_app_usable: true,
+        existing_app_client_id: 'corp-app.apps.googleusercontent.com',
+        existing_app_secret_masked: '••••1234',
+        existing_app_redirect_uris_complete: true,
+        missing_required_redirect_uris: [],
+        missing_recommended_redirect_uris: [],
+        can_reuse_existing_app: true,
+        recommended_path: 'complete_connect',
+      },
+      client_status: {
+        configured: true,
+        has_secret: true,
+        client_id: 'corp-app.apps.googleusercontent.com',
+        client_secret_masked: '••••1234',
+        client_type: 'web',
+        redirect_uri: 'https://claw.corp.example/api/mcp/oauth/callback',
+      },
+      connection_status: {
+        connected: false,
+        home_connected: false,
+        home_needs_reconnect: false,
+        home_testing_warning: false,
+        home_error_code: null,
+        home_connected_at: null,
+        integration_enabled: true,
+        selected_credential_path: 'oauth',
+        connected_account_count: 0,
+        connected_accounts: [],
+        enterprise_personal_connection_count: 2,
+        revoke_uncertain_locked: false,
+      },
+      redirect_uris: {
+        edition: 'enterprise',
+        base_url: 'https://claw.corp.example',
+        using_public_url: true,
+        public_url_error: null,
+        all: [
+          {
+            kind: 'home',
+            path: '/api/mcp/oauth/callback',
+            uri: 'https://claw.corp.example/api/mcp/oauth/callback',
+            required_now: true,
+            recommended_register_now: true,
+          },
+          {
+            kind: 'personal',
+            path: '/api/me/google/callback',
+            uri: 'https://claw.corp.example/api/me/google/callback',
+            required_now: true,
+            recommended_register_now: true,
+          },
+          {
+            kind: 'signin',
+            path: '/api/login/google/callback',
+            uri: 'https://claw.corp.example/api/login/google/callback',
+            required_now: false,
+            recommended_register_now: true,
+          },
+        ],
+        required: [
+          'https://claw.corp.example/api/mcp/oauth/callback',
+          'https://claw.corp.example/api/me/google/callback',
+        ],
+        recommended: ['https://claw.corp.example/api/login/google/callback'],
+      },
+      step_urls: {
+        project_create: 'https://console.cloud.google.com/projectcreate?hl=en',
+        enable_apis: null,
+        branding: null,
+        audience: null,
+        scopes: null,
+        clients: null,
+        client_create: null,
+        enabled_api_ids: [],
+        required_scopes: [],
+      },
+      recovery: {
+        two_strike_handoff_recommended: false,
+        handoff_target_mode: null,
+        active_blockers: [],
+      },
+    });
+
+    sessionStorage.setItem(
+      GOOGLE_SETUP_STORAGE,
+      JSON.stringify({
+        path: 'internal',
+        entryMode: 'external_stepper',
+        step: 2,
+        testing: false,
+        lockedProjectId: 'corp-shared-482913',
+      }),
+    );
+
+    renderWizard();
+
+    const handoffCard = await screen.findByTestId('google-enterprise-handoff-card');
+    expect(handoffCard).toBeInTheDocument();
+    expect(screen.getByTestId('enterprise-locked-project-id')).toHaveTextContent(
+      'corp-shared-482913',
+    );
+    expect(screen.getByTestId('enterprise-status-company-credentials')).toHaveTextContent('Ready');
+    expect(screen.getByTestId('enterprise-status-member-auth')).toHaveTextContent(
+      '2 members authorized',
+    );
+    expect(screen.getByTestId('enterprise-redirect-uris-status')).toHaveTextContent(
+      '3 / 3 verified',
+    );
+    expect(screen.getByTestId('enterprise-handoff-googlechat-btn')).toBeInTheDocument();
+  });
 });

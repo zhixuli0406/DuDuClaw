@@ -109,6 +109,11 @@ export function MyConnectionsPage() {
         <p className="text-sm">{t('myConnections.services')}: {['gmail','calendar','drive','spreadsheets','documents','presentations','forms','tasks','chat'].filter(service=>status.connection!.local_purposes?.includes(service === 'drive' ? 'drive_tools' : service === 'chat' ? 'chat_read' : 'base') && status.connection!.granted_scopes.some(scope=>service === 'drive' ? ['https://www.googleapis.com/auth/drive.readonly','https://www.googleapis.com/auth/drive'].includes(scope) : scope.includes(service))).map(service=>t(`myConnections.service.${service}`)).join('、') || t('myConnections.noServices')}</p>
       </>}
       {!status.client_configured && <p>{t('myConnections.noClient')}</p>}
+      {status.client_configured && !status.connection && (
+        <p role="status" data-testid="my-connections-company-app-ready" className="rounded-lg border border-brand/30 bg-brand/5 p-3 text-xs text-foreground">
+          {t('myConnections.companyAppReady')}
+        </p>
+      )}
       {!status.integration_enabled && <p className="text-sm text-warning">{t('myConnections.integrationOff')}</p>}
       {status.requires_login && <p className="text-sm text-warning">{t('myConnections.loginAgain')}</p>}
       <p className="text-xs text-muted-foreground">{t('myConnections.testing')}</p>

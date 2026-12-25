@@ -64,4 +64,47 @@ describe('Google Chat setup', () => {
     },
   );
 
+  it('reuses a valid handed-off shared GCP Project ID in bootstrap command and allows toggling off', async () => {
+    mockRpc({ 'system.config': () => ({ config: '[dashboard]\npublic_url = "https://public.example"' }) });
+    const user = userEvent.setup();
+    renderWithProviders(
+      <GoogleChatSetup
+        connection="http"
+        onConnectionChange={vi.fn()}
+        subscription=""
+        onSubscriptionChange={vi.fn()}
+        projectId="corp-shared-482913"
+      />,
+    );
+
+    const banner = await screen.findByTestId('googlechat-shared-project-banner');
+    expect(banner).toHaveTextContent('corp-shared-482913');
+    expect(screen.getByText(/--project-id 'corp-shared-482913'/)).toBeInTheDocument();
+    expect(
+      screen.getByRole('link', { name: /Open Google Chat API configuration in this project/i }),
+    ).toHaveAttribute(
+      'href',
+      'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=corp-shared-482913&hl=en',
+    );
+
+    await user.click(screen.getByRole('checkbox', { name: /Reuse this shared Project ID/i }));
+    expect(screen.queryByText(/--project-id 'corp-shared-482913'/)).not.toBeInTheDocument();
+  });
+
+  it('fails closed and ignores invalid shared GCP Project IDs', () => {
+    expect(
+      bootstrapCommand('http', 'https://chat.example/webhook/googlechat', undefined, "bad';rm -rf /"),
+    ).not.toContain('--project-id');
+    mockRpc({ 'system.config': () => ({ config: '' }) });
+    renderWithProviders(
+      <GoogleChatSetup
+        connection="http"
+        onConnectionChange={vi.fn()}
+        subscription=""
+        onSubscriptionChange={vi.fn()}
+        projectId="../evil"
+      />,
+    );
+    expect(screen.queryByTestId('googlechat-shared-project-banner')).not.toBeInTheDocument();
+  });
 });
