@@ -126,6 +126,127 @@ class Str01RedirectPolicyGuardTests(unittest.TestCase):
             )
             self.assertEqual(guard.check_str_01(root), [])
 
+    def test_blocks_wildcard_module_alias_nested_groups_and_multiline_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_tree(
+                root,
+                {
+                    "crates/duduclaw-gateway/src/wildcard.rs": (
+                        "use reqwest::redirect::*;\n"
+                        "pub fn f() {\n"
+                        "    let _a = Policy::custom(|a| a.follow());\n"
+                        "    let _b = Policy::limited(5);\n"
+                        "}\n"
+                    ),
+                    "crates/duduclaw-gateway/src/mod_alias.rs": (
+                        "use reqwest::redirect as r;\n"
+                        "pub fn g() {\n"
+                        "    let _a = r::Policy::custom(|a| a.follow());\n"
+                        "    let _b = r::Policy::limited(2);\n"
+                        "}\n"
+                    ),
+                    "crates/duduclaw-gateway/src/nested_group.rs": (
+                        "use reqwest::{\n"
+                        "    Client,\n"
+                        "    redirect::{self as redir, *},\n"
+                        "};\n"
+                        "pub fn h() {\n"
+                        "    let _ = Client::builder()\n"
+                        "        .redirect(redir::Policy::\n"
+                        "            custom(|a| a.follow()));\n"
+                        "    let _ = Policy::limited(4);\n"
+                        "}\n"
+                    ),
+                    "crates/duduclaw-gateway/src/crate_and_type_alias.rs": (
+                        "use reqwest as http;\n"
+                        "use http::redirect as hr;\n"
+                        "type MyPolicy = hr::Policy;\n"
+                        "pub fn k() {\n"
+                        "    let _ = MyPolicy::limited(3);\n"
+                        "}\n"
+                    ),
+                },
+            )
+            violations = guard.check_str_01(root)
+            self.assertEqual(
+                [(v.path, v.line) for v in violations],
+                [
+                    ("crates/duduclaw-gateway/src/crate_and_type_alias.rs", 5),
+                    ("crates/duduclaw-gateway/src/mod_alias.rs", 3),
+                    ("crates/duduclaw-gateway/src/mod_alias.rs", 4),
+                    ("crates/duduclaw-gateway/src/nested_group.rs", 7),
+                    ("crates/duduclaw-gateway/src/nested_group.rs", 9),
+                    ("crates/duduclaw-gateway/src/wildcard.rs", 3),
+                    ("crates/duduclaw-gateway/src/wildcard.rs", 4),
+                ],
+            )
+
+    def test_cfg_test_fields_params_initializers_and_arms_do_not_blind_production_code(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_tree(
+                root,
+                {
+                    "crates/duduclaw-gateway/src/field_and_param.rs": (
+                        "pub struct Client {\n"
+                        "    #[cfg(test)]\n"
+                        "    pub mock: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,\n"
+                        "    #[cfg(test)]\n"
+                        "    last_no_comma: bool\n"
+                        "}\n"
+                        "pub fn init(#[cfg(test)] mut hook: impl FnMut(usize)) -> Client {\n"
+                        "    #[cfg(test)]\n"
+                        "    hook(1);\n"
+                        "    let c = Client {\n"
+                        "        #[cfg(test)]\n"
+                        "        mock: std::sync::Mutex::new(None),\n"
+                        "        #[cfg(test)]\n"
+                        "        last_no_comma: false\n"
+                        "    };\n"
+                        "    match 1 {\n"
+                        "        #[cfg(test)]\n"
+                        "        0 => { hook(0); }\n"
+                        "        _ => {\n"
+                        "            let _ = reqwest::redirect::Policy::custom(|a| a.follow());\n"
+                        "        }\n"
+                        "    }\n"
+                        "    c\n"
+                        "}\n"
+                    ),
+                },
+            )
+            violations = guard.check_str_01(root)
+            self.assertEqual(
+                [(v.path, v.line) for v in violations],
+                [("crates/duduclaw-gateway/src/field_and_param.rs", 20)],
+            )
+
+    def test_mask_cfg_test_items_preserves_real_repo_production_functions(self) -> None:
+        checks = [
+            (
+                "crates/duduclaw-gateway/src/model_tier/gate.rs",
+                ["fn require_consistent", "let owners = caps::read"],
+            ),
+            (
+                "crates/duduclaw-gateway/src/autopilot_engine.rs",
+                ["pub fn with_registry", "pub(crate) async fn breaker_blocks_execution"],
+            ),
+            (
+                "crates/duduclaw-cli/src/mcp_http_server.rs",
+                ["impl CredentialHints", "fn start_reload"],
+            ),
+        ]
+        for rel_path, expected_snippets in checks:
+            source = (ROOT / rel_path).read_text(encoding="utf-8")
+            code_only, _ = guard.parse_rust_source(source)
+            prod_code = guard.mask_cfg_test_items(code_only)
+            for snippet in expected_snippets:
+                with self.subTest(path=rel_path, snippet=snippet):
+                    self.assertIn(snippet, prod_code)
+
 
 class Str02OwnerConsistencyGuardTests(unittest.TestCase):
     def test_blocks_direct_created_by_user_id_reads(self) -> None:
@@ -188,6 +309,11 @@ class Str02OwnerConsistencyGuardTests(unittest.TestCase):
                         "    // rule.created_by_user_id in comment\n"
                         "    crate::autopilot_approval::task_owner(rule)\n"
                         "}\n"
+                        "pub fn block_closure_fallback(rule: &Row) -> Option<&str> {\n"
+                        "    rule.updated_by_user_id.as_deref().or_else(|| {\n"
+                        "        rule.created_by_user_id.as_deref()\n"
+                        "    })\n"
+                        "}\n"
                         "#[cfg(test)]\n"
                         "mod tests {\n"
                         "    fn t(rule: &Row) { let _ = rule.created_by_user_id.as_deref(); }\n"
@@ -196,6 +322,41 @@ class Str02OwnerConsistencyGuardTests(unittest.TestCase):
                 },
             )
             self.assertEqual(guard.check_str_02(root), [])
+
+    def test_blocks_cfg_test_field_blindspot_comment_spoof_and_destructuring(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_tree(
+                root,
+                {
+                    "crates/duduclaw-gateway/src/dept_grants/rules.rs": (
+                        "pub struct Holder {\n"
+                        "    #[cfg(test)]\n"
+                        "    pub flag: bool\n"
+                        "}\n"
+                        "pub fn check_owner(row: &AutopilotRuleRow) -> Option<&str> {\n"
+                        "    row.created_by_user_id.as_deref()\n"
+                        "}\n"
+                        "pub fn spoofed_json(rule: &AutopilotRuleRow) {\n"
+                        '    body["created_by_user_id"] = json!(rule.created_by_user_id);\n'
+                        '    // body["updated_by_user_id"] = json!(rule.updated_by_user_id);\n'
+                        "}\n"
+                        "pub fn destructured(rule: &AutopilotRuleRow) {\n"
+                        "    let AutopilotRuleRow { created_by_user_id, .. } = rule;\n"
+                        "    let _ = created_by_user_id;\n"
+                        "}\n"
+                    ),
+                },
+            )
+            violations = guard.check_str_02(root)
+            self.assertEqual(
+                [(v.path, v.line) for v in violations],
+                [
+                    ("crates/duduclaw-gateway/src/dept_grants/rules.rs", 6),
+                    ("crates/duduclaw-gateway/src/dept_grants/rules.rs", 9),
+                    ("crates/duduclaw-gateway/src/dept_grants/rules.rs", 13),
+                ],
+            )
 
 
 class Str05LocalPathLeakGuardTests(unittest.TestCase):
@@ -359,6 +520,48 @@ class Str06CommentGuardTests(unittest.TestCase):
             )
             violations = guard.check_str_06(root)
             self.assertEqual([(v.path, v.line) for v in violations], [("crates/duduclaw-gateway/src/block.rs", 2)])
+
+    def test_detects_multiline_wrapped_rationalizations_and_accepts_next_line_ticket(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_tree(
+                root,
+                {
+                    "Cargo.toml": '[workspace.package]\nversion = "1.89.0"\n',
+                    "crates/duduclaw-gateway/src/wrapped.rs": (
+                        "pub fn fetch() {\n"
+                        "    // Full DNS re-pinning is not\n"
+                        "    // practical here; this provides reasonable\n"
+                        "    // protection against SSRF.\n"
+                        "}\n"
+                    ),
+                    "crates/duduclaw-cli/src/next_line_ticket.rs": (
+                        "pub fn dispatch() {\n"
+                        "    // TODO(v1.83): replace with effective_agent from principal\n"
+                        "    // Tracked in #594\n"
+                        "}\n"
+                    ),
+                    "crates/duduclaw-cli/src/mixed_todos.rs": (
+                        "pub fn mixed() {\n"
+                        "    // Earlier note mentioning RM-134 does not track the TODO below.\n"
+                        "    // TODO(v1.83): untracked old item\n"
+                        "    // TODO(v1.84): tracked old item\n"
+                        "    // Tracked in #594\n"
+                        "}\n"
+                    ),
+                },
+            )
+            violations = guard.check_str_06(root)
+            self.assertEqual(
+                [(v.path, v.line) for v in violations],
+                [
+                    ("crates/duduclaw-cli/src/mixed_todos.rs", 3),
+                    ("crates/duduclaw-gateway/src/wrapped.rs", 2),
+                    ("crates/duduclaw-gateway/src/wrapped.rs", 3),
+                ],
+            )
 
 
 class CliBehaviorTests(unittest.TestCase):

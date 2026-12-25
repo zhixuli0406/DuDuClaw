@@ -58,10 +58,8 @@ ALLOWED_REDIRECT_WRAPPER_FILES: frozenset[str] = frozenset(
 QUALIFIED_REDIRECT_POLICY_RE = re.compile(
     r"\b(?:reqwest\s*::\s*)?redirect\s*::\s*Policy\s*::\s*(custom|limited)\s*\("
 )
-POLICY_USE_IMPORT_RE = re.compile(
-    r"\buse\s+[^;]*\breqwest\s*::\s*redirect\s*::\s*([^;]+);"
-)
-POLICY_ALIAS_RE = re.compile(r"\bPolicy(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\b")
+USE_STMT_RE = re.compile(r"\buse\s+([^;]+);")
+TYPE_ALIAS_RE = re.compile(r"\btype\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);")
 REQWEST_HINT_RE = re.compile(r"\breqwest\b")
 
 # ── STR-02: Department rule owner consistency guard ─────────────────────────
@@ -71,8 +69,11 @@ STR02_STORE_EXEMPT_PREFIXES: tuple[str, ...] = (
     "crates/duduclaw-gateway/src/autopilot_store/",
 )
 CREATED_BY_READ_RE = re.compile(r"\.\s*created_by_user_id\b(?!\s*=(?!=))")
+CREATED_BY_DESTRUCTURE_RE = re.compile(
+    r"\b(?:AutopilotRuleRow|Self)\s*\{([^}]*)\}\s*="
+)
 UPDATED_FALLBACK_CREATED_RE = re.compile(
-    r"\.\s*updated_by_user_id\b[\s\S]{0,160}?\.\s*(?:or|or_else)\s*\([\s\S]{0,120}?\.\s*created_by_user_id\b"
+    r"\.\s*updated_by_user_id\b[\s\S]{0,200}?\.\s*(?:or|or_else)\s*\([\s\S]{0,160}?\.\s*created_by_user_id\b"
 )
 JOINT_NONE_CHECK_RE = re.compile(
     r"(?:\.\s*created_by_user_id\s*\.\s*is_none\s*\(\s*\)[\s\S]{0,80}?\.\s*updated_by_user_id\s*\.\s*is_none\s*\(\s*\))"
@@ -167,7 +168,7 @@ SECURITY_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 VERSIONED_TODO_RE = re.compile(
-    r"\bTODO\s*\(\s*v(\d+)\.(\d+)(?:\.(\d+))?([^)]*)\)(.*)",
+    r"\bTODO\s*\(\s*v(\d+)\.(\d+)(?:\.(\d+))?([^)]*)\)",
     re.IGNORECASE,
 )
 TRACKING_TICKET_RE = re.compile(
@@ -180,9 +181,11 @@ TRACKING_TICKET_RE = re.compile(
 )
 SEMVER_RE = re.compile(r"^\s*v?(\d+)\.(\d+)(?:\.(\d+))?")
 STR06_PREFILTER_RE = re.compile(
-    r"(?:TODO\s*\(\s*v\d|practical|feasible|expensive|protection|acceptable\s+risk|good\s+enough|skip(?:ping)?\s+)",
+    r"(?:TODO\s*\(|practical|feasible|expensive|protection|acceptable|good|skip)",
     re.IGNORECASE,
 )
+COMMENT_PREFIX_RE = re.compile(r"^\s*(?:/\*+|//+|\*+/?|\*/)\s*")
+COMMENT_SUFFIX_RE = re.compile(r"\s*\*+/\s*$")
 
 
 @dataclass(frozen=True)
@@ -372,8 +375,94 @@ def parse_rust_source(source: str) -> tuple[str, list[CommentBlock]]:
     return "".join(masked), comment_blocks
 
 
+IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+BLOCK_ITEM_KEYWORDS: frozenset[str] = frozenset(
+    {"fn", "mod", "impl", "struct", "enum", "union", "trait", "macro_rules"}
+)
+SEMI_ITEM_KEYWORDS: frozenset[str] = frozenset({"use", "static", "type", "let"})
+
+
+def _skip_ws(code: str, idx: int) -> int:
+    length = len(code)
+    while idx < length and code[idx].isspace():
+        idx += 1
+    return idx
+
+
+def _skip_balanced(code: str, idx: int, open_ch: str, close_ch: str) -> int:
+    length = len(code)
+    depth = 0
+    while idx < length:
+        ch = code[idx]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+        idx += 1
+    return length
+
+
+def _classify_cfg_test_target(code: str, idx: int) -> str:
+    """Classify the Rust construct starting at ``idx`` after ``#[cfg(test)]``.
+
+    Returns ``"block_item"`` for item declarations whose body may be a ``{...}``
+    block (or ``;``), ``"semi_item"`` for semicolon-terminated declarations
+    (``use``/``const``/``static``/``type``/``let``), or ``"expr_or_field"`` for
+    struct fields, initializers, function parameters, match arms, or expressions.
+    """
+    pos = _skip_ws(code, idx)
+    length = len(code)
+
+    # Consume optional visibility (`pub` or `pub(...)`) and item qualifiers.
+    saw_const = False
+    while pos < length:
+        match = IDENT_RE.match(code, pos)
+        if not match:
+            break
+        word = match.group(0)
+        next_pos = _skip_ws(code, match.end())
+        if word == "pub":
+            pos = next_pos
+            if pos < length and code[pos] == "(":
+                pos = _skip_ws(code, _skip_balanced(code, pos, "(", ")"))
+            continue
+        if word in {"default", "async", "unsafe"}:
+            pos = next_pos
+            continue
+        if word == "const":
+            saw_const = True
+            pos = next_pos
+            continue
+        if word == "extern":
+            pos = next_pos
+            # `extern crate ...;` is semicolon-terminated; `extern "C" fn ...` continues.
+            crate_match = IDENT_RE.match(code, pos)
+            if crate_match and crate_match.group(0) == "crate":
+                return "semi_item"
+            continue
+        if word in BLOCK_ITEM_KEYWORDS:
+            return "block_item"
+        if word in SEMI_ITEM_KEYWORDS:
+            return "semi_item"
+        if saw_const:
+            return "semi_item"
+        return "expr_or_field"
+
+    if saw_const:
+        return "semi_item"
+    return "expr_or_field"
+
+
 def mask_cfg_test_items(code_only: str) -> str:
-    """Mask ``#[cfg(test)]`` and ``#[test]`` items while preserving newlines."""
+    """Mask ``#[cfg(test)]`` and ``#[test]`` items while preserving newlines.
+
+    Handles both top-level items (``mod``, ``fn``, ``impl``, ``struct``, ``enum``,
+    ``use``, ``const``, etc.) and inline targets (struct fields, struct
+    initializers, function parameters, match arms, and statements) without
+    escaping the enclosing production delimiter.
+    """
     masked = list(code_only)
     length = len(code_only)
     search_pos = 0
@@ -385,43 +474,16 @@ def mask_cfg_test_items(code_only: str) -> str:
         start = match.start()
         idx = match.end()
 
-        # Skip subsequent attributes stacked on the same item.
+        # Skip subsequent attributes stacked on the same target.
         while idx < length:
-            while idx < length and code_only[idx].isspace():
-                idx += 1
+            idx = _skip_ws(code_only, idx)
             if idx + 1 < length and code_only[idx] == "#" and code_only[idx + 1] == "[":
-                bracket_depth = 0
-                while idx < length:
-                    if code_only[idx] == "[":
-                        bracket_depth += 1
-                    elif code_only[idx] == "]":
-                        bracket_depth -= 1
-                        if bracket_depth == 0:
-                            idx += 1
-                            break
-                    idx += 1
+                idx = _skip_balanced(code_only, idx + 1, "[", "]")
             else:
                 break
 
-        # Advance to the item body's matching brace pair or terminating semicolon.
-        brace_depth = 0
-        end = idx
-        found_body = False
-        while end < length:
-            ch = code_only[end]
-            if ch == "{":
-                brace_depth += 1
-                found_body = True
-            elif ch == "}":
-                if brace_depth > 0:
-                    brace_depth -= 1
-                    if brace_depth == 0 and found_body:
-                        end += 1
-                        break
-            elif ch == ";" and brace_depth == 0:
-                end += 1
-                break
-            end += 1
+        kind = _classify_cfg_test_target(code_only, idx)
+        end = _scan_cfg_test_end(code_only, idx, kind)
 
         for j in range(start, min(end, length)):
             if masked[j] != "\n":
@@ -429,6 +491,140 @@ def mask_cfg_test_items(code_only: str) -> str:
         search_pos = max(end, match.end())
 
     return "".join(masked)
+
+
+def _scan_cfg_test_end(code: str, idx: int, kind: str) -> int:
+    length = len(code)
+    paren_depth = 0
+    bracket_depth = 0
+    brace_depth = 0
+    angle_depth = 0
+    end = idx
+
+    if kind == "block_item":
+        found_body = False
+        while end < length:
+            ch = code[end]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                    break
+                paren_depth = max(0, paren_depth - 1)
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                    break
+                bracket_depth = max(0, bracket_depth - 1)
+            elif ch == "{":
+                brace_depth += 1
+                if paren_depth == 0 and bracket_depth == 0:
+                    found_body = True
+            elif ch == "}":
+                if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                    break
+                if brace_depth > 0:
+                    brace_depth -= 1
+                    if brace_depth == 0 and found_body and paren_depth == 0 and bracket_depth == 0:
+                        end += 1
+                        break
+            elif ch == ";" and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                end += 1
+                break
+            end += 1
+        return end
+
+    if kind == "semi_item":
+        while end < length:
+            ch = code[end]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                    break
+                paren_depth = max(0, paren_depth - 1)
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                    break
+                bracket_depth = max(0, bracket_depth - 1)
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                    break
+                brace_depth = max(0, brace_depth - 1)
+            elif ch == ";" and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                end += 1
+                break
+            end += 1
+        return end
+
+    # expr_or_field: struct field/initializer, fn param, match arm, or statement.
+    while end < length:
+        ch = code[end]
+        if ch == "(":
+            paren_depth += 1
+            end += 1
+            continue
+        if ch == ")":
+            if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                break
+            paren_depth = max(0, paren_depth - 1)
+            end += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            end += 1
+            continue
+        if ch == "]":
+            if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                break
+            bracket_depth = max(0, bracket_depth - 1)
+            end += 1
+            continue
+        if ch == "{":
+            if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                end = _skip_balanced(code, end, "{", "}")
+                after = _skip_ws(code, end)
+                # Continue over `else` branches (`#[cfg(test)] if c { ... } else { ... }`).
+                else_match = IDENT_RE.match(code, after)
+                if else_match and else_match.group(0) == "else":
+                    end = else_match.end()
+                    continue
+                if after < length and code[after] in {",", ";"}:
+                    return after + 1
+                return end
+            brace_depth += 1
+            end += 1
+            continue
+        if ch == "}":
+            if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                break
+            brace_depth = max(0, brace_depth - 1)
+            end += 1
+            continue
+        if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+            if ch == "<":
+                next_ch = code[end + 1] if end + 1 < length else ""
+                if next_ch not in {"=", "<"}:
+                    angle_depth += 1
+                else:
+                    end += 1
+            elif ch == ">":
+                prev_ch = code[end - 1] if end > idx else ""
+                next_ch = code[end + 1] if end + 1 < length else ""
+                if prev_ch not in {"-", "="} and next_ch != "=":
+                    angle_depth = max(0, angle_depth - 1)
+            elif ch == ";":
+                return end + 1
+            elif ch == "," and angle_depth == 0:
+                return end + 1
+        end += 1
+
+    return end
 
 
 def _iter_files_pruned(base_dir: Path, suffix: str | None = None) -> Iterable[Path]:
@@ -458,37 +654,116 @@ def _read_text_utf8(path: Path) -> str | None:
 # ── Rule STR-01 ─────────────────────────────────────────────────────────────
 
 
-def _extract_redirect_policy_aliases(code_only: str) -> set[str]:
-    aliases: set[str] = set()
-    for use_match in POLICY_USE_IMPORT_RE.finditer(code_only):
-        imported = use_match.group(1)
-        for alias_match in POLICY_ALIAS_RE.finditer(imported):
-            aliases.add(alias_match.group(1) or "Policy")
-    return aliases
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            item = text[start:idx].strip()
+            if item:
+                parts.append(item)
+            start = idx + 1
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _expand_use_tree(tree: str, prefix: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], str | None]]:
+    """Expand a Rust ``use`` tree into ``(path_segments, alias)`` entries."""
+    cleaned = tree.strip()
+    if not cleaned:
+        return []
+
+    brace_idx = cleaned.find("{")
+    if brace_idx >= 0 and cleaned.endswith("}"):
+        head = cleaned[:brace_idx].strip()
+        inner = cleaned[brace_idx + 1 : -1].strip()
+        head_segments = tuple(
+            seg.strip() for seg in head.split("::") if seg.strip()
+        )
+        results: list[tuple[tuple[str, ...], str | None]] = []
+        for branch in _split_top_level_commas(inner):
+            results.extend(_expand_use_tree(branch, prefix + head_segments))
+        return results
+
+    as_match = re.search(r"\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", cleaned)
+    alias: str | None = None
+    if as_match:
+        alias = as_match.group(1)
+        cleaned = cleaned[: as_match.start()].strip()
+
+    segments = tuple(seg.strip() for seg in cleaned.split("::") if seg.strip())
+    if not segments:
+        return []
+    return [(prefix + segments, alias)]
+
+
+def _extract_reqwest_redirect_bindings(code_only: str) -> tuple[set[str], set[str]]:
+    """Return ``(policy_aliases, redirect_module_aliases)`` imported in a file."""
+    use_entries: list[tuple[tuple[str, ...], str | None]] = []
+    for use_match in USE_STMT_RE.finditer(code_only):
+        use_entries.extend(_expand_use_tree(use_match.group(1)))
+
+    reqwest_crates: set[str] = {"reqwest"}
+    for segments, alias in use_entries:
+        if segments == ("reqwest",) and alias:
+            reqwest_crates.add(alias)
+
+    policy_aliases: set[str] = set()
+    module_aliases: set[str] = set()
+    for segments, alias in use_entries:
+        if not segments or segments[0] not in reqwest_crates:
+            continue
+        rest = segments[1:]
+        if rest == ("redirect",) or rest == ("redirect", "self"):
+            module_aliases.add(alias or "redirect")
+        elif rest == ("redirect", "*"):
+            policy_aliases.add("Policy")
+        elif rest == ("redirect", "Policy"):
+            policy_aliases.add(alias or "Policy")
+
+    # Resolve local type aliases pointing at reqwest::redirect::Policy or aliases.
+    policy_targets = {
+        "reqwest::redirect::Policy",
+        "redirect::Policy",
+        *(f"{mod}::Policy" for mod in module_aliases),
+        *policy_aliases,
+    }
+    for type_match in TYPE_ALIAS_RE.finditer(code_only):
+        alias_name = type_match.group(1)
+        rhs = re.sub(r"\s+", "", type_match.group(2)).lstrip(":")
+        if rhs in policy_targets:
+            policy_aliases.add(alias_name)
+
+    return policy_aliases, module_aliases
 
 
 def check_str_01_text(source: str, rel_path: str) -> list[Violation]:
     """Check one Rust source file against STR-01."""
     if rel_path in ALLOWED_REDIRECT_WRAPPER_FILES or is_test_rust_path(rel_path):
         return []
-    if "Policy" not in source:
+    if "custom" not in source and "limited" not in source:
         return []
 
     code_only, _ = parse_rust_source(source)
     prod_code = mask_cfg_test_items(code_only)
-    if "Policy" not in prod_code and "reqwest" not in prod_code:
+    if "custom" not in prod_code and "limited" not in prod_code:
         return []
 
     lines = source.splitlines()
     violations: list[Violation] = []
     seen_lines: set[tuple[int, str]] = set()
 
-    for match in QUALIFIED_REDIRECT_POLICY_RE.finditer(prod_code):
-        method = match.group(1)
-        line_no = _line_number_at(prod_code, match.start())
+    def record(line_no: int, method: str, label: str) -> None:
         key = (line_no, method)
         if key in seen_lines:
-            continue
+            return
         seen_lines.add(key)
         violations.append(
             Violation(
@@ -496,16 +771,38 @@ def check_str_01_text(source: str, rel_path: str) -> list[Violation]:
                 path=rel_path,
                 line=line_no,
                 message=(
-                    f"Direct reqwest::redirect::Policy::{method} in production code; "
+                    f"Direct {label}::{method} in production code; "
                     "use Policy::none() with manual re-pinned hops or the shared safe redirect wrapper"
                 ),
                 snippet=_snippet_at(lines, line_no),
             )
         )
 
-    aliases = _extract_redirect_policy_aliases(prod_code)
-    if aliases or REQWEST_HINT_RE.search(prod_code):
-        candidate_aliases = aliases | ({"Policy"} if "redirect::Policy" in prod_code else set())
+    for match in QUALIFIED_REDIRECT_POLICY_RE.finditer(prod_code):
+        record(
+            _line_number_at(prod_code, match.start()),
+            match.group(1),
+            "reqwest::redirect::Policy",
+        )
+
+    policy_aliases, module_aliases = _extract_reqwest_redirect_bindings(prod_code)
+    if module_aliases:
+        mod_pattern = re.compile(
+            r"(?<![A-Za-z0-9_:])(?:"
+            + "|".join(re.escape(mod) for mod in sorted(module_aliases))
+            + r")\s*::\s*Policy\s*::\s*(custom|limited)\s*\("
+        )
+        for match in mod_pattern.finditer(prod_code):
+            record(
+                _line_number_at(prod_code, match.start()),
+                match.group(1),
+                "aliased reqwest::redirect::Policy",
+            )
+
+    if policy_aliases or (REQWEST_HINT_RE.search(prod_code) and "redirect::Policy" in prod_code):
+        candidate_aliases = policy_aliases | (
+            {"Policy"} if "redirect::Policy" in prod_code else set()
+        )
         if candidate_aliases:
             alias_pattern = re.compile(
                 r"(?<![A-Za-z0-9_:])(?:"
@@ -513,23 +810,10 @@ def check_str_01_text(source: str, rel_path: str) -> list[Violation]:
                 + r")\s*::\s*(custom|limited)\s*\("
             )
             for match in alias_pattern.finditer(prod_code):
-                method = match.group(1)
-                line_no = _line_number_at(prod_code, match.start())
-                key = (line_no, method)
-                if key in seen_lines:
-                    continue
-                seen_lines.add(key)
-                violations.append(
-                    Violation(
-                        rule="STR-01",
-                        path=rel_path,
-                        line=line_no,
-                        message=(
-                            f"Direct imported reqwest redirect Policy::{method} in production code; "
-                            "use Policy::none() with manual re-pinned hops or the shared safe redirect wrapper"
-                        ),
-                        snippet=_snippet_at(lines, line_no),
-                    )
+                record(
+                    _line_number_at(prod_code, match.start()),
+                    match.group(1),
+                    "imported reqwest redirect Policy",
                 )
 
     return sorted(violations, key=lambda v: (v.path, v.line, v.message))
@@ -565,27 +849,65 @@ def _is_str02_target(rel_path: str) -> bool:
 
 
 def _extract_statement_window(code: str, pos: int) -> str:
-    """Return the enclosing Rust statement around ``pos`` (bounded by ';' or braces)."""
-    left = max(
-        code.rfind(";", 0, pos),
-        code.rfind("{", 0, pos),
-        code.rfind("}", 0, pos),
-    )
-    start = 0 if left < 0 else left + 1
+    """Return the enclosing Rust statement around ``pos``.
+
+    Steps outward past single closure blocks ``|| { ... }`` so fallback idioms
+    like ``rule.updated_by_user_id.as_deref().or_else(|| { rule.created_by_user_id.as_deref() })``
+    remain in one window.
+    """
+    cursor = pos
+    start = 0
+    while cursor > 0:
+        left = max(
+            code.rfind(";", 0, cursor),
+            code.rfind("{", 0, cursor),
+            code.rfind("}", 0, cursor),
+        )
+        if left < 0:
+            start = 0
+            break
+        if code[left] == "{":
+            before = code[:left].rstrip()
+            if before.endswith("|"):
+                # Inside a closure body `|...| { ... }`; keep scanning past the closure opener.
+                cursor = left
+                continue
+        start = left + 1
+        break
+
     candidates = [idx for idx in (code.find(";", pos), code.find("}", pos)) if idx >= 0]
     end = min(candidates) + 1 if candidates else len(code)
     return code[start:end]
 
 
-def _is_dual_revision_serialization(source_lines: Sequence[str], line_no: int) -> bool:
-    """Allow paired JSON/hash serialization of created_by_user_id and updated_by_user_id."""
-    current = source_lines[line_no - 1] if 1 <= line_no <= len(source_lines) else ""
-    if not DUAL_JSON_CREATED_RE.search(current):
+def _is_dual_revision_serialization(
+    source_lines: Sequence[str],
+    prod_lines: Sequence[str],
+    line_no: int,
+) -> bool:
+    """Allow paired JSON/hash serialization of created_by_user_id and updated_by_user_id.
+
+    Verifies that both the current line and the nearby ``updated_by_user_id``
+    serialization line contain active (non-commented) production code.
+    """
+    if not (1 <= line_no <= len(source_lines) and line_no <= len(prod_lines)):
         return False
+    if not DUAL_JSON_CREATED_RE.search(source_lines[line_no - 1]):
+        return False
+    if "created_by_user_id" not in prod_lines[line_no - 1]:
+        return False
+
     window_start = max(0, line_no - 3)
     window_end = min(len(source_lines), line_no + 3)
-    nearby = "\n".join(source_lines[window_start:window_end])
-    return bool(DUAL_JSON_UPDATED_RE.search(nearby))
+    for idx in range(window_start, window_end):
+        if idx == line_no - 1:
+            continue
+        if (
+            DUAL_JSON_UPDATED_RE.search(source_lines[idx])
+            and "updated_by_user_id" in prod_lines[idx]
+        ):
+            return True
+    return False
 
 
 def check_str_02_text(source: str, rel_path: str) -> list[Violation]:
@@ -601,6 +923,7 @@ def check_str_02_text(source: str, rel_path: str) -> list[Violation]:
         return []
 
     lines = source.splitlines()
+    prod_lines = prod_code.splitlines()
     violations: list[Violation] = []
     seen_lines: set[int] = set()
 
@@ -613,7 +936,7 @@ def check_str_02_text(source: str, rel_path: str) -> list[Violation]:
             continue
         if JOINT_NONE_CHECK_RE.search(statement):
             continue
-        if _is_dual_revision_serialization(lines, line_no):
+        if _is_dual_revision_serialization(lines, prod_lines, line_no):
             continue
         seen_lines.add(line_no)
         violations.append(
@@ -630,7 +953,31 @@ def check_str_02_text(source: str, rel_path: str) -> list[Violation]:
             )
         )
 
-    return violations
+    for match in CREATED_BY_DESTRUCTURE_RE.finditer(prod_code):
+        fields_body = match.group(1)
+        if not re.search(r"\bcreated_by_user_id\b", fields_body):
+            continue
+        if re.search(r"\bupdated_by_user_id\b", fields_body):
+            continue
+        line_no = _line_number_at(prod_code, match.start())
+        if line_no in seen_lines:
+            continue
+        seen_lines.add(line_no)
+        violations.append(
+            Violation(
+                rule="STR-02",
+                path=rel_path,
+                line=line_no,
+                message=(
+                    "Destructuring created_by_user_id without updated_by_user_id "
+                    "bypasses task_owner; resolve effective owner via "
+                    "autopilot_approval::task_owner(rule)"
+                ),
+                snippet=_snippet_at(lines, line_no),
+            )
+        )
+
+    return sorted(violations, key=lambda v: (v.path, v.line, v.message))
 
 
 def check_str_02(root: Path) -> list[Violation]:
@@ -732,6 +1079,42 @@ def read_workspace_version(root: Path) -> tuple[int, int] | None:
     return parse_version_tuple(version)
 
 
+def _normalize_comment_block(block: CommentBlock) -> tuple[str, list[tuple[int, int, int]]]:
+    """Strip comment prefixes and join lines into one searchable string.
+
+    Returns ``(normalized_text, spans)`` where each span is
+    ``(start_offset, end_offset, original_line_no)`` so cross-line phrase
+    matches map accurately back to the starting line number.
+    """
+    parts: list[str] = []
+    spans: list[tuple[int, int, int]] = []
+    offset = 0
+    for line_no, raw_line in block.lines:
+        cleaned = COMMENT_PREFIX_RE.sub("", raw_line)
+        cleaned = COMMENT_SUFFIX_RE.sub("", cleaned).strip()
+        if not cleaned:
+            continue
+        if parts:
+            parts.append(" ")
+            offset += 1
+        start = offset
+        parts.append(cleaned)
+        offset += len(cleaned)
+        spans.append((start, offset, line_no))
+    return "".join(parts), spans
+
+
+def _line_for_normalized_offset(
+    spans: Sequence[tuple[int, int, int]],
+    offset: int,
+    fallback_line: int,
+) -> int:
+    for start, end, line_no in spans:
+        if start <= offset < end:
+            return line_no
+    return fallback_line
+
+
 def check_str_06_text(
     source: str,
     rel_path: str,
@@ -746,10 +1129,33 @@ def check_str_06_text(
     seen: set[tuple[int, str]] = set()
 
     for block in comment_blocks:
-        block_has_security_context = bool(SECURITY_CONTEXT_RE.search(block.text))
-        for line_no, comment_line in block.lines:
-            uncond = UNCONDITIONAL_RATIONALIZATION_RE.search(comment_line)
-            if uncond:
+        normalized, spans = _normalize_comment_block(block)
+        if not normalized:
+            continue
+        fallback_line = block.lines[0][0]
+        block_has_security_context = bool(SECURITY_CONTEXT_RE.search(normalized))
+
+        for uncond in UNCONDITIONAL_RATIONALIZATION_RE.finditer(normalized):
+            line_no = _line_for_normalized_offset(spans, uncond.start(), fallback_line)
+            key = (line_no, "rationalization")
+            if key not in seen:
+                seen.add(key)
+                violations.append(
+                    Violation(
+                        rule="STR-06",
+                        path=rel_path,
+                        line=line_no,
+                        message=(
+                            f"Rationalized security workaround phrase '{uncond.group(0)}' "
+                            "in comment; fix the security control instead of rationalizing a bypass"
+                        ),
+                        snippet=_snippet_at(lines, line_no),
+                    )
+                )
+
+        if block_has_security_context:
+            for contextual in CONTEXTUAL_RATIONALIZATION_RE.finditer(normalized):
+                line_no = _line_for_normalized_offset(spans, contextual.start(), fallback_line)
                 key = (line_no, "rationalization")
                 if key not in seen:
                     seen.add(key)
@@ -759,56 +1165,49 @@ def check_str_06_text(
                             path=rel_path,
                             line=line_no,
                             message=(
-                                f"Rationalized security workaround phrase '{uncond.group(0)}' "
-                                "in comment; fix the security control instead of rationalizing a bypass"
+                                f"Rationalized security workaround phrase '{contextual.group(0)}' "
+                                "in security-related comment"
                             ),
                             snippet=_snippet_at(lines, line_no),
                         )
                     )
 
-            if block_has_security_context:
-                contextual = CONTEXTUAL_RATIONALIZATION_RE.search(comment_line)
-                if contextual:
-                    key = (line_no, "rationalization")
+        todo_matches = list(VERSIONED_TODO_RE.finditer(normalized))
+        for idx, todo_match in enumerate(todo_matches):
+            todo_ver = (int(todo_match.group(1)), int(todo_match.group(2)))
+            if todo_ver < current_version:
+                clause_end = (
+                    todo_matches[idx + 1].start()
+                    if idx + 1 < len(todo_matches)
+                    else len(normalized)
+                )
+                # Inspect the TODO clause through the remainder of the same
+                # comment block (up to any subsequent TODO) so tracking tickets
+                # placed on continuation lines are recognized while earlier
+                # unrelated ticket references in the same block do not exempt it.
+                todo_clause = normalized[todo_match.start() : clause_end]
+                if not TRACKING_TICKET_RE.search(todo_clause):
+                    line_no = _line_for_normalized_offset(
+                        spans, todo_match.start(), fallback_line
+                    )
+                    key = (line_no, "stale_todo")
                     if key not in seen:
                         seen.add(key)
+                        cur_label = f"v{current_version[0]}.{current_version[1]}"
+                        todo_label = f"v{todo_ver[0]}.{todo_ver[1]}"
                         violations.append(
                             Violation(
                                 rule="STR-06",
                                 path=rel_path,
                                 line=line_no,
                                 message=(
-                                    f"Rationalized security workaround phrase '{contextual.group(0)}' "
-                                    "in security-related comment"
+                                    f"Stale untracked TODO({todo_label}) older than workspace "
+                                    f"{cur_label}; resolve it or reference a tracking issue "
+                                    "(e.g. #123 or RM-123)"
                                 ),
                                 snippet=_snippet_at(lines, line_no),
                             )
                         )
-
-            todo_match = VERSIONED_TODO_RE.search(comment_line)
-            if todo_match:
-                todo_ver = (int(todo_match.group(1)), int(todo_match.group(2)))
-                if todo_ver < current_version:
-                    todo_clause = f"{todo_match.group(4)} {todo_match.group(5)}"
-                    if not TRACKING_TICKET_RE.search(todo_clause):
-                        key = (line_no, "stale_todo")
-                        if key not in seen:
-                            seen.add(key)
-                            cur_label = f"v{current_version[0]}.{current_version[1]}"
-                            todo_label = f"v{todo_ver[0]}.{todo_ver[1]}"
-                            violations.append(
-                                Violation(
-                                    rule="STR-06",
-                                    path=rel_path,
-                                    line=line_no,
-                                    message=(
-                                        f"Stale untracked TODO({todo_label}) older than workspace "
-                                        f"{cur_label}; resolve it or reference a tracking issue "
-                                        "(e.g. #123 or RM-123)"
-                                    ),
-                                    snippet=_snippet_at(lines, line_no),
-                                )
-                            )
 
     return sorted(violations, key=lambda v: (v.path, v.line, v.message))
 
