@@ -589,25 +589,40 @@ jobs:
   # builds land, republish the merged latest.json under the fixed tag.
   updater-manifest:
     needs: publish
+    # Run after publish succeeds even when publish_only skipped upstream build
+    # jobs; implicit success() skips a job if any transitive ancestor skipped.
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Republish latest.json under the desktop-updater tag
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          gh release download "$RELEASE_TAG" --repo "${{ github.repository }}" \
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --pattern latest.json --output latest.json
-          if ! gh release view desktop-updater --repo "${{ github.repository }}" >/dev/null 2>&1; then
+          jq -e --arg tag "$RELEASE_TAG" --arg prefix "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/" '
+            type == "object" and
+            (.version | type == "string" and length > 0) and
+            ("desktop-v" + .version) == $tag and
+            (.platforms | type == "object" and length > 0) and
+            all(.platforms[];
+              (.url | type == "string" and startswith($prefix) and (length > ($prefix | length)) and (.[($prefix | length):] | test("[/?#\\s]") | not)) and
+              (.signature | type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0)))
+          ' latest.json >/dev/null
+          if ! gh release view desktop-updater --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # prerelease so it never becomes the repo's "latest" release (the
             # install scripts resolve core binaries through /releases/latest).
-            gh release create desktop-updater --repo "${{ github.repository }}" \
+            gh release create desktop-updater --repo "$GITHUB_REPOSITORY" \
               --prerelease --title "Desktop updater manifest" \
               --notes "Moving pointer for the desktop auto-updater. latest.json here always describes the newest desktop release; installers live on the desktop-v* releases."
           fi
-          gh release upload desktop-updater latest.json --repo "${{ github.repository }}" --clobber
+          gh release upload desktop-updater latest.json --repo "$GITHUB_REPOSITORY" --clobber
 
       # A desktop-v* release publishes minutes AFTER its paired CLI v* release,
       # so it steals the repo's "Latest" marker — /releases/latest then returns
@@ -616,13 +631,16 @@ jobs:
       # as latest and wrongly reported up-to-date). Hand "Latest" back to the
       # CLI release; if it doesn't exist yet, just unmark this one.
       - name: Restore the CLI release as the repo's "Latest"
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           CLI_TAG="${RELEASE_TAG#desktop-}"
-          if gh release view "$CLI_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release edit "$CLI_TAG" --repo "${{ github.repository }}" --latest
+          if gh release view "$CLI_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$CLI_TAG" --repo "$GITHUB_REPOSITORY" --latest
           else
-            gh release edit "$RELEASE_TAG" --repo "${{ github.repository }}" --latest=false
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --latest=false
           fi
