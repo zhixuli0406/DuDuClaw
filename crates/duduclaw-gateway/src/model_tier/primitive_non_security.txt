@@ -1249,6 +1249,7 @@ duduclaw-gateway/google_identity/owner_test_support.rs::new#1|non-security|State
 duduclaw-gateway/google_identity/owner_test_support.rs::post#1|non-security|HTTP response status inspection; no process launch|1817e1d40be58d64|transport:status=1
 duduclaw-gateway/google_identity/write_scope_guard.rs::isolate_personal#1|non-security|Rust task/thread scheduling; no model or OS process terminal|0617cf85ba7906f2|transport:spawn=1
 duduclaw-gateway/google_identity/write_scope_test_support.rs::new#1|non-security|Rust task/thread scheduling; no model or OS process terminal|c62008a68b7fb3e0|publication:bind=1,transport:spawn=1
+duduclaw-gateway/google_onboarding/routes.rs::router#1|non-security|Axum HTTP router registration; no outbound HTTP or process terminal|d94bbadce53f9ad1|transport:post=7
 duduclaw-gateway/google_personal/access.rs::resolve_with_authority#1|non-security|Rust task/thread scheduling; no model or OS process terminal|411ae172e526f6c8|transport:spawn=1
 duduclaw-gateway/google_personal/grants.rs::acquire#1|non-security|State/file publication; no model or process terminal|048b6f41fc681267|publication:create=1,publication:truncate=1,publication:write=1
 duduclaw-gateway/google_personal/grants.rs::begin_revoke_unix#1|non-security|State/file publication; no model or process terminal|976f44057fade056|publication:create_new=1,publication:write=1,publication:write_all=1
