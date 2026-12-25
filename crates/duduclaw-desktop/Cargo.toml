@@ -2,6 +2,7 @@
 name = "duduclaw-desktop"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Native desktop control (mouse, keyboard, screenshot) for DuDuClaw L5b"
 
 [dependencies]

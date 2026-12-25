@@ -225,7 +225,7 @@ fn burst_of_5000_key_events_reaches_slow_child_in_order_as_one_batch() {
         }
         fn flush(&mut self) -> io::Result<()> { Ok(()) }
     }
-    let events: Vec<_> = "/private/tmp/claude-501/-Users-lizhixu-Project/繁體中文/"
+    let events: Vec<_> = "/private/tmp/claude-501/-Users-alice-projects/繁體中文/"
         .chars().cycle().take(5000).map(|c| KeyEvent::new(K::Char(c), M::NONE)).collect();
     let expected: Vec<_> = events.iter().flat_map(|k| key_bytes(*k, false)).collect();
     let bytes = Arc::new(Mutex::new(Vec::new()));

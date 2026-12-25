@@ -126,3 +126,16 @@ Upstream sources:
 The ported Rust files identify their sources and modifications in their headers.
 The Apache-2.0 license text is included at
 `crates/duduclaw-gateway/src/tts_kokoro/LICENSE-APACHE`.
+
+---
+
+## 5. On-Demand Image Segmentation Models (`duduclaw-pets`)
+
+Segmentation model weights are downloaded only when requested by the user and
+are verified against pinned SHA-256 digests (`crates/duduclaw-pets/src/segmentation.rs`).
+No model weights are redistributed in the DuDuClaw binary.
+
+| Component | Upstream | License | Pinned Source |
+| --- | --- | --- | --- |
+| BiRefNet-general-lite (`birefnet-general-lite.onnx`) | Peng Zheng et al. (`ZhengPeng7/BiRefNet`) / `onnx-community/BiRefNet_lite` | MIT | HuggingFace commit `de15b22ba131738a16dff04aab8bdf8dc32e3ac1` |
+| silueta (`silueta.onnx`) | Daniel Gatis (`danielgatis/rembg`, U^2-Net) | Apache-2.0 | GitHub release tag `v0.0.0` |

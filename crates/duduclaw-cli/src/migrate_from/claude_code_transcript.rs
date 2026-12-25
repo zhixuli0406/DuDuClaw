@@ -524,13 +524,13 @@ mod tests {
 
     #[test]
     fn sha8_is_deterministic_and_8_hex_chars() {
-        let a = sha8("/Users/lizhixu/Project/DuDuClaw");
-        let b = sha8("/Users/lizhixu/Project/DuDuClaw");
+        let a = sha8("/Users/alice/projects/sample-repo");
+        let b = sha8("/Users/alice/projects/sample-repo");
         assert_eq!(a, b);
         assert_eq!(a.len(), 8);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         // Different input → (overwhelmingly likely) different output.
-        assert_ne!(a, sha8("/Users/lizhixu/Project/Other"));
+        assert_ne!(a, sha8("/Users/alice/projects/other-repo"));
     }
 
     #[test]

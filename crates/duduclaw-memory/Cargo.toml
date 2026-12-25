@@ -2,6 +2,7 @@
 name = "duduclaw-memory"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [features]
 # Pause / fault points on the publish and forget-apply paths, for other

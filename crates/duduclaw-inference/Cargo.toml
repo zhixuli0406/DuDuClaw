@@ -2,6 +2,7 @@
 name = "duduclaw-inference"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Local LLM inference engine for DuDuClaw — multi-backend support"
 
 [dependencies]

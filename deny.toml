@@ -6,11 +6,11 @@
 # Dual-licensed crates (for example `MIT OR Apache-2.0 OR LGPL-2.1-or-later`)
 # satisfy this policy via their permissive branch.
 #
-# Note on CI activation (Batch 2): 16 internal `crates/duduclaw-*` manifests
-# currently omit `license.workspace = true`. Once Batch 2 adds workspace license
-# inheritance to those manifests and verifies `cargo deny check licenses` live
-# on the workspace and `src-tauri`, wire `cargo-deny` into `.github/workflows/ci.yml`
-# using the already-pinned `taiki-e/install-action` SHA.
+# Note on CI activation: all 40 workspace `crates/duduclaw-*` manifests and
+# `third_party/sqlx-sqlite-stub` now declare Apache-2.0 SPDX license metadata.
+# After live verification of `cargo deny check licenses` on the workspace and
+# `src-tauri`, wire `cargo-deny` into `.github/workflows/ci.yml` using the
+# already-pinned `taiki-e/install-action` SHA.
 
 [graph]
 all-features = false

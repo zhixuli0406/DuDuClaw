@@ -129,11 +129,113 @@ pub struct UpdateMenuItem(pub Mutex<Option<MenuItem<tauri::Wry>>>);
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
+/// Environment variable that disables automatic desktop update checks,
+/// background downloads, and install-on-quit when set to a truthy value
+/// (`1`, `true`, `yes`, or `on`, case-insensitive).
+pub const DISABLE_AUTO_UPDATE_ENV: &str = "DUDUCLAW_DISABLE_AUTO_UPDATE";
+
+fn is_env_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Extract `[desktop] auto_update = true|false` from raw `config.toml` text.
+/// Dependency-free, fail-safe scanner matching `lifecycle::config_port_from_str`.
+pub fn parse_desktop_auto_update_from_toml(text: &str) -> Option<bool> {
+    let mut in_desktop = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_desktop = section.trim().eq_ignore_ascii_case("desktop");
+            continue;
+        }
+        if !in_desktop {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("auto_update") {
+                let v = value.split('#').next().unwrap_or("").trim();
+                if v.eq_ignore_ascii_case("true") {
+                    return Some(true);
+                }
+                if v.eq_ignore_ascii_case("false") {
+                    return Some(false);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Extract top-level `"auto_update": true|false` from `~/.duduclaw/desktop.json`.
+fn parse_desktop_auto_update_from_json(text: &str) -> Option<bool> {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| value.get("auto_update").and_then(|flag| flag.as_bool()))
+}
+
+/// Pure policy evaluation for desktop auto-update opt-out.
+///
+/// Precedence (highest first):
+/// 1. `DUDUCLAW_DISABLE_AUTO_UPDATE` truthy (`1`/`true`/`yes`/`on`) -> disabled.
+/// 2. `~/.duduclaw/desktop.json` `"auto_update"` boolean (`false` -> disabled).
+/// 3. `~/.duduclaw/config.toml` `[desktop] auto_update` boolean (`false` -> disabled).
+/// 4. Default -> enabled (`false`, preserving standard desktop hot-updates).
+pub fn auto_update_disabled_from(
+    env_disable: Option<&str>,
+    desktop_json: Option<&str>,
+    config_toml: Option<&str>,
+) -> bool {
+    if env_disable.is_some_and(is_env_truthy) {
+        return true;
+    }
+    if let Some(enabled) = desktop_json.and_then(parse_desktop_auto_update_from_json) {
+        return !enabled;
+    }
+    if let Some(enabled) = config_toml.and_then(parse_desktop_auto_update_from_toml) {
+        return !enabled;
+    }
+    false
+}
+
+/// Return `true` when background update checks, staged downloads, and
+/// install-on-quit are disabled by environment variable or user config.
+pub fn auto_update_disabled() -> bool {
+    let env_disable = std::env::var(DISABLE_AUTO_UPDATE_ENV).ok();
+    let home = crate::lifecycle::duduclaw_home();
+    let desktop_json = std::fs::read_to_string(home.join("desktop.json")).ok();
+    let config_toml = std::fs::read_to_string(home.join("config.toml")).ok();
+    auto_update_disabled_from(
+        env_disable.as_deref(),
+        desktop_json.as_deref(),
+        config_toml.as_deref(),
+    )
+}
+
 /// Spawn the background watcher. Called once from `setup`.
+///
+/// Skips spawning entirely when auto-update is disabled via
+/// `DUDUCLAW_DISABLE_AUTO_UPDATE=1`, `desktop.json` (`"auto_update": false`),
+/// or `config.toml` (`[desktop] auto_update = false`), ensuring air-gapped
+/// environments make zero automatic outbound update requests.
 pub fn spawn_update_watcher(app: AppHandle) {
+    if auto_update_disabled() {
+        tracing::info!("desktop auto-update disabled by configuration; background watcher not started");
+        return;
+    }
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_CHECK_DELAY).await;
         loop {
+            if auto_update_disabled() {
+                tracing::info!("desktop auto-update disabled; stopping background watcher");
+                break;
+            }
             match check_and_stage(&app).await {
                 // Staged: stop polling — the downloaded artifact stays valid
                 // until quit/restart applies it.
@@ -210,11 +312,12 @@ pub fn install_pending(app: &AppHandle) -> bool {
     }
 }
 
-/// Quit path: install the staged update only when the app also carries the
-/// gateway. Attached to an external gateway, an unattended install would put
-/// the app ahead of the gateway again; the 系統更新 page decides instead.
+/// Quit path: install the staged update only when auto-update is not disabled
+/// and the app also carries the gateway. Attached to an external gateway, an
+/// unattended install would put the app ahead of the gateway again; the updates
+/// page decides instead.
 pub fn install_pending_on_quit(app: &AppHandle, relation: GatewayRelation) -> bool {
-    if !relation.installs_unattended() {
+    if auto_update_disabled() || !relation.installs_unattended() {
         return false;
     }
     install_pending(app)
@@ -299,7 +402,9 @@ pub fn on_tray_check_update(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::GatewayRelation;
+    use super::{
+        auto_update_disabled_from, parse_desktop_auto_update_from_toml, GatewayRelation,
+    };
 
     #[test]
     fn only_a_bundled_sidecar_installs_unattended() {
@@ -325,6 +430,52 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&GatewayRelation::Bundled).unwrap(),
             "\"bundled\""
+        );
+    }
+
+    #[test]
+    fn auto_update_opt_out_respects_env_and_user_config() {
+        // Default: enabled when neither env nor config disables it.
+        assert!(!auto_update_disabled_from(None, None, None));
+
+        // Env var disables auto-update regardless of config files.
+        for truthy in ["1", "true", "TRUE", "yes", " on "] {
+            assert!(auto_update_disabled_from(
+                Some(truthy),
+                Some(r#"{"auto_update": true}"#),
+                Some("[desktop]\nauto_update = true\n"),
+            ));
+        }
+        for falsy in ["0", "false", "", "no"] {
+            assert!(!auto_update_disabled_from(Some(falsy), None, None));
+        }
+
+        // desktop.json disables or enables auto-update and overrides config.toml.
+        assert!(auto_update_disabled_from(
+            None,
+            Some(r#"{"auto_update": false}"#),
+            Some("[desktop]\nauto_update = true\n"),
+        ));
+        assert!(!auto_update_disabled_from(
+            None,
+            Some(r#"{"auto_update": true}"#),
+            Some("[desktop]\nauto_update = false\n"),
+        ));
+
+        // config.toml [desktop] auto_update controls opt-out; other sections are ignored.
+        assert!(auto_update_disabled_from(
+            None,
+            Some(r#"{"recent": []}"#),
+            Some("[gateway]\nauto_update = true\n[desktop]\nauto_update = false # air-gapped\n"),
+        ));
+        assert!(!auto_update_disabled_from(
+            None,
+            None,
+            Some("[gateway]\nauto_update = false\n"),
+        ));
+        assert_eq!(
+            parse_desktop_auto_update_from_toml("[desktop]\nauto_update = invalid\n"),
+            None
         );
     }
 }

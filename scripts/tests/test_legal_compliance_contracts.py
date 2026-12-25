@@ -121,6 +121,69 @@ class LegalComplianceContractsTests(unittest.TestCase):
         self.assertNotIn("louis-460302", release_sh)
         self.assertFalse((ROOT / "web/rust_out").exists())
 
+    def test_workspace_crates_and_subpackages_declare_apache2_license(self):
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(workspace["workspace"]["package"]["license"], "Apache-2.0")
+        self.assertEqual(workspace["workspace"]["package"]["authors"], ["Dudu Technology Ltd."])
+        for member in workspace["workspace"]["members"]:
+            manifest = tomllib.loads((ROOT / member / "Cargo.toml").read_text(encoding="utf-8"))
+            self.assertEqual(
+                manifest["package"].get("license"),
+                {"workspace": True},
+                f"workspace member missing license.workspace = true: {member}",
+            )
+
+        stub = tomllib.loads(
+            (ROOT / "third_party/sqlx-sqlite-stub/Cargo.toml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(stub["package"].get("license"), "Apache-2.0")
+
+        tauri_cargo = tomllib.loads((ROOT / "src-tauri/Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(tauri_cargo["package"]["license"], "Apache-2.0")
+        self.assertEqual(tauri_cargo["package"]["authors"], ["Dudu Technology Ltd."])
+
+        for rel in (
+            "clients/obsidian/duduclaw/package.json",
+            "clients/streamdeck/package.json",
+            "adapters/paperclip-adapter/package.json",
+        ):
+            pkg = json.loads((ROOT / rel).read_text(encoding="utf-8"))
+            self.assertEqual(pkg.get("license"), "Apache-2.0", rel)
+
+    def test_desktop_auto_update_opt_out_and_tauri_description(self):
+        tauri_conf = json.loads((ROOT / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+        long_desc = tauri_conf["bundle"]["longDescription"]
+        self.assertNotIn("Your data never leaves", long_desc)
+
+        updater_rs = (ROOT / "src-tauri/src/updater.rs").read_text(encoding="utf-8")
+        self.assertIn("DUDUCLAW_DISABLE_AUTO_UPDATE", updater_rs)
+        self.assertIn("pub fn auto_update_disabled()", updater_rs)
+        self.assertIn("parse_desktop_auto_update_from_toml", updater_rs)
+
+        main_rs = (ROOT / "src-tauri/src/main.rs").read_text(encoding="utf-8")
+        self.assertIn("updater::auto_update_disabled()", main_rs)
+
+    def test_segmentation_pins_immutable_birefnet_commit_and_rust_sources_sanitized(self):
+        seg_rs = (ROOT / "crates/duduclaw-pets/src/segmentation.rs").read_text(encoding="utf-8")
+        self.assertIn("de15b22ba131738a16dff04aab8bdf8dc32e3ac1", seg_rs)
+        self.assertNotIn("/resolve/main/onnx/model.onnx", seg_rs)
+
+        for rel in (
+            "crates/duduclaw-core/src/agent_guard.rs",
+            "crates/duduclaw-cli/src/migrate_from/claude_code_transcript.rs",
+            "crates/duduclaw-license/src/fingerprint.rs",
+            "crates/duduclaw-tui/src/pty/tests.rs",
+            "crates/duduclaw-redaction/src/dashboard.rs",
+            "crates/duduclaw-redaction/src/toggle.rs",
+        ):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            lower = text.lower()
+            self.assertNotIn("/users/lizhixu", lower, rel)
+            self.assertNotIn("xianwen-online", lower, rel)
+            self.assertNotIn("d0:11:e5:db:58:67", lower, rel)
+            self.assertNotIn("0xd0, 0x11, 0xe5, 0xdb, 0x58, 0x67", lower, rel)
+            self.assertNotIn("42:79:95:f6:e2:b7", lower, rel)
+
 
 if __name__ == "__main__":
     unittest.main()

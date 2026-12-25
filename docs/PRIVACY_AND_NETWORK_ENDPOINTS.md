@@ -123,10 +123,14 @@ The optional Tauri desktop wrapper (`src-tauri/tauri.conf.json` and
 - **Data transmitted**: Standard HTTPS `GET` to GitHub Releases (no license
   key, no machine fingerprint, no user data). Downloaded update bundles are
   verified against the embedded minisign public key before staging.
-- **Opt-out status**: The standalone CLI/gateway binary (`duduclaw`) does not
-  run the Tauri updater. An explicit desktop-level configuration switch to
-  disable background update checks (`auto_update = false`) is tracked for an
-  upcoming release.
+- **How to disable**: The standalone CLI/gateway binary (`duduclaw`) does not
+  run the Tauri updater. For the desktop shell, air-gapped or high-sensitivity
+  deployments can completely disable the 30-second startup check, 6-hour
+  background polling/downloads, and quit-time auto-install using any of:
+  1. Environment variable `DUDUCLAW_DISABLE_AUTO_UPDATE=1` (highest precedence;
+     accepts `1`, `true`, `yes`, or `on`);
+  2. `~/.duduclaw/desktop.json` containing `"auto_update": false`; or
+  3. `~/.duduclaw/config.toml` under `[desktop]` with `auto_update = false`.
 
 ---
 

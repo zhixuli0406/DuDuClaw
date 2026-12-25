@@ -1053,7 +1053,7 @@ mod tests {
 
     #[test]
     fn bash_mkdir_in_foreign_project_is_blocked() {
-        let cmd = "mkdir -p /Users/lizhixu/Project/xianwen-online/.claude/agents/pm";
+        let cmd = "mkdir -p /Users/alice/projects/sample-app/.claude/agents/pm";
         let decision = check_bash_command(cmd, &home());
         match decision {
             GuardDecision::BlockedOutsideHome { attempted_path, .. } => {
