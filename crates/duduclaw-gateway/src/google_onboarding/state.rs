@@ -200,6 +200,8 @@ pub struct OnboardingState {
     pub step_failures: BTreeMap<String, u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_diagnostic_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_handoff_triggered_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -226,6 +228,7 @@ impl OnboardingState {
             awaiting_human_action: None,
             step_failures: BTreeMap::new(),
             last_diagnostic_code: None,
+            auto_handoff_triggered_at: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -239,7 +242,8 @@ impl OnboardingState {
     }
 
     pub fn two_strike_handoff_recommended(&self) -> bool {
-        self.current_step_failures() >= 2 && self.mode == OnboardingMode::Assist
+        self.auto_handoff_triggered_at.is_some()
+            || (self.current_step_failures() >= 2 && self.mode == OnboardingMode::Assist)
     }
 }
 
@@ -433,6 +437,11 @@ fn validate_state(state: &OnboardingState) -> Result<(), String> {
             return Err("診斷代碼不在允許清單中。".into());
         }
     }
+    if let Some(ts) = &state.auto_handoff_triggered_at {
+        if ts.is_empty() || ts.len() > 64 || ts.chars().any(char::is_control) {
+            return Err("自動降級時間戳格式無效。".into());
+        }
+    }
     if state.imported_redirect_uris.len() > 32
         || state
             .imported_redirect_uris
@@ -536,6 +545,7 @@ pub fn mark_connected_if_waiting(home: &Path) {
         if s.step == OnboardingStep::Connect {
             s.step = OnboardingStep::Done;
             s.awaiting_human_action = None;
+            s.auto_handoff_triggered_at = None;
             s.step_failures.remove(OnboardingStep::Connect.as_str());
             s.last_diagnostic_code = None;
         }

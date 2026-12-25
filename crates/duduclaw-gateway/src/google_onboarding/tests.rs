@@ -1,7 +1,7 @@
 use super::*;
 use crate::handlers::MethodHandler;
 use crate::protocol::WsFrame;
-use duduclaw_auth::{JwtConfig, UserContext, UserDb, UserRole};
+use duduclaw_auth::{JwtConfig, UserDb, UserRole};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -276,8 +276,11 @@ fn personal_gmail_path_includes_links_publish_and_two_strike_handoff() {
     .unwrap();
     assert_eq!(strike1.state.mode, state::OnboardingMode::Assist);
     assert!(!strike1.recovery.two_strike_handoff_recommended);
+    assert!(strike1.recovery.handoff_target_mode.is_none());
+    assert!(strike1.recovery.auto_handoff_triggered_at.is_none());
 
-    // 2nd consecutive failure automatically hands off Assist -> SideBySide.
+    // 2nd consecutive failure automatically hands off Assist -> SideBySide and
+    // keeps handoff visibility in recovery hints until cleared or advanced.
     let strike2 = apply_update(
         home.path(),
         true,
@@ -291,6 +294,30 @@ fn personal_gmail_path_includes_links_publish_and_two_strike_handoff() {
     )
     .unwrap();
     assert_eq!(strike2.state.mode, state::OnboardingMode::SideBySide);
+    assert!(strike2.recovery.two_strike_handoff_recommended);
+    assert_eq!(
+        strike2.recovery.handoff_target_mode,
+        Some(state::OnboardingMode::SideBySide)
+    );
+    assert!(strike2.recovery.auto_handoff_triggered_at.is_some());
+    assert_eq!(
+        strike2.state.auto_handoff_triggered_at,
+        strike2.recovery.auto_handoff_triggered_at
+    );
+
+    // Clearing the current step's failure resets the auto-handoff banner flag.
+    let cleared = apply_update(
+        home.path(),
+        true,
+        OnboardingUpdatePatch {
+            clear_step_failure: Some(state::OnboardingStep::Links),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!cleared.recovery.two_strike_handoff_recommended);
+    assert!(cleared.recovery.auto_handoff_triggered_at.is_none());
+    assert!(cleared.state.auto_handoff_triggered_at.is_none());
 }
 
 #[test]
@@ -492,13 +519,84 @@ async fn client_json_import_rejects_adversarial_inputs_and_revoke_lock() {
     assert_eq!(missing_err.code, "missing_redirect_uris");
     assert_eq!(missing_err.missing_required_uris.len(), 2);
 
-    // 5. Uncertain revoke lock fails closed on import.
-    std::fs::create_dir_all(home.path().join("locks")).unwrap();
-    std::fs::write(
-        home.path().join("locks/google-grant-revoke-uncertain.json"),
-        "{}",
+    // 4b. Bare `.apps.googleusercontent.com` client_id rejected.
+    let bare_client_id = json!({
+        "web": {
+            "client_id": ".apps.googleusercontent.com",
+            "client_secret": canary,
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "redirect_uris": [
+                "https://corp.example.com/api/mcp/oauth/callback",
+                "https://corp.example.com/api/me/google/callback",
+                "https://corp.example.com/api/login/google/callback",
+            ]
+        }
+    })
+    .to_string();
+    assert_eq!(
+        client_import::validate_imported_google_client_json(
+            bare_client_id.as_bytes(),
+            &plan,
+            false,
+            true,
+        )
+        .err()
+        .unwrap()
+        .code,
+        "invalid_client_id"
+    );
+
+    // 4c. client_secret containing whitespace rejected without echoing secret.
+    let spaced_secret = format!(" {} ", canary);
+    let ws_secret_json = json!({
+        "web": {
+            "client_id": "1234567890-abcdef.apps.googleusercontent.com",
+            "client_secret": spaced_secret,
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "redirect_uris": [
+                "https://corp.example.com/api/mcp/oauth/callback",
+                "https://corp.example.com/api/me/google/callback",
+                "https://corp.example.com/api/login/google/callback",
+            ]
+        }
+    })
+    .to_string();
+    let ws_secret_err = client_import::validate_imported_google_client_json(
+        ws_secret_json.as_bytes(),
+        &plan,
+        false,
+        true,
     )
+    .err()
     .unwrap();
+    assert_eq!(ws_secret_err.code, "invalid_client_secret");
+    assert!(!ws_secret_err.message.contains(&canary));
+
+    // 4d. Redirect URI with query string rejected.
+    let query_redirect_json = web_client_json(
+        &[
+            "https://corp.example.com/api/mcp/oauth/callback?extra=1",
+            "https://corp.example.com/api/me/google/callback",
+            "https://corp.example.com/api/login/google/callback",
+        ],
+        None,
+    );
+    assert_eq!(
+        client_import::validate_imported_google_client_json(
+            query_redirect_json.as_bytes(),
+            &plan,
+            false,
+            true,
+        )
+        .err()
+        .unwrap()
+        .code,
+        "invalid_redirect_uris"
+    );
+
+    // 4e. Corrupt onboarding state file fails closed BEFORE storing client credentials.
     let full_web = web_client_json(
         &[
             "https://corp.example.com/api/mcp/oauth/callback",
@@ -507,6 +605,29 @@ async fn client_json_import_rejects_adversarial_inputs_and_revoke_lock() {
         ],
         None,
     );
+    std::fs::write(state::state_path(home.path()), "{corrupt-json").unwrap();
+    let corrupt_err = client_import::import_google_client_json(
+        home.path(),
+        full_web.as_bytes(),
+        false,
+        true,
+        "admin-1",
+        "admin@example.test",
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(corrupt_err.code, "onboarding_state_corrupt");
+    assert!(crate::mcp_oauth::get_client_config(home.path(), "google").is_none());
+    std::fs::remove_file(state::state_path(home.path())).unwrap();
+
+    // 5. Uncertain revoke lock fails closed on import.
+    std::fs::create_dir_all(home.path().join("locks")).unwrap();
+    std::fs::write(
+        home.path().join("locks/google-grant-revoke-uncertain.json"),
+        "{}",
+    )
+    .unwrap();
     let lock_err = client_import::import_google_client_json(
         home.path(),
         full_web.as_bytes(),
@@ -525,7 +646,7 @@ async fn client_json_import_rejects_adversarial_inputs_and_revoke_lock() {
 
 #[tokio::test]
 async fn personal_multi_account_reuses_existing_app_and_keeps_legacy_compat() {
-    let home = temp_home("[gateway]\nport = 18889\n");
+    let home = temp_home("[gateway]\nport = 18889\n\n[integrations]\ngoogle_workspace = false\n");
 
     // 1. Import single Google OAuth App.
     let raw = web_client_json(&["http://localhost:18889/api/mcp/oauth/callback"], None);
@@ -540,13 +661,23 @@ async fn personal_multi_account_reuses_existing_app_and_keeps_legacy_compat() {
     .await
     .unwrap();
 
-    // 2. Seed a legacy single-slot token in `mcp-oauth-tokens.json` directly.
+    // 2. Seed a legacy single-slot token in `mcp-oauth-tokens.json` with valid
+    //    `google_home` control metadata (required by `home_store::google_public_visible`).
+    let google_home = crate::mcp_oauth::google_home_test_fixture::current_control("admin-1");
+    let before_source_gen = google_home["source_generation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let before_logical_epoch = google_home["credential"]["logical_epoch"]
+        .as_u64()
+        .unwrap();
     let legacy_row = json!([{
         "provider_id": "google",
         "access_token": "legacy-access-token",
         "refresh_token": "legacy-refresh-token",
         "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
         "scopes": crate::google_workspace::REQUIRED_SCOPES,
+        "google_home": google_home,
     }]);
     std::fs::write(
         home.path().join(crate::mcp_oauth::TOKEN_FILE),
@@ -626,6 +757,23 @@ async fn personal_multi_account_reuses_existing_app_and_keeps_legacy_compat() {
         .await;
     server.abort();
     assert!(matches!(cb_result, Some(Ok(ref p)) if p == "google"));
+
+    // HOLD-2 invariant: Personal multi-account callback must NOT flip
+    // `[integrations] google_workspace = false` or rotate the Home source
+    // generation / logical epoch in `mcp-oauth-tokens.json`.
+    assert!(!crate::google_workspace::integration_enabled(home.path()));
+    let tokens_after: Value = serde_json::from_slice(
+        &std::fs::read(home.path().join(crate::mcp_oauth::TOKEN_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        tokens_after[0]["google_home"]["source_generation"].as_str(),
+        Some(before_source_gen.as_str())
+    );
+    assert_eq!(
+        tokens_after[0]["google_home"]["credential"]["logical_epoch"].as_u64(),
+        Some(before_logical_epoch)
+    );
 
     // Verify 2 accounts now coexist, secrets encrypted on disk, agent bound!
     let view = personal_accounts::list_view(home.path(), true).unwrap();
@@ -718,4 +866,109 @@ async fn rpc_gates_enforce_admin_role_and_fail_closed_for_unknown_methods() {
     assert_eq!(resp["next_step"], "connect");
     assert_eq!(resp["client_secret_masked"], "••••9999");
     assert!(!resp.to_string().contains(&canary_secret()));
+}
+
+#[tokio::test]
+async fn enterprise_home_connect_start_uses_home_lifecycle_and_keeps_personal_namespace_forbidden()
+{
+    let home = temp_home("[gateway]\nport = 18889\n");
+    let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
+    let admin = db
+        .create_user("admin@corp.invalid", "Admin", "pw-123456", UserRole::Admin)
+        .unwrap();
+    let admin_ctx = db.live_user_context(&admin.id).unwrap().unwrap();
+
+    let handler = MethodHandler::new(home.path().to_path_buf()).await;
+    handler
+        .set_user_db(
+            db,
+            Arc::new(JwtConfig::new(b"test-secret-at-least-32-bytes-long!!")),
+        )
+        .await;
+    handler
+        .set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise))
+        .await;
+
+    // Import Enterprise web OAuth client covering all 3 callbacks.
+    let raw = web_client_json(
+        &[
+            "http://localhost:18889/api/mcp/oauth/callback",
+            "http://localhost:18889/api/me/google/callback",
+            "http://localhost:18889/api/login/google/callback",
+        ],
+        Some("corp-google-123456"),
+    );
+    let imported = ok_payload(
+        handler
+            .handle(
+                "google.client.import_json",
+                json!({ "json_content": raw, "allow_installed": false }),
+                &admin_ctx,
+            )
+            .await,
+    );
+    assert_eq!(imported["client_imported"], true);
+
+    // Personal multi-account connect_start remains strictly forbidden in Enterprise.
+    let personal_err = err_payload(
+        handler
+            .handle(
+                "google.personal_accounts.connect_start",
+                json!({ "acknowledge_google_data": true }),
+                &admin_ctx,
+            )
+            .await,
+    );
+    assert_eq!(personal_err["code"], "personal_edition_only");
+
+    // Home connect_start requires explicit Google data consent acknowledgement.
+    let consent_err = err_payload(
+        handler
+            .handle("google.onboarding.connect_start", json!({}), &admin_ctx)
+            .await,
+    );
+    assert_eq!(consent_err["code"], "google_data_consent_required");
+
+    // Authenticated Home connect_start succeeds via home_lifecycle and normalizes login_hint.
+    let started = ok_payload(
+        handler
+            .handle(
+                "google.onboarding.connect_start",
+                json!({
+                    "acknowledge_google_data": true,
+                    "login_hint": "Admin@Corp.Example"
+                }),
+                &admin_ctx,
+            )
+            .await,
+    );
+    let auth_url = started["authorization_url"].as_str().unwrap();
+    assert_eq!(started["auth_url"].as_str(), Some(auth_url));
+    assert!(auth_url.contains("login_hint=admin%40corp.example"));
+    assert!(auth_url.contains("%2Fapi%2Fmcp%2Foauth%2Fcallback"));
+    assert_eq!(started["flow"], "home_oauth");
+    assert_eq!(started["edition"], "enterprise");
+    assert_eq!(
+        started["redirect_uri"],
+        "http://localhost:18889/api/mcp/oauth/callback"
+    );
+    assert!(!started["state"].as_str().unwrap_or("").is_empty());
+
+    // Uncertain revoke lock fails closed on Home connect_start.
+    std::fs::create_dir_all(home.path().join("locks")).unwrap();
+    std::fs::write(
+        home.path().join("locks/google-grant-revoke-uncertain.json"),
+        "{}",
+    )
+    .unwrap();
+    let locked_err = err_payload(
+        handler
+            .handle(
+                "google.onboarding.connect_start",
+                json!({ "acknowledge_google_data": true }),
+                &admin_ctx,
+            )
+            .await,
+    );
+    assert_eq!(locked_err["code"], "revoke_uncertain_locked");
 }

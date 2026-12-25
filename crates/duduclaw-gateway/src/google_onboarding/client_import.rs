@@ -136,10 +136,14 @@ pub fn decode_raw_input(
                     "匯入的 JSON 檔案超過 64 KB 上限，請確認檔案是否正確。",
                 ));
             }
-            let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            let cleaned = Zeroizing::new(
+                b64.chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect::<String>(),
+            );
             let decoded = Zeroizing::new(
                 base64::engine::general_purpose::STANDARD
-                    .decode(cleaned)
+                    .decode(cleaned.as_bytes())
                     .map_err(|_| {
                         ImportError::simple("invalid_base64", "匯入檔案的編碼格式不正確。")
                     })?,
@@ -224,7 +228,10 @@ pub fn validate_imported_google_client_json(
     };
 
     let client_id = extract_bounded_string(section, "client_id", 1024, false)?.to_string();
-    if client_id.chars().any(char::is_whitespace) || !client_id.ends_with(GOOGLE_CLIENT_ID_SUFFIX) {
+    if client_id.len() <= GOOGLE_CLIENT_ID_SUFFIX.len()
+        || client_id.chars().any(char::is_whitespace)
+        || !client_id.ends_with(GOOGLE_CLIENT_ID_SUFFIX)
+    {
         return Err(ImportError::simple(
             "invalid_client_id",
             "client_id 格式不正確（必須以 .apps.googleusercontent.com 結尾且不含空白）。",
@@ -238,6 +245,12 @@ pub fn validate_imported_google_client_json(
         return Err(ImportError::simple(
             "missing_client_secret",
             "JSON 中缺少有效的 client_secret；請確認下載的是含密鑰的 OAuth 用戶端檔案。",
+        ));
+    }
+    if client_secret.chars().any(char::is_whitespace) {
+        return Err(ImportError::simple(
+            "invalid_client_secret",
+            "client_secret 不可包含空白字元；請確認下載的是完整的原始 OAuth 用戶端檔案。",
         ));
     }
 
@@ -432,11 +445,12 @@ fn extract_redirect_uris(
             || parsed.host().is_none()
             || !parsed.username().is_empty()
             || parsed.password().is_some()
+            || parsed.query().is_some()
             || parsed.fragment().is_some()
         {
             return Err(ImportError::simple(
                 "invalid_redirect_uris",
-                "redirect_uris 僅允許標準 http/https 網址且不可含帳密或片段。",
+                "redirect_uris 僅允許標準 http/https 網址且不可含帳密、查詢參數或片段。",
             ));
         }
         if !uris.iter().any(|existing| existing == raw) {
@@ -465,6 +479,11 @@ pub async fn import_google_client_json(
             "revoke_uncertain_locked",
             crate::google_personal::grants::UNCERTAIN,
         ));
+    }
+    // Verify persisted onboarding state is readable before storing client
+    // credentials so a corrupt state file never causes a partial-write import.
+    if let Err(msg) = state::load_state(home) {
+        return Err(ImportError::simple("onboarding_state_corrupt", msg));
     }
     let plan = redirect_uris::build_plan(home, is_personal);
     let validated = validate_imported_google_client_json(raw, &plan, is_personal, allow_installed)?;
@@ -514,7 +533,8 @@ pub async fn import_google_client_json(
     };
 
     // Persist non-secret onboarding progress; always land on `connect` (decoupled).
-    let _ = state::update_state_locked(home, default_mode, |s| {
+    let mut warnings = validated.warnings.clone();
+    if let Err(err) = state::update_state_locked(home, default_mode, |s| {
         s.imported_client_type = Some(validated.client_type);
         s.imported_redirect_uris = validated.registered_redirect_uris.clone();
         if s.locked_project_id.is_none() {
@@ -525,10 +545,22 @@ pub async fn import_google_client_json(
         }
         s.step = OnboardingStep::Connect;
         s.awaiting_human_action = None;
+        s.auto_handoff_triggered_at = None;
         s.step_failures.remove(OnboardingStep::Client.as_str());
         s.last_diagnostic_code = None;
         Ok(())
-    });
+    }) {
+        tracing::warn!(
+            actor = %actor_user_id,
+            error = %err,
+            "Imported Google OAuth client JSON, but failed to persist onboarding state"
+        );
+        warnings.push(ImportWarning {
+            code: "onboarding_state_persist_failed".to_string(),
+            message: "OAuth 用戶端憑證已加密儲存，但無法更新精靈進度檔；請先重設精靈進度後繼續連線。"
+                .to_string(),
+        });
+    }
 
     // Zero-Exposure audit trail: log only public client_id + masked tail.
     tracing::info!(
@@ -557,6 +589,6 @@ pub async fn import_google_client_json(
         project_id: validated.project_id.clone(),
         registered_redirect_uris: validated.registered_redirect_uris.clone(),
         missing_recommended_uris: validated.missing_recommended_uris.clone(),
-        warnings: validated.warnings.clone(),
+        warnings,
     })
 }

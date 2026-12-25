@@ -39,6 +39,10 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
             post(handle_import_json).layer(DefaultBodyLimit::max(MAX_IMPORT_BODY_BYTES)),
         )
         .route(
+            "/api/google/onboarding/connect-start",
+            post(handle_connect_start).layer(DefaultBodyLimit::max(MAX_CONTROL_BODY_BYTES)),
+        )
+        .route(
             "/api/google/onboarding/accounts",
             get(handle_accounts_list),
         )
@@ -88,10 +92,13 @@ fn frame_to_http(frame: WsFrame) -> Response {
         } => {
             let code = err.get("code").and_then(Value::as_str).unwrap_or("");
             let status = match code {
-                "admin_required" | "dashboard_session_required" | "enterprise_edition_required" => {
-                    StatusCode::FORBIDDEN
-                }
-                "revoke_uncertain_locked" | "grant_fence_blocked" => StatusCode::CONFLICT,
+                "admin_required"
+                | "dashboard_session_required"
+                | "enterprise_edition_required"
+                | "personal_edition_only" => StatusCode::FORBIDDEN,
+                "revoke_uncertain_locked"
+                | "grant_fence_blocked"
+                | "onboarding_state_corrupt" => StatusCode::CONFLICT,
                 "file_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
                 _ => StatusCode::BAD_REQUEST,
             };
@@ -151,6 +158,15 @@ async fn handle_import_json(
     Json(body): Json<Value>,
 ) -> Response {
     dispatch_admin(&state, &headers, "google.client.import_json", body).await
+}
+
+async fn handle_connect_start(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    let params = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    dispatch_admin(&state, &headers, "google.onboarding.connect_start", params).await
 }
 
 async fn handle_accounts_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

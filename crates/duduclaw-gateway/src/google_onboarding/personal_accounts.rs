@@ -510,7 +510,7 @@ async fn complete_pending_exchange(
     if crate::google_data_consent::require_current(Some(&pending.google_data_consent)).is_err() {
         return Err(CallbackFailure::Google("other"));
     }
-    let _lease = crate::google_personal::grants::acquire(home)
+    let lease = crate::google_personal::grants::acquire(home)
         .await
         .map_err(|_| CallbackFailure::Google("other"))?;
 
@@ -599,7 +599,12 @@ async fn complete_pending_exchange(
     })
     .map_err(|_| CallbackFailure::Google("other"))?;
 
-    let _ = crate::google_workspace::enable_integration(home);
+    drop(lease);
+    // Master enable belongs exclusively to the Home three-point publication or
+    // explicit `google.integration.set`. Calling `enable_integration(home)` here
+    // would trigger `home_source::fence_source_change`, rotating Home
+    // `source_generation`, bumping `logical_epoch`, clearing active Home OAuth
+    // tickets, and overriding an explicit `google_workspace = false` setting.
     super::state::mark_connected_if_waiting(home);
     Ok("google".to_string())
 }
@@ -764,42 +769,4 @@ pub fn remove_account(home: &Path, account_id: &str, confirm: bool) -> Result<()
         }
         Ok(())
     })
-}
-
-#[cfg(test)]
-pub(crate) fn insert_test_account(
-    home: &Path,
-    sub: &str,
-    email: &str,
-    client_id: &str,
-    make_default: bool,
-) -> Result<String, String> {
-    let enc_access = encrypt_strict(home, "test-access-token")?;
-    let enc_refresh = encrypt_strict(home, "test-refresh-token")?;
-    let consent = crate::google_data_consent::Evidence::issue("test-admin")?;
-    let account_id = format!("sub:{sub}");
-    modify_store(home, |store| {
-        store.accounts.push(StoredAccount {
-            account_id: account_id.clone(),
-            google_sub: sub.to_string(),
-            email: email.to_string(),
-            hosted_domain: None,
-            oauth_client_id: client_id.to_string(),
-            access_token: enc_access,
-            refresh_token: enc_refresh,
-            expires_at: Some(chrono::Utc::now().timestamp() + 3600),
-            scopes: crate::google_workspace::REQUIRED_SCOPES
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            status: PersonalAccountStatus::Connected,
-            connected_at: chrono::Utc::now().to_rfc3339(),
-            google_data_consent: consent,
-        });
-        if make_default || store.default_account_id.is_none() {
-            store.default_account_id = Some(account_id.clone());
-        }
-        Ok(())
-    })?;
-    Ok(account_id)
 }

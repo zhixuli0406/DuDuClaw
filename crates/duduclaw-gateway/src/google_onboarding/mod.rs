@@ -83,6 +83,8 @@ pub struct RecoveryBlocker {
 pub struct RecoveryHints {
     pub two_strike_handoff_recommended: bool,
     pub handoff_target_mode: Option<OnboardingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_handoff_triggered_at: Option<String>,
     pub active_blockers: Vec<RecoveryBlocker>,
 }
 
@@ -370,6 +372,7 @@ pub fn inspect(home: &Path, is_personal: bool) -> Result<OnboardingInspect, Stri
     } else {
         None
     };
+    let auto_handoff_triggered_at = current_state.auto_handoff_triggered_at.clone();
 
     Ok(OnboardingInspect {
         edition,
@@ -383,6 +386,7 @@ pub fn inspect(home: &Path, is_personal: bool) -> Result<OnboardingInspect, Stri
         recovery: RecoveryHints {
             two_strike_handoff_recommended: two_strike,
             handoff_target_mode,
+            auto_handoff_triggered_at,
             active_blockers,
         },
     })
@@ -429,6 +433,7 @@ pub fn apply_update(
         if let Some(mode) = patch.mode {
             // Switching track mode preserves step, locked_project_id, and account_type.
             s.mode = mode;
+            s.auto_handoff_triggered_at = None;
         }
         if let Some(email) = normalized_email {
             if patch.account_type.is_none() && s.account_type == AccountType::Unknown {
@@ -476,6 +481,7 @@ pub fn apply_update(
                 s.reuse_existing_app = true;
                 s.step = OnboardingStep::Connect;
                 s.awaiting_human_action = None;
+                s.auto_handoff_triggered_at = None;
             } else {
                 s.reuse_existing_app = false;
             }
@@ -487,6 +493,9 @@ pub fn apply_update(
         }
         if let Some(step_to_clear) = patch.clear_step_failure {
             s.step_failures.remove(step_to_clear.as_str());
+            if step_to_clear == s.step {
+                s.auto_handoff_triggered_at = None;
+            }
         }
         if let Some(failure) = patch.record_step_failure {
             let entry = s
@@ -495,13 +504,15 @@ pub fn apply_update(
                 .or_insert(0);
             *entry = entry.saturating_add(1);
             s.last_diagnostic_code = Some(failure.diagnostic_code);
-            // 2-Strike Auto-Handoff: drop out of `assist` automatically.
+            // 2-Strike Auto-Handoff: drop out of `assist` automatically and
+            // record the trigger timestamp so callers can render a handoff banner.
             if *entry >= 2 && s.mode == OnboardingMode::Assist {
                 s.mode = if is_personal {
                     OnboardingMode::SideBySide
                 } else {
                     OnboardingMode::External
                 };
+                s.auto_handoff_triggered_at = Some(chrono::Utc::now().to_rfc3339());
             }
         }
 
@@ -530,6 +541,7 @@ pub fn apply_update(
             if target != s.step {
                 s.step_failures.remove(s.step.as_str());
                 s.awaiting_human_action = None;
+                s.auto_handoff_triggered_at = None;
                 s.step = target;
             }
         }

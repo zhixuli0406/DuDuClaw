@@ -5971,7 +5971,19 @@ pub(crate) fn authorize_google_onboarding_admin(
     };
     let token = extract_bearer_token(headers).ok_or_else(unauthorized)?;
     let ctx = authenticate_jwt(state, token).map_err(|_| unauthorized())?;
-    require_password_changed(&ctx)?;
+    if ctx.must_change_password {
+        return Err((
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": crate::handlers::MUST_CHANGE_PASSWORD_ERROR_CODE,
+                    "message": "請先變更密碼後再設定 Google 連線。"
+                }
+            })),
+        )
+            .into_response());
+    }
     if ctx.member_key_id.is_some() {
         return Err((
             axum::http::StatusCode::FORBIDDEN,

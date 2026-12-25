@@ -8,6 +8,7 @@
 use super::*;
 use crate::google_onboarding::{self, OnboardingUpdatePatch, client_import, personal_accounts};
 use serde::Deserialize;
+use zeroize::Zeroize;
 
 /// Whether `method` belongs to the gateway-owned Google onboarding / client
 /// import / Personal multi-account namespaces.
@@ -70,6 +71,26 @@ struct ImportJsonRequest {
     json_base64: Option<String>,
     #[serde(default = "default_true")]
     allow_installed: bool,
+}
+
+impl Drop for ImportJsonRequest {
+    fn drop(&mut self) {
+        if let Some(content) = self.json_content.as_mut() {
+            content.zeroize();
+        }
+        if let Some(b64) = self.json_base64.as_mut() {
+            b64.zeroize();
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HomeConnectStartRequest {
+    #[serde(default)]
+    acknowledge_google_data: bool,
+    #[serde(default)]
+    login_hint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -184,6 +205,117 @@ impl MethodHandler {
                     Err(msg) => coded_error("onboarding_inspect_failed", &msg),
                 }
             }
+            "google.onboarding.connect_start" => {
+                let req: HomeConnectStartRequest = if params.is_null() || params == json!({}) {
+                    HomeConnectStartRequest {
+                        acknowledge_google_data: false,
+                        login_hint: None,
+                    }
+                } else {
+                    match serde_json::from_value(params) {
+                        Ok(r) => r,
+                        Err(_) => return coded_error("invalid_params", "連線參數格式不正確。"),
+                    }
+                };
+                if !req.acknowledge_google_data {
+                    return coded_error(
+                        "google_data_consent_required",
+                        "請先閱讀並確認 Google 資料的存取、分享、保存與刪除說明。",
+                    );
+                }
+                let normalized_hint = match req
+                    .login_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => match duduclaw_core::google_identity::normalize_email(raw) {
+                        Ok(email) => Some(email),
+                        Err(msg) => return coded_error("invalid_params", &msg),
+                    },
+                    None => None,
+                };
+                if crate::google_personal::grants::check_metadata_barrier(&home).is_err() {
+                    return coded_error(
+                        "revoke_uncertain_locked",
+                        crate::google_personal::grants::UNCERTAIN,
+                    );
+                }
+                let redirect_uri = match crate::mcp_oauth::try_redirect_uri(&home) {
+                    Ok(uri) => uri,
+                    Err(err) => return coded_error("invalid_public_url", &err.to_string()),
+                };
+                let input = match crate::mcp_oauth::home_lifecycle::GoogleHomeStartInput::new(
+                    None,
+                    None,
+                    &ctx.user_id,
+                ) {
+                    Ok(input) => input,
+                    Err(_) => {
+                        return coded_error(
+                            "home_connect_failed",
+                            "Google 連結未完成，請重新從控制台開始。",
+                        );
+                    }
+                };
+                let captured =
+                    match crate::mcp_oauth::home_lifecycle::capture_google_home_start(&home, input)
+                    {
+                        Ok(plan) => plan,
+                        Err(_) => {
+                            return coded_error(
+                                "home_connect_failed",
+                                "尚未匯入有效的 Google OAuth 應用程式金鑰或連線狀態受阻，請確認後重試。",
+                            );
+                        }
+                    };
+                let started = match crate::mcp_oauth::home_lifecycle::begin_google_home_authorization(
+                    &home, captured,
+                )
+                .await
+                {
+                    Ok(started) => started,
+                    Err(_) => {
+                        return coded_error(
+                            "home_connect_failed",
+                            "Google 連結未完成，請重新從控制台開始。",
+                        );
+                    }
+                };
+                let (mut auth_url, state) = match crate::mcp_oauth::insert_google_start(
+                    &home,
+                    started,
+                    &self.mcp_oauth_pending,
+                )
+                .await
+                {
+                    Ok(parts) => parts,
+                    Err(_) => {
+                        return coded_error(
+                            "home_connect_failed",
+                            "Google 連結未完成，請重新從控制台開始。",
+                        );
+                    }
+                };
+                if let Some(hint) = &normalized_hint {
+                    if let Ok(mut parsed) = url::Url::parse(&auth_url) {
+                        parsed.query_pairs_mut().append_pair("login_hint", hint);
+                        auth_url = parsed.into();
+                    }
+                }
+                WsFrame::ok_response(
+                    "",
+                    json!({
+                        "authorization_url": auth_url,
+                        "auth_url": auth_url,
+                        "state": state,
+                        "redirect_uri": redirect_uri,
+                        "reusing_existing_app": true,
+                        "flow": "home_oauth",
+                        "edition": if is_personal { "personal" } else { "enterprise" },
+                    }),
+                )
+            }
             "google.client.import_json" => {
                 let req: ImportJsonRequest = match serde_json::from_value(params) {
                     Ok(r) => r,
@@ -216,7 +348,17 @@ impl MethodHandler {
                 };
                 let snapshot = match google_onboarding::inspect(&home, is_personal) {
                     Ok(s) => s,
-                    Err(msg) => return coded_error("onboarding_inspect_failed", &msg),
+                    Err(msg) => {
+                        tracing::warn!(
+                            actor = %ctx.user_id,
+                            error = %msg,
+                            "Google OAuth client JSON was stored, but subsequent onboarding inspect failed"
+                        );
+                        return coded_error(
+                            "onboarding_inspect_failed",
+                            "OAuth 用戶端憑證已加密儲存，但讀取精靈進度失敗；請先重設精靈進度後再檢視。",
+                        );
+                    }
                 };
                 // Decoupled verification: importing client JSON never fabricates
                 // a connected account; next_step stays `connect` until a real
