@@ -3,26 +3,35 @@
 
 Validates:
 - Structural symmetry across en, zh-TW, and ja-JP feature docs (H1-H3 outline).
-- Honest Pre-Release status (v1.90.0 planned; not available in v1.89.0) across
-  L3 language switcher, L5 banner, L7 note, section 1 scope table, and 4 indexes.
-- Zero-Exposure invariants, dual-side redaction, closed BrowserFamily contract,
-  4 native Tauri IPC commands, main-window-only ACL, O_NOFOLLOW (aarch64 0x8000),
-  state-machine safety edges (and forbidden bypass transitions), Personal vs.
-  Enterprise fail-closed RBAC, vendor vs. customer ownership, troubleshooting,
-  and honest Not-Verified disclosures.
-- Visible link extraction (excluding images, multi-backtick aware), GitHub anchor
-  verification, locale link isolation, and static-subset Mermaid validation.
-- Context-aware Taiwan Traditional Chinese terminology and lexical safe file I/O.
+- Honest Pre-Release status (v1.90.0 planned; default desktop autoBuilderRuntime
+  wiring pending; not available in v1.89.0) across L3, L5, L7, section 1, and 4 indexes.
+- Zero-Exposure trust boundaries (vendor/LLM non-exposure vs customer-owned trusted
+  Gateway import & Dropzone UI), exact BrowserDriver never-methods, dual-side redaction.
+- Closed BrowserFamily 5-member contract, zero arbitrary executable path prohibition,
+  per-row validation of all 4 native Tauri IPC commands, main-window-only ACL,
+  TS vs Rust cleanup_mode semantics, downloads/ wipe scope, and O_NOFOLLOW ABI flags.
+- Complete exact-set stateDiagram-v2 transition validation (no missing/extra/duplicate
+  edges) and OAuth verification completion-label lock.
+- Per-row Personal vs Enterprise RBAC matrix (including personal_accounts.list vs
+  !is_personal write guards, /me/connections, /me/google/authorize, and fail-closed
+  isAdmin narrowing direction) and vendor vs customer project ownership.
+- Verification evidence attribution (d3da64395 vs 17063972f vs this docs branch) and
+  negative-semantics lock on all 5 Not-Verified items.
+- CommonMark exact-run inline-code masking, visible link extraction (excluding images),
+  bidirectional cross-locale link blocking, GitHub anchor validation, contiguous-line
+  formal table validation, whole-index contradiction scanning, and lexical safe I/O.
 
 Pure Python 3 standard library only; 100% ASCII source.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
+# Pure lexical default root (zero Path.resolve() calls at module import time).
+ROOT = Path(os.path.abspath(__file__)).parents[2]
 
 DOC_PATHS: dict[str, Path] = {
     "en": Path("docs/features/87-google-auto-setup.md"),
@@ -56,6 +65,9 @@ INDEX_CONFIG: dict[Path, dict[str, object]] = {
     Path("docs/README.md"): {
         "lang": "en",
         "check_header_version": False,
+        "expected_cols": 2,
+        "expected_row_num": None,
+        "expected_link_count": 3,
         "required_links": (
             ("features/87-google-auto-setup.md", "features/87-google-auto-setup.md"),
             (ZH_TW_LABEL, "features/zh-TW/87-google-auto-setup.md"),
@@ -65,19 +77,35 @@ INDEX_CONFIG: dict[Path, dict[str, object]] = {
     Path("docs/features/README.md"): {
         "lang": "en",
         "check_header_version": True,
+        "expected_cols": 3,
+        "expected_row_num": "87",
+        "expected_link_count": 1,
         "required_links": ((None, "87-google-auto-setup.md"),),
     },
     Path("docs/features/zh-TW/README.md"): {
         "lang": "zh-TW",
         "check_header_version": True,
+        "expected_cols": 3,
+        "expected_row_num": "87",
+        "expected_link_count": 1,
         "required_links": ((None, "87-google-auto-setup.md"),),
     },
     Path("docs/features/ja-JP/README.md"): {
         "lang": "ja-JP",
         "check_header_version": True,
+        "expected_cols": 3,
+        "expected_row_num": "87",
+        "expected_link_count": 1,
         "required_links": ((None, "87-google-auto-setup.md"),),
     },
 }
+
+INDEX_FEATURE_MENTION_RE = re.compile(
+    r"RM-247|87-google-auto-setup\.md|Google Account Auto-Setup|"
+    r"Google \u5e33\u865f\u81ea\u52d5\u5efa\u7f6e|"
+    r"Google \u30a2\u30ab\u30a6\u30f3\u30c8\u81ea\u52d5\u30bb\u30c3\u30c8\u30a2\u30c3\u30d7",
+    re.IGNORECASE,
+)
 
 EXPECTED_MERMAID_TYPES = ["flowchart", "stateDiagram-v2"]
 VALID_FLOWCHART_DIRECTIONS = {"TB", "TD", "LR", "RL", "BT"}
@@ -97,30 +125,49 @@ EXPECTED_REDIRECT_PATHS = (
     "/api/login/google/callback",
 )
 
-REQUIRED_STATE_EDGES = (
+EXPECTED_DRIVER_NEVER_METHODS = (
+    "screenshot",
+    "captureScreenshot",
+    "capturePageSnapshot",
+    "getOuterHtml",
+    "readDomText",
+)
+
+# Complete authoritative transition set for section 3.3 stateDiagram-v2.
+# Any missing, extra, or duplicate transition is rejected fail-closed.
+EXPECTED_STATE_EDGES: tuple[tuple[str, str], ...] = (
     ("[*]", "PreflightReuse"),
     ("PreflightReuse", "AwaitOAuthAuth"),
     ("PreflightReuse", "LaunchHeadedBrowser"),
     ("LaunchHeadedBrowser", "AwaitGoogleSignin"),
+    ("LaunchHeadedBrowser", "StepCardsFallback"),
+    ("LaunchHeadedBrowser", "Failed"),
     ("AwaitGoogleSignin", "ProjectAndApis"),
+    ("AwaitGoogleSignin", "StepCardsFallback"),
+    ("AwaitGoogleSignin", "SecureCleanup"),
     ("ProjectAndApis", "AwaitOAuthConsent"),
+    ("ProjectAndApis", "StepCardsFallback"),
+    ("ProjectAndApis", "Failed"),
     ("AwaitOAuthConsent", "ZeroExposureCapture"),
+    ("AwaitOAuthConsent", "StepCardsFallback"),
+    ("AwaitOAuthConsent", "SecureCleanup"),
     ("ZeroExposureCapture", "AwaitOAuthAuth"),
+    ("ZeroExposureCapture", "Failed"),
     ("AwaitOAuthAuth", "Completed"),
+    ("AwaitOAuthAuth", "StepCardsFallback"),
+    ("AwaitOAuthAuth", "SecureCleanup"),
+    ("Failed", "StepCardsFallback"),
+    ("Failed", "SecureCleanup"),
     ("StepCardsFallback", "SecureCleanup"),
     ("Completed", "SecureCleanup"),
     ("SecureCleanup", "[*]"),
 )
 
-FORBIDDEN_STATE_EDGES = (
-    ("ZeroExposureCapture", "Completed"),
-    ("AwaitGoogleSignin", "Completed"),
-    ("AwaitOAuthConsent", "Completed"),
-    ("LaunchHeadedBrowser", "Completed"),
-    ("PreflightReuse", "Completed"),
-    ("Completed", "[*]"),
-    ("StepCardsFallback", "[*]"),
-)
+OAUTH_COMPLETED_LABEL_RE: dict[str, re.Pattern[str]] = {
+    "en": re.compile(r'^"Live OAuth verification succeeded"$'),
+    "zh-TW": re.compile(r'^"\u5373\u6642 OAuth \u6388\u6b0a\u9a57\u8b49\u901a\u904e"$'),
+    "ja-JP": re.compile(r'^"\u5b9f OAuth \u8a8d\u53ef\u306e\u691c\u8a3c\u5b8c\u4e86"$'),
+}
 
 RELEASE_STATUS_RULES: dict[str, dict[str, object]] = {
     "en": {
@@ -130,10 +177,20 @@ RELEASE_STATUS_RULES: dict[str, dict[str, object]] = {
             r"\s*\u00b7\s*\[" + re.escape(JA_JP_LABEL) + r"\]\(ja-JP/87-google-auto-setup\.md\)$"
         ),
         "l5_pattern": re.compile(
-            r"^>\s*\*\*Status:\s*Planned and locally implemented Pre-Release specification \(`RM-247`\)\."
-            r"\s*Not available in the current `v1\.89\.0` release\.\*\*$"
+            r"^>\s*\*\*Status:\s*Planned Pre-Release specification \(`RM-247`\);\s*"
+            r"underlying components are implemented on an independent branch,\s*"
+            r"while default desktop wizard wiring \(`autoBuilderRuntime`\) and acceptance remain pending\.\s*"
+            r"Not available in the current `v1\.89\.0` release\.\*\*$"
         ),
-        "l7_required": ("`v1.89.0`", "`RM-247`", "`v1.90.0`", "release announcement"),
+        "l7_required": (
+            "`v1.89.0`",
+            "`RM-247`",
+            "`v1.90.0`",
+            "`GoogleIntegrationPage`",
+            "`GoogleSetupWizard`",
+            "`autoBuilderRuntime`",
+            "release announcement",
+        ),
         "row1_status": "Shipped (`RM-247` not included)",
         "planned_row_status": "Planned / Pre-Release (not available in `v1.89.0`)",
         "index_row_pattern": re.compile(
@@ -155,21 +212,27 @@ RELEASE_STATUS_RULES: dict[str, dict[str, object]] = {
             r"\s*\u00b7\s*\[" + re.escape(JA_JP_LABEL) + r"\]\(\.\./ja-JP/87-google-auto-setup\.md\)$"
         ),
         "l5_pattern": re.compile(
-            r"^>\s*\*\*\u72c0\u614b\uff1a\u898f\u5283\u8207\u672c\u6a5f\u5b8c\u6210\u5be6\u4f5c\u4e4b"
-            r"\u9810\u767c\u4f48\u898f\u683c\uff08`RM-247`\uff09\u3002"
-            r"\u76ee\u524d\u5728\u73fe\u884c `v1\.89\.0` \u7248\u672c\u5c1a\u672a\u958b\u653e\u3002\*\*$"
+            r"^>\s*\*\*\u72c0\u614b\uff1a\u898f\u5283\u4e2d\u4e4b\u9810\u767c\u4f48\u898f\u683c\uff08`RM-247`\uff09\uff1b"
+            r"\u5e95\u5c64\u5143\u4ef6\u5df2\u65bc\u7368\u7acb\u5206\u652f\u5b8c\u6210\u5be6\u4f5c\uff0c"
+            r"\u9810\u8a2d\u684c\u9762\u7cbe\u9748\u5165\u53e3\uff08`autoBuilderRuntime`\uff09\u4e32\u63a5\u8207\u9a57\u6536\u5c1a\u5f85\u5b8c\u6210\u3002"
+            r"\u73fe\u884c `v1\.89\.0` \u7248\u672c\u5c1a\u672a\u958b\u653e\u3002\*\*$"
         ),
-        "l7_required": ("`v1.89.0`", "`RM-247`", "`v1.90.0`", "\u767c\u4f48\u516c\u544a"),
+        "l7_required": (
+            "`v1.89.0`",
+            "`RM-247`",
+            "`v1.90.0`",
+            "`GoogleIntegrationPage`",
+            "`GoogleSetupWizard`",
+            "`autoBuilderRuntime`",
+            "\u767c\u4f48\u516c\u544a",
+        ),
         "row1_status": "\u5df2\u767c\u4f48\uff08\u672a\u542b `RM-247`\uff09",
         "planned_row_status": "\u9810\u8a08\u63d0\u4f9b\uff0f\u9810\u767c\u4f48\u898f\u683c\uff08`v1.89.0` \u5c1a\u672a\u958b\u653e\uff09",
         "index_row_pattern": re.compile(
             r"\u9810\u8a08\u65bc `v1\.90\.0` \u63d0\u4f9b.*`v1\.89\.0` \u5c1a\u672a\u958b\u653e"
         ),
         "affirmative_patterns": (
-            re.compile(r"`?v1\.89\.0`?\s*\u5df2\u958b\u653e"),
-            re.compile(r"`?v1\.89\.0`?\s*\u5df2\u63d0\u4f9b"),
-            re.compile(r"`?v1\.89\.0`?\s*\u5df2\u652f\u63f4"),
-            re.compile(r"`?v1\.89\.0`?\s*\u5df2\u555f\u7528"),
+            re.compile(r"`?v1\.89\.0`?\s*(?:\u7248\u672c)?\s*(?:\u5df2\u958b\u653e|\u5df2\u63d0\u4f9b|\u5df2\u652f\u63f4|\u5df2\u555f\u7528|\u5df2\u4e0a\u7dda)"),
             re.compile(r"\u5728\s*`?v1\.89\.0`?\s*\u53ef\u76f4\u63a5\u4f7f\u7528"),
         ),
     },
@@ -181,59 +244,121 @@ RELEASE_STATUS_RULES: dict[str, dict[str, object]] = {
             r"\s*\u00b7\s*\[" + re.escape(ZH_TW_LABEL) + r"\]\(\.\./zh-TW/87-google-auto-setup\.md\)$"
         ),
         "l5_pattern": re.compile(
-            r"^>\s*\*\*\u72b6\u614b\uff1a\u8a08\u753b\u304a\u3088\u3073\u30ed\u30fc\u30ab\u30eb\u5b9f\u88c5\u6e08\u307f\u306e"
-            r"\u30ea\u30ea\u30fc\u30b9\u524d\u4ed5\u69d8\u66f8\uff08`RM-247`\uff09\u3002"
+            r"^>\s*\*\*\u72b6\u614b\uff1a\u8a08\u753b\u4e2d\u306e\u30ea\u30ea\u30fc\u30b9\u524d\u4ed5\u69d8\u66f8\uff08`RM-247`\uff09\u3002"
+            r"\u57fa\u76e4\u30b3\u30f3\u30dd\u30fc\u30cd\u30f3\u30c8\u306f\u72ec\u7acb\u30d6\u30e9\u30f3\u30c1\u3067\u5b9f\u88c5\u6e08\u307f\u3067\u3059\u304c\u3001"
+            r"\u65e2\u5b9a\u30c7\u30b9\u30af\u30c8\u30c3\u30d7\u30a6\u30a3\u30b6\u30fc\u30c9\u5165\u53e3\uff08`autoBuilderRuntime`\uff09\u306e\u63a5\u7d9a\u3068\u53d7\u5165\u691c\u8a3c\u306f\u672a\u5b8c\u4e86\u3067\u3059\u3002"
             r"\u73fe\u5728\u306e `v1\.89\.0` \u30ea\u30ea\u30fc\u30b9\u3067\u306f\u5229\u7528\u3067\u304d\u307e\u305b\u3093\u3002\*\*$"
         ),
-        "l7_required": ("`v1.89.0`", "`RM-247`", "`v1.90.0`", "\u30ea\u30ea\u30fc\u30b9\u6848\u5185"),
+        "l7_required": (
+            "`v1.89.0`",
+            "`RM-247`",
+            "`v1.90.0`",
+            "`GoogleIntegrationPage`",
+            "`GoogleSetupWizard`",
+            "`autoBuilderRuntime`",
+            "\u30ea\u30ea\u30fc\u30b9\u6848\u5185",
+        ),
         "row1_status": "\u30ea\u30ea\u30fc\u30b9\u6e08\u307f\uff08`RM-247` \u672a\u53ce\u9332\uff09",
         "planned_row_status": "\u63d0\u4f9b\u4e88\u5b9a\uff0f\u30ea\u30ea\u30fc\u30b9\u524d\u4ed5\u69d8\uff08`v1.89.0` \u672a\u53ce\u9332\uff09",
         "index_row_pattern": re.compile(
             r"`v1\.90\.0` \u3067\u63d0\u4f9b\u4e88\u5b9a.*`v1\.89\.0` \u3067\u306f\u5229\u7528\u4e0d\u53ef"
         ),
         "affirmative_patterns": (
-            re.compile(r"`?v1\.89\.0`?\s*\u3067\u5229\u7528\u53ef\u80fd"),
+            re.compile(r"`?v1\.89\.0`?\s*(?:\u3067\u306f?\u5229\u7528\u53ef\u80fd|\u3067\u63d0\u4f9b\u6e08\u307f|\u3067\u6709\u52b9\u5316\u6e08\u307f|\u306b\u53ce\u9332\u6e08\u307f)"),
             re.compile(r"`?v1\.89\.0`?.*\u5229\u7528\u3067\u304d\u307e\u3059(?!\u3093)"),
-            re.compile(r"`?v1\.89\.0`?\s*\u3067\u63d0\u4f9b\u6e08\u307f"),
-            re.compile(r"`?v1\.89\.0`?\s*\u3067\u6709\u52b9\u5316\u6e08\u307f"),
-            re.compile(r"`?v1\.89\.0`?\s*\u306b\u53ce\u9332\u6e08\u307f"),
         ),
     },
 }
 
+# Full-bullet Zero-Exposure prohibition (locks complete object set + negative verbs in one bullet).
 ZERO_EXPOSURE_PROHIBITION_RE: dict[str, re.Pattern[str]] = {
     "en": re.compile(
-        r"never returned to frontend logs.*never written to LLM conversation history.*"
-        r"never persisted in `google-onboarding-state\.json`.*never collected by asking the user to paste secrets",
-        re.IGNORECASE,
+        r"Plaintext OAuth `client_secret` values \(including `GOCSPX-\.\.\.`\),\s*"
+        r"Refresh/Access Tokens \(`1//\.\.\.`\),\s*"
+        r"`Authorization` headers \(including `Basic` and `Bearer`\),\s*"
+        r"`Proxy-Authorization`,\s*`Cookie`,\s*and `Set-Cookie` headers\s+"
+        r"are never sent to vendor servers,\s*"
+        r"never returned to frontend logs,\s*"
+        r"never written to LLM conversation history,\s*"
+        r"never persisted in `google-onboarding-state\.json` \(`0600`\),\s*"
+        r"and never collected by asking the user to paste secrets into chat prompts\."
     ),
     "zh-TW": re.compile(
-        r"\u7d55\u4e0d\u56de\u50b3\u81f3\u524d\u7aef\u65e5\u8a8c.*"
-        r"\u7d55\u4e0d\u5beb\u5165 LLM \u5c0d\u8a71\u7d00\u9304.*"
-        r"\u7d55\u4e0d\u5beb\u5165\u78c1\u789f\u4e0a\u7684 `google-onboarding-state\.json`.*"
-        r"\u7d55\u4e0d\u900f\u904e\u63d0\u793a\u8a5e\u8981\u6c42\u4f7f\u7528\u8005\u624b\u52d5\u8cbc\u4e0a"
+        r"\u660e\u6587 OAuth `client_secret`\uff08\u542b `GOCSPX-\.\.\.`\uff09\u3001"
+        r"Refresh\uff0fAccess Token\uff08`1//\.\.\.`\uff09\u3001"
+        r"`Authorization`\uff08\u542b `Basic` \u8207 `Bearer`\uff09\u3001"
+        r"`Proxy-Authorization`\u3001`Cookie` \u8207 `Set-Cookie` \u6a19\u982d"
+        r"\u7d55\u4e0d\u9001\u5f80\u539f\u5ee0\u4f3a\u670d\u5668\u3001"
+        r"\u7d55\u4e0d\u56de\u50b3\u81f3\u524d\u7aef\u65e5\u8a8c\u3001"
+        r"\u7d55\u4e0d\u5beb\u5165 LLM \u5c0d\u8a71\u7d00\u9304\u3001"
+        r"\u7d55\u4e0d\u5beb\u5165\u78c1\u789f\u4e0a\u7684 `google-onboarding-state\.json`\uff08`0600`\uff09\uff0c"
+        r"\u4e5f\u7d55\u4e0d\u900f\u904e\u63d0\u793a\u8a5e\u8981\u6c42\u4f7f\u7528\u8005\u624b\u52d5\u8cbc\u4e0a\u91d1\u9470\u3002"
     ),
     "ja-JP": re.compile(
-        r"\u30d5\u30ed\u30f3\u30c8\u30a8\u30f3\u30c9\u30ed\u30b0\u3078\u8fd4\u5374\u3055\u308c\u305a.*"
-        r"LLM \u4f1a\u8a71\u5c65\u6b74\u3078\u66f8\u304d\u8fbc\u307e\u308c\u305a.*"
-        r"`google-onboarding-state\.json`.*\u4fdd\u5b58\u3055\u308c\u305a.*"
-        r"\u30d7\u30ed\u30f3\u30d7\u30c8\u3067\u30e6\u30fc\u30b6\u30fc\u306b\u79d8\u5bc6\u9375\u306e\u624b\u52d5\u8cbc\u308a\u4ed8\u3051\u3092\u6c42\u3081\u308b\u3053\u3068\u3082\u4e00\u5207\u3042\u308a\u307e\u305b\u3093"
+        r"\u5e73\u6587\u306e OAuth `client_secret`\uff08`GOCSPX-\.\.\.` \u3092\u542b\u3080\uff09\u3001"
+        r"\u30ea\u30d5\u30ec\u30c3\u30b7\u30e5\uff0f\u30a2\u30af\u30bb\u30b9\u30c8\u30fc\u30af\u30f3\uff08`1//\.\.\.`\uff09\u3001"
+        r"`Authorization`\uff08`Basic`\u30fb`Bearer` \u3092\u542b\u3080\uff09\u3001"
+        r"`Proxy-Authorization`\u3001`Cookie`\u3001`Set-Cookie` \u30d8\u30c3\u30c0\u30fc\u306f\u3001"
+        r"\u958b\u767a\u5143\u30b5\u30fc\u30d0\u30fc\u3078\u9001\u4fe1\u3055\u308c\u305a\u3001"
+        r"\u30d5\u30ed\u30f3\u30c8\u30a8\u30f3\u30c9\u30ed\u30b0\u3078\u8fd4\u5374\u3055\u308c\u305a\u3001"
+        r"LLM \u4f1a\u8a71\u5c65\u6b74\u3078\u66f8\u304d\u8fbc\u307e\u308c\u305a\u3001"
+        r"`google-onboarding-state\.json`\uff08`0600`\uff09\u3078\u4fdd\u5b58\u3055\u308c\u305a\u3001"
+        r"\u30d7\u30ed\u30f3\u30d7\u30c8\u3067\u30e6\u30fc\u30b6\u30fc\u306b\u79d8\u5bc6\u9375\u306e\u624b\u52d5\u8cbc\u308a\u4ed8\u3051\u3092\u6c42\u3081\u308b\u3053\u3068\u3082\u4e00\u5207\u3042\u308a\u307e\u305b\u3093\u3002"
     ),
 }
 
+# Exact prohibition of arbitrary local executable paths (forbids flipping to permitted).
 NO_ARBITRARY_EXEC_RE: dict[str, re.Pattern[str]] = {
     "en": re.compile(
-        r"neither TypeScript nor Rust accepts arbitrary local executable file paths.*"
-        r"`preferred_browser_executable`.*`browser_executable`.*closed `BrowserFamily` enum",
-        re.IGNORECASE,
+        r"neither TypeScript nor Rust accepts arbitrary local executable file paths:\s*"
+        r"`preferred_browser_executable` and `browser_executable` are permanently forbidden and removed from the wire contract\."
     ),
     "zh-TW": re.compile(
-        r"TypeScript \u8207 Rust \u96d9\u7aef\u7d55\u4e0d\u63a5\u53d7\u4efb\u610f\u672c\u6a5f\u53ef\u57f7\u884c\u6a94\u8def\u5f91.*"
-        r"`preferred_browser_executable`.*`browser_executable`.*\u5c01\u9589\u7684 `BrowserFamily` \u679a\u8209"
+        r"TypeScript \u8207 Rust \u96d9\u7aef\u7d55\u4e0d\u63a5\u53d7\u4efb\u610f\u672c\u6a5f\u53ef\u57f7\u884c\u6a94\u8def\u5f91\uff1a"
+        r"`preferred_browser_executable` \u8207 `browser_executable` \u5df2\u5f9e\u50b3\u8f38\u5951\u7d04\u5fb9\u5e95\u79fb\u9664\u4e26\u6c38\u4e45\u7981\u6b62\u3002"
     ),
     "ja-JP": re.compile(
-        r"TypeScript \u3068 Rust \u306e\u53cc\u65b9\u306f\u4efb\u610f\u306e\u5b9f\u884c\u30d5\u30a1\u30a4\u30eb\u30d1\u30b9\u6587\u5b57\u5217\u3092\u53d7\u3051\u4ed8\u3051\u307e\u305b\u3093.*"
-        r"`preferred_browser_executable`.*`browser_executable`.*\u9589\u3058\u305f `BrowserFamily` \u5217\u6319\u578b"
+        r"TypeScript \u3068 Rust \u306e\u53cc\u65b9\u306f\u4efb\u610f\u306e\u5b9f\u884c\u30d5\u30a1\u30a4\u30eb\u30d1\u30b9\u6587\u5b57\u5217\u3092\u53d7\u3051\u4ed8\u3051\u307e\u305b\u3093\u3002"
+        r"`preferred_browser_executable` \u3068 `browser_executable` \u306f\u30ef\u30a4\u30e4\u5951\u7d04\u304b\u3089\u5b8c\u5168\u306b\u524a\u9664\u30fb\u7981\u6b62\u3055\u308c\u3066\u3044\u307e\u3059\u3002"
+    ),
+}
+
+BROWSER_FAMILY_CLAUSE_RE = re.compile(
+    r"`BrowserFamily`[^\n(\uff08]*[\(\uff08]([^)\uff09\n]+)[\)\uff09]"
+)
+
+# Per-locale main-window-only + mascot-excluded check for every IPC table row.
+MAIN_WINDOW_ONLY_ROW_RE: dict[str, re.Pattern[str]] = {
+    "en": re.compile(r"`main`-window-only ACL \([^;\n]*`mascot` excluded\)"),
+    "zh-TW": re.compile(r"\u9650 `main` \u8996\u7a97 ACL\uff08[^;\uff1b\n]*\u6392\u9664 `mascot`\uff09"),
+    "ja-JP": re.compile(r"`main` \u30a6\u30a3\u30f3\u30c9\u30a6\u9650\u5b9a ACL\uff08[^;\uff1b\n]*`mascot` \u9664\u5916\uff09"),
+}
+
+ADMIN_INSTALLED_REJECTED_RE: dict[str, re.Pattern[str]] = {
+    "en": re.compile(r"`installed` JSON rejected fail-closed"),
+    "zh-TW": re.compile(r"Fail-Closed \u62d2\u6536 `installed` JSON"),
+    "ja-JP": re.compile(r"`installed` JSON \u306f Fail-Closed \u62d2\u5426"),
+}
+
+MEMBER_NO_ADMIN_CREDS_RE: dict[str, re.Pattern[str]] = {
+    "en": re.compile(r"\*\*never\*\* receives admin GCP credentials"),
+    "zh-TW": re.compile(r"\*\*\u7d55\u4e0d\*\*\u63ed\u9732\u7ba1\u7406\u54e1 GCP \u6191\u8b49"),
+    "ja-JP": re.compile(r"\u7ba1\u7406\u8005\u306e GCP \u8a8d\u8a3c\u60c5\u5831.*\*\*\u4e00\u5207\u9732\u51fa\u3057\u306a\u3044\*\*"),
+}
+
+# Per-locale non-escalation direction lock for section 4.1 row 3.
+MEMBER_NO_ESCALATION_RE: dict[str, re.Pattern[str]] = {
+    "en": re.compile(
+        r"`isAdmin = user\.role === \"admin\" && isAdminProp !== false`;\s*"
+        r"passing `isAdmin=\{true\}` can never escalate `employee` or `manager` to administrator"
+    ),
+    "zh-TW": re.compile(
+        r"`isAdmin = user\.role === \"admin\" && isAdminProp !== false`\uff1b"
+        r"\u5916\u90e8\u50b3\u5165 `isAdmin=\{true\}` \u7d55\u4e0d\u53ef\u628a `employee` \u6216 `manager` \u63d0\u6b0a\u70ba\u7ba1\u7406\u54e1"
+    ),
+    "ja-JP": re.compile(
+        r"`isAdmin = user\.role === \"admin\" && isAdminProp !== false`\uff1b"
+        r"`isAdmin=\{true\}` \u3092\u6e21\u3057\u3066\u3082 `employee`\u30fb`manager` \u3092\u7ba1\u7406\u8005\u306b\u6607\u683c\u3055\u305b\u308b\u3053\u3068\u306f\u3067\u304d\u307e\u305b\u3093"
     ),
 }
 
@@ -253,24 +378,112 @@ NO_SHARED_VENDOR_CRED_RE: dict[str, re.Pattern[str]] = {
     ),
 }
 
-NOT_VERIFIED_BULLET_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
+# Section 6 Not-Verified items: lock BOTH subject AND negative/unverified wording per numbered item.
+NOT_VERIFIED_ITEM_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
     "en": (
-        ("gateway 3 targeted unit test groups", re.compile(r"google_onboarding.*personal_accounts.*model_tier::primitive_parity_tests")),
-        ("live Google Workspace Enterprise Admin test", re.compile(r"Google Workspace Enterprise Admin", re.IGNORECASE)),
-        ("physical Windows and Linux desktop headed browser tests", re.compile(r"Windows.*Linux.*O_NOFOLLOW\s*=\s*0x8000", re.IGNORECASE)),
-        ("owner acceptance and release sign-off", re.compile(r"owner.*acceptance.*release", re.IGNORECASE)),
+        (
+            "gateway 3 targeted unit test groups",
+            re.compile(
+                r"^1\.\s+.*google_onboarding.*personal_accounts.*model_tier::primitive_parity_tests.*"
+                r"have not yet been executed"
+            ),
+        ),
+        (
+            "src-tauri Cargo compile and tests",
+            re.compile(
+                r"^2\.\s+.*cargo check --tests.*google_headed_browser::tests.*src-tauri/.*"
+                r"have not yet been executed"
+            ),
+        ),
+        (
+            "live Google Workspace Enterprise Admin test",
+            re.compile(
+                r"^3\.\s+.*have not yet been live-tested.*Google Workspace Enterprise Admin"
+            ),
+        ),
+        (
+            "default desktop wiring & physical Windows/Linux desktop tests",
+            re.compile(
+                r"^4\.\s+.*autoBuilderRuntime.*GoogleIntegrationPage.*GoogleSetupWizard.*"
+                r"has not yet been wired.*Windows/Linux.*O_NOFOLLOW\s*=\s*0x8000.*have not yet been verified"
+            ),
+        ),
+        (
+            "owner acceptance and release sign-off",
+            re.compile(
+                r"^5\.\s+.*owner has not yet performed hands-on acceptance testing or approved `v1\.90\.0`"
+            ),
+        ),
     ),
     "zh-TW": (
-        ("gateway 3 targeted unit test groups", re.compile(r"google_onboarding.*personal_accounts.*model_tier::primitive_parity_tests")),
-        ("live Google Workspace Enterprise Admin test", re.compile(r"Google Workspace \u4f01\u696d\u7ba1\u7406\u54e1")),
-        ("physical Windows and Linux desktop headed browser tests", re.compile(r"Windows.*Linux.*O_NOFOLLOW\s*=\s*0x8000")),
-        ("owner acceptance and release sign-off", re.compile(r"\u4e3b\u4eba.*\u9a57\u6536.*\u767c\u7248")),
+        (
+            "gateway 3 targeted unit test groups",
+            re.compile(
+                r"^1\.\s+.*google_onboarding.*personal_accounts.*model_tier::primitive_parity_tests.*"
+                r"\u5c1a\u672a\u57f7\u884c"
+            ),
+        ),
+        (
+            "src-tauri Cargo compile and tests",
+            re.compile(
+                r"^2\.\s+.*src-tauri/.*cargo check --tests.*google_headed_browser::tests.*"
+                r"\u5c1a\u672a\u57f7\u884c"
+            ),
+        ),
+        (
+            "live Google Workspace Enterprise Admin test",
+            re.compile(
+                r"^3\.\s+.*\u5c1a\u672a\u4ee5\u771f\u5be6 Google Workspace \u4f01\u696d"
+            ),
+        ),
+        (
+            "default desktop wiring & physical Windows/Linux desktop tests",
+            re.compile(
+                r"^4\.\s+.*GoogleIntegrationPage.*GoogleSetupWizard.*autoBuilderRuntime.*"
+                r"\u5c1a\u672a\u6b63\u5f0f\u4e32\u63a5.*O_NOFOLLOW\s*=\s*0x8000.*\u5c1a\u672a\u65bc\u5be6\u9ad4 Windows\uff0fLinux"
+            ),
+        ),
+        (
+            "owner acceptance and release sign-off",
+            re.compile(
+                r"^5\.\s+.*\u5c1a\u672a\u7d93\u904e\u4e3b\u4eba\u5be6\u6a5f\u64cd\u4f5c\u9a57\u6536\uff0c\u4ea6\u5c1a\u672a\u6838\u51c6 `v1\.90\.0` \u767c\u7248"
+            ),
+        ),
     ),
     "ja-JP": (
-        ("gateway 3 targeted unit test groups", re.compile(r"google_onboarding.*personal_accounts.*model_tier::primitive_parity_tests")),
-        ("live Google Workspace Enterprise Admin test", re.compile(r"Google Workspace \u30a8\u30f3\u30bf\u30fc\u30d7\u30e9\u30a4\u30ba\u7ba1\u7406\u8005")),
-        ("physical Windows and Linux desktop headed browser tests", re.compile(r"Windows.*Linux.*O_NOFOLLOW\s*=\s*0x8000")),
-        ("owner acceptance and release sign-off", re.compile(r"\u30aa\u30fc\u30ca\u30fc.*\u53d7\u5165.*\u627f\u8a8d")),
+        (
+            "gateway 3 targeted unit test groups",
+            re.compile(
+                r"^1\.\s+.*google_onboarding.*personal_accounts.*model_tier::primitive_parity_tests.*"
+                r"\u672a\u5b9f\u884c"
+            ),
+        ),
+        (
+            "src-tauri Cargo compile and tests",
+            re.compile(
+                r"^2\.\s+.*src-tauri/.*cargo check --tests.*google_headed_browser::tests.*"
+                r"\u672a\u5b9f\u884c"
+            ),
+        ),
+        (
+            "live Google Workspace Enterprise Admin test",
+            re.compile(
+                r"^3\.\s+.*Google Workspace.*\u672a\u5b9f\u65bd"
+            ),
+        ),
+        (
+            "default desktop wiring & physical Windows/Linux desktop tests",
+            re.compile(
+                r"^4\.\s+.*GoogleIntegrationPage.*GoogleSetupWizard.*autoBuilderRuntime.*"
+                r"\u63a5\u7d9a\u30fbE2E \u691c\u8a3c\u3055\u308c\u3066\u304a\u3089\u305a.*O_NOFOLLOW\s*=\s*0x8000.*\u672a\u691c\u8a3c"
+            ),
+        ),
+        (
+            "owner acceptance and release sign-off",
+            re.compile(
+                r"^5\.\s+.*\u30d7\u30ed\u30c0\u30af\u30c8\u30aa\u30fc\u30ca\u30fc.*`v1\.90\.0` \u30ea\u30ea\u30fc\u30b9\u627f\u8a8d\u306f\u307e\u3060\u5b8c\u4e86\u3057\u3066\u3044\u307e\u305b\u3093"
+            ),
+        ),
     ),
 }
 
@@ -399,23 +612,23 @@ def display_rel_path(path: Path, root: Path) -> str:
 
 
 def read_text_safe(path: Path, root: Path) -> tuple[str | None, str | None]:
-    """Safely check and read a UTF-8 file, catching OSError and UnicodeDecodeError."""
+    """Safely check and read a UTF-8 file, catching OSError, RuntimeError, and UnicodeDecodeError."""
     rel = display_rel_path(path, root)
     try:
         if not path.is_file():
             return None, f"missing file: {rel}"
         return path.read_text(encoding="utf-8"), None
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, RuntimeError, UnicodeDecodeError) as exc:
         return None, f"unreadable file {rel}: {exc}"
 
 
 def strip_html_comments(text: str) -> str:
-    """Replace HTML comments with line-preserving spaces so hidden lines cannot bypass checks."""
+    """Replace HTML comments with line-preserving newlines so hidden lines cannot bypass checks."""
     return HTML_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
 
 
 def mask_inline_code(line: str) -> str:
-    """Replace paired backtick inline code spans (single or multi-backtick) with spaces."""
+    """Mask CommonMark inline code spans by matching exact backtick-run lengths."""
     out: list[str] = []
     i = 0
     n = len(line)
@@ -424,13 +637,27 @@ def mask_inline_code(line: str) -> str:
             j = i
             while j < n and line[j] == "`":
                 j += 1
-            ticks = line[i:j]
-            close_idx = line.find(ticks, j)
-            if close_idx != -1:
-                out.append(" " * (close_idx + len(ticks) - i))
-                i = close_idx + len(ticks)
+            tick_len = j - i
+            # Search for an exact-length run of backticks (not part of a longer run).
+            k = j
+            close_start = -1
+            while k < n:
+                if line[k] == "`":
+                    run_end = k
+                    while run_end < n and line[run_end] == "`":
+                        run_end += 1
+                    if run_end - k == tick_len:
+                        close_start = k
+                        break
+                    k = run_end
+                else:
+                    k += 1
+            if close_start != -1:
+                span_end = close_start + tick_len
+                out.append(" " * (span_end - i))
+                i = span_end
                 continue
-            out.append(ticks)
+            out.append(line[i:j])
             i = j
         else:
             out.append(line[i])
@@ -548,18 +775,20 @@ def _split_table_cells(line: str) -> list[str]:
 
 
 def extract_tables_with_rows(outside_lines: list[tuple[int, str]]) -> list[list[list[str]]]:
-    """Extract formal Markdown tables (header + separator + contiguous data rows)."""
+    """Extract formal Markdown tables with contiguous original line numbers."""
     tables: list[list[list[str]]] = []
     i = 0
     n = len(outside_lines)
     while i + 1 < n:
-        _, header_line = outside_lines[i]
-        _, sep_line = outside_lines[i + 1]
-        if TABLE_ROW_RE.match(header_line) and TABLE_SEP_RE.match(sep_line):
+        h_ln, header_line = outside_lines[i]
+        s_ln, sep_line = outside_lines[i + 1]
+        if s_ln == h_ln + 1 and TABLE_ROW_RE.match(header_line) and TABLE_SEP_RE.match(sep_line):
             rows: list[list[str]] = [_split_table_cells(header_line)]
+            prev_ln = s_ln
             i += 2
-            while i < n and TABLE_ROW_RE.match(outside_lines[i][1]):
+            while i < n and outside_lines[i][0] == prev_ln + 1 and TABLE_ROW_RE.match(outside_lines[i][1]):
                 rows.append(_split_table_cells(outside_lines[i][1]))
+                prev_ln = outside_lines[i][0]
                 i += 1
             tables.append(rows)
         else:
@@ -568,17 +797,19 @@ def extract_tables_with_rows(outside_lines: list[tuple[int, str]]) -> list[list[
 
 
 def extract_formal_table_lines(outside_lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    """Return data lines belonging to continuous formal Markdown tables (blank lines terminate)."""
+    """Return data lines in continuous formal Markdown tables (adjacent original line numbers required)."""
     data_lines: list[tuple[int, str]] = []
     i = 0
     n = len(outside_lines)
     while i + 1 < n:
-        _, header_line = outside_lines[i]
-        _, sep_line = outside_lines[i + 1]
-        if TABLE_ROW_RE.match(header_line) and TABLE_SEP_RE.match(sep_line):
+        h_ln, header_line = outside_lines[i]
+        s_ln, sep_line = outside_lines[i + 1]
+        if s_ln == h_ln + 1 and TABLE_ROW_RE.match(header_line) and TABLE_SEP_RE.match(sep_line):
+            prev_ln = s_ln
             i += 2
-            while i < n and TABLE_ROW_RE.match(outside_lines[i][1]):
+            while i < n and outside_lines[i][0] == prev_ln + 1 and TABLE_ROW_RE.match(outside_lines[i][1]):
                 data_lines.append(outside_lines[i])
+                prev_ln = outside_lines[i][0]
                 i += 1
         else:
             i += 1
@@ -648,12 +879,12 @@ def validate_links(
     enforce_locale: bool,
     switcher_lineno: int | None = None,
 ) -> list[str]:
-    """Validate relative links, anchors, case-insensitive external schemes, and locale targets."""
+    """Validate relative links, anchors, case-insensitive schemes, and bidirectional locale isolation."""
     errors: list[str] = []
     file_dir = (root / rel_path).parent
     try:
         resolved_root = root.resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         return [f"{lang}: cannot resolve repository root: {exc}"]
 
     for lineno, _, target in extract_visible_links(outside_lines):
@@ -679,7 +910,7 @@ def validate_links(
         try:
             resolved = raw_target_path.resolve()
             inside_root = resolved.is_relative_to(resolved_root)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             errors.append(f"{lang} line {lineno}: cannot resolve link target {target!r}: {exc}")
             continue
 
@@ -689,7 +920,7 @@ def validate_links(
 
         try:
             exists = resolved.is_file()
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             errors.append(f"{lang} line {lineno}: cannot stat link target {target!r}: {exc}")
             continue
 
@@ -709,14 +940,21 @@ def validate_links(
 
         if enforce_locale and lineno != switcher_lineno:
             rel_posix = display_rel_path(resolved, resolved_root)
-            if lang == "en" and ("/zh-TW/" in rel_posix or "/ja-JP/" in rel_posix):
-                errors.append(f"{lang} line {lineno}: body link crosses into non-English locale: {target!r}")
-            elif lang == "zh-TW" and "/ja-JP/" in rel_posix:
-                errors.append(f"{lang} line {lineno}: body link crosses into ja-JP locale: {target!r}")
-            elif lang == "ja-JP" and "/zh-TW/" in rel_posix:
-                errors.append(f"{lang} line {lineno}: body link crosses into zh-TW locale: {target!r}")
-            elif lang in ("zh-TW", "ja-JP") and rel_posix.startswith("docs/guides/") and f"/{lang}/" not in rel_posix:
-                errors.append(f"{lang} line {lineno}: guide link must target {lang} translation: {target!r}")
+            parts = rel_posix.split("/")
+            if len(parts) >= 3 and parts[0] == "docs" and parts[1] in ("features", "guides"):
+                sub_dir = parts[2]
+                if lang == "en" and sub_dir in ("zh-TW", "ja-JP"):
+                    errors.append(
+                        f"{lang} line {lineno}: body link crosses into non-English locale: {target!r}"
+                    )
+                elif lang == "zh-TW" and sub_dir != "zh-TW":
+                    errors.append(
+                        f"{lang} line {lineno}: body link crosses out of zh-TW locale: {target!r}"
+                    )
+                elif lang == "ja-JP" and sub_dir != "ja-JP":
+                    errors.append(
+                        f"{lang} line {lineno}: body link crosses out of ja-JP locale: {target!r}"
+                    )
 
     return errors
 
@@ -876,7 +1114,7 @@ def validate_release_status(
         assert isinstance(l5_pat, re.Pattern)
         if not l5_pat.fullmatch(l5_line):
             errors.append(
-                f"{lang} line {l5_lineno}: L5 status callout line missing complete localized Pre-Release / not-in-v1.89.0 statement"
+                f"{lang} line {l5_lineno}: L5 status callout line missing complete localized Pre-Release / pending-wiring / not-in-v1.89.0 statement"
             )
 
         for tok in rules["l7_required"]:  # type: ignore[union-attr]
@@ -921,16 +1159,160 @@ def validate_release_status(
     return switcher_lineno, errors
 
 
+def _validate_ipc_table(lang: str, table: list[list[str]], errors: list[str]) -> None:
+    """Validate each of the 4 native Tauri IPC command rows individually."""
+    bad_rows = validate_table_row_widths(lang, "3.2", table, 3, errors)
+    if bad_rows:
+        return
+
+    seen_cmds = tuple(table[i][0].strip("`") for i in range(1, len(table)))
+    if seen_cmds != EXPECTED_IPC_COMMANDS:
+        errors.append(
+            f"{lang}: section 3.2 IPC table commands must be {list(EXPECTED_IPC_COMMANDS)}, got {list(seen_cmds)}"
+        )
+        return
+
+    # Enforce main-window-only ACL (mascot excluded) on all 4 IPC rows.
+    for row_idx in range(1, 5):
+        if not MAIN_WINDOW_ONLY_ROW_RE[lang].search(table[row_idx][2]):
+            errors.append(
+                f"{lang}: IPC row {row_idx} ({seen_cmds[row_idx - 1]}) must enforce main-window-only ACL excluding mascot"
+            )
+
+    # Row 1: google_headed_browser_probe
+    _, inp1, gate1 = table[1]
+    for tok in ("{}", "`null`", "`HeadedBrowserProbeRequest`"):
+        if tok not in inp1:
+            errors.append(f"{lang}: IPC row 1 (probe) input cell missing {tok!r}")
+    for tok in ('`window.label() == "main"`', "`mascot`", "`tauri::ipc::Request`", "`deny_unknown_fields`", "`supported`", "`browser_family`", "`platform`", "`reason`"):
+        if tok not in gate1:
+            errors.append(f"{lang}: IPC row 1 (probe) security gate missing {tok!r}")
+
+    # Row 2: google_headed_browser_launch
+    _, inp2, gate2 = table[2]
+    for tok in ("`initial_url`", "`isolation_domain`", "`headless`", "`enforce_dir_mode_0700`", "`preferred_browser_family`", "`BrowserFamily`"):
+        if tok not in inp2:
+            errors.append(f"{lang}: IPC row 2 (launch) input cell missing {tok!r}")
+    for tok in (
+        "`main`",
+        "`mascot`",
+        "`deny_unknown_fields`",
+        '`isolation_domain == "user-headed-oauth-builder"`',
+        "`headless == false`",
+        "`MAX_CONCURRENT_SESSIONS = 1`",
+        "`session_limit_reached`",
+        "`127.0.0.1`",
+        "`>= 1024`",
+    ):
+        if tok not in gate2:
+            errors.append(f"{lang}: IPC row 2 (launch) security gate missing {tok!r}")
+    if "isolation_domain !=" in gate2 or "headless == true" in gate2:
+        errors.append(f"{lang}: IPC row 2 (launch) contains inverted security predicate")
+
+    # Row 3: google_headed_browser_cdp_endpoint
+    _, inp3, gate3 = table[3]
+    for tok in ("`session_id`", "`HeadedBrowserCdpEndpointRequest`"):
+        if tok not in inp3:
+            errors.append(f"{lang}: IPC row 3 (cdp_endpoint) input cell missing {tok!r}")
+    for tok in ("`main`", "`mascot`", "`deny_unknown_fields`", "`..`", "`ws://127.0.0.1:<port>/devtools/...`"):
+        if tok not in gate3:
+            errors.append(f"{lang}: IPC row 3 (cdp_endpoint) security gate missing {tok!r}")
+
+    # Row 4: google_headed_browser_cleanup
+    _, inp4, gate4 = table[4]
+    for tok in ("`session_id`", "`cleanup_mode`", "`reason`", "`HeadedBrowserCleanupRequest`", '`cleanup_mode = "secure_wipe_and_remove"`'):
+        if tok not in inp4:
+            errors.append(f"{lang}: IPC row 4 (cleanup) input cell missing {tok!r}")
+    for tok in (
+        "`main`",
+        "`mascot`",
+        "`deny_unknown_fields`",
+        "`Some`",
+        '`cleanup_mode == "secure_wipe_and_remove"`',
+        "`downloads/`",
+        "`O_NOFOLLOW`",
+        "`dev`/`ino`",
+        "`remove_dir_all`",
+        "`RunEvent::ExitRequested`",
+        "`Drop`",
+    ):
+        if tok not in gate4:
+            errors.append(f"{lang}: IPC row 4 (cleanup) security gate missing {tok!r}")
+    if "cleanup_mode !=" in gate4:
+        errors.append(f"{lang}: IPC row 4 (cleanup) contains inverted cleanup_mode predicate")
+
+
+def _validate_rbac_table(lang: str, table: list[list[str]], errors: list[str]) -> None:
+    """Validate each of the 4 role rows in section 4.1 RBAC matrix."""
+    bad_rows = validate_table_row_widths(lang, "4.1", table, 5, errors)
+    if bad_rows:
+        return
+
+    # Row 1: Personal Owner
+    r1_all = " ".join(table[1])
+    for tok in ("`web`", "`installed`", "`public_url`", "`allow_installed`", "`google.personal_accounts.*`", "`client_id`", "`secretLast4`", "`GoogleEnterpriseHandoffCard`", '`edition !== "enterprise"`'):
+        if tok not in r1_all:
+            errors.append(f"{lang}: section 4.1 row 1 (Personal) missing {tok!r}")
+
+    # Row 2: Enterprise Admin
+    r2_all = " ".join(table[2])
+    if not ADMIN_INSTALLED_REJECTED_RE[lang].search(table[2][1]):
+        errors.append(f"{lang}: section 4.1 row 2 (Enterprise Admin) must explicitly reject installed JSON fail-closed")
+    for tok in (
+        "`web`",
+        "`installed`",
+        "`google.personal_accounts.list`",
+        "`GET /api/google/onboarding/accounts`",
+        "`/manage/channels?channel=googlechat&projectId=...`",
+        "`https://console.cloud.google.com`",
+        '`user.role === "admin"`',
+        "`connect_start`",
+        "`!is_personal`",
+        "`personal_edition_only`",
+    ):
+        if tok not in r2_all:
+            errors.append(f"{lang}: section 4.1 row 2 (Enterprise Admin) missing {tok!r}")
+
+    # Row 3: Enterprise Member / Manager
+    r3_routes = table[3][2]
+    r3_vis = table[3][3]
+    r3_guard = table[3][4]
+    if not MEMBER_NO_ADMIN_CREDS_RE[lang].search(r3_vis):
+        errors.append(f"{lang}: section 4.1 row 3 (Member/Manager) visibility must explicitly forbid admin GCP credentials")
+    for tok in ("`/me/connections`", "`/me/google/authorize`"):
+        if tok not in r3_routes:
+            errors.append(f"{lang}: section 4.1 row 3 (Member/Manager) routes missing {tok!r}")
+    if not MEMBER_NO_ESCALATION_RE[lang].search(r3_guard):
+        errors.append(f"{lang}: section 4.1 row 3 (Member/Manager) missing strict non-escalation fail-closed guard")
+
+    # Row 4: Unauthenticated
+    r4_all = " ".join(table[4])
+    for tok in ("`user === null`", "`/me/connections`", 'if (edition !== "enterprise" \\|\\| !user) return null'):
+        if tok not in r4_all:
+            errors.append(f"{lang}: section 4.1 row 4 (Unauthenticated) missing {tok!r}")
+
+
 def validate_section_invariants(
     lang: str,
+    full_text: str,
     sections: dict[str, list[tuple[int, str]]],
     state_edges_per_block: list[list[tuple[str, str, str]]],
 ) -> list[str]:
     """Validate RM-247 technical, security, RBAC, vendor ownership, and Not-Verified invariants."""
     errors: list[str] = []
 
+    if "/google-authorization" in full_text:
+        errors.append(f"{lang}: stale route '/google-authorization' found; must use '/me/google/authorize'")
+
     sec21_text = "\n".join(line for _, line in sections.get("2.1", []))
     for tok in (
+        "`reuse_existing`",
+        "`desktop_auto`",
+        "`external_stepper`",
+        "`GoogleIntegrationPage`",
+        "`GoogleSetupWizard`",
+        "`autoBuilderRuntime`",
+        "`google-onboarding-bridge.ts`",
         "user-headed-oauth-builder",
         "computer_use_sessions",
         "preflight_reuse_check",
@@ -938,36 +1320,49 @@ def validate_section_invariants(
         "oauth_consent",
         "oauth_authorization",
         "degraded_to_step_cards",
+        "`allow_installed`",
+        "`public_url`",
         "hl=en",
         *EXPECTED_REDIRECT_PATHS,
     ):
         if tok not in sec21_text:
             errors.append(f"{lang}: section 2.1 missing required token {tok!r}")
 
-    sec31_text = "\n".join(line for _, line in sections.get("3.1", []))
-    if not ZERO_EXPOSURE_PROHIBITION_RE[lang].search(sec31_text):
-        errors.append(f"{lang}: section 3.1 missing full Zero-Exposure non-exposure prohibition sentence")
+    sec31_lines = [line for _, line in sections.get("3.1", [])]
+    sec31_text = "\n".join(sec31_lines)
+    if not any(ZERO_EXPOSURE_PROHIBITION_RE[lang].search(line) for line in sec31_lines):
+        errors.append(f"{lang}: section 3.1 missing full Zero-Exposure non-exposure bullet with complete secret list")
     for tok in (
-        "GOCSPX-",
-        "Authorization",
-        "Basic",
-        "Bearer",
-        "Cookie",
-        "Set-Cookie",
-        "google.client.import_json",
-        "Zeroizing<String>",
-        "redact_sensitive_text",
-        "redactLauncherText",
+        "`google.client.import_json`",
+        "`POST /api/google/onboarding/import-json`",
+        "`clientSecret`",
+        "`client_id`",
+        "`client_secret_masked`",
+        "`secretLast4`",
+        "`Cache-Control: no-store`",
+        "`GoogleClientJsonDropzone`",
+        "`Zeroizing<String>`",
+        "`redact_sensitive_text`",
+        "`redactLauncherText`",
+        *EXPECTED_DRIVER_NEVER_METHODS,
     ):
         if tok not in sec31_text:
             errors.append(f"{lang}: section 3.1 missing required Zero-Exposure/redaction token {tok!r}")
 
     sec32_text = "\n".join(line for _, line in sections.get("3.2", []))
     if not NO_ARBITRARY_EXEC_RE[lang].search(sec32_text):
-        errors.append(f"{lang}: section 3.2 missing closed-BrowserFamily / no-arbitrary-executable-path guarantee")
-    for fam in EXPECTED_BROWSER_FAMILIES:
-        if f"`{fam}`" not in sec32_text:
-            errors.append(f"{lang}: section 3.2 missing BrowserFamily member `{fam}`")
+        errors.append(f"{lang}: section 3.2 missing strict prohibition of preferred_browser_executable and browser_executable")
+
+    fam_match = BROWSER_FAMILY_CLAUSE_RE.search(sec32_text)
+    if fam_match is None:
+        errors.append(f"{lang}: section 3.2 missing explicit BrowserFamily enum list")
+    else:
+        found_fams = tuple(re.findall(r"`([a-z0-9_-]+)`", fam_match.group(1)))
+        if found_fams != EXPECTED_BROWSER_FAMILIES:
+            errors.append(
+                f"{lang}: section 3.2 BrowserFamily members must be exactly {list(EXPECTED_BROWSER_FAMILIES)}, got {list(found_fams)}"
+            )
+
     for tok in (
         "tauri::ipc::Request",
         "deny_unknown_fields",
@@ -979,49 +1374,55 @@ def validate_section_invariants(
         "O_DIRECT",
         "0x0100",
         "0x20000",
-        "MAX_CONCURRENT_SESSIONS = 1",
-        "RunEvent::ExitRequested",
-        "secure_wipe_and_remove",
+        "browserLaunched",
+        "downloads/",
+        "profile/",
+        "remove_dir_all",
+        "files_wiped",
     ):
         if tok not in sec32_text:
-            errors.append(f"{lang}: section 3.2 missing required Tauri security invariant token {tok!r}")
+            errors.append(f"{lang}: section 3.2 missing required Tauri security/cleanup token {tok!r}")
 
     sec32_tables = extract_tables_with_rows(sections.get("3.2", []))
     if not sec32_tables or len(sec32_tables[0]) != 5:
         errors.append(f"{lang}: section 3.2 IPC command table must contain header + 4 Tauri IPC command rows")
     else:
-        bad_rows = validate_table_row_widths(lang, "3.2", sec32_tables[0], 3, errors)
-        seen_cmds: list[str] = []
-        for idx in range(1, len(sec32_tables[0])):
-            if idx in bad_rows:
-                continue
-            cmd_cell = sec32_tables[0][idx][0].strip("`")
-            seen_cmds.append(cmd_cell)
-        if not bad_rows and tuple(seen_cmds) != EXPECTED_IPC_COMMANDS:
-            errors.append(
-                f"{lang}: section 3.2 IPC table commands must be {list(EXPECTED_IPC_COMMANDS)}, got {seen_cmds}"
-            )
+        _validate_ipc_table(lang, sec32_tables[0], errors)
 
+    # Exact-set stateDiagram-v2 transition validation (no missing, extra, or duplicate edges).
     if len(state_edges_per_block) != 1:
         errors.append(f"{lang}: expected exactly 1 stateDiagram-v2 block in section 3.3")
     else:
-        edge_pairs = {(src, dst) for src, dst, _ in state_edges_per_block[0]}
-        for req_edge in REQUIRED_STATE_EDGES:
-            if req_edge not in edge_pairs:
-                errors.append(f"{lang}: stateDiagram-v2 missing required transition {req_edge[0]} --> {req_edge[1]}")
-        for bad_edge in FORBIDDEN_STATE_EDGES:
-            if bad_edge in edge_pairs:
-                errors.append(f"{lang}: stateDiagram-v2 contains forbidden security-bypass transition {bad_edge[0]} --> {bad_edge[1]}")
+        edges = state_edges_per_block[0]
+        seen_pairs: list[tuple[str, str]] = [(src, dst) for src, dst, _ in edges]
+        edge_set = set(seen_pairs)
+        expected_set = set(EXPECTED_STATE_EDGES)
+
+        if len(seen_pairs) != len(edge_set):
+            dups = sorted({p for p in seen_pairs if seen_pairs.count(p) > 1})
+            errors.append(f"{lang}: stateDiagram-v2 contains duplicate transitions: {dups}")
+        missing_edges = sorted(expected_set - edge_set)
+        if missing_edges:
+            errors.append(f"{lang}: stateDiagram-v2 missing required transitions: {missing_edges}")
+        extra_edges = sorted(edge_set - expected_set)
+        if extra_edges:
+            errors.append(f"{lang}: stateDiagram-v2 contains unexpected/unapproved transitions: {extra_edges}")
+
+        for src, dst, label in edges:
+            if (src, dst) == ("AwaitOAuthAuth", "Completed"):
+                if not OAUTH_COMPLETED_LABEL_RE[lang].fullmatch(label):
+                    errors.append(
+                        f"{lang}: stateDiagram-v2 AwaitOAuthAuth --> Completed label must require live OAuth verification, got {label!r}"
+                    )
 
     sec41_text = "\n".join(line for _, line in sections.get("4.1", []))
-    for tok in ("useAuthStore", "/me/connections", "GoogleEnterpriseHandoffCard", "return null", "isAdmin"):
-        if tok not in sec41_text:
-            errors.append(f"{lang}: section 4.1 missing required RBAC/handoff token {tok!r}")
+    if "`useAuthStore`" not in sec41_text:
+        errors.append(f"{lang}: section 4.1 missing `useAuthStore`")
     sec41_tables = extract_tables_with_rows(sections.get("4.1", []))
     if not sec41_tables or len(sec41_tables[0]) != 5:
         errors.append(f"{lang}: section 4.1 RBAC matrix must contain header + 4 role rows")
     else:
-        validate_table_row_widths(lang, "4.1", sec41_tables[0], 5, errors)
+        _validate_rbac_table(lang, sec41_tables[0], errors)
 
     sec42_text = "\n".join(line for _, line in sections.get("4.2", []))
     if VENDOR_PAIR not in sec42_text:
@@ -1037,9 +1438,9 @@ def validate_section_invariants(
         expected_diag = (
             "browser_not_found",
             "oauth_admin_policy_enforced",
-            "gcp_page_timeout",
+            "DOWNLOAD_TIMEOUT",
             "oauth_access_denied",
-            "MAX_CONCURRENT_SESSIONS",
+            "session_limit_reached",
         )
         for idx, token in enumerate(expected_diag, 1):
             if idx in bad_rows:
@@ -1047,10 +1448,14 @@ def validate_section_invariants(
             if token not in sec5_tables[0][idx][0]:
                 errors.append(f"{lang}: section 5 troubleshooting row {idx} must cover {token!r}")
 
-    sec6_text = "\n".join(line for _, line in sections.get("6", []))
-    for label, pat in NOT_VERIFIED_BULLET_PATTERNS[lang]:
-        if not pat.search(sec6_text):
-            errors.append(f"{lang}: section 6 missing honest Not-Verified disclosure for {label}")
+    sec6_lines = [line.strip() for _, line in sections.get("6", [])]
+    sec6_text = "\n".join(sec6_lines)
+    for tok in ("`d3da64395`", "`17063972f`", "`docs/v190-rm247-google-auto-setup-trilingual-docs`"):
+        if tok not in sec6_text:
+            errors.append(f"{lang}: section 6 missing explicit evidence attribution token {tok!r}")
+    for label, pat in NOT_VERIFIED_ITEM_PATTERNS[lang]:
+        if not any(pat.search(line) for line in sec6_lines):
+            errors.append(f"{lang}: section 6 missing honest Not-Verified negative item for {label}")
 
     return errors
 
@@ -1086,7 +1491,7 @@ def validate_index_files(
     slug_cache: dict[Path, set[str]],
     index_overrides: dict[Path, str] | None = None,
 ) -> list[str]:
-    """Validate single formal continuous table row, clickable links, status, and headers in 4 indexes."""
+    """Validate continuous formal table rows, exact links, headers/dates, and whole-index contradictions."""
     errors: list[str] = []
 
     for index_rel, cfg in INDEX_CONFIG.items():
@@ -1102,6 +1507,18 @@ def validate_index_files(
 
         outside_lines, _, fence_errors = parse_blocks(index_text)
         errors.extend(f"{display_rel_path(index_path, root)}: {err}" for err in fence_errors)
+
+        lang = str(cfg["lang"])
+        rules = RELEASE_STATUS_RULES[lang]
+
+        # Whole-file scan: reject any misleading affirmative v1.89.0 wording on ANY line mentioning RM-247/feature.
+        for lineno, line in outside_lines:
+            if INDEX_FEATURE_MENTION_RE.search(line):
+                for pat in rules["affirmative_patterns"]:  # type: ignore[union-attr]
+                    if pat.search(line):
+                        errors.append(
+                            f"{index_rel.as_posix()} line {lineno}: misleading affirmative v1.89.0 wording in index"
+                        )
 
         formal_table_linenos = {ln for ln, _ in extract_formal_table_lines(outside_lines)}
         visible_mentions: list[tuple[int, str, list[tuple[str, str]]]] = []
@@ -1124,6 +1541,24 @@ def validate_index_files(
                 f"{index_rel.as_posix()} line {row_lineno}: {DOC_FILENAME} entry must reside inside a continuous formal Markdown table"
             )
             continue
+
+        cells = _split_table_cells(row_line)
+        expected_cols = int(cfg["expected_cols"])  # type: ignore[arg-type]
+        if len(cells) != expected_cols:
+            errors.append(
+                f"{index_rel.as_posix()} line {row_lineno}: expected {expected_cols} columns, got {len(cells)}"
+            )
+        expected_row_num = cfg["expected_row_num"]
+        if expected_row_num is not None and cells and cells[0] != expected_row_num:
+            errors.append(
+                f"{index_rel.as_posix()} line {row_lineno}: expected feature row number {expected_row_num!r}, got {cells[0]!r}"
+            )
+
+        expected_link_count = int(cfg["expected_link_count"])  # type: ignore[arg-type]
+        if len(row_links) != expected_link_count:
+            errors.append(
+                f"{index_rel.as_posix()} line {row_lineno}: expected exactly {expected_link_count} clickable link(s), got {len(row_links)}"
+            )
 
         required_links = cfg["required_links"]
         assert isinstance(required_links, tuple)
@@ -1151,19 +1586,12 @@ def validate_index_files(
             )
         )
 
-        lang = str(cfg["lang"])
-        rules = RELEASE_STATUS_RULES[lang]
         index_pat = rules["index_row_pattern"]
         assert isinstance(index_pat, re.Pattern)
         if not index_pat.search(row_line):
             errors.append(
                 f"{index_rel.as_posix()} line {row_lineno}: index row missing required localized Pre-Release / not-in-v1.89.0 clause"
             )
-        for pat in rules["affirmative_patterns"]:  # type: ignore[union-attr]
-            if pat.search(row_line):
-                errors.append(
-                    f"{index_rel.as_posix()} line {row_lineno}: misleading affirmative v1.89.0 wording in index row"
-                )
         if lang == "zh-TW":
             errors.extend(
                 validate_zh_tw_language([(row_lineno, row_line)], source_label=index_rel.as_posix())
@@ -1171,15 +1599,14 @@ def validate_index_files(
 
         if cfg["check_header_version"]:
             header_slice = "\n".join(line for _, line in outside_lines[:5])
-            if "v1.62.0" in header_slice or "v1.89.0" not in header_slice:
+            if "v1.62.0" in header_slice or "v1.89.0" not in header_slice or "2026-12-25" not in header_slice:
                 errors.append(
-                    f"{index_rel.as_posix()}: feature index header version must align with v1.89.0 baseline"
+                    f"{index_rel.as_posix()}: feature index header must specify v1.89.0 and date 2026-12-25"
                 )
-            # Ensure no legacy blank-line table split between #78 and #79.
-            idx_lines = [line for _, line in outside_lines]
-            for pos, line in enumerate(idx_lines):
-                if "78-action-claim-check.md" in line and pos + 1 < len(idx_lines):
-                    if not TABLE_ROW_RE.match(idx_lines[pos + 1]):
+            for pos, (ln, line) in enumerate(outside_lines):
+                if "78-action-claim-check.md" in line and pos + 1 < len(outside_lines):
+                    next_ln, next_line = outside_lines[pos + 1]
+                    if next_ln != ln + 1 or not TABLE_ROW_RE.match(next_line):
                         errors.append(
                             f"{index_rel.as_posix()}: feature index table is broken immediately after #78"
                         )
@@ -1222,7 +1649,7 @@ def check_docs(
         own_slugs = extract_anchor_slugs(text)
         try:
             slug_cache[(root / rel_path).resolve()] = own_slugs
-        except OSError:
+        except (OSError, RuntimeError):
             pass
 
         sections = extract_sections(outside_lines)
@@ -1249,7 +1676,7 @@ def check_docs(
                 f"{lang}: expected Mermaid diagram types {EXPECTED_MERMAID_TYPES}, got {diagram_types}"
             )
 
-        errors.extend(validate_section_invariants(lang, sections, state_edges_per_block))
+        errors.extend(validate_section_invariants(lang, text, sections, state_edges_per_block))
 
         if lang == "zh-TW":
             errors.extend(validate_zh_tw_language(outside_lines, mermaid_blocks, source_label="zh-TW"))
@@ -1277,5 +1704,6 @@ if __name__ == "__main__":
         sys.exit(1)
     print(
         "Google Auto-Setup trilingual docs (RM-247): symmetry, Pre-Release status, "
-        "Zero-Exposure, closed BrowserFamily, Mermaid subset, links, indexes, and zh-TW checks passed"
+        "Zero-Exposure boundaries, closed BrowserFamily, IPC & RBAC matrices, "
+        "exact Mermaid transitions, links, indexes, and zh-TW checks passed"
     )
