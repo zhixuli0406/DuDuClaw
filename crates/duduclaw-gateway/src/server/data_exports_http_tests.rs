@@ -403,16 +403,47 @@ async fn export_http_requires_bearer_owner_and_current_role_and_returns_native_f
     assert_eq!(&workbook_rows[1..], &csv_rows);
     drop(xlsx);
     let usage_id = create_ready(&fixture, "usage", "csv").await;
+    let admin_before_demote = fixture
+        .state
+        .user_db
+        .get_user(&fixture.admin_id)
+        .unwrap()
+        .unwrap();
     fixture
         .state
         .user_db
         .update_user(&fixture.admin_id, None, Some(UserRole::Employee), None)
         .unwrap();
+    // Role change immediately revokes the prior session family.
     assert_eq!(
         http_get(
             &router,
             &format!("/api/data-exports/{usage_id}/download"),
             Some(&fixture.admin_token)
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED,
+        "role demotion must revoke the old session immediately"
+    );
+    // Even with a fresh live session whose JWT payload claims Admin, live role checks deny access.
+    let demoted_session = crate::auth_config::issue_test_api_session(
+        &fixture.state.user_db,
+        &fixture.state.jwt_config,
+        &admin_before_demote,
+        &[],
+    )
+    .unwrap();
+    let stale_admin_jwt = fixture
+        .state
+        .jwt_config
+        .issue_access_token_in_session(&admin_before_demote, &[], Some(&demoted_session.session_id))
+        .unwrap();
+    assert_eq!(
+        http_get(
+            &router,
+            &format!("/api/data-exports/{usage_id}/download"),
+            Some(&stale_admin_jwt)
         )
         .await
         .status(),
@@ -424,7 +455,19 @@ async fn export_http_requires_bearer_owner_and_current_role_and_returns_native_f
         .user_db
         .update_user(&fixture.admin_id, None, Some(UserRole::Admin), None)
         .unwrap();
-    let ctx = authenticate_jwt(&fixture.state, &fixture.admin_token).unwrap();
+    let restored_admin = fixture
+        .state
+        .user_db
+        .get_user(&fixture.admin_id)
+        .unwrap()
+        .unwrap();
+    let restored_token = crate::auth_config::issue_test_access_token(
+        &fixture.state.user_db,
+        &fixture.state.jwt_config,
+        &restored_admin,
+        &[],
+    );
+    let ctx = authenticate_jwt(&fixture.state, &restored_token).unwrap();
     let cancelled = payload(
         fixture
             .state
@@ -437,7 +480,7 @@ async fn export_http_requires_bearer_owner_and_current_role_and_returns_native_f
         http_get(
             &router,
             &format!("/api/data-exports/{xlsx_id}/download"),
-            Some(&fixture.admin_token)
+            Some(&restored_token)
         )
         .await
         .status(),

@@ -82,15 +82,25 @@ async fn company_upload_authentication_and_live_admin_precede_body_poll() {
     }
     let request = fixture.request(Some(&fixture.employee_token), "image/png", unpolled_body());
     assert_eq!(fixture.send(request).await.status(), StatusCode::FORBIDDEN);
-    // The JWT still says Admin. The database no longer does.
+    // Role demotion immediately revokes the prior session before polling the body.
     fixture.state.user_db.update_user(&fixture.admin.id, None, Some(UserRole::Employee), None).unwrap();
     let request = fixture.request(Some(&fixture.token), "image/png", unpolled_body());
+    assert_eq!(fixture.send(request).await.status(), StatusCode::UNAUTHORIZED);
+    // Even with a fresh live session whose JWT payload still claims Admin, the live DB role is enforced.
+    let fresh_session = crate::auth_config::issue_test_api_session(
+        &fixture.state.user_db, &fixture.state.jwt_config, &fixture.admin, &[],
+    ).unwrap();
+    let stale_admin_jwt = fixture.state.jwt_config
+        .issue_access_token_in_session(&fixture.admin, &[], Some(&fresh_session.session_id))
+        .unwrap();
+    let request = fixture.request(Some(&stale_admin_jwt), "image/png", unpolled_body());
     assert_eq!(fixture.send(request).await.status(), StatusCode::FORBIDDEN);
     assert!(!fixture.state.home_dir.join("company_logos").exists());
     let audit = std::fs::read_to_string(fixture.state.home_dir.join("security_audit.jsonl")).unwrap();
     assert!(audit.contains("company.logo.upload"));
     assert!(audit.contains("refused"));
     assert!(!audit.contains(&fixture.token));
+    assert!(!audit.contains(&stale_admin_jwt));
 }
 
 #[tokio::test]

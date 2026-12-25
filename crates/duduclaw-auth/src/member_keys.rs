@@ -490,7 +490,17 @@ impl UserDb {
                 |r| r.get(0),
             )
             .map_err(store_error)?;
-        if !active || !crate::remembered_sessions::session_valid(&tx, proof_binding.map(|(session, _)| session), user_id, Utc::now().timestamp()).map_err(store_error)? {
+        let session_ok = match proof_binding {
+            Some((session, _)) => crate::remembered_sessions::session_valid(
+                &tx,
+                Some(session),
+                user_id,
+                Utc::now().timestamp(),
+            )
+            .map_err(store_error)?,
+            None => true,
+        };
+        if !active || !session_ok {
             return Err(MemberKeyError::AccountInactive);
         }
         tx.execute(

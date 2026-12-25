@@ -64,7 +64,7 @@ duduclaw-auth/api_refresh.rs::api_refresh_logout_by_token#1|non-security|SQLite 
 duduclaw-auth/api_refresh.rs::api_refresh_prune_expired#1|non-security|SQLite execute; database mutation only|d6ad2c50aadf2996|transport:execute=2
 duduclaw-auth/api_refresh.rs::api_refresh_revoke#1|non-security|SQLite execute; database mutation only|1e761d105d76ec89|transport:execute=5
 duduclaw-auth/api_refresh.rs::api_refresh_rotate#1|non-security|SQLite execute; database mutation only|63982dde1cb1e1ae|transport:execute=3
-duduclaw-auth/api_refresh.rs::api_refresh_upgrade_legacy#1|non-security|SQLite execute; database mutation only|93e53dd4891bb90e|transport:execute=4
+duduclaw-auth/api_refresh.rs::api_refresh_upgrade_legacy#1|non-security|SQLite execute; database mutation only|b2e1d07efd26e652|transport:execute=4
 duduclaw-auth/api_refresh.rs::audit#1|non-security|SQLite execute; database mutation only|32ab281669b7ade6|transport:execute=1
 duduclaw-auth/api_refresh.rs::enforce_user_caps_before_insert#1|non-security|SQLite execute; database mutation only|b233db9a26de1d3f|transport:execute=1
 duduclaw-auth/api_refresh.rs::issue_family_in_tx#1|non-security|SQLite execute; database mutation only|330f157aceec84fa|transport:execute=1
@@ -145,7 +145,7 @@ duduclaw-auth/member_keys.rs::audit#1|non-security|SQLite execute; database muta
 duduclaw-auth/member_keys.rs::member_api_keys_all_page#1|non-security|State/file publication; no model or process terminal|5e7802d06772ad98|publication:truncate=1
 duduclaw-auth/member_keys.rs::member_api_keys_for_user_page#1|non-security|State/file publication; no model or process terminal|8170fbd2aab2b613|publication:truncate=1
 duduclaw-auth/member_keys.rs::member_key_create_authenticated#1|non-security|SQLite execute; database mutation only|6b9ab27a8b265c42|transport:execute=1
-duduclaw-auth/member_keys.rs::member_key_create_in_session#1|non-security|SQLite execute; database mutation only|15723b40f52a1ce2|transport:execute=3
+duduclaw-auth/member_keys.rs::member_key_create_in_session#1|non-security|SQLite execute; database mutation only|26e655a149166c65|transport:execute=3
 duduclaw-auth/member_keys.rs::member_key_reauthenticate#1|non-security|SQLite execute; database mutation only|501a9d0d68ea712e|transport:execute=2
 duduclaw-auth/member_keys.rs::member_key_record_call#1|non-security|SQLite execute; database mutation only|64c29de8ee6da96c|transport:execute=4
 duduclaw-auth/member_keys.rs::migrate#1|non-security|SQLite execute; database mutation only|fc627573202657f3|transport:execute=1

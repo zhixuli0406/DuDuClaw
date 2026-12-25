@@ -698,6 +698,10 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         } else {
           const familyKey = initialParts?.familyId ?? 'legacy';
           const outcome = await apiRefreshOperation(familyKey, async () => {
+            if (typeof navigator !== 'undefined' && navigator.locks) {
+              // Yield one turn so any BroadcastChannel rotation from the prior lock holder lands first.
+              await new Promise<void>((r) => setTimeout(r, 0));
+            }
             const latestRefresh = get().refreshToken ?? refreshTokenStorage.get();
             const latestParts = parseApiRefreshParts(latestRefresh);
             const currentJwt = get().jwt;
@@ -724,7 +728,22 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
               { refresh_token: tokenToUse },
               { 'X-DuDuClaw-Client': 'web/1.90' },
             );
-            return { adopted: false as const, usedRefresh: tokenToUse, tokens: rotated };
+            // Persist and broadcast BEFORE releasing the cross-tab lock (P2-1).
+            const nextInLock = rotated.refresh_token ?? tokenToUse;
+            if (stillCurrent() && nextInLock !== tokenToUse) {
+              try { refreshTokenStorage.set(nextInLock); } catch { /* ignore storage quota errors */ }
+              const nextParts = parseApiRefreshParts(nextInLock);
+              if (nextParts) {
+                broadcastApiRefresh({
+                  type: 'rotated',
+                  familyId: nextParts.familyId,
+                  generation: nextParts.generation,
+                  accessToken: rotated.access_token,
+                  refreshToken: nextInLock,
+                });
+              }
+            }
+            return { adopted: false as const, usedRefresh: nextInLock, tokens: rotated };
           });
           activeRefresh = outcome.usedRefresh;
           data = outcome.tokens;
@@ -734,19 +753,6 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         const nextRefresh = refreshToken === COOKIE_SESSION
           ? COOKIE_SESSION
           : (data.refresh_token ?? activeRefresh);
-        if (refreshToken !== COOKIE_SESSION && nextRefresh !== activeRefresh) {
-          try { refreshTokenStorage.set(nextRefresh); } catch { /* ignore storage quota errors */ }
-          const nextParts = parseApiRefreshParts(nextRefresh);
-          if (nextParts) {
-            broadcastApiRefresh({
-              type: 'rotated',
-              familyId: nextParts.familyId,
-              generation: nextParts.generation,
-              accessToken: data.access_token,
-              refreshToken: nextRefresh,
-            });
-          }
-        }
 
         const me = await apiGet<AuthMe>(
           '/api/me',
@@ -845,6 +851,9 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           const initialParts = parseApiRefreshParts(activeRefresh);
           const familyKey = initialParts?.familyId ?? 'legacy';
           const outcome = await apiRefreshOperation(familyKey, async () => {
+            if (typeof navigator !== 'undefined' && navigator.locks) {
+              await new Promise<void>((r) => setTimeout(r, 0));
+            }
             const latestRefresh = get().refreshToken ?? refreshTokenStorage.get();
             const latestParts = parseApiRefreshParts(latestRefresh);
             const currentJwt = get().jwt;
@@ -869,7 +878,22 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
               { refresh_token: tokenToUse },
               { 'X-DuDuClaw-Client': 'web/1.90' },
             );
-            return { usedRefresh: tokenToUse, tokens: rotated };
+            // Persist and broadcast BEFORE releasing the cross-tab lock (P2-1).
+            const nextInLock = rotated.refresh_token ?? tokenToUse;
+            if (restoring() && nextInLock !== tokenToUse) {
+              try { refreshTokenStorage.set(nextInLock); } catch { /* ignore storage quota errors */ }
+              const nextParts = parseApiRefreshParts(nextInLock);
+              if (nextParts) {
+                broadcastApiRefresh({
+                  type: 'rotated',
+                  familyId: nextParts.familyId,
+                  generation: nextParts.generation,
+                  accessToken: rotated.access_token,
+                  refreshToken: nextInLock,
+                });
+              }
+            }
+            return { usedRefresh: nextInLock, tokens: rotated };
           });
           activeRefresh = outcome.usedRefresh;
           data = outcome.tokens;
@@ -878,20 +902,6 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         const nextRefresh = activeRefresh === COOKIE_SESSION
           ? COOKIE_SESSION
           : (data.refresh_token ?? activeRefresh);
-        if (activeRefresh !== COOKIE_SESSION && nextRefresh !== activeRefresh) {
-          activeRefresh = nextRefresh;
-          try { refreshTokenStorage.set(nextRefresh); } catch { /* ignore storage quota errors */ }
-          const nextParts = parseApiRefreshParts(nextRefresh);
-          if (nextParts) {
-            broadcastApiRefresh({
-              type: 'rotated',
-              familyId: nextParts.familyId,
-              generation: nextParts.generation,
-              accessToken: data.access_token,
-              refreshToken: nextRefresh,
-            });
-          }
-        }
 
         const me = await apiGet<AuthMe>(
           '/api/me',

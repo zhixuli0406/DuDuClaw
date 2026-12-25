@@ -480,7 +480,8 @@ describe('RM-255 sliding refresh rotation and logout', () => {
       isAuthenticated: true,
       user: ME_OK.user as never,
     });
-    const fetchMock = vi.fn(async (url: string) => {
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      void _init;
       if (String(url).includes('/api/refresh')) {
         return res(200, { access_token: 'jwt-1', refresh_token: RT1 });
       }
@@ -501,7 +502,8 @@ describe('RM-255 sliding refresh rotation and logout', () => {
 
   it('persists rotated refresh_token during loadFromStorage()', async () => {
     sessionStorage.setItem(STORAGE_KEY_REFRESH, RT0);
-    const fetchMock = vi.fn(async (url: string) => {
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      void _init;
       if (String(url).includes('/api/refresh')) {
         return res(200, { access_token: 'jwt-1', refresh_token: RT1 });
       }
@@ -524,7 +526,11 @@ describe('RM-255 sliding refresh rotation and logout', () => {
       isAuthenticated: true,
       user: ME_OK.user as never,
     });
-    const fetchMock = vi.fn(async () => res(200, { revoked: true }));
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => {
+      void _url;
+      void _init;
+      return res(200, { revoked: true });
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await useAuthStore.getState().logout();

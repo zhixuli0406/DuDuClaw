@@ -1677,3 +1677,96 @@ fn api_refresh_key_is_independent_0600_and_fails_closed_when_missing_or_corrupt(
     std::fs::remove_file(&key_path).unwrap();
     assert!(UserDb::new(&db_path).is_err());
 }
+
+#[test]
+fn epoch_zero_user_without_family_demotion_and_suspension_block_legacy_upgrade() {
+    let (_dir, db, user) = setup();
+    let jwt = test_jwt();
+    let policy = ApiRefreshPolicy::default();
+    let now = chrono::Utc::now().timestamp();
+    let cutover_at = now - 5;
+    db.conn()
+        .execute(
+            "UPDATE auth_meta SET value = ?1 WHERE key = 'api_refresh_cutover_at'",
+            [cutover_at],
+        )
+        .unwrap();
+
+    // User has epoch = 0 and ZERO api_refresh_families rows.
+    assert_eq!(db.get_user(&user.id).unwrap().unwrap().credential_epoch, 0);
+    let family_count: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM api_refresh_families WHERE user_id = ?1",
+            [&user.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(family_count, 0);
+
+    // Pre-cutover legacy refresh JWT minted before demotion.
+    let legacy_iat = (cutover_at - 60) as u64;
+    let legacy_exp = (now + 86_400) as u64;
+    let legacy_jti = Uuid::new_v4().to_string();
+
+    // Demote Admin -> Employee without bumping credential_epoch (preserves user_update contract).
+    db.apply_user_update(
+        &user.id,
+        &UserUpdate {
+            role: Some(UserRole::Employee),
+            ..UserUpdate::default()
+        },
+    )
+    .unwrap();
+
+    // Role fence MUST block both legacy refresh upgrade and pre-cutover unknown-family access JWTs.
+    assert_eq!(
+        db.api_refresh_upgrade_legacy(
+            Some(&legacy_jti),
+            &user.id,
+            0,
+            legacy_iat,
+            legacy_exp,
+            ApiRefreshContext {
+                user_agent: Some("LegacyClient/1.89"),
+                ip: Some("198.51.100.77"),
+                now,
+                legacy_client_hint: true,
+            },
+            &policy,
+            rotate_issuer(&jwt, now),
+        )
+        .unwrap_err(),
+        ApiRefreshError::Unauthorized
+    );
+    assert!(!db
+        .remember_session_valid_for_token(None, &user.id, Some(legacy_iat), now)
+        .unwrap());
+
+    // Suspension on an epoch = 0 user without any family unconditionally bumps epoch and blocks upgrade.
+    let suspended = db
+        .create_user("susp0@example.test", "Susp0", "initial-password", UserRole::Employee)
+        .unwrap();
+    assert_eq!(suspended.credential_epoch, 0);
+    db.set_user_status(&suspended.id, UserStatus::Suspended).unwrap();
+    assert_eq!(db.get_user(&suspended.id).unwrap().unwrap().credential_epoch, 1);
+    assert_eq!(
+        db.api_refresh_upgrade_legacy(
+            Some(&Uuid::new_v4().to_string()),
+            &suspended.id,
+            0,
+            legacy_iat,
+            legacy_exp,
+            ApiRefreshContext {
+                user_agent: Some("LegacyClient/1.89"),
+                ip: Some("198.51.100.78"),
+                now,
+                legacy_client_hint: true,
+            },
+            &policy,
+            rotate_issuer(&jwt, now),
+        )
+        .unwrap_err(),
+        ApiRefreshError::Unauthorized
+    );
+}

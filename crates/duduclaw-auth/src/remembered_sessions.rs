@@ -236,10 +236,17 @@ pub fn session_valid_for_token(
         }
     }
 
-    // Unknown or missing session id: enforce post-cutover fail-closed and global sunset.
+    // Unknown or missing session id: enforce post-cutover fail-closed, role-change fence, and global sunset.
     let cutover_at = crate::api_refresh::read_cutover_at(conn)?;
-    if issued_at.is_some_and(|iat| i64::try_from(iat).map_or(true, |ts| ts >= cutover_at)) {
-        return Ok(false);
+    if let Some(iat) = issued_at {
+        if i64::try_from(iat).map_or(true, |ts| ts >= cutover_at) {
+            return Ok(false);
+        }
+        if let Some(role_changed_at) = crate::api_refresh::read_role_changed_at(conn, user)? {
+            if i64::try_from(iat).map_or(true, |ts| ts <= role_changed_at) {
+                return Ok(false);
+            }
+        }
     }
     let sunset_at = cutover_at.saturating_add(crate::api_refresh::LEGACY_SUNSET_SECS);
     if now >= sunset_at {

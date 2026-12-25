@@ -35,6 +35,7 @@ async fn extension_http_real_jwt_live_role_password_and_suspension() {
     handler.set_user_db(user_db.clone(), jwt_config.clone()).await;
     let (tx, _) = broadcast::channel(16);
     let (event_tx, _) = broadcast::channel(16);
+    let jwt_for_test = jwt_config.clone();
     let state = Arc::new(AppState {
         auth: AuthManager::new(None), handler: Arc::new(handler), tx, event_tx,
         prepared_events: Default::default(), user_db: user_db.clone(), jwt_config,
@@ -53,9 +54,18 @@ async fn extension_http_real_jwt_live_role_password_and_suspension() {
     assert_eq!(call(&app, "/ext/test/who", Some("invalid")).await.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(call(&app, "/ext/test/who", Some(&token)).await.status(), StatusCode::OK);
     user_db.update_user(&user.id, None, Some(UserRole::Manager), None).unwrap();
+    // Role change immediately revokes the prior API refresh family.
+    assert_eq!(call(&app, "/ext/test/who", Some(&token)).await.status(), StatusCode::UNAUTHORIZED);
+    // Mint a fresh session bound to a JWT whose claim still says Admin to verify
+    // the gateway enforces live DB role rather than JWT role claims.
+    let manager_session = crate::auth_config::issue_test_api_session(&user_db, &jwt_for_test, &user, &[]).unwrap();
+    let token = jwt_for_test.issue_access_token_in_session(&user, &[], Some(&manager_session.session_id)).unwrap();
     assert_eq!(call(&app, "/ext/test/who", Some(&token)).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(call(&app, "/ext/test/manager", Some(&token)).await.status(), StatusCode::OK);
     user_db.update_user(&user.id, None, Some(UserRole::Employee), None).unwrap();
+    assert_eq!(call(&app, "/ext/test/manager", Some(&token)).await.status(), StatusCode::UNAUTHORIZED);
+    let employee_session = crate::auth_config::issue_test_api_session(&user_db, &jwt_for_test, &user, &[]).unwrap();
+    let token = jwt_for_test.issue_access_token_in_session(&user, &[], Some(&employee_session.session_id)).unwrap();
     assert_eq!(call(&app, "/ext/test/who", Some(&token)).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(call(&app, "/ext/test/manager", Some(&token)).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(call(&app, "/ext/test/employee", None).await.status(), StatusCode::UNAUTHORIZED);

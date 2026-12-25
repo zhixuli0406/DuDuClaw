@@ -20007,10 +20007,13 @@ mod live_events_socket_tests {
     }
     impl MfaSocket {
         async fn new() -> Self {
+            Self::new_with_role(duduclaw_auth::UserRole::Admin).await
+        }
+        async fn new_with_role(role: duduclaw_auth::UserRole) -> Self {
             let home = tempfile::tempdir().unwrap();
             std::fs::write(home.path().join("config.toml"), "[auth]\nmfa_enforced=false\n").unwrap();
             let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
-            let user = db.create_user(&format!("socket-{}@example.test", uuid::Uuid::new_v4()), "Socket", "password-test", duduclaw_auth::UserRole::Admin).unwrap();
+            let user = db.create_user(&format!("socket-{}@example.test", uuid::Uuid::new_v4()), "Socket", "password-test", role).unwrap();
             let jwt = Arc::new(JwtConfig::new(b"live-events-test-secret-32-bytes!!"));
             let handler = MethodHandler::new(home.path().to_path_buf()).await;
             handler.set_user_db(db.clone(), jwt.clone()).await;
@@ -20307,10 +20310,9 @@ mod live_events_socket_tests {
 
     #[tokio::test]
     async fn mfa_live_events_handover_revoked_in_flight_push_is_silent() {
-        let mut f = MfaSocket::new().await;
-        // Admins bypass bindings. Make this reader depend on the sales binding
-        // before the old gate authorizes the identity-checked Agent event.
-        f.state.user_db.update_user(&f.user.id, None, Some(duduclaw_auth::UserRole::Employee), None).unwrap();
+        // Admins bypass bindings. Connect as an Employee so this reader depends on
+        // the sales binding before the old gate authorizes the identity-checked Agent event.
+        let mut f = MfaSocket::new_with_role(duduclaw_auth::UserRole::Employee).await;
         f.state.user_db.bind_agent(&f.user.id, "sales", duduclaw_auth::AccessLevel::Viewer).unwrap();
         let params = f.begin_enrollment().await;
         f.event(0).await;
@@ -20492,9 +20494,7 @@ mod live_events_socket_tests {
 
     #[tokio::test]
     async fn activity_subscribe_filters_per_connection_employee_access() {
-        let mut allowed = MfaSocket::new().await;
-        allowed.state.user_db.update_user(&allowed.user.id, None,
-            Some(duduclaw_auth::UserRole::Employee), None).unwrap();
+        let mut allowed = MfaSocket::new_with_role(duduclaw_auth::UserRole::Employee).await;
         allowed.state.user_db.bind_agent(&allowed.user.id, "sales",
             duduclaw_auth::AccessLevel::Viewer).unwrap();
         let user = allowed.state.user_db.create_user("unbound@example.test", "Unbound",

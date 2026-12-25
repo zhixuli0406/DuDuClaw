@@ -665,6 +665,20 @@ pub(crate) fn migrate(_db: &UserDb, conn: &Connection) -> Result<()> {
              legacy_exp          INTEGER NOT NULL
          );
 
+         CREATE TABLE IF NOT EXISTS api_refresh_role_fences (
+             user_id             TEXT PRIMARY KEY,
+             role_changed_at     INTEGER NOT NULL
+         );
+
+         CREATE TRIGGER IF NOT EXISTS api_refresh_role_fence
+         AFTER UPDATE OF role ON users
+         WHEN OLD.role != NEW.role
+         BEGIN
+             INSERT INTO api_refresh_role_fences(user_id, role_changed_at)
+                 VALUES(NEW.id, CAST(strftime('%s','now') AS INTEGER))
+                 ON CONFLICT(user_id) DO UPDATE SET role_changed_at = excluded.role_changed_at;
+         END;
+
          CREATE TRIGGER IF NOT EXISTS api_refresh_user_change
          AFTER UPDATE OF password_hash, credential_epoch, status, role ON users
          WHEN OLD.password_hash != NEW.password_hash
@@ -687,6 +701,7 @@ pub(crate) fn migrate(_db: &UserDb, conn: &Connection) -> Result<()> {
                     revoked_at = COALESCE(revoked_at, CAST(strftime('%s','now') AS INTEGER)),
                     revoked_reason = COALESCE(revoked_reason, 'user_deleted')
               WHERE user_id = OLD.id AND state != 'revoked';
+             DELETE FROM api_refresh_role_fences WHERE user_id = OLD.id;
          END;
 
          CREATE TRIGGER IF NOT EXISTS api_refresh_acl_invalidation
@@ -730,6 +745,19 @@ pub fn read_cutover_at(conn: &Connection) -> Result<i64> {
         Some(_) => Err("api_refresh_cutover_at is negative".to_string()),
         None => Err("api_refresh_cutover_at missing".to_string()),
     }
+}
+
+/// Read the latest role-change fence timestamp for `user_id` (RM-255 P1-2).
+/// Used to reject pre-cutover legacy refresh/access JWTs minted before a role
+/// demotion even when `credential_epoch == 0` and no family row exists yet.
+pub(crate) fn read_role_changed_at(conn: &Connection, user_id: &str) -> Result<Option<i64>> {
+    conn.query_row(
+        "SELECT role_changed_at FROM api_refresh_role_fences WHERE user_id = ?1",
+        [user_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("failed to read api_refresh_role_fences: {e}"))
 }
 
 fn prune_user_eligible(tx: &Connection, user_id: &str, now: i64) -> Result<()> {
@@ -1450,6 +1478,13 @@ impl UserDb {
         if ctx.now >= cutover_at.saturating_add(LEGACY_SUNSET_SECS) || legacy_iat_i64 >= cutover_at
         {
             return Err(ApiRefreshError::Unauthorized);
+        }
+        if let Some(role_changed_at) =
+            read_role_changed_at(&tx, user_id).map_err(ApiRefreshError::Storage)?
+        {
+            if legacy_iat_i64 <= role_changed_at {
+                return Err(ApiRefreshError::Unauthorized);
+            }
         }
 
         let remembered: bool = tx
