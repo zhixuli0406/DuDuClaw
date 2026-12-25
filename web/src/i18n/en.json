@@ -14350,5 +14350,18 @@
   "accounts.probe.source.cli_probe": "CLI probe",
   "accounts.probe.source.fallback": "Built-in fallback list",
   "accounts.group.description": "AI accounts grouped by vendor. Budgets apply to metered accounts; subscriptions track usage only.",
-  "accounts.vendorBudget.addUnlimitedPending": "Leave blank for unlimited. A blank budget on an API-key account is unlimited."
+  "accounts.vendorBudget.addUnlimitedPending": "Leave blank for unlimited. A blank budget on an API-key account is unlimited.",
+  "routines.queue.summary": "{running}/{max} running · {queued} queued",
+  "routines.queue.queued": "Queued",
+  "routines.queue.queuedPosition": "Queued (#{position})",
+  "routines.queue.deferredInteractive": "Yielding to live chat",
+  "routines.queue.running": "Running",
+  "routines.queue.timedOut": "Queue timed out",
+  "routines.queue.interrupted": "Interrupted by restart",
+  "routines.queue.deliveryUncertain": "Delivery uncertain",
+  "routines.queue.deliveryUncertainDetail": "The server restarted while delivering this message. Check the channel to confirm whether it arrived.",
+  "routines.queue.enqueuedAt": "Enqueued {time}",
+  "routines.queue.startedAt": "Started {time}",
+  "routines.queue.cancelQueued": "Cancel queued run",
+  "routines.queue.cancelledToast": "Queued run cancelled"
 }

@@ -1359,7 +1359,7 @@ duduclaw-gateway/handlers/device_backup.rs::create_device_backup_archive#1|non-s
 duduclaw-gateway/handlers/device_rpc.rs::handle_device_backup_delete#1|non-security|State/file publication; no model or process terminal|296a3e7f88607853|publication:remove_file=1
 duduclaw-gateway/handlers/device_rpc.rs::handle_device_backup_restore#1|non-security|State/file publication; no model or process terminal|0c7c6ca12708c04b|publication:remove_file=1
 duduclaw-gateway/handlers/dispatch_core.rs::dispatch_core#1|non-security|Matches local RPC state getter names; applicable operations are gated by their RPC ACLs|b85b6c8fefd8f677|transport:status=2
-duduclaw-gateway/handlers/dispatch_knowledge.rs::dispatch_knowledge#1|non-security|State/file publication; no model or process terminal|6e9a161e1f225b9a|publication:create=1
+duduclaw-gateway/handlers/dispatch_knowledge.rs::dispatch_knowledge#1|non-security|State/file publication; no model or process terminal|6230e25278f56636|publication:create=1
 duduclaw-gateway/handlers/experts_generate_rpc.rs::start_generation_job#1|non-security|State/SQL/channel/task operations; no model or process terminal|fdb04205a6ff382b|transport:send=1,transport:spawn=1
 duduclaw-gateway/handlers/experts_import_rpc.rs::experts_install_with#1|non-security|State/file publication; no model or process terminal|716fa8d1585ea6ef|publication:remove_file=1
 duduclaw-gateway/handlers/google_drive_write_rpc.rs::folder_response_value#1|non-security|HTTP response status inspection; no process launch|67f904c91839cad8|transport:status=1

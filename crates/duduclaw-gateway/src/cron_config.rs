@@ -158,7 +158,10 @@ impl CronConfig {
         };
 
         let mut cfg = Self::default();
-        if let Some(val) = section.get("max_concurrent") {
+        if let Some(val) = section
+            .get("max_concurrent")
+            .or_else(|| section.get("max_concurrent_cron"))
+        {
             match parse_toml_usize(val) {
                 Some(n) => cfg.max_concurrent = n,
                 None => warn!("invalid [cron].max_concurrent value, using default"),

@@ -5,7 +5,7 @@ import { canSelectAgent } from '@/stores/callable-agents-store';
 import { useSelectableAgents } from '@/lib/data-scope';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
-import { Clock, Play, Pause, Trash2, Plus, Pencil, MoreHorizontal, FlaskConical } from 'lucide-react';
+import { Clock, Play, Pause, Trash2, Plus, Pencil, MoreHorizontal, FlaskConical, XCircle } from 'lucide-react';
 import { api, type StandingSendList } from '@/lib/api';
 import { DepartmentAutomationTab } from '@/components/tasks/DepartmentAutomationTab';
 import { AffectingRulesTab } from '@/components/tasks/AffectingRulesTab';
@@ -79,6 +79,32 @@ interface Routine {
   skip_reason?: 'timezone_or_interval' | null;
   last_delivery_status?: string | null;
   last_delivery_reason?: string | null;
+  queue_run_id?: string | null;
+  queue_state?:
+    | 'queued'
+    | 'running'
+    | 'completed'
+    | 'failed'
+    | 'queue_timed_out'
+    | 'cancelled'
+    | 'interrupted_by_restart'
+    | null;
+  queue_status?: string | null;
+  queue_substatus?: string | null;
+  enqueued_at?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  queue_position?: number | null;
+  deferred_secs?: number | null;
+}
+
+interface CronQueueSummary {
+  max_concurrent: number;
+  max_concurrent_cron: number;
+  queued_count: number;
+  running_count: number;
+  deferred_count: number;
+  oldest_queued_at?: string | null;
 }
 
 interface CronTemplate {
@@ -312,6 +338,7 @@ function RoutineRow({
   onEdit,
   onRemove,
   onRunNow,
+  onCancelQueued,
   authorized,
   onTrial,
   trialSupported,
@@ -319,6 +346,7 @@ function RoutineRow({
   trialSupported: boolean;
   authorized: boolean;
   onTrial?: () => void;
+  onCancelQueued?: () => void;
   routine: Routine;
   busy: boolean;
   onToggle: () => void;
@@ -327,6 +355,16 @@ function RoutineRow({
   onRunNow: () => void;
 }) {
   const intl = useIntl();
+  const isDeliveryUncertain =
+    routine.queue_substatus === 'delivery_uncertain' ||
+    routine.last_delivery_reason === 'delivery_uncertain_on_restart';
+  const isInterrupted =
+    routine.queue_state === 'interrupted_by_restart' ||
+    routine.queue_substatus === 'interrupted_by_restart';
+  const isQueued = routine.queue_state === 'queued';
+  const isRunning = routine.queue_state === 'running';
+  const isTimedOut = routine.queue_state === 'queue_timed_out';
+  const hasQueueTimes = Boolean(routine.enqueued_at || routine.started_at);
   return (
     <ListGridRow rowSize="lg" className="cursor-default py-2">
       <ListGridCell className="gap-2">
@@ -361,9 +399,72 @@ function RoutineRow({
         />
       </ListGridCell>
       <ListGridCell className="min-w-0 flex-col items-start gap-1">
-        <span className="text-xs text-muted-foreground">
-          {routine.last_run_at ? timeAgo(routine.last_run_at) : '—'}
-        </span>
+        {hasQueueTimes ? (
+          <div className="flex flex-col gap-0.5 text-xs text-muted-foreground">
+            {routine.enqueued_at && (
+              <span>
+                {intl.formatMessage(
+                  { id: 'routines.queue.enqueuedAt' },
+                  { time: timeAgo(routine.enqueued_at) },
+                )}
+              </span>
+            )}
+            {routine.started_at && (
+              <span>
+                {intl.formatMessage(
+                  { id: 'routines.queue.startedAt' },
+                  { time: timeAgo(routine.started_at) },
+                )}
+              </span>
+            )}
+          </div>
+        ) : (
+          <span className="text-xs text-muted-foreground">
+            {routine.last_run_at ? timeAgo(routine.last_run_at) : '\u2014'}
+          </span>
+        )}
+        {isQueued && (
+          <div className="flex flex-wrap items-center gap-1">
+            <Badge variant="secondary" className="bg-info/15 text-info">
+              {routine.queue_position != null
+                ? intl.formatMessage(
+                    { id: 'routines.queue.queuedPosition' },
+                    { position: routine.queue_position },
+                  )
+                : intl.formatMessage({ id: 'routines.queue.queued' })}
+            </Badge>
+            {routine.deferred_secs != null && (
+              <Badge variant="secondary" className="bg-warning/15 text-warning">
+                {intl.formatMessage({ id: 'routines.queue.deferredInteractive' })}
+              </Badge>
+            )}
+          </div>
+        )}
+        {isRunning && (
+          <Badge variant="secondary" className="bg-primary/15 text-primary">
+            {intl.formatMessage({ id: 'routines.queue.running' })}
+          </Badge>
+        )}
+        {isTimedOut && (
+          <Badge variant="secondary" className="bg-warning/15 text-warning">
+            {intl.formatMessage({ id: 'routines.queue.timedOut' })}
+          </Badge>
+        )}
+        {isInterrupted && (
+          <Badge variant="secondary" className="bg-destructive/15 text-destructive">
+            {intl.formatMessage({ id: 'routines.queue.interrupted' })}
+          </Badge>
+        )}
+        {isDeliveryUncertain && (
+          <>
+            <Badge variant="secondary" className="bg-destructive/15 text-destructive">
+              {intl.formatMessage({ id: 'routines.queue.deliveryUncertain' })}
+            </Badge>
+            <span className="whitespace-normal text-xs text-destructive">
+              {intl.formatMessage({ id: 'routines.queue.deliveryUncertainDetail' })}
+            </span>
+          </>
+        )}
         {routine.skip_reason === 'timezone_or_interval' ? (
           <>
             <Badge variant="secondary" className="bg-warning/15 text-warning">
@@ -373,7 +474,7 @@ function RoutineRow({
               {intl.formatMessage({ id: 'routines.skipped.explanation' })}
             </span>
           </>
-        ) : (
+        ) : !isDeliveryUncertain ? (
           <>
             <span className={`text-xs ${routine.last_delivery_status === 'delivery_failed' || routine.last_delivery_status === 'delivery_refused' ? 'text-destructive' : 'text-muted-foreground'}`}>
               {intl.formatMessage({ id: `routines.delivery.${routine.last_delivery_status === 'delivered' ? 'delivered' : routine.last_delivery_status === 'delivery_failed' ? 'failed' : routine.last_delivery_status === 'delivery_refused' ? 'refused' : 'none'}` })}
@@ -386,7 +487,7 @@ function RoutineRow({
               </span>
             )}
           </>
-        )}
+        ) : null}
       </ListGridCell>
       <ListGridCell className="justify-end">
         {(routine.can_manage === true || routine.can_run === true) && <DropdownMenu>
@@ -407,6 +508,12 @@ function RoutineRow({
               <FlaskConical />
               {intl.formatMessage({ id: 'routines.runNow' })}
             </DropdownMenuItem>
+            {onCancelQueued && isQueued && (
+              <DropdownMenuItem onClick={onCancelQueued} disabled={busy}>
+                <XCircle />
+                {intl.formatMessage({ id: 'routines.queue.cancelQueued' })}
+              </DropdownMenuItem>
+            )}
             {onTrial && <DropdownMenuItem title={!trialSupported ? intl.formatMessage({ id: 'standingSend.trialPending' }) : undefined} disabled={busy || routine.can_run !== true || !trialSupported} onClick={onTrial}><FlaskConical />{intl.formatMessage({ id: 'standingSend.trial' })}</DropdownMenuItem>}
             <DropdownMenuItem onClick={onEdit} disabled={busy || routine.can_edit !== true}>
               <Pencil />
@@ -479,6 +586,7 @@ function RoutinesContent() {
   const canCreate = isAdmin || bindings.some((b) => b.access_level !== 'viewer') || departmentAccess.agents.length > 0;
   const [standing, setStanding] = useState<StandingSendList>();
   const [routines, setRoutines] = useState<Routine[]>([]);
+  const [queueSummary, setQueueSummary] = useState<CronQueueSummary | null>(null);
   const filteredRoutines = manager && department ? routines.filter(r =>
     departmentAccess.agents.some(a => a.id === r.agent_id) &&
     agents.some(a => a.name === r.agent_id && a.department === department)) : routines;
@@ -510,10 +618,12 @@ function RoutinesContent() {
     try {
       const res = await api.cron.list();
       setRoutines(res?.tasks ?? []);
+      setQueueSummary(res?.queue_summary ?? null);
       setLoadError(null);
     } catch (e) {
       console.warn('[api]', e);
       setRoutines([]);
+      setQueueSummary(null);
       setLoadError(e);
     } finally {
       setLoading(false);
@@ -639,6 +749,20 @@ function RoutinesContent() {
       )}
 
       <div className="flex flex-1 flex-col gap-4 p-4 md:p-6">
+        {isAdmin && queueSummary && (queueSummary.running_count > 0 || queueSummary.queued_count > 0) && (
+          <div className="flex items-center gap-2" role="status">
+            <Badge variant="secondary" className="bg-surface-secondary text-foreground">
+              {intl.formatMessage(
+                { id: 'routines.queue.summary' },
+                {
+                  running: queueSummary.running_count,
+                  max: queueSummary.max_concurrent_cron || queueSummary.max_concurrent,
+                  queued: queueSummary.queued_count,
+                },
+              )}
+            </Badge>
+          </div>
+        )}
         {manager && <label className="w-fit space-y-1 text-sm">
           <span className="block">{intl.formatMessage({ id: 'department.filter' })}</span>
           <select className="rounded-lg border border-input bg-surface px-3 py-2 focus-visible:outline-2 focus-visible:outline-ring" value={department} onChange={e => setDepartment(e.target.value)}>
@@ -710,6 +834,18 @@ function RoutinesContent() {
                   onEdit={() => setDialog(r)}
                   onRemove={() => setToRemove(r)}
                   onRunNow={() => void runNow(r.id)}
+                  onCancelQueued={
+                    isAdmin && r.queue_state === 'queued' && r.queue_run_id
+                      ? () => {
+                          const runId = r.queue_run_id as string;
+                          void act(
+                            r.id,
+                            () => api.cron.cancelQueued(runId),
+                            'routines.queue.cancelledToast',
+                          );
+                        }
+                      : undefined
+                  }
                 />
               ))}
             </ListGridContainer>

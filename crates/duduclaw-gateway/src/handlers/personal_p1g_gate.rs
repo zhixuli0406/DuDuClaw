@@ -337,11 +337,39 @@ impl MethodHandler {
     /// owner only, no break-glass).
     pub(super) async fn p1g_admin_cron_guard(&self, method: &str, params: &Value, ctx: &UserContext)
         -> Result<(), WsFrame> {
-        if !crate::runtime_readiness::isolation_active() || matches!(method, "cron.list" | "cron.templates") {
+        if !crate::runtime_readiness::isolation_active()
+            || matches!(method, "cron.list" | "cron.templates" | "cron.queue_status")
+        {
             return Ok(());
         }
         let mut agents = named_employees(params);
         let store = self.cron_store().await?;
+        if method == "cron.cancel_queued" {
+            let run_id = params
+                .get("run_id")
+                .or_else(|| params.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !run_id.is_empty() {
+                let queued = store
+                    .get_queued_run(run_id)
+                    .await
+                    .map_err(|_| WsFrame::error_response("", visibility::OWNERSHIP_UNAVAILABLE))?;
+                if let Some(queued) = queued {
+                    if let Some(task) = store
+                        .get(&queued.task_id)
+                        .await
+                        .map_err(|_| WsFrame::error_response("", visibility::OWNERSHIP_UNAVAILABLE))?
+                    {
+                        agents.insert(task.agent_id);
+                    }
+                }
+            }
+            if agents.iter().any(|agent| ctx.owner_only_denied(agent)) {
+                return Err(WsFrame::error_response("", PERSONAL_DEFAULT_DENIED));
+            }
+            return Ok(());
+        }
         let id = params.get("id").and_then(Value::as_str).unwrap_or("");
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let row = if id.is_empty() {
