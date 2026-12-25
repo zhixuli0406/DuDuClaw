@@ -21,6 +21,9 @@ use tracing::{info, warn};
 /// Maximum response body size (5 MB).
 const MAX_RESPONSE_SIZE: u64 = 5 * 1024 * 1024;
 
+/// Maximum number of HTTP 3xx redirect hops followed for non-workflow fetches.
+const MAX_REDIRECTS: usize = 5;
+
 /// Default cache TTL in seconds (24 hours).
 const DEFAULT_TTL_SECONDS: u64 = 86_400;
 
@@ -112,23 +115,26 @@ pub fn validate_url(url: &str) -> Result<reqwest::Url, FetchError> {
         .host_str()
         .ok_or_else(|| FetchError::SsrfBlocked("missing host".into()))?;
 
-    // Block well-known internal hostnames.
-    let host_lower = host.to_ascii_lowercase();
-    if host_lower == "localhost" || host_lower == "0.0.0.0" {
+    // Block well-known internal hostnames (strip any trailing DNS root dot).
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower == "0.0.0.0"
+    {
         return Err(FetchError::SsrfBlocked(format!(
             "blocked host: {host_lower}"
         )));
     }
 
-    // Block cloud metadata endpoints (GCP, AWS, Azure).
-    // Note: DNS rebinding is a known limitation — a hostname that resolves to
-    // a public IP at validation time may re-resolve to a metadata IP during the
-    // actual request. This is mitigated by adding the Metadata-Flavor header on
-    // outgoing requests and by blocking the well-known metadata hostnames here.
+    // Block cloud metadata endpoints (GCP, AWS, Azure). Callers that perform
+    // network I/O additionally enforce per-hop DNS re-pinning via
+    // `resolve_public_addrs` and send `Metadata-Flavor: none`.
     let blocked_metadata_hosts = [
         "metadata.google.internal",
         "169.254.169.254",
         "metadata.azure.com",
+        "metadata.azure.internal",
+        "instance-data.ec2.internal",
         "169.254.170.2",
     ];
     if blocked_metadata_hosts.iter().any(|h| host_lower == *h) {
@@ -138,8 +144,11 @@ pub fn validate_url(url: &str) -> Result<reqwest::Url, FetchError> {
     }
 
     // Try to parse as IP and check for internal ranges.
-    // Strip brackets for IPv6 addresses (host_str returns "[::1]" for IPv6).
-    let host_bare = host.trim_start_matches('[').trim_end_matches(']');
+    // Strip trailing dot and IPv6 brackets (`host_str` returns `"[::1]"` for IPv6).
+    let host_bare = host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     if let Ok(ip) = host_bare.parse::<IpAddr>() {
         if is_internal_ip(&ip) {
             return Err(FetchError::SsrfBlocked(format!(
@@ -515,7 +524,16 @@ async fn web_fetch_inner(
     // workflow read keeps the product's staging-proxy contract (the workflow
     // executor only injects an explicit 127.0.0.1 proxy for a staging home).
     let direct = protected || duduclaw_mcp_boundary::io_authority::is_scoped();
-    let (status, content_type, bytes) = fetch_live(url, validated, workflow || protected, direct).await?;
+    let (status, content_type, bytes) = fetch_live(
+        url,
+        validated,
+        workflow || protected,
+        direct,
+        MAX_RESPONSE_SIZE,
+        CLIENT_TIMEOUT_SECONDS,
+        "DuDuClaw/1.0",
+    )
+    .await?;
 
     let body = if workflow {
         String::from_utf8(bytes)
@@ -550,108 +568,93 @@ fn verify_fetch_authority() -> Result<(), FetchError> {
         .map_err(|_| FetchError::IoError("isolated fetch authority unavailable".into()))
 }
 
-/// Live GET of a validated URL: DNS-pinned, redirect-checked, size-capped.
+/// Resolve a relative redirect and apply the same URL policy as the initial GET.
+fn resolve_redirect_hop(
+    current_url: &reqwest::Url,
+    location: &str,
+) -> Result<reqwest::Url, FetchError> {
+    let next = current_url
+        .join(location)
+        .map_err(|e| FetchError::SsrfBlocked(format!("invalid redirect target: {e}")))?;
+    validate_url(next.as_str())
+}
+
+/// Live fetch of a validated URL: per-hop URL validation, DNS re-pinning,
+/// bounded manual redirect handling (`Policy::none()`), and size cap.
 /// Returns `(status, content type, body bytes)`; non-2xx is an error.
 async fn fetch_live(
     url: &str,
     validated: reqwest::Url,
-    workflow: bool,
+    no_redirect: bool,
     direct: bool,
+    max_bytes: u64,
+    timeout_secs: u64,
+    user_agent: &str,
 ) -> Result<(u16, String, Vec<u8>), FetchError> {
     info!(url, "web_fetch cache miss — fetching");
 
-    // DNS rebinding defence: resolve the hostname now, verify the IP is not
-    // internal, then pin the resolved address into the per-request client so
-    // the same IP is used for the connection even if the DNS record changes
-    // between validation and the actual TCP handshake.
-    let host = validated
-        .host_str()
-        .ok_or_else(|| FetchError::SsrfBlocked("missing host".into()))?
-        .to_string();
-    let port = validated.port_or_known_default().unwrap_or(443);
+    let mut current_url = validated;
+    let mut redirects = 0usize;
 
-    // Resolve + screen every answer through the shared re-pin primitive. All
-    // resolved addresses must be public, and all of them are pinned below, so a
-    // dual-stack host keeps its fallback address instead of being reduced to
-    // whichever record the resolver happened to list first.
-    let resolved_addrs = resolve_public_addrs(&host, port).await?;
+    let (status, mut response) = loop {
+        // DNS rebinding defence: resolve the hostname for this hop now, verify
+        // every answer is public, then pin those addresses into a one-shot
+        // client with redirects disabled so every hop is independently pinned.
+        let host = current_url
+            .host_str()
+            .ok_or_else(|| FetchError::SsrfBlocked("missing host".into()))?
+            .to_string();
+        let port = current_url.port_or_known_default().unwrap_or(443);
+        let resolved_addrs = resolve_public_addrs(&host, port).await?;
 
-    // Build a one-shot client with the IP pinned so reqwest dials the
-    // same address we just validated, regardless of later DNS changes.
-    //
-    // SEC2-M12: Use a custom redirect policy that re-validates each redirect
-    // target for SSRF. The default `limited(5)` follows redirects blindly and
-    // can be used to bypass the initial SSRF check (e.g. open-redirect to
-    // http://169.254.169.254/).
-    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if workflow {
-            return attempt.stop();
+        let mut client_builder = reqwest::Client::builder();
+        // Redirect-following, protected and isolated fetches connect directly
+        // to the screened addresses. The workflow staging proxy is limited
+        // to requests with redirects disabled.
+        if direct || !no_redirect {
+            client_builder = client_builder.no_proxy();
         }
-        let url = attempt.url();
-        // Block non-http(s) schemes in redirects.
-        if url.scheme() != "http" && url.scheme() != "https" {
-            return attempt.stop();
-        }
-        // Block internal hosts in redirect targets.
-        if let Some(host) = url.host_str() {
-            let h = host.to_ascii_lowercase();
-            if h == "localhost"
-                || h == "0.0.0.0"
-                || h == "169.254.169.254"
-                || h == "169.254.170.2"
-                || h == "metadata.google.internal"
-                || h == "metadata.azure.com"
-            {
-                return attempt.stop();
-            }
-            // Block bare IP redirects into private ranges.
-            let bare = h.trim_start_matches('[').trim_end_matches(']');
-            if let Ok(ip) = bare.parse::<IpAddr>() {
-                if is_internal_ip(&ip) {
-                    return attempt.stop();
+        let pinned_client = client_builder
+            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(&host, &resolved_addrs)
+            .build()
+            .map_err(|e| FetchError::IoError(format!("failed to build pinned client: {e}")))?;
+
+        verify_fetch_authority()?;
+        let resp = pinned_client
+            .get(current_url.as_str())
+            .header("User-Agent", user_agent)
+            // Blocks GCP metadata server from responding to SSRF requests.
+            // See: https://cloud.google.com/compute/docs/metadata/querying-metadata
+            .header("Metadata-Flavor", "none")
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    FetchError::Timeout
+                } else {
+                    FetchError::IoError(e.to_string())
                 }
+            })?;
+
+        let status = resp.status().as_u16();
+        if !no_redirect && matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc_header) = resp.headers().get(reqwest::header::LOCATION) {
+                if redirects >= MAX_REDIRECTS {
+                    return Err(FetchError::SsrfBlocked("too many redirects".into()));
+                }
+                let location = loc_header.to_str().map_err(|_| {
+                    FetchError::SsrfBlocked("invalid redirect Location header".into())
+                })?;
+                current_url = resolve_redirect_hop(&current_url, location)?;
+                redirects += 1;
+                continue;
             }
         }
-        // NOTE: redirect targets are validated for internal IPs but DNS is not re-pinned.
-        // Full DNS re-pinning on redirect requires per-redirect client rebuilding,
-        // which is not practical. The IP validation in the redirect policy provides
-        // reasonable protection against known internal ranges.
-        if attempt.previous().len() >= 5 {
-            attempt.stop()
-        } else {
-            attempt.follow()
-        }
-    });
+        break (status, resp);
+    };
 
-    let mut client_builder = reqwest::Client::builder();
-    // Proxy environment variables must not bypass the pinned destination of a
-    // protected or isolation-scoped request.
-    if direct { client_builder = client_builder.no_proxy(); }
-    let pinned_client = client_builder
-        .timeout(std::time::Duration::from_secs(CLIENT_TIMEOUT_SECONDS))
-        .redirect(redirect_policy)
-        .resolve_to_addrs(&host, &resolved_addrs)
-        .build()
-        .map_err(|e| FetchError::IoError(format!("failed to build pinned client: {e}")))?;
-
-    verify_fetch_authority()?;
-    let mut response = pinned_client
-        .get(validated.as_str())
-        .header("User-Agent", "DuDuClaw/1.0")
-        // Blocks GCP metadata server from responding to SSRF requests.
-        // See: https://cloud.google.com/compute/docs/metadata/querying-metadata
-        .header("Metadata-Flavor", "none")
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                FetchError::Timeout
-            } else {
-                FetchError::HttpError(0, e.to_string())
-            }
-        })?;
-
-    let status = response.status().as_u16();
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -661,41 +664,24 @@ async fn fetch_live(
 
     // Check Content-Length before downloading.
     if let Some(len) = response.content_length() {
-        if len > MAX_RESPONSE_SIZE {
+        if len > max_bytes {
             warn!(url, len, "response too large");
             return Err(FetchError::TooLarge);
         }
     }
 
-    let bytes = if workflow {
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| FetchError::IoError(e.to_string()))?
-        {
-            if bytes.len().saturating_add(chunk.len()) as u64 > MAX_RESPONSE_SIZE {
-                return Err(FetchError::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            FetchError::Timeout
+        } else {
+            FetchError::IoError(e.to_string())
         }
-        bytes
-    } else {
-        response
-            .bytes()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    FetchError::Timeout
-                } else {
-                    FetchError::IoError(e.to_string())
-                }
-            })?
-            .to_vec()
-    };
-
-    if bytes.len() as u64 > MAX_RESPONSE_SIZE {
-        return Err(FetchError::TooLarge);
+    })? {
+        if bytes.len().saturating_add(chunk.len()) as u64 > max_bytes {
+            return Err(FetchError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
     if !(200..300).contains(&status) {
@@ -713,8 +699,43 @@ async fn fetch_live(
 /// redirects, no cache, internal addresses refused, DNS pinned, 5 MB.
 pub async fn web_fetch_public_bytes(url: &str) -> Result<(String, Vec<u8>), FetchError> {
     let validated = validate_workflow_public_url(url)?;
-    let (_, content_type, bytes) = fetch_live(url, validated, true, true).await?;
+    let (_, content_type, bytes) = fetch_live(
+        url,
+        validated,
+        true,
+        true,
+        MAX_RESPONSE_SIZE,
+        CLIENT_TIMEOUT_SECONDS,
+        "DuDuClaw/1.0",
+    )
+    .await?;
     Ok((content_type, bytes))
+}
+
+/// Fetch a remote UTF-8 text resource (skill vetting / MCP import) with
+/// per-hop SSRF validation, DNS re-pinning, and bounded response size.
+pub(crate) async fn fetch_remote_text(
+    url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    user_agent: &str,
+) -> Result<String, String> {
+    let validated = validate_url(url).map_err(|e| e.to_string())?;
+    let (_, _, bytes) = fetch_live(
+        url,
+        validated,
+        false,
+        duduclaw_mcp_boundary::io_authority::is_scoped(),
+        max_bytes as u64,
+        timeout_secs,
+        user_agent,
+    )
+    .await
+    .map_err(|e| match e {
+        FetchError::TooLarge => format!("response too large (max {max_bytes} bytes)"),
+        other => other.to_string(),
+    })?;
+    String::from_utf8(bytes).map_err(|_| "response is not valid UTF-8 text".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1178,6 +1199,180 @@ mod h7_protected_fetch_tests {
         assert!(matches!(err, FetchError::HttpError(302, _)), "{err}");
         assert_eq!(requests.load(Ordering::SeqCst), 1, "exactly one request; the Location was not fetched");
         assert!(load_protected_cache(&url, 60, &dir.path().join("protected-no-redirect-v1")).is_none());
+        server.abort();
+    }
+
+    #[test]
+    fn web_fetch_validate_url_blocks_trailing_dot_sub_localhost_and_cloud_imds() {
+        for blocked in [
+            "http://localhost./secret",
+            "http://sub.localhost/secret",
+            "http://sub.localhost./secret",
+            "http://metadata.google.internal./",
+            "http://metadata.azure.com./",
+            "http://metadata.azure.internal/metadata/instance",
+            "http://metadata.azure.internal./metadata/instance",
+            "http://instance-data.ec2.internal/latest/meta-data/",
+            "http://instance-data.ec2.internal./latest/meta-data/",
+            "http://168.63.129.16/machine",
+            "http://[::ffff:168.63.129.16]/machine",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[fd00:ec2::1]/latest/meta-data/",
+        ] {
+            let err = validate_url(blocked).expect_err(blocked);
+            assert!(matches!(err, FetchError::SsrfBlocked(_)), "{blocked} -> {err}");
+        }
+    }
+
+    #[test]
+    fn web_fetch_redirect_hop_resolves_relative_url_and_validates_destination() {
+        let base = reqwest::Url::parse("https://example.com/a/b").unwrap();
+        let next = resolve_redirect_hop(&base, "../final?ok=1").unwrap();
+        assert_eq!(next.as_str(), "https://example.com/final?ok=1");
+
+        for evil in [
+            "http://localhost./secret",
+            "http://sub.localhost/secret",
+            "http://metadata.azure.internal/metadata",
+            "http://instance-data.ec2.internal/latest",
+            "http://168.63.129.16/machine",
+            "file:///etc/passwd",
+        ] {
+            let err = resolve_redirect_hop(&base, evil).expect_err(evil);
+            assert!(matches!(err, FetchError::SsrfBlocked(_)), "{evil} -> {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn web_fetch_cached_repins_and_blocks_ssrf_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let origin_host = "high01-origin.example.net";
+        test_dns::answer_unvetted(origin_host, vec![local]);
+        test_dns::answer("high01-rebind-loopback.example.net", vec![addr("127.0.0.1:80")]);
+        test_dns::answer("high01-rebind-private.example.net", vec![addr("10.0.0.5:80")]);
+        test_dns::answer("high01-rebind-imds.example.net", vec![addr("169.254.169.254:80")]);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return; };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&req);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let location = match path {
+                    "/to-localhost-dot" => "http://localhost./secret",
+                    "/to-sub-localhost" => "http://evil.localhost/secret",
+                    "/to-azure-imds" => "http://metadata.azure.internal/metadata",
+                    "/to-aws-imds" => "http://instance-data.ec2.internal/latest",
+                    "/to-wireserver" => "http://168.63.129.16/machine",
+                    "/to-rebind-loopback" => "http://high01-rebind-loopback.example.net/admin",
+                    "/to-rebind-private" => "http://high01-rebind-private.example.net/internal",
+                    "/to-rebind-imds" => "http://high01-rebind-imds.example.net/latest",
+                    _ => "",
+                };
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "/to-localhost-dot",
+            "/to-sub-localhost",
+            "/to-azure-imds",
+            "/to-aws-imds",
+            "/to-wireserver",
+            "/to-rebind-loopback",
+            "/to-rebind-private",
+            "/to-rebind-imds",
+        ] {
+            let url = format!("http://{origin_host}:{}{path}", local.port());
+            let err = web_fetch_cached(&url, 60, dir.path())
+                .await
+                .expect_err(path);
+            assert!(matches!(err, FetchError::SsrfBlocked(_)), "{path} -> {err}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn web_fetch_cached_follows_up_to_five_relative_redirects_and_stops_at_six() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let host = "high01-hops.example.net";
+        test_dns::answer_unvetted(host, vec![local]);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return; };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                seen.fetch_add(1, Ordering::SeqCst);
+                let head = String::from_utf8_lossy(&req);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let response = if let Some(n) = path.strip_prefix("/ok/").and_then(|s| s.parse::<usize>().ok()) {
+                    if n < 5 {
+                        format!(
+                            "HTTP/1.1 303 See Other\r\nLocation: /ok/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            n + 1
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\nreached".to_owned()
+                    }
+                } else if let Some(n) = path.strip_prefix("/loop/").and_then(|s| s.parse::<usize>().ok()) {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: /loop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        n + 1
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ok_url = format!("http://{host}:{}/ok/0", local.port());
+        let fetched = web_fetch_cached(&ok_url, 60, dir.path()).await.unwrap();
+        assert_eq!(fetched.body, "reached");
+        assert_eq!(requests.load(Ordering::SeqCst), 6);
+
+        requests.store(0, Ordering::SeqCst);
+        let loop_url = format!("http://{host}:{}/loop/0", local.port());
+        let err = web_fetch_cached(&loop_url, 60, dir.path())
+            .await
+            .expect_err("6th redirect hop must be refused");
+        assert!(matches!(err, FetchError::SsrfBlocked(_)), "{err}");
+        assert_eq!(requests.load(Ordering::SeqCst), 6);
         server.abort();
     }
 }

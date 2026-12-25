@@ -68,9 +68,10 @@ fn notify_channel_label(channel: &str) -> &'static str {
 }
 
 /// The complete save-time candidate set, also used by the rule dialog.
-/// `owner` is the authenticated creator for the picker, or the stored creator
-/// for updates. Never accept a caller-supplied user id. Any read error discards
-/// the whole result, including destinations that already matched.
+/// `owner` is the authenticated user for the picker, or the effective rule
+/// owner (`autopilot_approval::task_owner`) for updates. Never accept a
+/// caller-supplied user id. Any read error discards the whole result,
+/// including destinations that already matched.
 async fn department_notify_candidates(
     h: &MethodHandler, view: Option<&DeptGrantView>, department: &str, owner: &str,
 ) -> Result<Vec<DepartmentNotifyCandidate>, String> {
@@ -168,7 +169,7 @@ pub(crate) async fn validate_department_rule(
                 let channel = step.get("channel").and_then(Value::as_str).ok_or(DENIED)?;
                 let chat_id = step.get("chat_id").and_then(Value::as_str).ok_or(DENIED)?;
                 if notify_destinations.is_none() {
-                    let owner = row.created_by_user_id.as_deref().ok_or(DENIED)?;
+                    let owner = crate::autopilot_approval::task_owner(row).ok_or(DENIED)?;
                     notify_destinations = Some(department_notify_candidates(h, view, department, owner).await?);
                 }
                 if !notify_destinations.as_ref().ok_or(DENIED)?.iter()
@@ -267,7 +268,7 @@ pub(crate) fn contained_step(
     }
     let channel = step.get("channel").and_then(Value::as_str).ok_or("destination_invalid")?;
     let chat = step.get("chat_id").and_then(Value::as_str).ok_or("destination_invalid")?;
-    let owner = rule.created_by_user_id.as_deref().ok_or("owner_missing")?;
+    let owner = crate::autopilot_approval::task_owner(rule).ok_or("owner_missing")?;
     let db = crate::decision_notify::open_user_db_read_only(home)
         .map_err(|_| "owner_unavailable")?.ok_or("owner_unavailable")?;
     let user = db.get_user(owner).map_err(|_| "owner_unavailable")?;
@@ -305,7 +306,7 @@ pub(crate) fn contained_step(
 pub(crate) fn owner_notice_targets(
     home: &std::path::Path, rule: &AutopilotRuleRow, department: &str,
 ) -> Result<Vec<(String, String)>, String> {
-    let owner = rule.created_by_user_id.as_deref().ok_or("scope_denied")?;
+    let owner = crate::autopilot_approval::task_owner(rule).ok_or("scope_denied")?;
     let db = crate::decision_notify::open_user_db_read_only(home)
         .map_err(|_| "scope_denied")?.ok_or("scope_denied")?;
     let user = db.get_user(owner).map_err(|_| "scope_denied")?.ok_or("scope_denied")?;
@@ -486,5 +487,79 @@ pub(crate) mod runtime_tests {
         assert!(dept_rule_contained(&f.home, &row, Some(&step), &fields, crate::autopilot_engine::EventOrigin::gateway()).is_ok());
         employee(&f.home, "a2", "mfg");
         assert!(dept_rule_contained(&f.home, &row, Some(&step), &fields, crate::autopilot_engine::EventOrigin::gateway()).is_err());
+    }
+
+    #[tokio::test]
+    async fn dept_rule_uses_last_editor_not_admin_creator_after_manager_update_and_revocation() {
+        let f = super::super::tests::fixture().await;
+        f.db.bind_channel_identity("admin", "line", "admin-dm", true).unwrap();
+        f.db.bind_channel_identity("mgrA", "line", "mgr-dm", true).unwrap();
+
+        let admin_dm_step = json!({"type":"notify", "channel":"line", "chat_id":"admin-dm", "text":"test"});
+        let mgr_dm_step = json!({"type":"notify", "channel":"line", "chat_id":"mgr-dm", "text":"test"});
+        let fields = json!({"task":{"assigned_to":"a1"}}).as_object().unwrap().clone();
+
+        // Admin creates a sales department rule; Manager updates it.
+        let mut updated_row = rule(admin_dm_step.clone());
+        updated_row.created_by_user_id = Some("admin".into());
+        updated_row.updated_by_user_id = Some("mgrA".into());
+
+        // Save-time: Manager cannot borrow the original Admin creator's DM target.
+        let view = DeptGrantView::load(&f.h, &f.mgr_a).await;
+        assert!(validate_department_rule(&f.h, Some(&view), &updated_row).await.is_err());
+
+        // Save-time: Manager's own DM target is accepted while granted.
+        updated_row.action = json!({"type":"steps", "steps":[mgr_dm_step.clone()]}).to_string();
+        assert!(validate_department_rule(&f.h, Some(&view), &updated_row).await.is_ok());
+
+        // Runtime while Manager still holds Automation grant: Manager's DM works,
+        // Admin's DM does not, and owner_notice_targets resolves to Manager.
+        assert!(contained_step(&f.home, &updated_row, "sales", &mgr_dm_step).is_ok());
+        assert_eq!(
+            contained_step(&f.home, &updated_row, "sales", &admin_dm_step),
+            Err("destination_outside_department".into())
+        );
+        assert_eq!(
+            owner_notice_targets(&f.home, &updated_row, "sales").unwrap(),
+            vec![("line".to_string(), "mgr-dm".to_string())]
+        );
+
+        // Revoke Manager's Automation grant: even though created_by_user_id is
+        // still an active Admin, both contained_step and owner_notice_targets
+        // must fail closed.
+        f.db.set_dept_grants("admin", "mgrA", "sales", &[], true).unwrap();
+        assert_eq!(
+            contained_step(&f.home, &updated_row, "sales", &mgr_dm_step),
+            Err("destination_outside_department".into())
+        );
+        assert_eq!(
+            contained_step(&f.home, &updated_row, "sales", &admin_dm_step),
+            Err("destination_outside_department".into())
+        );
+        assert_eq!(
+            dept_rule_contained(
+                &f.home,
+                &updated_row,
+                Some(&mgr_dm_step),
+                &fields,
+                crate::autopilot_engine::EventOrigin::gateway()
+            ),
+            Err("destination_outside_department".into())
+        );
+        assert_eq!(
+            owner_notice_targets(&f.home, &updated_row, "sales"),
+            Err("scope_denied".into())
+        );
+
+        // "system" as updated_by_user_id is excluded by task_owner and fails closed.
+        updated_row.updated_by_user_id = Some("system".into());
+        assert_eq!(
+            contained_step(&f.home, &updated_row, "sales", &admin_dm_step),
+            Err("owner_missing".into())
+        );
+        assert_eq!(
+            owner_notice_targets(&f.home, &updated_row, "sales"),
+            Err("scope_denied".into())
+        );
     }
 }

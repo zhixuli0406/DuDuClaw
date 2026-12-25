@@ -102,7 +102,7 @@ impl MethodHandler {
                 .map(|row| {
                     let mut rule = autopilot_rule_to_json(row);
                     rule["creator_access_lost"] = json!(display.display_creator_access_lost(
-                        row.created_by_user_id.as_deref(), row.owner_department.as_deref()));
+                        crate::autopilot_approval::task_owner(row), row.owner_department.as_deref()));
                     rule
                 }).collect();
             return Ok(json!({"rules": rules}));

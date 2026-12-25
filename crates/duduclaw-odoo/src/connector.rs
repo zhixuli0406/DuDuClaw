@@ -134,18 +134,19 @@ pub fn check_blocklist(
     Ok(())
 }
 
-/// Merge a multi-company scope into an ORM `kwargs` value's `context` map
+/// Enforce a multi-company scope on an ORM `kwargs` value's `context` map
 /// (M18 / RFC-21 §2).
 ///
 /// Injects `allowed_company_ids` (the full company switch board) and
-/// `company_id` (the active company — first in the list). A no-op when
-/// `company_ids` is empty. Caller-supplied `allowed_company_ids` /
-/// `company_id` keys are preserved so an explicit per-call override beats the
-/// connector-wide default. A non-object `kwargs` or `context` is coerced into
-/// an object first so a malformed value can never silently drop the scope.
-fn merge_company_context(company_ids: &[i64], mut kwargs: Value) -> Value {
+/// `company_id` (the active company — first in the effective list). A no-op
+/// when `company_ids` is empty. When `company_ids` is non-empty, caller-supplied
+/// `allowed_company_ids` / `company_id` keys may only narrow within
+/// `company_ids` (intersection); any widening, empty intersection, or malformed
+/// type fails closed. A non-object `kwargs` or `context` is coerced into an
+/// object first so a malformed value can never silently drop the scope.
+fn merge_company_context(company_ids: &[i64], mut kwargs: Value) -> Result<Value, String> {
     if company_ids.is_empty() {
-        return kwargs;
+        return Ok(kwargs);
     }
     if !kwargs.is_object() {
         kwargs = json!({});
@@ -156,13 +157,42 @@ fn merge_company_context(company_ids: &[i64], mut kwargs: Value) -> Value {
         *ctx = json!({});
     }
     let ctx_obj = ctx.as_object_mut().expect("context coerced to object");
-    ctx_obj
-        .entry("allowed_company_ids")
-        .or_insert_with(|| json!(company_ids));
-    ctx_obj
-        .entry("company_id")
-        .or_insert_with(|| json!(company_ids[0]));
-    kwargs
+    let effective_allowed: Vec<i64> = match ctx_obj.get("allowed_company_ids") {
+        None => company_ids.to_vec(),
+        Some(value) => {
+            let Some(arr) = value.as_array() else {
+                return Err("Odoo context allowed_company_ids must be an array of company IDs".into());
+            };
+            let mut narrowed = Vec::new();
+            for item in arr {
+                let Some(id) = item.as_i64() else {
+                    return Err("Odoo context allowed_company_ids must contain integer company IDs".into());
+                };
+                if company_ids.contains(&id) && !narrowed.contains(&id) {
+                    narrowed.push(id);
+                }
+            }
+            if narrowed.is_empty() {
+                return Err("Odoo context allowed_company_ids is outside configured company scope".into());
+            }
+            narrowed
+        }
+    };
+    let effective_company = match ctx_obj.get("company_id") {
+        None => effective_allowed[0],
+        Some(value) => {
+            let Some(id) = value.as_i64() else {
+                return Err("Odoo context company_id must be an integer company ID".into());
+            };
+            if !effective_allowed.contains(&id) {
+                return Err("Odoo context company_id is outside configured company scope".into());
+            }
+            id
+        }
+    };
+    ctx_obj.insert("allowed_company_ids".into(), json!(effective_allowed));
+    ctx_obj.insert("company_id".into(), json!(effective_company));
+    Ok(kwargs)
 }
 
 /// Interpret an Odoo `write` RPC result (M54).
@@ -579,7 +609,7 @@ impl OdooConnector {
             return mock.responses.lock().unwrap().pop_front().expect("mock RPC response");
         }
         let uid = self.uid.ok_or("Not authenticated")?;
-        let kwargs = merge_company_context(&self.company_ids, kwargs);
+        let kwargs = merge_company_context(&self.company_ids, kwargs)?;
         if self.json2 {
             return rpc::json2::execute(&self.http, &self.url, &self.db, &self.credential,
                 model, method, args, kwargs).await;
@@ -1304,13 +1334,13 @@ mod tests {
     #[test]
     fn merge_company_context_noop_when_empty() {
         let kwargs = json!({"fields": ["id"]});
-        let out = merge_company_context(&[], kwargs.clone());
+        let out = merge_company_context(&[], kwargs.clone()).unwrap();
         assert_eq!(out, kwargs, "empty scope must not touch kwargs");
     }
 
     #[test]
     fn merge_company_context_injects_into_empty_kwargs() {
-        let out = merge_company_context(&[1, 2], json!({}));
+        let out = merge_company_context(&[1, 2], json!({})).unwrap();
         let ctx = &out["context"];
         assert_eq!(ctx["allowed_company_ids"], json!([1, 2]));
         assert_eq!(ctx["company_id"], json!(1), "active company is first id");
@@ -1319,7 +1349,7 @@ mod tests {
     #[test]
     fn merge_company_context_preserves_existing_context_keys() {
         let kwargs = json!({"context": {"lang": "zh_TW"}, "limit": 5});
-        let out = merge_company_context(&[7], kwargs);
+        let out = merge_company_context(&[7], kwargs).unwrap();
         assert_eq!(out["context"]["lang"], "zh_TW", "existing keys kept");
         assert_eq!(out["context"]["allowed_company_ids"], json!([7]));
         assert_eq!(out["context"]["company_id"], json!(7));
@@ -1327,20 +1357,49 @@ mod tests {
     }
 
     #[test]
-    fn merge_company_context_does_not_override_explicit_company() {
-        // An explicit per-call company scope must win over the default.
-        let kwargs = json!({"context": {"company_id": 99, "allowed_company_ids": [99]}});
-        let out = merge_company_context(&[1, 2], kwargs);
-        assert_eq!(out["context"]["company_id"], json!(99));
-        assert_eq!(out["context"]["allowed_company_ids"], json!([99]));
+    fn merge_company_context_narrows_and_refuses_widening() {
+        // Explicit caller selection may narrow within the configured scope.
+        let narrowed = merge_company_context(
+            &[1, 2],
+            json!({"context": {"company_id": 2, "allowed_company_ids": [2]}}),
+        )
+        .unwrap();
+        assert_eq!(narrowed["context"]["company_id"], json!(2));
+        assert_eq!(narrowed["context"]["allowed_company_ids"], json!([2]));
+
+        // Intersecting a mixed list strips unauthorized company IDs.
+        let intersected = merge_company_context(
+            &[1, 2],
+            json!({"context": {"allowed_company_ids": [2, 99, 2]}}),
+        )
+        .unwrap();
+        assert_eq!(intersected["context"]["allowed_company_ids"], json!([2]));
+        assert_eq!(intersected["context"]["company_id"], json!(2));
+
+        // Disjoint company IDs, out-of-scope active company, or malformed values fail closed.
+        for bad in [
+            json!({"context": {"company_id": 99, "allowed_company_ids": [99]}}),
+            json!({"context": {"allowed_company_ids": [99]}}),
+            json!({"context": {"company_id": 99}}),
+            json!({"context": {"allowed_company_ids": [2], "company_id": 1}}),
+            json!({"context": {"allowed_company_ids": []}}),
+            json!({"context": {"allowed_company_ids": "1"}}),
+            json!({"context": {"allowed_company_ids": [1, "2"]}}),
+            json!({"context": {"company_id": "1"}}),
+        ] {
+            assert!(
+                merge_company_context(&[1, 2], bad.clone()).is_err(),
+                "must fail closed for {bad}"
+            );
+        }
     }
 
     #[test]
     fn merge_company_context_coerces_non_object_inputs() {
         // Defensive: a malformed kwargs / context must not drop the scope.
-        let out = merge_company_context(&[3], json!("garbage"));
+        let out = merge_company_context(&[3], json!("garbage")).unwrap();
         assert_eq!(out["context"]["company_id"], json!(3));
-        let out2 = merge_company_context(&[3], json!({"context": 42}));
+        let out2 = merge_company_context(&[3], json!({"context": 42})).unwrap();
         assert_eq!(out2["context"]["company_id"], json!(3));
     }
 

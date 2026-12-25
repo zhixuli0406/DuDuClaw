@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Security
+
+- Revalidate and pin DNS for every web fetch and remote skill import redirect.
+- Recheck department automation permissions against the latest rule editor.
+- Limit unauthenticated Web Push requests and enforce private file permissions.
+- Enforce Odoo company scope, block additional cloud metadata destinations, and validate webhook CA certificates at registration.
+
 ## [1.89.0] - 2026-12-24 - Spend-limit automation and safer messaging and approvals
 
 ### Added

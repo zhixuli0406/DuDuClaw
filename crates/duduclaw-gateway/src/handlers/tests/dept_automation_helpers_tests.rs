@@ -263,3 +263,38 @@ async fn automation_creator_unknown_is_null_in_department_and_affecting_lists() 
         assert_eq!(rules.iter().find(|r| r["id"] == "sales-rule").unwrap()["creator_access_lost"], false);
     }
 }
+
+#[tokio::test]
+async fn creator_access_lost_tracks_last_editor_after_manager_update_and_revocation() {
+    let f = fixture().await;
+    let store = seed_rows(&f).await;
+    let mut edited = row("admin-created-mgr-edited", Some("sales"));
+    edited.created_by_user_id = Some("admin".into());
+    edited.updated_by_user_id = Some("mgrA".into());
+    store.insert_rule(&edited).await.unwrap();
+    f.db.bind_agent("emp", "a2", duduclaw_auth::AccessLevel::Viewer).unwrap();
+    // Before revocation, mgrA holds Automation grant for sales.
+    for (method, ctx) in [
+        ("autopilot.list", &f.admin),
+        ("autopilot.list", &f.mgr_a),
+        ("autopilot.affecting_me", &f.emp),
+    ] {
+        let result = scoped_payload(method, Box::pin(f.h.handle(method, json!({}), ctx)).await);
+        let rules = result["rules"].as_array().unwrap();
+        assert_eq!(
+            rules.iter().find(|r| r["id"] == "admin-created-mgr-edited").unwrap()["creator_access_lost"],
+            false
+        );
+    }
+    // After revoking mgrA's Automation grant, creator_access_lost must reflect
+    // the revoked last editor even though created_by_user_id is still active admin.
+    f.db.set_dept_grants("admin", "mgrA", "sales", &[], true).unwrap();
+    for (method, ctx) in [("autopilot.list", &f.admin), ("autopilot.affecting_me", &f.emp)] {
+        let result = scoped_payload(method, Box::pin(f.h.handle(method, json!({}), ctx)).await);
+        let rules = result["rules"].as_array().unwrap();
+        assert_eq!(
+            rules.iter().find(|r| r["id"] == "admin-created-mgr-edited").unwrap()["creator_access_lost"],
+            true
+        );
+    }
+}
