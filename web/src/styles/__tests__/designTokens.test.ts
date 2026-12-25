@@ -179,8 +179,9 @@ describe('index.css hygiene, typography floor, and runtime compatibility', () =>
 
   it('wraps global base element and :focus-visible rules inside @layer base so Tailwind v4 utilities win', () => {
     const clean = stripCssComments(indexCss);
-    const layerBaseStart = clean.indexOf('@layer base');
-    expect(layerBaseStart).toBeGreaterThan(-1);
+    const layerBaseMatch = /@layer\s+base\s*\{/.exec(clean);
+    expect(layerBaseMatch).not.toBeNull();
+    const layerBaseStart = layerBaseMatch!.index;
 
     // Walk balanced braces to extract the exact @layer base { ... } block.
     const openBrace = clean.indexOf('{', layerBaseStart);
@@ -210,7 +211,7 @@ describe('index.css hygiene, typography floor, and runtime compatibility', () =>
     expect(layerBaseBody).toMatch(/::selection\s*\{/);
 
     // Zero unlayered global base element or :focus-visible selectors outside @layer base.
-    expect(outsideLayerBase).not.toMatch(/(^|\n)\s*:focus-visible\s*\{/);
+    expect(outsideLayerBase).not.toMatch(/:focus-visible\b/);
     expect(outsideLayerBase).not.toMatch(/(^|\n)\s*html\s*\{/);
     expect(outsideLayerBase).not.toMatch(/(^|\n)\s*body\s*\{/);
     expect(outsideLayerBase).not.toMatch(/(^|\n)\s*h1,\s*h2,\s*h3\s*\{/);

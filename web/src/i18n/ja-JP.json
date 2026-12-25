@@ -14383,5 +14383,20 @@
   "agents.perm.matrix.bashBoundary.title": "セキュリティ境界に関する注意",
   "agents.perm.matrix.bashBoundary.body": "Bash のファイルおよび秘匿化ガードは減速帯であり、任意のシェル迂回は防げません。機密データを扱う従業員は Bash をブロックするか、タスクサンドボックスを有効にしてください。",
   "agents.perm.third.defaultAskBadge": "既定：都度確認",
-  "agents.perm.third.readOnlyStillAsks": "読み取り専用と宣言されていても、明示的に許可するまで都度確認が必要です。"
+  "agents.perm.third.readOnlyStillAsks": "読み取り専用と宣言されていても、明示的に許可するまで都度確認が必要です。",
+  "goals.criteria.frozenHeader": "凍結された受け入れ基準（読み取り専用）",
+  "goals.criteria.toggle": "凍結された受け入れ基準",
+  "goals.criteria.count": "{n} 件の基準",
+  "goals.criteria.progress": "{done}/{total} 件達成（{pct}%）",
+  "goals.criteria.empty": "個別の受け入れ基準は設定されていません。目標説明全体が基準となります。",
+  "goals.criteria.loading": "審査基準の進捗を読み込み中…",
+  "goals.cost.usageRatio": "上限の {pct}%",
+  "goals.cost.overCap": "上限超過（{pct}%）",
+  "goals.ledger.agentTime": "実行時間 {duration}",
+  "goals.ledger.retries": "再試行 {used}/{max}",
+  "goals.decide.more": "その他の操作",
+  "goals.decide.openInInbox": "受信トレイで開く",
+  "goals.decide.abortConfirmTitle": "この目標タスクを中止しますか？",
+  "goals.decide.abortConfirmDesc": "「{title}」は完全に停止され、再度実行されません。",
+  "goals.decide.abortConfirmAction": "中止を確定"
 }

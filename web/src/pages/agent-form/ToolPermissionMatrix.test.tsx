@@ -115,6 +115,63 @@ describe('ToolPermissionMatrix (3-state segmented control)', () => {
     expect(ask).toHaveAttribute('aria-checked', 'true');
   });
 
+  it('Allow -> Ask -> Block via keyboard never pollutes approval_required_tools (P1-1)', async () => {
+    const user = userEvent.setup();
+    const { onApply } = renderMatrix({ allowedTools: ['mcp__duduclaw__*'] });
+    await screen.findByText('write_file');
+
+    const allow = modeRadio('write_file', 'Allow');
+    allow.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(modeRadio('write_file', 'Ask')).toHaveAttribute('aria-checked', 'true');
+    await user.keyboard('{ArrowRight}');
+    expect(modeRadio('write_file', 'Block')).toHaveAttribute('aria-checked', 'true');
+
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Needs approval 0')).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Confirm and save' }));
+    expect(onApply).toHaveBeenCalledTimes(1);
+    expect(onApply).toHaveBeenCalledWith({
+      denied_tools: ['mcp__duduclaw__write_file'],
+    });
+  });
+
+  it('Ask -> Allow -> Block preserves existing approval_required_tools to prevent fail-open on re-enable (P1-1)', async () => {
+    const user = userEvent.setup();
+    const { onApply } = renderMatrix({ approvalRequiredTools: ['write_file'] });
+    await screen.findByText('write_file');
+
+    expect(modeRadio('write_file', 'Ask')).toHaveAttribute('aria-checked', 'true');
+    await user.click(modeRadio('write_file', 'Allow'));
+    await user.click(modeRadio('write_file', 'Block'));
+
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Needs approval 0')).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Confirm and save' }));
+    expect(onApply).toHaveBeenCalledTimes(1);
+    // Must only write denied_tools; existing approval_required_tools stays intact.
+    expect(onApply).toHaveBeenCalledWith({
+      denied_tools: ['mcp__duduclaw__write_file'],
+    });
+  });
+
+  it('Block -> Ask -> Block returns cleanly to zero unsaved changes with no ghost dirty state (P1-1)', async () => {
+    const user = userEvent.setup();
+    renderMatrix({ deniedTools: ['write_file'] });
+    await screen.findByText('write_file');
+
+    expect(modeRadio('write_file', 'Block')).toHaveAttribute('aria-checked', 'true');
+    await user.click(modeRadio('write_file', 'Ask'));
+    expect(screen.getByText('1 unsaved changes')).toBeInTheDocument();
+    expect(screen.getAllByText('Changed')).toHaveLength(1);
+
+    await user.click(modeRadio('write_file', 'Block'));
+    expect(screen.queryByText(/unsaved changes/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Changed')).not.toBeInTheDocument();
+  });
+
   it('shows honest Bash speed-bump boundary warning only when Bash is active without sandbox', async () => {
     const user = userEvent.setup();
     const { updateProps } = renderMatrix({ allowedTools: ['mcp__duduclaw__*'], sandboxEnabled: false });

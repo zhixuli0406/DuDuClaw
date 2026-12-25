@@ -1354,6 +1354,20 @@ describe('PR2 ActionGrant structured preview, 1x trajectory, and external destin
     rerender(<ApprovalDetailPanel approval={otherExternal} onApprove={onApprove} onReject={vi.fn()} />);
     expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
 
+    // Even when approval.id is unchanged, a changed ActionGrant digest synchronously resets verification.
+    fireEvent.click(screen.getByTestId('external-domain-confirm'));
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
+    const rotatedDigest = genericApproval({
+      id: 'apr-hook-ext-2',
+      payload: {
+        name: 'http_post',
+        arguments: { url: 'https://api.another.org/push' },
+        action_grant: { tool: 'http_post', effect: 'send', args_digest: '9999888877776666', args_summary: [] },
+      },
+    });
+    rerender(<ApprovalDetailPanel approval={rotatedDigest} onApprove={onApprove} onReject={vi.fn()} />);
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+
     // Loopback URL without recipient_guard does not require external domain lock.
     const localHook = genericApproval({
       id: 'apr-hook-local',
@@ -1368,16 +1382,30 @@ describe('PR2 ActionGrant structured preview, 1x trajectory, and external destin
     expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
   });
 
-  it('shows the consumed 1x trajectory on processed approved ActionGrant cards', () => {
+  it('shows Approved (1x) until execution_result proves consumption on processed ActionGrant cards', () => {
     const approval = genericApproval({
       status: 'approved',
       payload: {
         action_grant: { tool: 'mail_send', effect: 'send', args_digest: 'abcdef0123456789', args_summary: [] },
       },
     });
-    renderWithProviders(<ApprovalDetailPanel approval={approval} processed outcome="approved" onApprove={vi.fn()} onReject={vi.fn()} />);
+    const { rerender } = renderWithProviders(
+      <ApprovalDetailPanel approval={approval} processed outcome="approved" onApprove={vi.fn()} onReject={vi.fn()} />,
+    );
     const trajectory = screen.getByTestId('action-grant-trajectory');
-    expect(trajectory).toHaveTextContent(en['approval.grant.stage.consumed']);
-    expect(trajectory.querySelector('[aria-current="step"]')).toHaveTextContent(en['approval.grant.stage.consumed']);
+    expect(trajectory.querySelector('[aria-current="step"]')).toHaveTextContent(en['approval.grant.stage.approved']);
+
+    rerender(
+      <ApprovalDetailPanel
+        approval={{ ...approval, execution_result: { outcome: 'complete', reason: null, completed: 1, not_executed: 0, message: null, items: [] } }}
+        processed
+        outcome="approved"
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('action-grant-trajectory').querySelector('[aria-current="step"]')).toHaveTextContent(
+      en['approval.grant.stage.consumed'],
+    );
   });
 });

@@ -14383,5 +14383,20 @@
   "agents.perm.matrix.bashBoundary.title": "Honest security boundary",
   "agents.perm.matrix.bashBoundary.body": "Bash file and redaction guards act as a speed bump and cannot contain arbitrary shell bypasses. For employees handling sensitive data, set Bash to Block or enable the task sandbox.",
   "agents.perm.third.defaultAskBadge": "Default: ask each time",
-  "agents.perm.third.readOnlyStillAsks": "Requires approval until explicitly allowed, even when marked read-only."
+  "agents.perm.third.readOnlyStillAsks": "Requires approval until explicitly allowed, even when marked read-only.",
+  "goals.criteria.frozenHeader": "Frozen acceptance criteria (read-only)",
+  "goals.criteria.toggle": "Frozen acceptance criteria",
+  "goals.criteria.count": "{n} criteria",
+  "goals.criteria.progress": "{done}/{total} covered ({pct}%)",
+  "goals.criteria.empty": "No separate acceptance criteria recorded; the goal description is the acceptance basis.",
+  "goals.criteria.loading": "Loading judge criteria status…",
+  "goals.cost.usageRatio": "{pct}% of cap",
+  "goals.cost.overCap": "Over cap ({pct}%)",
+  "goals.ledger.agentTime": "Agent time {duration}",
+  "goals.ledger.retries": "Retries {used}/{max}",
+  "goals.decide.more": "More actions",
+  "goals.decide.openInInbox": "Open in Inbox",
+  "goals.decide.abortConfirmTitle": "Abandon this goal?",
+  "goals.decide.abortConfirmDesc": "“{title}” will stop permanently and will not be dispatched again.",
+  "goals.decide.abortConfirmAction": "Confirm abandon"
 }

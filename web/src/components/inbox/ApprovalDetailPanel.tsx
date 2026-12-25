@@ -194,7 +194,7 @@ function ActionGrantTrajectory({
   digest,
   t,
 }: {
-  stage: 'pending' | 'consumed' | 'terminated';
+  stage: 'pending' | 'approved' | 'consumed' | 'terminated';
   digest: string;
   t: (id: string) => string;
 }) {
@@ -213,9 +213,15 @@ function ActionGrantTrajectory({
       <ol className="flex flex-wrap items-center gap-1.5 text-xs">
         {steps.map((step, index) => {
           const isCurrent =
-            (stage === 'pending' && index === 0) || (stage === 'consumed' && index === 2);
-          const isCompleted = stage === 'consumed' && index < 2;
-          const isDimmed = stage === 'terminated' || (stage === 'pending' && index > 0);
+            (stage === 'pending' && index === 0) ||
+            (stage === 'approved' && index === 1) ||
+            (stage === 'consumed' && index === 2);
+          const isCompleted =
+            (stage === 'approved' && index < 1) || (stage === 'consumed' && index < 2);
+          const isDimmed =
+            stage === 'terminated' ||
+            (stage === 'pending' && index > 0) ||
+            (stage === 'approved' && index > 1);
           return (
             <li key={step.key} className="inline-flex items-center gap-1.5">
               {index > 0 && (
@@ -229,7 +235,7 @@ function ActionGrantTrajectory({
                 className={cn(
                   'inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium',
                   isCurrent && stage === 'pending' && 'bg-status-ask-bg text-status-ask-ink ring-1 ring-inset ring-status-ask-border',
-                  (isCurrent || isCompleted) && stage === 'consumed' && 'bg-status-allow-bg text-status-allow-ink ring-1 ring-inset ring-status-allow-border',
+                  (isCurrent || isCompleted) && (stage === 'approved' || stage === 'consumed') && 'bg-status-allow-bg text-status-allow-ink ring-1 ring-inset ring-status-allow-border',
                   isDimmed && 'text-muted-foreground',
                 )}
               >
@@ -326,6 +332,18 @@ function ActionGrantSection({ grant, expiresAt, t }: { grant: ActionGrantView; e
                       <p className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded bg-surface p-2 text-sm text-foreground">
                         {preview.body}
                       </p>
+                    </div>
+                  )}
+                  {preview.extraFields.length > 0 && (
+                    <div className="border-t border-surface-border pt-2">
+                      <dl className="space-y-1 text-xs">
+                        {preview.extraFields.map((field) => (
+                          <div key={field.key} className="grid grid-cols-[auto_1fr] gap-x-2">
+                            <dt className="font-mono text-muted-foreground">{field.key}:</dt>
+                            <dd className="min-w-0 whitespace-pre-wrap break-all text-foreground">{field.value}</dd>
+                          </div>
+                        ))}
+                      </dl>
                     </div>
                   )}
                   <p className="text-xs text-muted-foreground">{t('approval.grant.preview.mailOnceNote')}</p>
@@ -686,7 +704,13 @@ function ProcessedApprovalView({ approval, outcome }: { approval: ApprovalItem; 
       <Badge variant="secondary">{intl.formatMessage({ id: labelKey })}</Badge>
       {actionGrant && (
         <ActionGrantTrajectory
-          stage={status === 'approved' ? 'consumed' : 'terminated'}
+          stage={
+            status === 'approved'
+              ? approval.execution_result?.outcome === 'complete'
+                ? 'consumed'
+                : 'approved'
+              : 'terminated'
+          }
           digest={actionGrant.digest}
           t={t}
         />
@@ -811,11 +835,9 @@ function GenericApprovalView({
 
   const [spotCheck, setSpotCheck] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [externalVerified, setExternalVerified] = useState(false);
-  // Fail-closed: reset external target confirmation whenever the card changes.
-  useEffect(() => {
-    setExternalVerified(false);
-  }, [approval.id]);
+  // Synchronous key-bound verification state eliminates any async useEffect
+  // race window when switching approvals or digests.
+  const [verifiedKey, setVerifiedKey] = useState<string | null>(null);
   // org_change: a request made against an org position that has since moved
   // can only be rejected.
   const [orgStale, setOrgStale] = useState(false);
@@ -849,6 +871,8 @@ function GenericApprovalView({
   const discoverySpec = approval.kind === 'discovery' ? parseDiscoveryApproval(approval.payload) : null;
   const actionGrant = useMemo(() => parseActionGrant(approval.payload), [approval.payload]);
   const externalTargets = useMemo(() => extractExternalTargets(actionGrant), [actionGrant]);
+  const verifyKey = `${approval.id}:${actionGrant?.digest ?? ''}`;
+  const externalVerified = verifiedKey === verifyKey;
   const approveLockedByExternal = externalTargets.requiresLock && !externalVerified;
   const reviewLink = approval.kind === 'support_pilot_review'
     ? pilotReviewDeepLink(approval.payload, approval.id) : null;
@@ -1067,7 +1091,7 @@ function GenericApprovalView({
             <Checkbox
               data-testid="external-domain-confirm"
               checked={externalVerified}
-              onCheckedChange={(checked) => setExternalVerified(Boolean(checked))}
+              onCheckedChange={(checked) => setVerifiedKey(checked ? verifyKey : null)}
               className="mt-0.5"
             />
             <span className="min-w-0 leading-snug">

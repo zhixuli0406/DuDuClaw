@@ -245,7 +245,13 @@ export function ToolPermissionMatrix({
   const patchBuiltinMode = useCallback(
     (qualified: string, mode: PermissionMode) => {
       if (mode === 'block') {
-        patch(qualified, { allowed: false });
+        // Overwrite the draft entry without shallow-merging any prior draft
+        // `approval` flag so blocking never pollutes or drops approval rules.
+        setDraft((prev) => {
+          const next = new Map(prev);
+          next.set(qualified, { allowed: false });
+          return next;
+        });
       } else if (mode === 'ask') {
         patch(qualified, { allowed: true, approval: true });
       } else {

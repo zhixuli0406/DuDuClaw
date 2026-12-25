@@ -14383,5 +14383,20 @@
   "agents.perm.matrix.bashBoundary.title": "誠實安全邊界提醒",
   "agents.perm.matrix.bashBoundary.body": "Bash 檔案與去識別化防護屬於減速帶，無法防範任意命令列繞過。處理機密資料或對外服務之員工，請將 Bash 設為停用，或啟用獨立任務沙箱。",
   "agents.perm.third.defaultAskBadge": "預設逐次核准",
-  "agents.perm.third.readOnlyStillAsks": "即使工具宣告為唯讀，未顯式放行前一律逐次核准。"
+  "agents.perm.third.readOnlyStillAsks": "即使工具宣告為唯讀，未顯式放行前一律逐次核准。",
+  "goals.criteria.frozenHeader": "凍結驗收標準（建立即鎖定，AI 員工不可修改）",
+  "goals.criteria.toggle": "凍結驗收標準",
+  "goals.criteria.count": "{n} 條標準",
+  "goals.criteria.progress": "已通過 {done}/{total} 條（{pct}%）",
+  "goals.criteria.empty": "未另設獨立驗收條目，以目標說明全文作為驗收依據。",
+  "goals.criteria.loading": "載入判官逐條驗收進度…",
+  "goals.cost.usageRatio": "已用上限 {pct}%",
+  "goals.cost.overCap": "已超支（{pct}%）",
+  "goals.ledger.agentTime": "執行耗時 {duration}",
+  "goals.ledger.retries": "重試 {used}/{max}",
+  "goals.decide.more": "更多動作",
+  "goals.decide.openInInbox": "在收件匣開啟",
+  "goals.decide.abortConfirmTitle": "確定放棄此目標任務？",
+  "goals.decide.abortConfirmDesc": "「{title}」將永久停止，不會再派工執行。",
+  "goals.decide.abortConfirmAction": "確認放棄"
 }
