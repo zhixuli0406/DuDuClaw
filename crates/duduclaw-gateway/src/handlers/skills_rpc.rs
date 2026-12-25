@@ -226,47 +226,11 @@ impl MethodHandler {
     /// Max bytes accepted when fetching remote skill content.
     pub(crate) const SKILL_FETCH_MAX_BYTES: usize = 1024 * 1024;
 
-    /// Fetch a remote text resource with a byte cap and per-redirect SSRF
-    /// re-validation (a public URL must not be allowed to 302 into
-    /// 169.254.169.254 or the LAN). Shared by skill vetting and MCP import.
+    /// Fetch a remote text resource with a byte cap and per-hop SSRF + DNS
+    /// re-pinning via the shared `web_fetch` transport. Shared by skill
+    /// vetting and MCP import.
     pub(crate) async fn fetch_remote_text(url: &str, max_bytes: usize) -> Result<String, String> {
-        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
-                return attempt.error("too many redirects");
-            }
-            match crate::web_fetch::validate_url(attempt.url().as_str()) {
-                Ok(_) => attempt.follow(),
-                Err(e) => attempt.error(format!("redirect blocked: {e}")),
-            }
-        });
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .redirect(redirect_policy)
-            .user_agent("duduclaw-import")
-            .build()
-            .map_err(|e| format!("http client init failed: {e}"))?;
-
-        let resp = client.get(url).send().await.map_err(|e| format!("{e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status()));
-        }
-        if let Some(len) = resp.content_length() {
-            if len as usize > max_bytes {
-                return Err(format!("response too large ({len} bytes, max {max_bytes})"));
-            }
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("read failed: {e}"))?;
-        if bytes.len() > max_bytes {
-            return Err(format!(
-                "response too large ({} bytes, max {max_bytes})",
-                bytes.len()
-            ));
-        }
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| "response is not valid UTF-8 text".to_string())
+        crate::web_fetch::fetch_remote_text(url, max_bytes, 15, "duduclaw-import").await
     }
 
     pub(crate) async fn handle_skills_vet(&self, params: Value) -> WsFrame {

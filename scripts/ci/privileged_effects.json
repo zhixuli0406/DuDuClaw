@@ -36,6 +36,14 @@
       "rationale": "Two test-only scoped threads reserve the same synthetic SQLite device attempt to verify a single capability and quota charge."
     },
     {
+      "symbol": "crates/duduclaw-gateway/src/web_push/tests.rs::web_push_rejects_macos_extended_acl_on_dir_key_and_db",
+      "apis": { "command_constructor": 2, "terminal_status": 2 },
+      "effects": ["process_spawn"],
+      "identity": "test",
+      "migration": "test_only",
+      "rationale": "Test-only macOS chmod invokes extended ACL add/clear on temporary Web Push fixtures to verify fail-closed ACL rejection."
+    },
+    {
       "symbol": "crates/duduclaw-gateway/src/admin_ai/execute_tests.rs::audit_uses_gateway_turn",
       "apis": { "command_constructor": 1, "terminal_output": 1 },
       "effects": ["process_spawn"],

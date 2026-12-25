@@ -53,7 +53,7 @@ impl MethodHandler {
                 .map(|entry| json!({"triggered_at": entry.triggered_at, "result": entry.result})).collect();
             rule["history"] = json!(history);
             rule["creator_access_lost"] = json!(display.display_creator_access_lost(
-                row.created_by_user_id.as_deref(), row.owner_department.as_deref()));
+                crate::autopilot_approval::task_owner(&row), row.owner_department.as_deref()));
             rules.push(rule);
         }
         Ok(json!({"rules": rules}))

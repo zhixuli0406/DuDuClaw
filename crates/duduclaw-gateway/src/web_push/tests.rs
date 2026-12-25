@@ -53,7 +53,10 @@ fn provision(home: &Path) -> Config {
     let dir = root.private_child_dir("web-push", true).unwrap().unwrap();
     let group = openssl::ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
     let key = PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap()).unwrap();
+    #[cfg(not(windows))]
     assert!(dir.create_file_new(VAPID_FILE, &key.private_key_to_pem_pkcs8().unwrap()).unwrap());
+    #[cfg(windows)]
+    dir.create_protected_file_new(VAPID_FILE, &key.private_key_to_pem_pkcs8().unwrap()).unwrap();
     std::fs::write(home.join("config.toml"), "[dashboard]\npublic_url = \"https://dashboard.test/team/\"\n").unwrap();
     Config::load(home).unwrap()
 }
@@ -342,7 +345,15 @@ fn web_push_private_store_rejects_readable_db_sidecars_and_vapid_file() {
     let mode = |path: &Path, bits| std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
     mode(&db, 0o640);
     assert!(store::open(home.path()).is_err());
+    for special in [0o1600, 0o2600, 0o4600] {
+        mode(&db, special);
+        assert!(store::open(home.path()).is_err(), "db special bits {special:o} must be refused");
+    }
     mode(&db, 0o600);
+    mode(&dir, 0o1700);
+    assert!(store::open(home.path()).is_err());
+    assert!(Config::load(home.path()).is_err());
+    mode(&dir, 0o700);
     for suffix in ["-journal", "-wal", "-shm"] {
         let sidecar = dir.join(format!("web-push.db{suffix}"));
         std::fs::File::create(&sidecar).unwrap();
@@ -355,6 +366,10 @@ fn web_push_private_store_rejects_readable_db_sidecars_and_vapid_file() {
     }
     mode(&key, 0o640);
     assert!(Config::load(home.path()).is_err());
+    for special in [0o1600, 0o2600, 0o4600] {
+        mode(&key, special);
+        assert!(Config::load(home.path()).is_err(), "key special bits {special:o} must be refused");
+    }
     mode(&key, 0o600);
     let linked = dir.join("key-link");
     std::fs::hard_link(&key, &linked).unwrap();
@@ -652,4 +667,150 @@ fn web_push_delivery_failure_does_not_promote_revoked_expired_or_recovered_attem
         assert_eq!(actual, state, "{case}");
         assert!(delivery_failures::pending(&conn, WEB_PUSH).unwrap().is_empty(), "{case}");
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn web_push_rejects_macos_extended_acl_on_dir_key_and_db() {
+    let home = crate::fs_safe::gateway_test_home();
+    provision(home.path());
+    drop(store::open(home.path()).unwrap());
+    let dir = home.path().join("web-push");
+    let key = dir.join(VAPID_FILE);
+    let db = dir.join("web-push.db");
+
+    for (target, check_config, check_store) in [(&dir, true, true), (&key, true, false), (&db, false, true)] {
+        assert!(std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(target)
+            .status()
+            .unwrap()
+            .success());
+        if check_config {
+            assert!(Config::load(home.path()).is_err(), "ACL on {} must fail Config::load", target.display());
+        }
+        if check_store {
+            assert!(store::open(home.path()).is_err(), "ACL on {} must fail store::open", target.display());
+            assert!(store::read(home.path()).is_err(), "ACL on {} must fail store::read", target.display());
+        }
+        assert!(std::process::Command::new("/bin/chmod")
+            .arg("-N")
+            .arg(target)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Config::load(home.path()).is_ok());
+        assert!(store::open(home.path()).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn web_push_unauth_verify_and_revoke_rate_limit_before_db_or_lock() {
+    use crate::{
+        auth::AuthManager,
+        handlers::MethodHandler,
+        session::SessionManager,
+    };
+    use duduclaw_auth::JwtConfig;
+    use std::collections::HashMap;
+    use tokio::sync::{RwLock, broadcast};
+
+    let home = crate::fs_safe::gateway_test_home();
+    let home_path = home.path().to_path_buf();
+    provision(&home_path);
+    let users = Arc::new(UserDb::new(&home_path.join("users.db")).unwrap());
+    drop(store::open(&home_path).unwrap());
+
+    let jwt = Arc::new(JwtConfig::new(b"web-push-unauth-rate-limit-test-secret-32b"));
+    let handler = MethodHandler::new(home_path.clone()).await;
+    let (tx, _) = broadcast::channel(4);
+    let (event_tx, _) = broadcast::channel(4);
+    let state = AppState {
+        auth: AuthManager::new(None),
+        handler: Arc::new(handler),
+        tx,
+        event_tx,
+        prepared_events: Default::default(),
+        user_db: users,
+        jwt_config: jwt,
+        otp_delivery: Arc::new(crate::otp_delivery::ConfigOtpDeliverer::new(
+            home_path.clone(),
+            reqwest::Client::new(),
+        )),
+        home_dir: home_path.clone(),
+    };
+    let registry = duduclaw_agent::AgentRegistry::new(home_path.join("agents"));
+    let sessions = Arc::new(SessionManager::new(&home_path.join("sessions.db")).unwrap());
+    let (events, _) = broadcast::channel(4);
+    let rc = ReplyContext::new(
+        Arc::new(RwLock::new(registry)),
+        home_path.clone(),
+        sessions,
+        Arc::new(RwLock::new(HashMap::new())),
+        events,
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ORIGIN, HeaderValue::from_static("https://dashboard.test"));
+    headers.insert("x-duduclaw-csrf", HeaderValue::from_static("1"));
+    let valid_proof = CleanupProof(zeroize::Zeroizing::new([7u8; 32])).encode();
+
+    // Hold config.toml.lock exclusively: forged Verify must return active=false
+    // without touching config.toml.lock, and exceeding the per-IP budget must
+    // return 429 Too Many Requests before opening any DB or lock.
+    let _exclusive_lock = duduclaw_core::fs_lock::lock_exclusive_within(
+        &home_path.join("config.toml"),
+        Duration::ZERO,
+    )
+    .unwrap();
+
+    let verify_peer: std::net::SocketAddr = "198.51.100.77:40000".parse().unwrap();
+    for _ in 0..UNAUTH_RATE_MAX {
+        let req = Request::Verify {
+            id: uuid::Uuid::new_v4().to_string(),
+            proof: valid_proof.clone(),
+            scope: "/team/".into(),
+        };
+        let res = update(&state, &rc, verify_peer, &headers, req).await.unwrap();
+        assert_eq!(res, json!({ "active": false }));
+    }
+    let over_verify = update(
+        &state,
+        &rc,
+        verify_peer,
+        &headers,
+        Request::Verify {
+            id: uuid::Uuid::new_v4().to_string(),
+            proof: valid_proof.clone(),
+            scope: "/team/".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(over_verify, StatusCode::TOO_MANY_REQUESTS);
+
+    let revoke_peer: std::net::SocketAddr = "198.51.100.78:40001".parse().unwrap();
+    for _ in 0..UNAUTH_RATE_MAX {
+        let req = Request::Revoke {
+            id: uuid::Uuid::new_v4().to_string(),
+            proof: valid_proof.clone(),
+            scope: "/team/".into(),
+        };
+        let res = update(&state, &rc, revoke_peer, &headers, req).await.unwrap();
+        assert_eq!(res, json!({ "confirmed": false, "session_retired": false }));
+    }
+    let over_revoke = update(
+        &state,
+        &rc,
+        revoke_peer,
+        &headers,
+        Request::Revoke {
+            id: uuid::Uuid::new_v4().to_string(),
+            proof: valid_proof,
+            scope: "/team/".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(over_revoke, StatusCode::TOO_MANY_REQUESTS);
 }

@@ -263,3 +263,89 @@ async fn automation_creator_unknown_is_null_in_department_and_affecting_lists() 
         assert_eq!(rules.iter().find(|r| r["id"] == "sales-rule").unwrap()["creator_access_lost"], false);
     }
 }
+
+#[tokio::test]
+async fn creator_access_lost_tracks_last_editor_after_manager_update_and_revocation() {
+    let f = fixture().await;
+    let store = seed_rows(&f).await;
+    let mut edited = row("admin-created-mgr-edited", Some("sales"));
+    edited.created_by_user_id = Some("admin".into());
+    edited.updated_by_user_id = Some("mgrA".into());
+    store.insert_rule(&edited).await.unwrap();
+    f.db.bind_agent("emp", "a2", duduclaw_auth::AccessLevel::Viewer).unwrap();
+    // Before revocation, mgrA holds Automation grant for sales.
+    for (method, ctx) in [
+        ("autopilot.list", &f.admin),
+        ("autopilot.list", &f.mgr_a),
+        ("autopilot.affecting_me", &f.emp),
+    ] {
+        let result = scoped_payload(method, Box::pin(f.h.handle(method, json!({}), ctx)).await);
+        let rules = result["rules"].as_array().unwrap();
+        assert_eq!(
+            rules.iter().find(|r| r["id"] == "admin-created-mgr-edited").unwrap()["creator_access_lost"],
+            false
+        );
+    }
+    // After revoking mgrA's Automation grant, creator_access_lost must reflect
+    // the revoked last editor even though created_by_user_id is still active admin.
+    f.db.set_dept_grants("admin", "mgrA", "sales", &[], true).unwrap();
+    for (method, ctx) in [("autopilot.list", &f.admin), ("autopilot.affecting_me", &f.emp)] {
+        let result = scoped_payload(method, Box::pin(f.h.handle(method, json!({}), ctx)).await);
+        let rules = result["rules"].as_array().unwrap();
+        assert_eq!(
+            rules.iter().find(|r| r["id"] == "admin-created-mgr-edited").unwrap()["creator_access_lost"],
+            true
+        );
+    }
+}
+
+#[tokio::test]
+async fn automation_update_cross_owner_notify_preserves_disable_and_blocks_dm_hijack_or_admin_borrow() {
+    let f = fixture().await;
+    seed(&f, "a2").await;
+    f.db.bind_channel_identity("admin", "line", "admin-dm", true).unwrap();
+    f.db.bind_channel_identity("mgrA", "line", "owner-dm", true).unwrap();
+    f.db.bind_channel_identity("mgrB", "line", "other-dm", true).unwrap();
+    set_destination(&f, "a2", "department-chat");
+    f.db.set_dept_grants("admin", "mgrB", "sales", &[GrantGroup::Automation], true).unwrap();
+
+    // Admin creates a sales rule notifying Admin's DM.
+    let admin_rule = scoped_payload("admin rule", Box::pin(f.h.handle("autopilot.create",
+        notify_params("line", "admin-dm"), &f.admin)).await);
+    let admin_rule_id = admin_rule["rule"]["id"].as_str().unwrap();
+
+    // Manager cannot borrow Admin's DM (not even when disabling), nor hijack
+    // the rule to Manager's own DM, but can redirect it to a department chat.
+    for patch in [
+        json!({"rule_id": admin_rule_id, "enabled": false}),
+        json!({"rule_id": admin_rule_id, "action": notify_params("line", "admin-dm")["action"]}),
+        json!({"rule_id": admin_rule_id, "action": notify_params("line", "owner-dm")["action"]}),
+    ] {
+        assert_permission_denied("manager on admin rule", Box::pin(f.h.handle("autopilot.update", patch, &f.mgr_a)).await);
+    }
+    assert_success("manager switches admin rule to department chat", Box::pin(f.h.handle("autopilot.update",
+        json!({"rule_id": admin_rule_id, "action": notify_params("line", "department-chat")["action"]}), &f.mgr_a)).await);
+
+    // Manager A creates a sales rule notifying Manager A's DM.
+    let mgr_rule = scoped_payload("mgrA rule", Box::pin(f.h.handle("autopilot.create",
+        notify_params("line", "owner-dm"), &f.mgr_a)).await);
+    let mgr_rule_id = mgr_rule["rule"]["id"].as_str().unwrap();
+
+    // Peer Manager B can disable it without modifying action, but cannot
+    // re-enable it under Manager A's DM or hijack it in a second step to B's DM.
+    assert_success("peer disable preserves active manager DM", Box::pin(f.h.handle("autopilot.update",
+        json!({"rule_id": mgr_rule_id, "enabled": false}), &f.mgr_b)).await);
+    assert_permission_denied("peer cannot re-enable original owner DM", Box::pin(f.h.handle("autopilot.update",
+        json!({"rule_id": mgr_rule_id, "enabled": true}), &f.mgr_b)).await);
+    assert_permission_denied("peer two-step DM hijack denied", Box::pin(f.h.handle("autopilot.update",
+        json!({"rule_id": mgr_rule_id, "enabled": true, "action": notify_params("line", "other-dm")["action"]}), &f.mgr_b)).await);
+
+    // Once the original Manager A loses Automation grant, peer Manager B can
+    // no longer preserve Manager A's DM even when disabling another rule.
+    let mgr_rule2 = scoped_payload("mgrA rule 2", Box::pin(f.h.handle("autopilot.create",
+        notify_params("line", "owner-dm"), &f.mgr_a)).await);
+    let mgr_rule2_id = mgr_rule2["rule"]["id"].as_str().unwrap();
+    f.db.set_dept_grants("admin", "mgrA", "sales", &[], true).unwrap();
+    assert_permission_denied("revoked manager DM cannot be preserved on disable", Box::pin(f.h.handle("autopilot.update",
+        json!({"rule_id": mgr_rule2_id, "enabled": false}), &f.mgr_b)).await);
+}

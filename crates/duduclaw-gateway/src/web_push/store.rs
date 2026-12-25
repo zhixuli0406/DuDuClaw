@@ -16,13 +16,15 @@ const DB_NAME: &str = "web-push.db";
 
 pub(super) fn open(home: &Path) -> Result<crate::fs_safe::sqlite::Connection, &'static str> {
     let root = crate::fs_safe::SafeDir::open_nofollow(home, false).map_err(|_| UNAVAILABLE)?;
-    root.private_child_dir("web-push", false).map_err(|_| UNAVAILABLE)?.ok_or(UNAVAILABLE)?;
+    let dir = root.private_child_dir("web-push", false).map_err(|_| UNAVAILABLE)?.ok_or(UNAVAILABLE)?;
+    #[cfg(not(unix))]
+    let _ = &dir;
     let private = home.join("web-push");
     #[cfg(unix)]
-    verify_private_files(&private)?;
+    verify_private_files(&dir, &private)?;
     let mut conn = crate::fs_safe::sqlite::open(&private, DB_NAME).map_err(|_| UNAVAILABLE)?;
     #[cfg(unix)]
-    verify_private_files(&private)?;
+    verify_private_files(&dir, &private)?;
     conn.busy_timeout(std::time::Duration::ZERO).map_err(|_| UNAVAILABLE)?;
     // The secure opener checks any sidecars before SQLite can recover them.
     // Keep a crash-safe rollback journal and refuse persistent/WAL modes.
@@ -42,13 +44,23 @@ pub(super) fn open(home: &Path) -> Result<crate::fs_safe::sqlite::Connection, &'
 
 pub(super) fn read(home: &Path) -> Result<Option<crate::fs_safe::sqlite::Connection>, &'static str> {
     use crate::fs_safe::sqlite::{self, Access};
+    let root = crate::fs_safe::SafeDir::open_nofollow(home, false).map_err(|_| UNAVAILABLE)?;
+    let Some(dir) = root.private_child_dir("web-push", false).map_err(|_| UNAVAILABLE)? else {
+        return Ok(None);
+    };
+    #[cfg(not(unix))]
+    let _ = &dir;
     let directory = home.join("web-push");
     match std::fs::symlink_metadata(directory.join(DB_NAME)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(UNAVAILABLE),
         Ok(_) => (),
     }
+    #[cfg(unix)]
+    verify_private_files(&dir, &directory)?;
     let conn = sqlite::open_existing(&directory, DB_NAME, Access::ReadOnly).map_err(|_| UNAVAILABLE)?;
+    #[cfg(unix)]
+    verify_private_files(&dir, &directory)?;
     if !delivery_failures::schema_is_current(&conn).map_err(|_| UNAVAILABLE)? {
         return Ok(None);
     }
@@ -56,12 +68,34 @@ pub(super) fn read(home: &Path) -> Result<Option<crate::fs_safe::sqlite::Connect
 }
 
 #[cfg(unix)]
-fn verify_private_files(dir: &Path) -> Result<(), &'static str> {
+fn verify_private_files(safe_dir: &crate::fs_safe::SafeDir, dir: &Path) -> Result<(), &'static str> {
     use std::os::unix::fs::MetadataExt;
+    let uid = nix::unistd::geteuid().as_raw();
+    let dir_meta = safe_dir.metadata().map_err(|_| UNAVAILABLE)?;
+    if dir_meta.uid() != uid || dir_meta.mode() & 0o7777 != 0o700 {
+        return Err(UNAVAILABLE);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use duduclaw_core::identity_token::reject_macos_acl;
+        reject_macos_acl(&std::fs::File::from(safe_dir.duplicate_fd().map_err(|_| UNAVAILABLE)?))
+            .map_err(|_| UNAVAILABLE)?;
+    }
     for name in [DB_NAME, "web-push.db-journal", "web-push.db-wal", "web-push.db-shm"] {
         match std::fs::symlink_metadata(dir.join(name)) {
-            Ok(meta) if meta.is_file() && meta.uid() == nix::unistd::geteuid().as_raw()
-                && meta.nlink() == 1 && meta.mode() & 0o777 == 0o600 => {}
+            Ok(meta) if meta.is_file() && meta.uid() == uid
+                && meta.nlink() == 1 && meta.mode() & 0o7777 == 0o600 =>
+            {
+                #[cfg(target_os = "macos")]
+                {
+                    use duduclaw_core::identity_token::reject_macos_acl;
+                    let file = safe_dir
+                        .open_read_checked(name, true)
+                        .map_err(|_| UNAVAILABLE)?
+                        .ok_or(UNAVAILABLE)?;
+                    reject_macos_acl(&file).map_err(|_| UNAVAILABLE)?;
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err(UNAVAILABLE),
         }
@@ -294,6 +328,18 @@ pub(super) struct DeliveryDevice {
     pub session: String,
     pub epoch: u64,
     pub department: Option<String>,
+}
+
+pub(super) fn delivery_device_vapid_key(
+    conn: &Connection, tenant: &str, base: &str, id: &str, proof: &CleanupProof,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT vapid_key FROM web_push_devices
+         WHERE tenant=?1 AND base=?2 AND id=?3 AND proof_hash=?4
+           AND revoked IS NULL AND endpoint IS NOT NULL AND after_sequence IS NOT NULL AND expires>unixepoch()",
+        params![tenant, base, id, proof_hash(proof)],
+        |row| row.get(0),
+    ).optional()
 }
 
 pub(super) fn delivery_device(
