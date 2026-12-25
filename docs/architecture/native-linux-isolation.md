@@ -4397,9 +4397,9 @@ unchanged. The builder name was inventoried; its historical IP is not a current
 reachability assertion.
 
 ```sh
-GS=/Users/alice/Project/commercial-wt-v180-linux/scripts/v180-gcp-builder/gssh.sh
+GS=/Users/alice/Project/builder-repo/scripts/v180-gcp-builder/gssh.sh
 rsync -az -e "$GS" --exclude target/ --exclude node_modules/ --exclude .git --exclude artifacts/ --exclude web/dist/ \
-  /Users/alice/Project/DuDuClaw-wt-iso-i1/ duduclaw-v180-builder-4:wt/iso-i1-r3/
+  /Users/alice/Project/DuDuClaw/ duduclaw-v180-builder-4:wt/iso-i1-r3/
 "$GS" duduclaw-v180-builder-4 'cd ~/wt/iso-i1-r3 && . ~/.cargo/env && CARGO_BUILD_JOBS=12 CARGO_INCREMENTAL=0 cargo check -p duduclaw-gateway -p duduclaw-cli --tests'
 ```
 
