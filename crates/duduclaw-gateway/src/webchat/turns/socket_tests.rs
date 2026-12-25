@@ -48,6 +48,13 @@ struct Fixture {
 
 impl Fixture {
     async fn start(in_memory: bool) -> Option<Self> {
+        Self::start_with_limits(in_memory, None).await
+    }
+
+    async fn start_with_limits(
+        in_memory: bool,
+        limits: Option<WebChatConnectionLimits>,
+    ) -> Option<Self> {
         // A sandbox-refused bind is explicitly reported as not run.
         let listener = if in_memory {
             None
@@ -72,11 +79,12 @@ impl Fixture {
             "",
         );
         let ctx = crate::agent_channels::e2e_tests::reply_ctx(home.path()).await;
-        let state = Arc::new(WebChatState::new(
-            ctx,
-            Arc::new(JwtConfig::new(b"webchat-socket-integration-test-key")),
-            Arc::new(UserDb::new(&home.path().join("users.db")).unwrap()),
-        ));
+        let jwt = Arc::new(JwtConfig::new(b"webchat-socket-integration-test-key"));
+        let users = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
+        let state = Arc::new(match limits {
+            Some(limits) => WebChatState::with_connection_limits(ctx, jwt, users, limits),
+            None => WebChatState::new(ctx, jwt, users),
+        });
         // Match gateway boot before exercising authenticated socket traffic.
         std::fs::write(home.path().join("config.toml"), "").unwrap();
         crate::mfa::reload_policy(home.path());
@@ -234,14 +242,22 @@ async fn done(socket: &mut Socket, conv: &str, msg: &str, sid: &str) {
 #[tokio::test]
 async fn webchat_real_socket_concurrency_fifo_user_limits_and_foreign_cancel() {
     let _serial = SOCKET_TEST_LOCK.lock().await;
-    let Some(fixture) = Fixture::start(false).await else { return; };
+    let limits = WebChatConnectionLimits {
+        max_total_connections: 10,
+        max_connections_per_user: 3,
+    };
+    let Some(fixture) = Fixture::start_with_limits(false, Some(limits)).await else { return; };
     exercise(fixture).await;
 }
 
 #[tokio::test]
 async fn webchat_memory_socket_concurrency_fifo_user_limits_and_global_connection_limit_stays_ten() {
     let _serial = SOCKET_TEST_LOCK.lock().await;
-    exercise(Fixture::start(true).await.unwrap()).await;
+    let limits = WebChatConnectionLimits {
+        max_total_connections: 10,
+        max_connections_per_user: 3,
+    };
+    exercise(Fixture::start_with_limits(true, Some(limits)).await.unwrap()).await;
 }
 
 async fn exercise(mut fixture: Fixture) {
@@ -382,11 +398,13 @@ async fn exercise(mut fixture: Fixture) {
     assert_eq!(info["type"], "session_info");
 
     // All clients use one peer IP. Authentication permits independent users,
-    // but Alice's fourth connection is refused at the per-user cap of three.
+    // but Alice's fourth connection is refused at the configured per-user cap of three.
     let (third, info) = fixture.connect(&alice).await;
     assert_eq!(info["type"], "session_info");
-    let (rejected, error) = fixture.connect(&alice).await;
-    assert_eq!(error["code"], "connection_limit");
+    let (mut rejected, error) = fixture.connect(&alice).await;
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["code"], WEBCHAT_USER_LIMIT_CODE);
+    expect_limit_close_frame(&mut rejected, WEBCHAT_USER_LIMIT_CODE).await;
     drop(rejected);
     let mut sockets = vec![first, second, foreign, third];
     for token in [&bob, &bob] {
@@ -404,21 +422,17 @@ async fn exercise(mut fixture: Fixture) {
     let (socket, info) = fixture.connect(&dana).await;
     assert_eq!(info["type"], "session_info");
     sockets.push(socket);
-    assert_eq!(sockets.len(), MAX_TOTAL_WEBCHAT_CONNECTIONS);
-    assert_eq!(WEBCHAT_SEMAPHORE.available_permits(), 0);
-    // The eleventh upgrade cannot produce an authenticated session.
-    let rejected = tokio::time::timeout(DEADLINE, async {
-        match fixture.open().await {
-            Err(_) => true,
-            Ok(mut socket) => matches!(
-                socket.next().await,
-                None | Some(Err(_)) | Some(Ok(WireMessage::Close(_)))
-            ),
-        }
-    })
-    .await
-    .expect("global connection refusal timed out");
-    assert!(rejected, "eleventh connection must be refused");
+    assert_eq!(sockets.len(), 10);
+    assert_eq!(fixture.state.available_global_connection_permits(), 0);
+    // The eleventh upgrade receives a structured global-limit error and close code 4029.
+    let mut overflow = tokio::time::timeout(DEADLINE, fixture.open())
+        .await
+        .expect("global connection refusal timed out")
+        .expect("overflow upgrade should receive structured limit error");
+    let overflow_err = frame(&mut overflow).await;
+    assert_eq!(overflow_err["type"], "error");
+    assert_eq!(overflow_err["code"], WEBCHAT_GLOBAL_LIMIT_CODE);
+    expect_limit_close_frame(&mut overflow, WEBCHAT_GLOBAL_LIMIT_CODE).await;
     for mut socket in sockets {
         let _ = socket.close(None).await;
     }
@@ -431,10 +445,36 @@ async fn exercise(mut fixture: Fixture) {
     .expect("socket connection slots were not released");
 }
 
+async fn expect_limit_close_frame(socket: &mut Socket, expected_reason: &str) {
+    let closed = tokio::time::timeout(DEADLINE, async {
+        loop {
+            match socket.next().await {
+                Some(Ok(WireMessage::Close(Some(close)))) => {
+                    assert_eq!(u16::from(close.code), WEBCHAT_LIMIT_CLOSE_CODE);
+                    assert_eq!(close.reason.to_string(), expected_reason);
+                    return true;
+                }
+                Some(Ok(WireMessage::Ping(data))) => {
+                    let _ = socket.send(WireMessage::Pong(data)).await;
+                }
+                Some(Ok(WireMessage::Pong(_))) => {}
+                other => panic!("expected close frame 4029 ({expected_reason}), got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("limit close frame timed out");
+    assert!(closed);
+}
+
 #[tokio::test]
 async fn webchat_widget_ip_limit_and_reconnect_global_turn_cap() {
     let _serial = SOCKET_TEST_LOCK.lock().await;
-    let mut fixture = Fixture::start(true).await.unwrap();
+    let limits = WebChatConnectionLimits {
+        max_total_connections: 10,
+        max_connections_per_user: 3,
+    };
+    let mut fixture = Fixture::start_with_limits(true, Some(limits)).await.unwrap();
     std::fs::write(fixture._home.path().join("config.toml"),
         "[webchat]\npublic_widget = true\nwidget_key = \"0123456789abcdef\"\nmax_global_turns = 2\n").unwrap();
     let token = "widget:0123456789abcdef";
@@ -445,15 +485,15 @@ async fn webchat_widget_ip_limit_and_reconnect_global_turn_cap() {
         sockets.push(socket);
     }
     assert_eq!(fixture.state.connections.lock().await.get("webchat:127.0.0.1"), Some(&3));
-    // The fourth widget socket is rejected before auth, despite a fresh identity.
-    let refused = tokio::time::timeout(DEADLINE, async {
-        match fixture.open().await {
-            Err(_) => true,
-            Ok(mut socket) => matches!(socket.next().await,
-                None | Some(Err(_)) | Some(Ok(WireMessage::Close(_)))),
-        }
-    }).await.expect("widget IP refusal timed out");
-    assert!(refused, "widget connections must keep the IP reservation after auth");
+    // The fourth widget socket is rejected before auth with structured error + close 4029.
+    let mut refused = tokio::time::timeout(DEADLINE, fixture.open())
+        .await
+        .expect("widget IP refusal timed out")
+        .expect("widget IP refusal should emit structured error frame");
+    let refused_err = frame(&mut refused).await;
+    assert_eq!(refused_err["type"], "error");
+    assert_eq!(refused_err["code"], WEBCHAT_USER_LIMIT_CODE);
+    expect_limit_close_frame(&mut refused, WEBCHAT_USER_LIMIT_CODE).await;
     for mut socket in sockets {
         let _ = socket.close(None).await;
     }
@@ -1575,6 +1615,70 @@ async fn member_key_chat_prefixes_cannot_fall_back_to_jwt_or_widget() {
     for raw in [key.secret.as_str(), status.secret.as_str(), "ddc_prod_0123456789abcdef0123456789abcdef"] {
         assert!(authenticate_with(&fixture.state.jwt_config, &fixture.state.user_db, raw).is_err());
     }
+}
+
+#[tokio::test]
+async fn webchat_default_and_configured_connection_limits_emit_structured_error_and_close_4029() {
+    let _serial = SOCKET_TEST_LOCK.lock().await;
+    let default_fixture = Fixture::start(true).await.unwrap();
+    assert_eq!(
+        default_fixture.state.connection_limits(),
+        WebChatConnectionLimits {
+            max_total_connections: DEFAULT_MAX_TOTAL_WEBCHAT_CONNECTIONS,
+            max_connections_per_user: DEFAULT_MAX_CONNECTIONS_PER_USER,
+        }
+    );
+    assert_eq!(
+        default_fixture.state.available_global_connection_permits(),
+        DEFAULT_MAX_TOTAL_WEBCHAT_CONNECTIONS
+    );
+    drop(default_fixture);
+
+    // Custom configured limits via WebChatState::with_connection_limits (per-user = 2, global = 10).
+    let custom_limits = WebChatConnectionLimits {
+        max_total_connections: 10,
+        max_connections_per_user: 2,
+    };
+    let fixture = Fixture::start_with_limits(true, Some(custom_limits)).await.unwrap();
+    assert_eq!(fixture.state.connection_limits(), custom_limits);
+
+    let alice = fixture.user("limit-alice");
+    let (s1, info1) = fixture.connect(&alice).await;
+    assert_eq!(info1["type"], "session_info");
+    let (s2, info2) = fixture.connect(&alice).await;
+    assert_eq!(info2["type"], "session_info");
+    let (mut s3, err3) = fixture.connect(&alice).await;
+    assert_eq!(err3["type"], "error");
+    assert_eq!(err3["code"], WEBCHAT_USER_LIMIT_CODE);
+    expect_limit_close_frame(&mut s3, WEBCHAT_USER_LIMIT_CODE).await;
+    drop(s3);
+
+    let mut sockets = vec![s1, s2];
+    for idx in 0..4 {
+        let token = fixture.user(&format!("limit-user-{idx}"));
+        for _ in 0..2 {
+            let (sock, info) = fixture.connect(&token).await;
+            assert_eq!(info["type"], "session_info");
+            sockets.push(sock);
+        }
+    }
+    assert_eq!(sockets.len(), 10);
+    assert_eq!(fixture.state.active_global_connections(), 10);
+    assert_eq!(fixture.state.available_global_connection_permits(), 0);
+
+    let mut overflow = tokio::time::timeout(DEADLINE, fixture.open())
+        .await
+        .expect("global limit refusal timed out")
+        .expect("global limit refusal should open to deliver error frame");
+    let overflow_err = frame(&mut overflow).await;
+    assert_eq!(overflow_err["type"], "error");
+    assert_eq!(overflow_err["code"], WEBCHAT_GLOBAL_LIMIT_CODE);
+    expect_limit_close_frame(&mut overflow, WEBCHAT_GLOBAL_LIMIT_CODE).await;
+
+    for mut socket in sockets {
+        let _ = socket.close(None).await;
+    }
+    wait_connections_closed(&fixture).await;
 }
 
 #[path = "member_key_resume_tests.rs"]

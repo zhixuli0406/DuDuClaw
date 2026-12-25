@@ -14350,5 +14350,7 @@
   "accounts.probe.source.cli_probe": "CLI 探測",
   "accounts.probe.source.fallback": "內建備用清單",
   "accounts.group.description": "依廠商整理所有 AI 帳號。按量計費的帳號照預算控管，訂閱帳號只記用量。",
-  "accounts.vendorBudget.addUnlimitedPending": "留空＝不限。API 金鑰帳號留空時不設每月上限。"
+  "accounts.vendorBudget.addUnlimitedPending": "留空＝不限。API 金鑰帳號留空時不設每月上限。",
+  "webchat.limitGlobalReached": "目前網頁對話連線已達全站上限，已暫停自動重連。請關閉未使用的分頁，或稍後點擊「重新連線」。",
+  "webchat.limitUserReached": "您的網頁對話分頁數已達個人上限，已暫停自動重連。請先關閉其他對話分頁後再點擊「重新連線」。"
 }

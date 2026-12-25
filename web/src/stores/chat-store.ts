@@ -241,6 +241,26 @@ export function sessionIdAfterHello(
   return resumedExplicitly && current ? current : helloSessionId;
 }
 
+export const WEBCHAT_LIMIT_CLOSE_CODE = 4029;
+export type ChatConnectionLimitReason = 'global' | 'user';
+
+/** Classify a WebChat server error code as a non-retryable connection limit
+ *  refusal so the client halts high-frequency auto-reconnect loops (RM-252). */
+export function connectionLimitReasonFromCode(code: unknown): ChatConnectionLimitReason | null {
+  if (code === 'webchat_global_limit_reached') return 'global';
+  if (code === 'webchat_user_limit_reached' || code === 'connection_limit') return 'user';
+  return null;
+}
+
+/** Classify a WebSocket close event carrying the dedicated `4029` close code
+ *  into a non-retryable connection limit reason. Pure -- exported for tests. */
+export function connectionLimitReasonFromClose(
+  event: { code?: number; reason?: string } | null | undefined,
+): ChatConnectionLimitReason | null {
+  if (!event || event.code !== WEBCHAT_LIMIT_CLOSE_CODE) return null;
+  return connectionLimitReasonFromCode(event.reason) ?? 'global';
+}
+
 /** Where the assistant is in the current turn — drives DuDu's face (V7/T7.1). */
 export type ChatPhase = 'idle' | 'thinking' | 'speaking' | 'done' | 'error';
 
@@ -324,6 +344,9 @@ interface ChatStore {
   readonly model: string;
   readonly connectionState: 'disconnected' | 'connecting' | 'reconnecting' | 'connected';
   readonly reconnectExhausted: boolean;
+  /** Set when the gateway rejected the socket due to a connection limit (4029);
+   *  halts automatic reconnection until the user clicks Reconnect. */
+  readonly connectionLimitReason: ChatConnectionLimitReason | null;
 
   // ── Voice (openhuman-parity B) ──────────────────────────────
   /** True while the mic is actively capturing a push-to-talk clip. Drives the
@@ -688,7 +711,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     previous?.close();
     awaitTurnRecovery();
     reconnectAttempt = 0;
-    set({ reconnectExhausted: false });
+    set({ reconnectExhausted: false, connectionLimitReason: null });
     connect();
   }
 
@@ -697,9 +720,9 @@ export const useChatStore = create<ChatStore>((set, get) => {
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (!visibilityListener) {
       visibilityListener = () => {
-        if (document.visibilityState === 'visible' && !intentionalDisconnect) reconnect();
+        if (document.visibilityState === 'visible' && !intentionalDisconnect && !get().connectionLimitReason) reconnect();
       };
-      recoveryListener = () => { if (!intentionalDisconnect) reconnect(); };
+      recoveryListener = () => { if (!intentionalDisconnect && !get().connectionLimitReason) reconnect(); };
       document.addEventListener('visibilitychange', visibilityListener);
       window.addEventListener('online', recoveryListener);
       window.addEventListener('pageshow', recoveryListener);
@@ -714,7 +737,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         : `${state.sessionId}${state.selectedAgentId ? `#agent:${state.selectedAgentId}` : ''}#conv:${state.convId}`)
         : state.sessionId;
       return { connectionState: reconnectAttempt > 0 || resume ? 'reconnecting' : 'connecting', ownSessionId: null,
-        reconnectExhausted: false,
+        reconnectExhausted: false, connectionLimitReason: null,
         ...(resume ? { sessionId, resumedExplicitly: true } : { resolvedAgent: undefined, assignmentError: null }),
       };
     });
@@ -882,7 +905,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
             const hello = get().ownSessionId === null;
             if (hello) {
               reconnectAttempt = 0;
-              set({ reconnectExhausted: false });
+              set({ reconnectExhausted: false, connectionLimitReason: null });
             }
             set((state) => ({
               ownSessionId:
@@ -1128,7 +1151,20 @@ export const useChatStore = create<ChatStore>((set, get) => {
             break;
           }
 
-          case 'error':
+          case 'error': {
+            const limitReason = connectionLimitReasonFromCode(data.code);
+            if (limitReason) {
+              if (reconnectTimer) {
+                clearTimeout(reconnectTimer);
+                reconnectTimer = null;
+              }
+              set({
+                connectionLimitReason: limitReason,
+                reconnectExhausted: true,
+              });
+              clearVisemeIdle();
+              break;
+            }
             if (chatAccessMessageKey(data.code, data.reason) && (data.code === 'no_assigned_agent' || get().resumedExplicitly)) {
               set({ assignmentError: { code: data.code, message: data.message, reason: data.reason } });
             }
@@ -1206,15 +1242,30 @@ export const useChatStore = create<ChatStore>((set, get) => {
             }));
             clearVisemeIdle();
             break;
+          }
         }
       } catch {
         // Ignore malformed messages
       }
     };
 
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (wsRef !== socket) return;
       if (wsRef === socket) wsRef = null;
+      const limitReason = connectionLimitReasonFromClose(event) ?? get().connectionLimitReason;
+      if (limitReason) {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        set({
+          connectionState: 'disconnected',
+          reconnectExhausted: true,
+          connectionLimitReason: limitReason,
+        });
+        if (!intentionalDisconnect) awaitTurnRecovery();
+        return;
+      }
       set({ connectionState: 'disconnected' });
       if (!intentionalDisconnect) awaitTurnRecovery();
       scheduleReconnect(connect);
@@ -1255,6 +1306,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     model: '',
     connectionState: 'disconnected',
     reconnectExhausted: false,
+    connectionLimitReason: null,
     isRecording: false,
     isTranscribing: false,
     ttsEnabled: loadTtsEnabled(),
@@ -1367,7 +1419,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         wsRef.close();
         wsRef = null;
       }
-      set({ connectionState: 'disconnected' });
+      set({ connectionState: 'disconnected', connectionLimitReason: null });
     },
 
     send: (text: string, attachments?: readonly PendingAttachment[]) => {

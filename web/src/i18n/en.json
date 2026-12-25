@@ -14350,5 +14350,7 @@
   "accounts.probe.source.cli_probe": "CLI probe",
   "accounts.probe.source.fallback": "Built-in fallback list",
   "accounts.group.description": "AI accounts grouped by vendor. Budgets apply to metered accounts; subscriptions track usage only.",
-  "accounts.vendorBudget.addUnlimitedPending": "Leave blank for unlimited. A blank budget on an API-key account is unlimited."
+  "accounts.vendorBudget.addUnlimitedPending": "Leave blank for unlimited. A blank budget on an API-key account is unlimited.",
+  "webchat.limitGlobalReached": "Chat connections are at full capacity. Automatic reconnection has paused; close unused tabs or click Reconnect to try again.",
+  "webchat.limitUserReached": "You have too many open chat tabs. Automatic reconnection has paused; close other chat tabs and click Reconnect."
 }
