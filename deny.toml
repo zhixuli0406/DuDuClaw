@@ -1,0 +1,47 @@
+# cargo-deny license compliance policy for DuDuClaw
+#
+# Audited against Cargo.lock (846 packages) and src-tauri/Cargo.lock (666 packages).
+# Strong copyleft (GPL-only, AGPL, SSPL) and LGPL-only licenses are explicitly
+# omitted from `allow` and therefore rejected by `cargo deny check licenses`.
+# Dual-licensed crates (for example `MIT OR Apache-2.0 OR LGPL-2.1-or-later`)
+# satisfy this policy via their permissive branch.
+#
+# Note on CI activation (Batch 2): 16 internal `crates/duduclaw-*` manifests
+# currently omit `license.workspace = true`. Once Batch 2 adds workspace license
+# inheritance to those manifests and verifies `cargo deny check licenses` live
+# on the workspace and `src-tauri`, wire `cargo-deny` into `.github/workflows/ci.yml`
+# using the already-pinned `taiki-e/install-action` SHA.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[licenses]
+confidence-threshold = 0.8
+unused-allowed-license = "warn"
+
+# Strictly allowlisted SPDX identifiers verified against the current lockfiles.
+# Weak-copyleft MPL-2.0 dependencies are tracked with upstream source links in
+# THIRD_PARTY_NOTICES.md.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "Unlicense",
+]
+
+[licenses.private]
+# Allow internal `publish = false` stub/helper crates (for example
+# `third_party/sqlx-sqlite-stub`) to skip crates.io SPDX metadata checks.
+ignore = true

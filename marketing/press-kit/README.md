@@ -57,9 +57,8 @@
 
 ## 已準備好的銷售素材引用
 
-- [`marketing/blog/2026-06-05-why-pay-for-apache-2.md`](../blog/2026-06-05-why-pay-for-apache-2.md) — 為什麼開源還要付錢的核心論述（HN / PH / Landing 都引用）
-- [`commercial/website/index.html`](../../commercial/website/index.html) — Landing page MVP（PayUni checkout 自助流程）
-- [`commercial/docs/business/payuni-integration-notes.md`](../../commercial/docs/business/payuni-integration-notes.md) — 金流整合筆記（如果 HN 問「為什麼用 PayUni 不用 Stripe」可貼此連結 — **但只在重視的留言才貼**，因為它在 commercial 閉源目錄）
+- [`marketing/blog/2026-06-05-why-pay-for-apache-2.md`](../blog/2026-06-05-why-pay-for-apache-2.md) — 為什麼開源與商用授權並行（HN / PH / Landing 都引用）
+- [`LICENSING.md`](../../LICENSING.md) — Apache 2.0 開源範圍與授權總經銷採購說明（原廠不直接販售，商用授權與導入請洽授權總經銷 [未來企業股份有限公司](https://www.futurecorp.tw/)）
 
 ---
 

@@ -5,9 +5,9 @@
   "description": "Open-source AI agent platform for Claude Code, Codex, Grok and other AI CLIs: 249 MCP tools, 11 messaging channels, one Rust binary.",
   "license": "Apache-2.0",
   "author": {
-    "name": "Louis Li",
-    "email": "zhixuli0406@gmail.com",
-    "url": "https://github.com/zhixuli0406"
+    "name": "Dudu Technology Ltd.",
+    "email": "info@dudustudio.monster",
+    "url": "https://github.com/zhixuli0406/DuDuClaw"
   },
   "repository": {
     "type": "git",

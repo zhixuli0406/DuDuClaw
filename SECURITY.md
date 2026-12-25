@@ -21,7 +21,7 @@
 
 ### Alternative: Email
 
-Send an email to **louis.li@dudustudio.monster** with:
+Send an email to **security@dudustudio.monster** with:
 
 - **Subject**: `[SECURITY] Brief description`
 - **Description**: Detailed description of the vulnerability
@@ -51,7 +51,7 @@ Send an email to **louis.li@dudustudio.monster** with:
 
 The following are in scope for security reports:
 
-- **DuDuClaw core** (all 24 Rust workspace crates)
+- **DuDuClaw core** (all 40 Rust workspace crates)
 - **Web Dashboard** (React frontend)
 - **Python bridge** (`python/duduclaw/`)
 - **Container sandbox** escape or bypass (task sandbox, script sandbox, computer-use container)

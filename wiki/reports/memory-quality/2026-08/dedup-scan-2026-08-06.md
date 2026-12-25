@@ -160,7 +160,7 @@ python3 ~/duduclaw-memory-dedup-scan.py
 ## 附錄: 掃描環境
 
 ```
-DuDuClaw @ /Users/lizhixu/Project/DuDuClaw
+DuDuClaw @ <repo>
 Memory DB: ~/.duduclaw/memory.db (18 表)
 SQLite 模式: read-only
 掃描時間: 2026-08-06 08:00:00 UTC+8
