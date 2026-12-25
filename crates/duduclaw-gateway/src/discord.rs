@@ -2145,7 +2145,7 @@ async fn handle_message_create(
     });
     let guarded = turn_status.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(
         private_mail_chat.then(|| crate::ccr_runtime::OneToOneAttestation::discord_dm(channel_id, user_id)).flatten(),
-        group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, user_id, false, thinking.scope(crate::channel_routes::guarded(ctx, admission.as_ref(), app_id, crate::approval::scope_trusted_reply(target, async {
+        group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, user_id, false, thinking.scope(crate::channel_routes::guarded(ctx, admission.as_ref(), app_id, crate::approval::scope_trusted_reply(target, crate::interactive_activity::human_turn_scope(&ctx.home_dir, async {
         if let Some(agent) = &effective_agent {
             build_guarded_reply_for_agent(
                 clean_content,
@@ -2166,7 +2166,7 @@ async fn handle_message_create(
             )
             .await
         }
-    })))))))
+    }))))))))
     .await;
     // Default routing may have selected a bound or explicitly called employee.
     // Attribute the reply to that actual selection instead of guessing main.
@@ -4034,8 +4034,13 @@ async fn handle_slash_command(
                 },
                 turn_status.scope(crate::channel_routes::guarded(
                     ctx, Some(admission), app_id,
-                    crate::approval::scope_trusted_reply(target,
-                        build_guarded_reply_for_agent(ask_prompt, ctx, admission.agent(), session_id, user_id, None)),
+                    crate::approval::scope_trusted_reply(
+                        target,
+                        crate::interactive_activity::human_turn_scope(
+                            &ctx.home_dir,
+                            build_guarded_reply_for_agent(ask_prompt, ctx, admission.agent(), session_id, user_id, None),
+                        ),
+                    ),
                 )),
             ).await;
 

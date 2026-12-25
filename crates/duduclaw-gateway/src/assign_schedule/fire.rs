@@ -1,6 +1,6 @@
 //! Running due scheduled assignments, from the cron scheduler's tick.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -46,6 +46,55 @@ impl Drop for TickGuard {
     }
 }
 
+/// Max deferred `plan_first` IDs skipped in one tick to prevent head-of-line
+/// blocking while keeping the loop bounded.
+const MAX_DEFERRED_EXCLUDES: usize = 500;
+/// Bounded map of `(home, schedule_id) -> first_deferred_at` for `plan_first`
+/// anti-starvation tracking. Written once per deferral episode, never reset.
+const MAX_PLAN_FIRST_DEFERRED_KEYS: usize = 4096;
+
+fn plan_first_deferred_map() -> &'static Mutex<HashMap<(PathBuf, String), DateTime<Utc>>> {
+    static MAP: OnceLock<Mutex<HashMap<(PathBuf, String), DateTime<Utc>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_home_key(home: &Path) -> PathBuf {
+    std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())
+}
+
+fn record_plan_first_deferred_once(
+    home: &Path,
+    schedule_id: &str,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let key = (canonical_home_key(home), schedule_id.to_string());
+    let mut map = plan_first_deferred_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(first) = map.get(&key) {
+        return *first;
+    }
+    if map.len() >= MAX_PLAN_FIRST_DEFERRED_KEYS {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, ts)| **ts)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(key, now);
+    now
+}
+
+fn clear_plan_first_deferred(home: &Path, schedule_id: &str) {
+    let key = (canonical_home_key(home), schedule_id.to_string());
+    let mut map = plan_first_deferred_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(&key);
+}
+
 /// Fire every due schedule once. A tick already running for `home` makes
 /// this one return an empty report.
 pub async fn tick(
@@ -60,14 +109,47 @@ pub async fn tick(
     let store = TaskStore::open(home)?;
     // A corrupt/unreadable config cannot restore the looser defaults.
     super::caps(home)?;
-    let due = store.due_assign_schedules(now, PER_TICK).await?;
+    let cron_cfg = crate::cron_config::CronConfig::from_home(home);
+    let interactive_gate = crate::interactive_activity::gate_for_home(home);
     let mut report = TickReport::default();
-    for row in due {
-        match fire_one(home, &store, registry, &row, now).await {
-            Fired::Created(id) => report.created.push(id),
-            Fired::Skipped => report.skipped += 1,
-            Fired::Paused => report.paused += 1,
-            Fired::Deferred => {}
+    let mut excluded: Vec<String> = Vec::new();
+    let max_processed = usize::try_from(PER_TICK).unwrap_or(50);
+    let mut processed = 0usize;
+
+    while processed < max_processed {
+        let remaining = (max_processed - processed) as i64;
+        let due = store
+            .due_assign_schedules_excluding(now, remaining, &excluded)
+            .await?;
+        if due.is_empty() {
+            break;
+        }
+        let mut deferred_in_batch = false;
+        for row in due {
+            match fire_one(home, &store, registry, &row, now, &cron_cfg, &interactive_gate).await {
+                Fired::Created(id) => {
+                    clear_plan_first_deferred(home, &row.id);
+                    report.created.push(id);
+                    processed += 1;
+                }
+                Fired::Skipped => {
+                    clear_plan_first_deferred(home, &row.id);
+                    report.skipped += 1;
+                    processed += 1;
+                }
+                Fired::Paused => {
+                    clear_plan_first_deferred(home, &row.id);
+                    report.paused += 1;
+                    processed += 1;
+                }
+                Fired::Deferred => {
+                    excluded.push(row.id);
+                    deferred_in_batch = true;
+                }
+            }
+        }
+        if !deferred_in_batch || excluded.len() >= MAX_DEFERRED_EXCLUDES {
+            break;
         }
     }
     Ok(report)
@@ -99,6 +181,8 @@ async fn fire_one(
     registry: &Arc<RwLock<AgentRegistry>>,
     row: &AssignScheduleRow,
     now: DateTime<Utc>,
+    cron_cfg: &crate::cron_config::CronConfig,
+    interactive_gate: &Arc<crate::interactive_activity::InteractiveActivityGate>,
 ) -> Fired {
     let Some(slot_s) = row.next_fire_at.clone() else {
         return Fired::Deferred;
@@ -129,6 +213,23 @@ async fn fire_one(
             now,
         )
         .await;
+    }
+
+    // RM-256 B.3.6: apply interactive deferral + anti-starvation ceiling ONLY
+    // to `plan_first` goal assignments (ordinary tasks and non-plan_first goals
+    // do not run a planner LLM turn and are never deferred).
+    if kind == AssignKind::Goal && payload.plan_first {
+        if cron_cfg.interactive_priority
+            && interactive_gate.is_busy(cron_cfg.interactive_cooldown_secs)
+        {
+            let first_deferred = record_plan_first_deferred_once(home, &row.id, now);
+            let deferred_secs = (now - first_deferred).num_seconds().max(0) as u64;
+            if deferred_secs < cron_cfg.max_defer_secs {
+                return Fired::Deferred;
+            }
+        } else {
+            clear_plan_first_deferred(home, &row.id);
+        }
     }
     // The creator's right, on their live account, every time.
     let via = match creator_right(home, &row.creator_user_id, &row.agent_id) {

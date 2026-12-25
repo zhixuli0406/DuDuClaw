@@ -183,9 +183,10 @@ impl AgentInvoker for RealAgentInvoker {
     }
 }
 
-/// Maximum concurrent cron task executions.
-const MAX_CONCURRENT_CRON: usize = 4;
-
+pub(crate) mod concurrency;
+mod queue_dispatch;
+#[cfg(test)]
+mod queue_dispatch_tests;
 mod run_now_admission;
 tokio::task_local! { static MAIL_TRIAL: bool; }
 
@@ -222,8 +223,15 @@ pub struct CronScheduler {
     store: Arc<CronStore>,
     registry: Arc<RwLock<AgentRegistry>>,
     tasks: Arc<RwLock<Vec<LiveTask>>>,
-    semaphore: Arc<tokio::sync::Semaphore>,
+    concurrency_gate: Arc<concurrency::DynamicConcurrencyGate>,
     run_now_admission: Arc<run_now_admission::RunNowAdmission>,
+    pending_settlements: Arc<crate::cron_store::PendingSettlements>,
+    worker_instance_id: String,
+    was_lock_holder: std::sync::atomic::AtomicBool,
+    queue_notify: Arc<Notify>,
+    interactive_gate: Arc<crate::interactive_activity::InteractiveActivityGate>,
+    last_queue_full_notice_unix: std::sync::atomic::AtomicI64,
+    last_prune_unix: std::sync::atomic::AtomicI64,
     /// Fired by [`CronScheduler::reload_now`] to wake the run loop for an
     /// immediate reload. Consumed inside a `tokio::select!`.
     reload_notify: Arc<Notify>,
@@ -231,6 +239,8 @@ pub struct CronScheduler {
     reply_context: Option<Arc<crate::channel_reply::ReplyContext>>,
     #[cfg(test)]
     test_manual_invoker: Option<Arc<dyn AgentInvoker>>,
+    #[cfg(test)]
+    test_lock_held: Option<Arc<std::sync::atomic::AtomicBool>>,
     recovery: Arc<tokio::sync::Semaphore>,
 }
 
@@ -240,18 +250,31 @@ impl CronScheduler {
         store: Arc<CronStore>,
         registry: Arc<RwLock<AgentRegistry>>,
     ) -> Self {
+        let cfg = crate::cron_config::CronConfig::from_home(&home_dir);
+        let interactive_gate = crate::interactive_activity::gate_for_home(&home_dir);
         Self {
             home_dir,
             store,
             registry,
             tasks: Arc::new(RwLock::new(Vec::new())),
-            semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CRON)),
+            concurrency_gate: Arc::new(concurrency::DynamicConcurrencyGate::new(
+                cfg.max_concurrent,
+            )),
             run_now_admission: Arc::new(run_now_admission::RunNowAdmission::default()),
+            pending_settlements: Arc::new(crate::cron_store::PendingSettlements::new()),
+            worker_instance_id: uuid::Uuid::new_v4().to_string(),
+            was_lock_holder: std::sync::atomic::AtomicBool::new(false),
+            queue_notify: Arc::new(Notify::new()),
+            interactive_gate,
+            last_queue_full_notice_unix: std::sync::atomic::AtomicI64::new(0),
+            last_prune_unix: std::sync::atomic::AtomicI64::new(0),
             reload_notify: Arc::new(Notify::new()),
             workflow_service: None,
             reply_context: None,
             #[cfg(test)]
             test_manual_invoker: None,
+            #[cfg(test)]
+            test_lock_held: None,
             recovery: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -444,7 +467,7 @@ impl CronScheduler {
         }
         let ctx = self.reply_context.clone().ok_or("Cron gateway context unavailable")?;
         let schedule_revision = routed::check_manual_actor(&ctx, &self.store, &row, actor).await?;
-        let admission = self.run_now_admission.admit(&actor.user_id, &row.id, &self.semaphore)?;
+        let admission = self.run_now_admission.admit(&actor.user_id, &row.id, &self.concurrency_gate)?;
         let principal = format!("user:{}", actor.user_id);
         let launch = routed::Launch {
             ctx,
@@ -490,7 +513,7 @@ impl CronScheduler {
         }
         let user = principal.strip_prefix("user:").filter(|u| !u.is_empty())
             .ok_or("Automation user is required")?;
-        let admission = self.run_now_admission.admit(user, &row.id, &self.semaphore)?;
+        let admission = self.run_now_admission.admit(user, &row.id, &self.concurrency_gate)?;
         let name = row.name.clone();
         let home = self.home_dir.clone();
         let registry = self.registry.clone();
@@ -530,15 +553,27 @@ impl CronScheduler {
             );
             return Err("Google Chat Cron has no verified original route; held for review".into());
         }
+        // Manual run-now bypasses cron_run_queue and interactive deferral,
+        // acquiring a live concurrency slot non-blockingly or failing fast.
+        let slot_guard = self
+            .concurrency_gate
+            .try_acquire()
+            .ok_or_else(|| "Automation busy; retry after an active run finishes".to_string())?;
         let name = row.name.clone();
         let home = self.home_dir.clone();
         let registry = self.registry.clone();
         let store = self.store.clone();
-        let sem = self.semaphore.clone();
+        #[cfg(test)]
+        let invoker: Arc<dyn AgentInvoker> = self
+            .test_manual_invoker
+            .clone()
+            .unwrap_or_else(|| Arc::new(RealAgentInvoker));
+        #[cfg(not(test))]
+        let invoker: Arc<dyn AgentInvoker> = Arc::new(RealAgentInvoker);
         tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire().await else { return; };
+            let _slot_guard = slot_guard;
             info!(id = %row.id, name = %row.name, "cron task run-now triggered (manual test execution)");
-            dispatch_cron_task(&home, &store, &registry, &row, &RealAgentInvoker).await;
+            dispatch_cron_task(&home, &store, &registry, &row, invoker.as_ref()).await;
         });
         Ok(name)
     }
@@ -624,6 +659,8 @@ impl CronScheduler {
         info!("cron scheduler loop started ({TICK_INTERVAL_SECS}s tick)");
         self.reload().await;
 
+        let _dispatcher_handle = tokio::spawn(Arc::clone(&self).run_dispatcher_loop());
+
         loop {
             // Wake on timer or on explicit reload request — whichever fires first.
             tokio::select! {
@@ -632,51 +669,49 @@ impl CronScheduler {
                     info!("cron scheduler hot-reload signal received");
                 }
             }
-            LAST_TICK_UNIX.store(Utc::now().timestamp(), std::sync::atomic::Ordering::Relaxed);
+            let now = Utc::now();
+            LAST_TICK_UNIX.store(now.timestamp(), std::sync::atomic::Ordering::Relaxed);
 
             self.reload().await;
 
-            if let Err(error) = self.tick_at(Utc::now()).await {
-                warn!("workflow routine tick refused: {error}");
-            }
-            if let Some(ctx) = &self.reply_context
-                && duduclaw_core::gateway_instance::held(&self.home_dir)
-            {
-                let ctx = ctx.clone();
-                let store = self.store.clone();
-                // One bounded recovery loop. Ready rows can be claimed by
-                // the live path too; CAS makes those paths interchangeable.
-                if let Ok(permit) = self.recovery.clone().try_acquire_owned() {
+            // Producer, dispatcher, startup recovery, routed receipt recovery,
+            // and scheduled assignments are strictly gated on gateway lock ownership.
+            if self.ensure_lock_held_and_recover(now.timestamp()).await {
+                if let Err(error) = self.tick_at(now).await {
+                    warn!("workflow routine tick refused: {error}");
+                }
+                if let Some(ctx) = &self.reply_context {
+                    let ctx = ctx.clone();
+                    let store = self.store.clone();
+                    // One bounded recovery loop. Ready rows can be claimed by
+                    // the live path too; CAS makes those paths interchangeable.
+                    if let Ok(permit) = self.recovery.clone().try_acquire_owned() {
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Err(error) = routed::recover(&ctx, &store).await {
+                                warn!(%error, "cron ready receipt scan failed");
+                            }
+                        });
+                    }
+                }
+
+                // Scheduled assignments (`assign_schedule`): due rows become
+                // tasks/goals on this same tick (with interactive deferral for
+                // plan_first goals inside `assign_schedule::fire::tick`).
+                {
+                    let home = self.home_dir.clone();
+                    let registry = self.registry.clone();
                     tokio::spawn(async move {
-                        let _permit = permit;
-                        if let Err(error) = routed::recover(&ctx, &store).await {
-                            warn!(%error, "cron ready receipt scan failed");
+                        if let Err(e) = crate::assign_schedule::fire::tick(&home, &registry, now).await {
+                            warn!("scheduled assignments tick failed: {e}");
                         }
                     });
                 }
-            }
 
-            // Scheduled assignments (`assign_schedule`): due rows become
-            // tasks/goals on this same tick, only in the process holding the
-            // gateway lock (the slot advance is compare-and-set besides).
-            if duduclaw_core::gateway_instance::held(&self.home_dir) {
-                let home = self.home_dir.clone();
-                let registry = self.registry.clone();
-                let store = self.store.clone();
-                let semaphore = self.semaphore.clone();
-                tokio::spawn(async move {
-                    let Ok(_permit) = semaphore.acquire().await else { return; };
-                    if let Err(error) = resume_owner_asks(&home, &store, &registry, &RealAgentInvoker).await {
-                        warn!(%error, "cron owner-answer resume refused");
-                    }
-                });
-                let home = self.home_dir.clone();
-                let registry = self.registry.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = crate::assign_schedule::fire::tick(&home, &registry, Utc::now()).await {
-                        warn!("scheduled assignments tick failed: {e}");
-                    }
-                });
+                // Enqueue due legacy/routed schedules and pending owner-ask resumes
+                // into `cron_run_queue`; `run_dispatcher_loop` handles interactive
+                // deferral, anti-starvation, dynamic concurrency, and settlement.
+                let _ = self.enqueue_due_tasks_at(now).await;
             }
 
             // ── WP2.6 P1: scheduler-level daily skill-gap digest ──
@@ -690,80 +725,14 @@ impl CronScheduler {
                     crate::skill_gap_digest::maybe_send_daily_digest(&home).await;
                 });
             }
-
-            let now = Utc::now();
-            let mut to_spawn = Vec::new();
-            {
-                let mut tasks = self.tasks.write().await;
-                for lt in tasks.iter_mut() {
-                    let slot = lt.routed.then(|| routed_due_slot(
-                        &lt.schedule, lt.cron_tz, lt.last_routed_slot, &lt.task.created_at, now,
-                    )).flatten();
-                    let should_fire = if lt.routed { slot.is_some() } else {
-                        duduclaw_core::should_fire_in_tz(&lt.schedule, lt.last_run, now, lt.cron_tz)
-                    };
-
-                    if should_fire {
-                        // Cadence is due. For `time` tasks this fires directly;
-                        // for `condition` / `on_exit` tasks the gate runs inside
-                        // `dispatch_cron_task`. `last_run` advances regardless of
-                        // the gate outcome so the condition is re-evaluated only
-                        // at the next scheduled slot (prevents per-tick runaway).
-                        info!(
-                            id = %lt.task.id,
-                            name = %lt.task.name,
-                            agent = %lt.task.agent_id,
-                            trigger_kind = %lt.task.trigger_kind,
-                            "cron task cadence due — dispatching"
-                        );
-                        let delivery_slot = if lt.routed {
-                            lt.last_routed_slot = slot;
-                            None
-                        } else {
-                            // Keep the Telegram receipt tied to an actual UTC
-                            // occurrence, including across a delayed tick.
-                            let start = lt.last_run.unwrap_or(now - chrono::Duration::hours(1))
-                                .max(now - chrono::Duration::hours(1));
-                            let delivery_slot = latest_delivery_slot(lt, start, now);
-                            lt.last_run = Some(now);
-                            delivery_slot
-                        };
-                        to_spawn.push((lt.task.clone(), slot, delivery_slot));
-                    }
-                }
-            } // write lock released
-
-            for (task, slot, delivery_slot) in to_spawn {
-                let home = self.home_dir.clone();
-                let registry = self.registry.clone();
-                let store = self.store.clone();
-                let sem = self.semaphore.clone();
-                let launch = self.reply_context.clone().zip(slot)
-                    .map(|(ctx, slot)| routed::Launch { ctx, trigger: routed::Trigger::Slot(slot) });
-                tokio::spawn(async move {
-                    let Ok(_permit) = sem.acquire().await else { return; };
-                    with_routed_launch(launch, dispatch_cron_task_inner(
-                        &home, &store, &registry, &task, &RealAgentInvoker, None, None, delivery_slot,
-                    )).await;
-                });
-            }
         }
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct DeliveryOccurrence {
     slot: DateTime<Utc>,
     generation: String,
-}
-
-fn latest_delivery_slot(task: &LiveTask, start: DateTime<Utc>, now: DateTime<Utc>) -> Option<DeliveryOccurrence> {
-    let generation = delivery_failure_generation(&task.task)?;
-    let slot = match task.cron_tz {
-        Some(tz) => task.schedule.after(&start.with_timezone(&tz))
-            .map(|time| time.with_timezone(&Utc)).take_while(|time| *time <= now).last(),
-        None => task.schedule.after(&start).take_while(|time| *time <= now).last(),
-    }?;
-    Some(DeliveryOccurrence { slot, generation })
 }
 
 async fn with_routed_launch<T>(launch: Option<routed::Launch>, fire: impl std::future::Future<Output=T>) -> T {
@@ -776,18 +745,20 @@ async fn with_routed_launch<T>(launch: Option<routed::Launch>, fire: impl std::f
 
 /// Stable UTC occurrence independent of the tick's wall-clock timestamp.
 /// Coalesce missed slots within the existing one-hour first-fire horizon.
+#[cfg(test)]
 fn routed_due_slot(
     schedule: &Schedule, zone: Option<chrono_tz::Tz>, last: Option<DateTime<Utc>>,
     created: &str, now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let created = DateTime::parse_from_rfc3339(created).ok()?.with_timezone(&Utc);
-    let anchor = now.checked_sub_signed(chrono::Duration::hours(1))?
-        .max(last.unwrap_or(created)).max(created);
-    let now = DateTime::<Utc>::from_timestamp(now.timestamp(), 0)?;
-    let timezone = zone.unwrap_or(chrono_tz::UTC);
-    let probe = now.checked_add_signed(chrono::Duration::seconds(1))?.with_timezone(&timezone);
-    schedule.after(&probe).rev().map(|slot| slot.with_timezone(&Utc))
-        .find(|slot| *slot <= now).filter(|slot| *slot > anchor)
+    let created = duduclaw_core::parse_created_at_for_slot(created, true)?;
+    duduclaw_core::canonical_due_slot(
+        schedule,
+        zone,
+        last,
+        created,
+        now,
+        Some(chrono::Duration::hours(1)),
+    )
 }
 
 /// Routine timezone and schedule, failing closed on anything unparseable.
@@ -1232,6 +1203,11 @@ async fn evaluate_cron_trigger(
                 .await;
             } else {
                 info!(id = %task.id, name = %task.name, "condition trigger 評估未觸發（跳過）");
+                queue_dispatch::record_queue_outcome(
+                    crate::cron_store::QueueRunStatus::Completed,
+                    Some(crate::cron_store::QueueRunSubstatus::SkippedCondition),
+                    None,
+                );
             }
         }
         TriggerKind::OnExit => {
@@ -1252,6 +1228,11 @@ async fn evaluate_cron_trigger(
                 execute_cron_task(home_dir, store, registry, task, None, invoker, None).await;
             } else {
                 info!(id = %task.id, name = %task.name, "on_exit trigger 未觸發（跳過）");
+                queue_dispatch::record_queue_outcome(
+                    crate::cron_store::QueueRunStatus::Completed,
+                    Some(crate::cron_store::QueueRunSubstatus::SkippedCondition),
+                    None,
+                );
             }
         }
     }
@@ -1512,6 +1493,11 @@ async fn execute_cron_task(
                     warn!(%error, "cron awaiting-reply marker failed");
                     return;
                 }
+                queue_dispatch::record_queue_outcome(
+                    crate::cron_store::QueueRunStatus::Completed,
+                    Some(crate::cron_store::QueueRunSubstatus::AwaitingReply),
+                    None,
+                );
                 // Only the question is delivered. Partial task output remains
                 // in prior_attempt and must not be reported as completed work.
                 if let Err(error) = deliver_schedule_question(home_dir, registry, task, &ask).await {
@@ -1636,18 +1622,29 @@ async fn execute_cron_task(
             if let Err(e) = store.record_run_with_delivery(&task.id, true, None, delivery_outcome).await {
                 warn!(id = %task.id, "failed to record successful run: {e}");
             }
+            queue_dispatch::record_queue_outcome(
+                crate::cron_store::QueueRunStatus::Completed,
+                Some(crate::cron_store::QueueRunSubstatus::Ok),
+                None,
+            );
         }
         Err(e) => {
             warn!(id = %task.id, name = %task.name, "cron task failed: {e}");
             if let Err(re) = store.record_run(&task.id, false, Some(&e)).await {
                 warn!(id = %task.id, "failed to record failed run: {re}");
             }
+            queue_dispatch::record_queue_outcome(
+                crate::cron_store::QueueRunStatus::Failed,
+                None,
+                Some(e),
+            );
         }
     }
 }
 
-/// Shared by the lock-holder tick and the injected scheduler tests. Claims are
-/// durable and single-use. A crash during a claimed run never replays effects.
+/// Shared by the injected scheduler tests. Production uses queued per-run
+/// resumption (`enqueue_owner_ask_resumes` + `execute_claimed_owner_ask_resume`).
+#[cfg(test)]
 async fn resume_owner_asks(home: &Path, store: &Arc<CronStore>, registry: &Arc<RwLock<AgentRegistry>>,
     invoker: &dyn AgentInvoker) -> Result<(), String> {
     use crate::owner_ask::schedule;

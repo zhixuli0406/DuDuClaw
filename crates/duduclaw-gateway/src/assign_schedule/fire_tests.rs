@@ -602,3 +602,79 @@ async fn existing_admin_schedule_clamps_to_lowered_global_ceiling() {
     let task = store.get_task(&report.created[0]).await.unwrap().unwrap();
     assert_eq!(task.timeout_secs, Some(600));
 }
+
+#[tokio::test]
+async fn plan_first_interactive_deferral_does_not_block_tasks_beyond_per_tick_and_respects_max_defer() {
+    let (dir, reg) = home().await;
+    let o = org(dir.path());
+    let store = TaskStore::open(dir.path()).unwrap();
+    let admin = Creator::new(&o.admin, true).unwrap();
+
+    // Configure a short anti-starvation ceiling (30s) for deterministic testing.
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[cron]\ninteractive_priority = true\nmax_defer_secs = 30\ninteractive_cooldown_secs = 5\n",
+    )
+    .unwrap();
+
+    // Create 1 template plan_first goal and 1 template normal task via `create`,
+    // then clone to 55 plan_first goals (earlier slots) + 5 normal tasks (later slots)
+    // to exercise > PER_TICK (50) rows without head-of-line blocking.
+    let mut pf_req = weekly_goal("plan first goal");
+    pf_req.payload.plan_first = true;
+    let pf_template = create(dir.path(), &store, &admin, pf_req, now()).await.unwrap();
+
+    let mut task_req = weekly_goal("ordinary board task");
+    task_req.kind = AssignKind::Task;
+    task_req.payload.title = "ordinary board task".into();
+    task_req.payload.plan_first = false;
+    let task_template = create(dir.path(), &store, &admin, task_req, now()).await.unwrap();
+
+    for i in 1..55usize {
+        let mut clone = pf_template.clone();
+        clone.id = format!("pf-extra-{i:02}");
+        clone.next_fire_at = Some("2026-10-26T01:00:00+00:00".into());
+        assert!(store.insert_assign_schedule(&clone, 200).await.unwrap());
+    }
+    for i in 1..5usize {
+        let mut clone = task_template.clone();
+        clone.id = format!("task-extra-{i:02}");
+        clone.next_fire_at = Some("2026-10-26T01:00:05+00:00".into());
+        assert!(store.insert_assign_schedule(&clone, 200).await.unwrap());
+    }
+
+    // Hold an active interactive human turn.
+    let gate = crate::interactive_activity::gate_for_home(dir.path());
+    let _human_guard = gate.enter();
+
+    let t0 = at("2026-10-26T01:00:10Z");
+    let first_tick = tick(dir.path(), &reg, t0).await.unwrap();
+    // All 5 ordinary tasks behind the 55 deferred plan_first goals fired in the same tick.
+    assert_eq!(first_tick.created.len(), 5);
+    let pf_after = store.get_assign_schedule(&pf_template.id).await.unwrap().unwrap();
+    assert_eq!(pf_after.fire_count, 0);
+    assert_eq!(pf_after.next_fire_at, pf_template.next_fire_at);
+
+    // Pause sales-rep autonomy so when anti-starvation releases plan_first goals
+    // past the deferral gate, they advance cleanly without invoking an external planner LLM.
+    duduclaw_core::autonomy_gate::pause(
+        dir.path(),
+        Some("sales-rep"),
+        "verify_starvation_release",
+    )
+    .unwrap();
+
+    // Still inside max_defer_secs (20s < 30s): all plan_first rows stay deferred (0 skipped).
+    let mid_tick = tick(dir.path(), &reg, t0 + Duration::seconds(20))
+        .await
+        .unwrap();
+    assert_eq!(mid_tick.created.len(), 0);
+    assert_eq!(mid_tick.skipped, 0);
+
+    // At t0 + 30s (== max_defer_secs), anti-starvation overrides interactive deferral
+    // even though `_human_guard` is still active.
+    let release_tick = tick(dir.path(), &reg, t0 + Duration::seconds(30))
+        .await
+        .unwrap();
+    assert_eq!(release_tick.skipped, 50);
+}

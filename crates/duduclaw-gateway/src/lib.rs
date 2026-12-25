@@ -329,6 +329,7 @@ pub mod cron_config;
 pub mod cron_scheduler;
 pub mod cron_store;
 pub mod cron_templates;
+pub mod interactive_activity;
 pub mod departments;
 pub mod distributor_notice;
 pub mod distributor_brand;

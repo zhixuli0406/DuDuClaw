@@ -1693,7 +1693,7 @@ async fn process_telegram_message(
     } else {
         duduclaw_security::circuit_breaker::SenderKind::Person
     };
-    let (reply, guarded) = turn_status.scope(crate::channel_routes::scope(Some(admission.clone()), group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, &user_id, sender_kind == duduclaw_security::circuit_breaker::SenderKind::Bot, thinking.scope(crate::channel_reply::as_sender(sender_kind, crate::approval::scope_trusted_reply(target, async {
+    let (reply, guarded) = turn_status.scope(crate::channel_routes::scope(Some(admission.clone()), group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, &user_id, sender_kind == duduclaw_security::circuit_breaker::SenderKind::Bot, thinking.scope(crate::channel_reply::as_sender(sender_kind, crate::approval::scope_trusted_reply(target, crate::interactive_activity::human_turn_scope_if(&ctx.home_dir, sender_kind == duduclaw_security::circuit_breaker::SenderKind::Person, async {
         if let Some((ref called_agent, via_trigger)) = called {
             // Called by `@` (or the one message a tapped employee was
             // waiting for): this message only, in that employee's own
@@ -1745,7 +1745,7 @@ async fn process_telegram_message(
             }
             (text, guard)
         }
-    })))))))
+    }))))))))
     .await;
     drop(typing_guard);
     let progress_id = progress_msg_cleanup.lock().await.take();
@@ -2644,8 +2644,11 @@ async fn handle_command(
             );
             let reply_agent = bound_session_agent(Some(&admission), agent_name, chat_id, &reply_user_id);
             let reply_session = own_bot_session(&session_id, reply_agent);
-            let work = build_guarded_reply_for_agent(
-                args, ctx, admission.agent(), &session_id, &reply_user_id, None,
+            let work = crate::interactive_activity::human_turn_scope(
+                &ctx.home_dir,
+                build_guarded_reply_for_agent(
+                    args, ctx, admission.agent(), &session_id, &reply_user_id, None,
+                ),
             );
             let guarded = turn_status.scope(async {
                 if reply_agent.is_some() {
@@ -2782,9 +2785,11 @@ async fn handle_command(
                 // principal, so it is the sender's own account id or nothing
                 // — never `scope_id` (a shared chat id).
                 let sender = reply_principal_for_sender(from_user_id);
-                let guarded =
-                    build_guarded_reply_with_session(&normalized, ctx, &session_id, &sender, None)
-                        .await;
+                let guarded = crate::interactive_activity::human_turn_scope(
+                    &ctx.home_dir,
+                    build_guarded_reply_with_session(&normalized, ctx, &session_id, &sender, None),
+                )
+                .await;
                 if !guarded.text.trim().is_empty() && guarded.still_valid().await {
                     let _ = send_reply_with_guard(&ctx.home_dir,
                         client,

@@ -1146,13 +1146,21 @@ async fn handle_message(
     );
     let on_progress = thinking.wrap(on_progress);
     let guarded = group_turn.scope(thinking
-        .scope(crate::channel_routes::guarded(&state.ctx, admission.as_ref(), &verified.account_id, build_guarded_reply_with_session(
-            &input_text,
+        .scope(crate::channel_routes::guarded(
             &state.ctx,
-            &session_id,
-            crate::ccr_runtime::reply_principal_for_sender(&sender_id),
-            Some(on_progress),
-        ))))
+            admission.as_ref(),
+            &verified.account_id,
+            crate::interactive_activity::human_turn_scope(
+                &state.ctx.home_dir,
+                build_guarded_reply_with_session(
+                    &input_text,
+                    &state.ctx,
+                    &session_id,
+                    crate::ccr_runtime::reply_principal_for_sender(&sender_id),
+                    Some(on_progress),
+                ),
+            ),
+        )))
         .await;
     drop(typing_guard);
 

@@ -2024,9 +2024,12 @@ async fn handle_message(
         crate::session::routed_takeover::with_event(
             message.get("name").and_then(serde_json::Value::as_str).filter(|name| quote::same_space(name, &space)).map(str::to_owned),
             crate::channel_reply::track_silence(group_turn.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(one_to_one, Box::pin(async {
-        let reply = crate::channel_reply::build_guarded_reply_for_agent(
-            &input_text, &state.ctx, &employee_id, &session_id,
-            crate::ccr_runtime::reply_principal_for_sender(&sender_id), Some(on_progress),
+        let reply = crate::interactive_activity::human_turn_scope(
+            &state.ctx.home_dir,
+            crate::channel_reply::build_guarded_reply_for_agent(
+                &input_text, &state.ctx, &employee_id, &session_id,
+                crate::ccr_runtime::reply_principal_for_sender(&sender_id), Some(on_progress),
+            ),
         );
         let reply = crate::channel_reply::OUTBOUND_TURN_GENERATION.scope(
             generation.clone(), Box::pin(public_thread::INBOUND.scope(public_history, reply)),

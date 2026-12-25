@@ -1,0 +1,457 @@
+//! Unit tests for RM-256 WP2: CronScheduler persistent queue dispatch,
+//! InteractiveActivityGate deferral + anti-starvation, queue timeout notices,
+//! non-blocking `run_now` bypass, dynamic concurrency resizing, and
+//! `gateway_instance::held` lock-acquisition edge recovery.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use chrono::{TimeZone, Utc};
+use duduclaw_agent::registry::AgentRegistry;
+use tokio::sync::{Notify, RwLock};
+
+use super::queue_dispatch::DispatchStepOutcome;
+use super::{AgentInvoker, CronScheduler};
+use crate::cron_store::{
+    CronStore, CronTaskRow, EnqueueOutcome, EnqueueRequest, QueueRunStatus, QueueRunSubstatus,
+};
+
+struct RecordingInvoker {
+    calls: Arc<StdMutex<Vec<(String, String)>>>,
+    gate: Option<Arc<Notify>>,
+    started: Option<Arc<Notify>>,
+}
+
+impl RecordingInvoker {
+    fn immediate() -> (Arc<Self>, Arc<StdMutex<Vec<(String, String)>>>) {
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        (
+            Arc::new(Self {
+                calls: Arc::clone(&calls),
+                gate: None,
+                started: None,
+            }),
+            calls,
+        )
+    }
+
+    fn blocking() -> (
+        Arc<Self>,
+        Arc<StdMutex<Vec<(String, String)>>>,
+        Arc<Notify>,
+        Arc<Notify>,
+    ) {
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let gate = Arc::new(Notify::new());
+        let started = Arc::new(Notify::new());
+        (
+            Arc::new(Self {
+                calls: Arc::clone(&calls),
+                gate: Some(Arc::clone(&gate)),
+                started: Some(Arc::clone(&started)),
+            }),
+            calls,
+            started,
+            gate,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentInvoker for RecordingInvoker {
+    async fn invoke(
+        &self,
+        _home_dir: &Path,
+        _registry: &Arc<RwLock<AgentRegistry>>,
+        agent_id: &str,
+        prompt: &str,
+    ) -> Result<String, String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((agent_id.to_string(), prompt.to_string()));
+        if let Some(started) = &self.started {
+            started.notify_waiters();
+        }
+        if let Some(gate) = &self.gate {
+            gate.notified().await;
+        }
+        Ok("ok".into())
+    }
+}
+
+fn write_active_agent(home: &Path, agent: &str) {
+    let dir = home.join("agents").join(agent);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("agent.toml"),
+        format!("[agent]\nname = {agent:?}\nstatus = \"active\"\n"),
+    )
+    .unwrap();
+}
+
+fn new_test_scheduler(
+    home: &Path,
+    store: Arc<CronStore>,
+    lock_held: Arc<AtomicBool>,
+) -> CronScheduler {
+    let registry = Arc::new(RwLock::new(AgentRegistry::new(home.join("agents"))));
+    let mut scheduler = CronScheduler::new(home.to_path_buf(), store, registry);
+    scheduler.test_lock_held = Some(lock_held);
+    scheduler
+}
+
+#[tokio::test]
+async fn interactive_deferral_stamps_first_deferred_once_and_releases_on_max_defer() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    write_active_agent(home.path(), "worker");
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[cron]\nmax_concurrent = 2\nmax_defer_secs = 60\ninteractive_priority = true\ninteractive_cron_concurrency = 0\ninteractive_cooldown_secs = 5\n",
+    )
+    .unwrap();
+
+    let store = Arc::new(CronStore::open(home.path()).unwrap());
+    let task = CronTaskRow::new(
+        "t-defer".into(),
+        "Defer Test".into(),
+        "worker".into(),
+        "0 8 * * *".into(),
+        "run report".into(),
+    );
+    store.insert(&task).await.unwrap();
+
+    let lock_held = Arc::new(AtomicBool::new(true));
+    let scheduler = new_test_scheduler(home.path(), Arc::clone(&store), lock_held);
+    let (invoker, calls) = RecordingInvoker::immediate();
+
+    let enqueued = match store
+        .enqueue_run(
+            EnqueueRequest::scheduled("t-defer", 1_750_000_000, None, None),
+            1_750_000_000,
+            1800,
+            200,
+        )
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Enqueued(r) => r,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Hold an active interactive human turn.
+    let _human_guard = scheduler.interactive_gate.enter();
+
+    // T+10s: deferred, first_deferred_at written once.
+    let step1 = scheduler
+        .dispatch_step_with_invoker(1_750_000_010, invoker.clone())
+        .await;
+    assert!(matches!(step1, DispatchStepOutcome::DeferredInteractive { .. }));
+    assert_eq!(
+        store.get_queued_run(&enqueued.id).await.unwrap().unwrap().first_deferred_at,
+        Some(1_750_000_010)
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    // T+50s (40s deferred < 60s): still deferred, first_deferred_at NEVER overwritten.
+    let step2 = scheduler
+        .dispatch_step_with_invoker(1_750_000_050, invoker.clone())
+        .await;
+    assert!(matches!(step2, DispatchStepOutcome::DeferredInteractive { .. }));
+    assert_eq!(
+        store.get_queued_run(&enqueued.id).await.unwrap().unwrap().first_deferred_at,
+        Some(1_750_000_010)
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    // T+70s (60s deferred >= max_defer_secs=60): anti-starvation releases the run
+    // even while `_human_guard` is still active.
+    let step3 = scheduler
+        .dispatch_step_with_invoker(1_750_000_070, invoker.clone())
+        .await;
+    let join = match step3 {
+        DispatchStepOutcome::Dispatched { run_id, join_handle, .. } => {
+            assert_eq!(run_id, enqueued.id);
+            join_handle
+        }
+        _ => panic!("expected Dispatched via anti-starvation override"),
+    };
+    join.await.unwrap();
+
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let settled = store.get_queued_run(&enqueued.id).await.unwrap().unwrap();
+    assert_eq!(settled.status, QueueRunStatus::Completed);
+    assert_eq!(settled.substatus, Some(QueueRunSubstatus::Ok));
+    // Execution started_at is strictly separated from enqueued_at.
+    assert_eq!(settled.enqueued_at, 1_750_000_000);
+    assert_eq!(settled.started_at, Some(1_750_000_070));
+}
+
+#[tokio::test]
+async fn interactive_cron_concurrency_allows_bounded_background_runs_during_human_turn() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    write_active_agent(home.path(), "worker");
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[cron]\nmax_concurrent = 4\ninteractive_priority = true\ninteractive_cron_concurrency = 1\nmax_defer_secs = 300\n",
+    )
+    .unwrap();
+
+    let store = Arc::new(CronStore::open(home.path()).unwrap());
+    for id in ["t1", "t2"] {
+        store
+            .insert(&CronTaskRow::new(
+                id.into(),
+                id.into(),
+                "worker".into(),
+                "0 8 * * *".into(),
+                "work".into(),
+            ))
+            .await
+            .unwrap();
+        store
+            .enqueue_run(EnqueueRequest::scheduled(id, 1_750_000_000, None, None), 1_750_000_000, 1800, 200)
+            .await
+            .unwrap();
+    }
+
+    let lock_held = Arc::new(AtomicBool::new(true));
+    let scheduler = new_test_scheduler(home.path(), Arc::clone(&store), lock_held);
+    let (invoker, _calls, started, release) = RecordingInvoker::blocking();
+
+    let _human_guard = scheduler.interactive_gate.enter();
+
+    // 1st run is admitted under interactive_cron_concurrency = 1.
+    let join1 = match scheduler
+        .dispatch_step_with_invoker(1_750_000_010, invoker.clone())
+        .await
+    {
+        DispatchStepOutcome::Dispatched { join_handle, .. } => join_handle,
+        _ => panic!("expected first run dispatched under interactive_cron_concurrency=1"),
+    };
+    started.notified().await;
+
+    // 2nd run is deferred because in_flight (1) == interactive_cron_concurrency (1).
+    let step2 = scheduler
+        .dispatch_step_with_invoker(1_750_000_015, invoker.clone())
+        .await;
+    assert!(matches!(step2, DispatchStepOutcome::DeferredInteractive { .. }));
+
+    release.notify_waiters();
+    join1.await.unwrap();
+}
+
+#[tokio::test]
+async fn queue_timeout_marks_queue_timed_out_and_notifies_owner() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    write_active_agent(home.path(), "worker");
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[cron]\nmax_queue_wait_secs = 60\n",
+    )
+    .unwrap();
+
+    let store = Arc::new(CronStore::open(home.path()).unwrap());
+    let mut task = CronTaskRow::new(
+        "t-timeout".into(),
+        "Timeout Task".into(),
+        "worker".into(),
+        "0 8 * * *".into(),
+        "work".into(),
+    );
+    task.created_by_user_id = Some("owner-42".into());
+    store.insert(&task).await.unwrap();
+
+    let enqueued = match store
+        .enqueue_run(
+            EnqueueRequest::scheduled("t-timeout", 1_750_000_000, Some("owner-42".into()), None),
+            1_750_000_000,
+            60,
+            200,
+        )
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Enqueued(r) => r,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let lock_held = Arc::new(AtomicBool::new(true));
+    let scheduler = new_test_scheduler(home.path(), Arc::clone(&store), lock_held);
+    let (invoker, calls) = RecordingInvoker::immediate();
+
+    let outcome = scheduler
+        .dispatch_step_with_invoker(1_750_000_065, invoker)
+        .await;
+    assert!(matches!(outcome, DispatchStepOutcome::QueueEmpty));
+    assert!(calls.lock().unwrap().is_empty());
+
+    let row = store.get_queued_run(&enqueued.id).await.unwrap().unwrap();
+    assert_eq!(row.status, QueueRunStatus::QueueTimedOut);
+    assert!(row.notified_timeout);
+
+    let notices = crate::notify_push::person_notice_test::take(home.path());
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].0, "owner-42");
+    assert!(notices[0].1.contains("t-timeout"));
+}
+
+#[tokio::test]
+async fn run_now_bypasses_queue_and_interactive_deferral_and_rejects_when_busy() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    write_active_agent(home.path(), "worker");
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[cron]\nmax_concurrent = 1\ninteractive_priority = true\ninteractive_cron_concurrency = 0\n",
+    )
+    .unwrap();
+
+    let store = Arc::new(CronStore::open(home.path()).unwrap());
+    let task = CronTaskRow::new(
+        "t-manual".into(),
+        "Manual Task".into(),
+        "worker".into(),
+        "0 8 * * *".into(),
+        "manual check".into(),
+    );
+    store.insert(&task).await.unwrap();
+
+    let lock_held = Arc::new(AtomicBool::new(true));
+    let mut scheduler = new_test_scheduler(home.path(), Arc::clone(&store), lock_held);
+    let (invoker, calls, started, release) = RecordingInvoker::blocking();
+    scheduler.test_manual_invoker = Some(invoker);
+
+    // Even with an active interactive human turn, run_now executes immediately
+    // without enqueueing into cron_run_queue.
+    let _human_guard = scheduler.interactive_gate.enter();
+    let name = scheduler.run_now("t-manual").await.unwrap();
+    assert_eq!(name, "Manual Task");
+    started.notified().await;
+
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert!(store.list_runs_for_task("t-manual", 10).await.unwrap().is_empty());
+
+    // While the single concurrency slot is held, a second run_now fails fast
+    // with busy instead of entering cron_run_queue.
+    let busy_err = scheduler.run_now("t-manual").await.unwrap_err();
+    assert!(busy_err.contains("Automation busy"), "unexpected: {busy_err}");
+    assert!(store.list_runs_for_task("t-manual", 10).await.unwrap().is_empty());
+
+    release.notify_waiters();
+}
+
+#[tokio::test]
+async fn gateway_lock_gate_stays_silent_when_unheld_and_recovers_on_acquisition_edge() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    write_active_agent(home.path(), "worker");
+    let store = Arc::new(CronStore::open(home.path()).unwrap());
+
+    let mut t_due = CronTaskRow::new(
+        "t-due".into(),
+        "Due Task".into(),
+        "worker".into(),
+        "0 8 * * *".into(),
+        "morning brief".into(),
+    );
+    t_due.created_at = "2026-04-01T00:00:00Z".into();
+    store.insert(&t_due).await.unwrap();
+
+    let t_orphan = CronTaskRow::new(
+        "t-orphan".into(),
+        "Orphan Task".into(),
+        "worker".into(),
+        "0 9 * * *".into(),
+        "orphan".into(),
+    );
+    store.insert(&t_orphan).await.unwrap();
+
+    // Seed an orphaned running row from a previous boot + a valid queued row.
+    let slot_ts = Utc.with_ymd_and_hms(2026, 4, 22, 8, 0, 0).unwrap().timestamp();
+    let orphan_row = match store
+        .enqueue_run(EnqueueRequest::scheduled("t-orphan", slot_ts, None, None), slot_ts, 1800, 200)
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Enqueued(r) => r,
+        other => panic!("{other:?}"),
+    };
+    store
+        .claim_next_run("boot-crashed", slot_ts + 1, None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let queued_row = match store
+        .enqueue_run(EnqueueRequest::scheduled("t-due", slot_ts, None, None), slot_ts + 5, 1800, 200)
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Enqueued(r) => r,
+        other => panic!("{other:?}"),
+    };
+
+    let lock_held = Arc::new(AtomicBool::new(false));
+    let scheduler = new_test_scheduler(home.path(), Arc::clone(&store), Arc::clone(&lock_held));
+    scheduler.reload().await;
+    let (invoker, calls) = RecordingInvoker::immediate();
+
+    // While lock is NOT held: producer and dispatcher do nothing and do not touch DB.
+    let now_dt = Utc.with_ymd_and_hms(2026, 4, 22, 8, 5, 0).unwrap();
+    let prod_unheld = scheduler.enqueue_due_tasks_at(now_dt).await;
+    assert_eq!(prod_unheld.enqueued, 0);
+    assert!(matches!(
+        scheduler
+            .dispatch_step_with_invoker(now_dt.timestamp(), invoker.clone())
+            .await,
+        DispatchStepOutcome::NotLockHolder
+    ));
+    assert_eq!(
+        store.get_queued_run(&orphan_row.id).await.unwrap().unwrap().status,
+        QueueRunStatus::Running
+    );
+
+    // Acquire gateway lock (`false -> true` edge): recovery settles orphan to
+    // interrupted_by_restart (without replaying) and dispatches the valid queued row.
+    lock_held.store(true, Ordering::Release);
+    let join = match scheduler
+        .dispatch_step_with_invoker(now_dt.timestamp(), invoker)
+        .await
+    {
+        DispatchStepOutcome::Dispatched { run_id, join_handle, .. } => {
+            assert_eq!(run_id, queued_row.id);
+            join_handle
+        }
+        _ => panic!("expected Dispatched after lock acquisition recovery"),
+    };
+    join.await.unwrap();
+
+    let orphan_after = store.get_queued_run(&orphan_row.id).await.unwrap().unwrap();
+    assert_eq!(orphan_after.status, QueueRunStatus::Failed);
+    assert_eq!(
+        orphan_after.substatus,
+        Some(QueueRunSubstatus::InterruptedByRestart)
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        store.get_queued_run(&queued_row.id).await.unwrap().unwrap().status,
+        QueueRunStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn cron_config_drives_dynamic_concurrency_gate_limit() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    std::fs::write(home.path().join("config.toml"), "[cron]\nmax_concurrent = 2\n").unwrap();
+    let store = Arc::new(CronStore::open(home.path()).unwrap());
+    let lock_held = Arc::new(AtomicBool::new(true));
+    let scheduler = new_test_scheduler(home.path(), store, lock_held);
+    assert_eq!(scheduler.concurrency_gate.limit(), 2);
+
+    std::fs::write(home.path().join("config.toml"), "[cron]\nmax_concurrent = 6\n").unwrap();
+    let (invoker, _) = RecordingInvoker::immediate();
+    let _ = scheduler
+        .dispatch_step_with_invoker(1_750_000_000, invoker)
+        .await;
+    assert_eq!(scheduler.concurrency_gate.limit(), 6);
+}
