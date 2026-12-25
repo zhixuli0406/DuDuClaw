@@ -14,6 +14,12 @@
 
 import { isTauriDesktop } from '@/lib/external-link';
 import type { OnboardingStepId } from '@/lib/google-onboarding';
+import type {
+  BuilderState,
+  OAuthVerificationStatus,
+  SetupIntent,
+  StepCardFallbackPlan,
+} from '@/lib/google-auto-builder';
 
 export type HumanCheckpointReason =
   | 'google_signin_passkey'
@@ -21,12 +27,83 @@ export type HumanCheckpointReason =
   | 'oauth_consent';
 
 export type DesktopOnboardingEvent =
-  | { type: 'awaiting_human_action'; sessionId: string; step: OnboardingStepId; reason: HumanCheckpointReason }
+  | {
+      type: 'awaiting_human_action';
+      sessionId: string;
+      step: OnboardingStepId;
+      reason: HumanCheckpointReason;
+      message?: string;
+    }
+  | {
+      type: 'human_action_completed';
+      sessionId: string;
+      step: OnboardingStepId;
+      reason: HumanCheckpointReason;
+    }
+  | {
+      type: 'builder_state_changed';
+      sessionId: string;
+      from: BuilderState | null;
+      to: BuilderState;
+    }
+  | {
+      type: 'preflight_reused_existing_app';
+      sessionId: string;
+      clientId: string;
+      secretMasked?: string;
+      existingConnectedCount: number;
+    }
   | { type: 'step_advanced'; sessionId: string; step: OnboardingStepId }
-  | { type: 'project_id_locked'; sessionId: string; projectId: string }
+  | {
+      type: 'project_id_locked';
+      sessionId: string;
+      projectId: string;
+      initialProjectId?: string;
+      renamedByGcp?: boolean;
+    }
   | { type: 'zero_exposure_lock_changed'; sessionId: string; locked: boolean }
-  | { type: 'client_json_imported'; sessionId: string; clientId: string; secretMasked: string }
-  | { type: 'step_failed'; sessionId: string; step: OnboardingStepId; consecutiveFailures: number; autoDegraded: boolean; code: string }
+  | {
+      type: 'client_json_imported';
+      sessionId: string;
+      clientId: string;
+      secretMasked: string;
+      oauthStatus?: OAuthVerificationStatus;
+    }
+  | {
+      type: 'connect_action_required';
+      sessionId: string;
+      oauthStatus: 'credentials_stored_awaiting_oauth';
+      authorizationUrl: string;
+      loginHint?: string;
+      requiredRedirectUri: string;
+      accountPurpose: 'primary' | 'additional';
+      reusedExistingApp: boolean;
+    }
+  | {
+      type: 'oauth_authorized';
+      sessionId: string;
+      accountEmail?: string;
+      connectedAccounts: readonly string[];
+      reusedExistingApp: boolean;
+      clientId?: string;
+      secretMasked?: string;
+    }
+  | {
+      type: 'step_failed';
+      sessionId: string;
+      step: OnboardingStepId;
+      consecutiveFailures: number;
+      autoDegraded: boolean;
+      code: string;
+      reason?: string;
+      lockedProjectId?: string;
+      fallbackPlan?: StepCardFallbackPlan;
+    }
+  | {
+      type: 'builder_cancelled';
+      sessionId: string;
+      lockedProjectId?: string;
+    }
   | { type: 'window_closed'; sessionId: string };
 
 export interface StartDesktopGuidedSetupParams {
@@ -35,6 +112,11 @@ export interface StartDesktopGuidedSetupParams {
   targetUrl: string;
   lockedProjectId?: string;
   authUser?: string;
+  includeChatApi?: boolean;
+  includeMeetApi?: boolean;
+  userLocale?: string;
+  intent?: SetupIntent;
+  forceCreateNewApp?: boolean;
 }
 
 export interface DesktopOnboardingHandle {

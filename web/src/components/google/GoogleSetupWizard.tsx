@@ -1,19 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import {
-  Sparkles,
-  ShieldCheck,
   Hand,
-  Play,
-  ArrowRightLeft,
-  Loader2,
   AlertTriangle,
   ExternalLink,
+  Repeat,
 } from 'lucide-react';
 import { api, type GoogleServiceProbe } from '@/lib/api';
 import { isTauriDesktop, openExternalUrl } from '@/lib/external-link';
 import {
   buildGcpStepUrls,
+  GOOGLE_ACCOUNTS_ORIGIN,
   googleOnboardingApi,
   type AccountKind,
   type GoogleConnectionStageInfo,
@@ -27,13 +24,15 @@ import {
   type GoogleDesktopOnboardingDriver,
   type HumanCheckpointReason,
 } from '@/lib/google-onboarding-bridge';
+import {
+  createAutoBuilderDesktopDriver,
+  type AutoBuilderRuntimeDependencies,
+} from '@/lib/google-auto-builder-driver';
+import type { BuilderState, GatewayTransport } from '@/lib/google-auto-builder';
 import { formatError } from '@/lib/toast';
 import { useAuthStore } from '@/stores/auth-store';
 import {
-  Badge,
   Button,
-  Card,
-  CardContent,
   Checkbox,
   Dialog,
   DialogContent,
@@ -43,6 +42,7 @@ import {
 import { GoogleCredentialPaths } from '@/components/GoogleCredentialPaths';
 import { GoogleServiceResults } from './GoogleServiceResults';
 import { GoogleSetupEntryCards } from './GoogleSetupEntryCards';
+import { GoogleDesktopAutoPanel } from './GoogleDesktopAutoPanel';
 import { GoogleExternalStepper } from './GoogleExternalStepper';
 import { GoogleConnectCard } from './GoogleConnectCard';
 import type { ImportedGoogleClientResult } from './GoogleClientJsonDropzone';
@@ -145,6 +145,16 @@ export interface GoogleSetupWizardProps {
   onOpenChange: (open: boolean) => void;
   /** Optional injection point for WP3 native headed browser driver tests. */
   desktopDriver?: GoogleDesktopOnboardingDriver;
+  /**
+   * Optional WP3 headed auto-builder runtime dependencies. When supplied (and
+   * `desktopDriver` is not explicitly provided), the wizard binds directly to
+   * `GoogleAutoBuilderStateMachine`.
+   */
+  autoBuilderRuntime?:
+    | AutoBuilderRuntimeDependencies
+    | (() => Promise<AutoBuilderRuntimeDependencies | null>);
+  /** Optional WP1-decoupled GatewayTransport override for WP3 auto-builder. */
+  gatewayTransport?: GatewayTransport;
 }
 
 /**
@@ -154,13 +164,27 @@ export interface GoogleSetupWizardProps {
 export function GoogleSetupWizard({
   open,
   onOpenChange,
-  desktopDriver = tauriDesktopOnboardingDriver,
+  desktopDriver,
+  autoBuilderRuntime,
+  gatewayTransport,
 }: GoogleSetupWizardProps) {
   const intl = useIntl();
   const t = (key: string) => intl.formatMessage({ id: `google.wizard.${key}` });
   const tm = (id: string, values?: Record<string, string | number>) => intl.formatMessage({ id }, values);
   const admin = useAuthStore((s) => s.user?.role === 'admin');
   const guideLocale = intl.locale.startsWith('zh') ? 'zh-TW/' : intl.locale.startsWith('ja') ? 'ja-JP/' : '';
+
+  const effectiveDesktopDriver = useMemo<GoogleDesktopOnboardingDriver>(() => {
+    if (desktopDriver) return desktopDriver;
+    if (autoBuilderRuntime) {
+      return createAutoBuilderDesktopDriver(
+        typeof autoBuilderRuntime === 'function'
+          ? { resolveRuntime: autoBuilderRuntime, gateway: gatewayTransport }
+          : { runtime: autoBuilderRuntime, gateway: gatewayTransport },
+      );
+    }
+    return tauriDesktopOnboardingDriver;
+  }, [desktopDriver, autoBuilderRuntime, gatewayTransport]);
 
   const [progress, setProgress] = useState<Progress>(resume);
   const [probes, setProbes] = useState<GoogleServiceProbe[]>([]);
@@ -177,14 +201,25 @@ export function GoogleSetupWizard({
   const [connection, setConnection] = useState<GoogleConnectionStageInfo>(EMPTY_CONNECTION);
   const [revocationLocked, setRevocationLocked] = useState(false);
 
-  // Desktop environment & WP3 native driver state
+  // Desktop environment & WP3 native driver state (strictly non-secret)
   const isDesktop = isTauriDesktop();
   const [desktopDriverAvailable, setDesktopDriverAvailable] = useState(false);
   const [desktopHandle, setDesktopHandle] = useState<DesktopOnboardingHandle | null>(null);
   const [desktopBusy, setDesktopBusy] = useState(false);
+  const [builderState, setBuilderState] = useState<BuilderState | null>(null);
   const [humanCheckpoint, setHumanCheckpoint] = useState<HumanCheckpointReason | null>(null);
+  const [completedCheckpoints, setCompletedCheckpoints] = useState<ReadonlySet<HumanCheckpointReason>>(
+    () => new Set(),
+  );
+  const [projectIdRenamedFrom, setProjectIdRenamedFrom] = useState<string | null>(null);
+  const [preflightReusedApp, setPreflightReusedApp] = useState(false);
+  const [pendingConnectActionUrl, setPendingConnectActionUrl] = useState<string | null>(null);
+  const [degradationNotice, setDegradationNotice] = useState('');
   const [zeroExposureActive, setZeroExposureActive] = useState(false);
   const [desktopError, setDesktopError] = useState('');
+
+  // Track already-closed sessions to prevent microtask handle races on fast runs.
+  const closedSessionsRef = useRef<Set<string>>(new Set());
 
   // Transient pre-WP1 credentials ref (never put into React state or storage).
   const ephemeralCredentialsRef = useRef<{ clientId: string; clientSecret: string } | null>(null);
@@ -203,7 +238,7 @@ export function GoogleSetupWizard({
     if (!admin || !open) return;
     let active = true;
 
-    void desktopDriver.isAvailable().then((supported) => {
+    void effectiveDesktopDriver.isAvailable().then((supported) => {
       if (active) setDesktopDriverAvailable(supported);
     }).catch(() => {
       if (active) setDesktopDriverAvailable(false);
@@ -275,18 +310,41 @@ export function GoogleSetupWizard({
     return () => {
       active = false;
     };
-  }, [admin, open, desktopDriver, intl]);
+  }, [admin, open, effectiveDesktopDriver, intl]);
 
   // Subscribe to WP3 desktop onboarding events while the dialog is open.
   useEffect(() => {
     if (!admin || !open) return;
-    return desktopDriver.subscribeEvents((event: DesktopOnboardingEvent) => {
-      if (event.type === 'awaiting_human_action') {
+    return effectiveDesktopDriver.subscribeEvents((event: DesktopOnboardingEvent) => {
+      if (event.type === 'builder_state_changed') {
+        setBuilderState(event.to);
+      } else if (event.type === 'awaiting_human_action') {
         setHumanCheckpoint(event.reason);
+      } else if (event.type === 'human_action_completed') {
+        setCompletedCheckpoints((prev) => {
+          const next = new Set(prev);
+          next.add(event.reason);
+          return next;
+        });
+        setHumanCheckpoint((current) => (current === event.reason ? null : current));
       } else if (event.type === 'step_advanced') {
         setHumanCheckpoint(null);
+      } else if (event.type === 'preflight_reused_existing_app') {
+        setPreflightReusedApp(true);
+        setExistingApp((prev) => ({
+          ...prev,
+          available: true,
+          client_id: event.clientId,
+          has_secret: true,
+          secret_masked: event.secretMasked || prev.secret_masked || '••••',
+        }));
+        // Pre-flight reuse skips GCP project creation and lands directly in Stage-2 Connect.
+        setProgress((p) => ({ ...p, entryMode: 'reuse_existing', step: 2 }));
       } else if (event.type === 'project_id_locked') {
         setProgress((p) => ({ ...p, lockedProjectId: event.projectId }));
+        setProjectIdRenamedFrom(
+          event.renamedByGcp && event.initialProjectId ? event.initialProjectId : null,
+        );
       } else if (event.type === 'zero_exposure_lock_changed') {
         setZeroExposureActive(event.locked);
       } else if (event.type === 'client_json_imported') {
@@ -299,20 +357,81 @@ export function GoogleSetupWizard({
           secret_masked: event.secretMasked,
         });
         // Decoupled verification: JSON imported moves to Stage-2 Connect, never claims connected.
+        setConnection((prev) => ({
+          ...prev,
+          connected: false,
+          status: 'disconnected',
+        }));
         setProgress((p) => ({ ...p, step: 2 }));
+      } else if (event.type === 'connect_action_required') {
+        if (event.reusedExistingApp) {
+          setPreflightReusedApp(true);
+        }
+        setPendingConnectActionUrl(event.authorizationUrl);
+        setConnection((prev) => ({
+          ...prev,
+          connected: false,
+          account_email: event.loginHint ?? prev.account_email,
+          status: 'disconnected',
+        }));
+        setProgress((p) => ({ ...p, step: 2 }));
+      } else if (event.type === 'oauth_authorized') {
+        setCompletedCheckpoints((prev) => {
+          const next = new Set(prev);
+          next.add('oauth_consent');
+          return next;
+        });
+        setHumanCheckpoint(null);
+        setPendingConnectActionUrl(null);
+        if (event.clientId) {
+          setExistingApp((prev) => ({
+            ...prev,
+            available: true,
+            client_id: event.clientId!,
+            has_secret: true,
+            secret_masked: event.secretMasked || prev.secret_masked || '••••',
+          }));
+        }
+        const primaryEmail = event.accountEmail ?? event.connectedAccounts[0] ?? null;
+        setConnection({
+          connected: true,
+          account_email: primaryEmail,
+          status: 'connected',
+          connected_accounts: event.connectedAccounts.map((email) => ({ email })),
+        });
       } else if (event.type === 'step_failed') {
+        if (event.code === 'UNCERTAIN_REVOKE_LOCK') {
+          setRevocationLocked(true);
+        }
         setDesktopError(tm('google.onboarding.desktop.stepFailed'));
         if (event.autoDegraded) {
+          closedSessionsRef.current.add(event.sessionId);
           setDesktopHandle(null);
-          setProgress((p) => ({ ...p, entryMode: 'external_stepper', step: 1 }));
+          setHumanCheckpoint(null);
+          setZeroExposureActive(false);
+          setDegradationNotice(tm('google.onboarding.desktop.degradedNotice'));
+          setProgress((p) => ({
+            ...p,
+            lockedProjectId: event.lockedProjectId || p.lockedProjectId,
+            entryMode: 'external_stepper',
+            step: 1,
+          }));
         }
-      } else if (event.type === 'window_closed') {
+      } else if (event.type === 'builder_cancelled') {
+        closedSessionsRef.current.add(event.sessionId);
         setDesktopHandle(null);
         setHumanCheckpoint(null);
         setZeroExposureActive(false);
+        if (event.lockedProjectId) {
+          setProgress((p) => ({ ...p, lockedProjectId: event.lockedProjectId! }));
+        }
+      } else if (event.type === 'window_closed') {
+        closedSessionsRef.current.add(event.sessionId);
+        setDesktopHandle(null);
+        setZeroExposureActive(false);
       }
     });
-  }, [admin, open, desktopDriver, intl]);
+  }, [admin, open, effectiveDesktopDriver, intl]);
 
   useEffect(() => {
     if (!admin) return;
@@ -382,15 +501,25 @@ export function GoogleSetupWizard({
   const handleStartDesktopAuto = async (mode: 'assist' | 'side_by_side') => {
     setDesktopBusy(true);
     setDesktopError('');
+    setDegradationNotice('');
+    setPreflightReusedApp(false);
+    setProjectIdRenamedFrom(null);
+    setPendingConnectActionUrl(null);
+    setCompletedCheckpoints(new Set());
+    setBuilderState(null);
     try {
-      const handle = await desktopDriver.startGuidedSetup({
+      const handle = await effectiveDesktopDriver.startGuidedSetup({
         mode,
         step: progress.lockedProjectId ? 'apis' : 'project',
         targetUrl: progress.lockedProjectId ? stepUrls.enableApis : stepUrls.projectCreate,
         lockedProjectId: progress.lockedProjectId || undefined,
         authUser: progress.accountEmail || undefined,
+        includeChatApi: chatRead,
+        userLocale: intl.locale,
       });
-      setDesktopHandle(handle);
+      if (!closedSessionsRef.current.has(handle.sessionId)) {
+        setDesktopHandle(handle);
+      }
     } catch {
       setDesktopError(tm('google.onboarding.desktop.startFailed'));
     } finally {
@@ -401,7 +530,7 @@ export function GoogleSetupWizard({
   const handleHandoffToExternal = async () => {
     if (desktopHandle) {
       try {
-        await desktopDriver.handoffToUser(desktopHandle.sessionId);
+        await effectiveDesktopDriver.handoffToUser(desktopHandle.sessionId);
       } catch {
         /* Switch UI cleanly even if the native shell already closed the window. */
       }
@@ -409,6 +538,23 @@ export function GoogleSetupWizard({
     }
     setHumanCheckpoint(null);
     setZeroExposureActive(false);
+    setBuilderState(null);
+    setProgress((p) => ({ ...p, entryMode: 'external_stepper', step: 1 }));
+  };
+
+  const handleCancelDesktopAuto = async () => {
+    if (desktopHandle) {
+      try {
+        await effectiveDesktopDriver.closeWindow(desktopHandle.sessionId);
+      } catch {
+        /* Switch UI cleanly even if the native shell already closed the window. */
+      }
+      setDesktopHandle(null);
+    }
+    setHumanCheckpoint(null);
+    setZeroExposureActive(false);
+    setBuilderState(null);
+    setDegradationNotice(tm('google.onboarding.desktop.cancelledNotice'));
     setProgress((p) => ({ ...p, entryMode: 'external_stepper', step: 1 }));
   };
 
@@ -544,7 +690,7 @@ export function GoogleSetupWizard({
   const close = () => {
     ephemeralCredentialsRef.current = null;
     if (desktopHandle) {
-      void desktopDriver.closeWindow(desktopHandle.sessionId).catch(() => {});
+      void effectiveDesktopDriver.closeWindow(desktopHandle.sessionId).catch(() => {});
       setDesktopHandle(null);
     }
     if (progress.step === 5) {
@@ -613,174 +759,68 @@ export function GoogleSetupWizard({
           />
         )}
 
-        {/* Step 1A: P0 Desktop Auto-Setup (WP3 Native Headed Browser Driver Seam) */}
+        {/* Step 1A: P0 Desktop Auto-Setup (WP3 Headed Browser Auto-Builder) */}
         {progress.step === 1 && progress.entryMode === 'desktop_auto' && (
-          <Card data-testid="google-desktop-auto-panel" className="border-brand/40">
-            <CardContent className="space-y-4 py-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Sparkles className="size-4 text-brand" />
-                  <h3 className="text-sm font-semibold text-foreground">
-                    {tm('google.onboarding.mode.desktopAuto.title')}
-                  </h3>
-                </div>
-                {zeroExposureActive && (
-                  <Badge className="gap-1 bg-success/15 text-success" data-testid="zero-exposure-lock-badge">
-                    <ShieldCheck className="size-3" />
-                    {tm('google.onboarding.desktop.zeroExposureActive')}
-                  </Badge>
-                )}
-              </div>
-
-              <p className="text-xs text-muted-foreground">
-                {tm('google.onboarding.desktop.panelHint')}
-              </p>
-
-              {!isDesktop || !desktopDriverAvailable ? (
-                <div
-                  role="status"
-                  data-testid="google-desktop-unavailable-notice"
-                  className="space-y-3 rounded-xl border border-warning/40 bg-warning/10 p-3.5 text-xs"
-                >
-                  <div className="flex items-start gap-2">
-                    <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
-                    <div className="space-y-1">
-                      <p className="font-medium text-foreground">
-                        {!isDesktop
-                          ? tm('google.onboarding.desktop.headlessFallbackTitle')
-                          : tm('google.onboarding.desktop.driverPendingTitle')}
-                      </p>
-                      <p className="text-muted-foreground">
-                        {!isDesktop
-                          ? tm('google.onboarding.desktop.headlessFallbackBody')
-                          : tm('google.onboarding.desktop.driverPendingBody')}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="brand"
-                      onClick={() => setProgress((p) => ({ ...p, entryMode: 'external_stepper', step: 1 }))}
-                    >
-                      <ArrowRightLeft className="size-3.5" />
-                      {tm('google.onboarding.desktop.switchToExternal')}
-                    </Button>
-                    {existingApp.available && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => handleSelectEntry('reuse_existing')}
-                      >
-                        {tm('google.onboarding.reuse.ctaConnectNow')}
-                      </Button>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {humanCheckpoint && (
-                    <div
-                      role="status"
-                      data-testid="google-human-checkpoint-banner"
-                      className="flex items-start gap-2 rounded-xl border border-brand/40 bg-brand/10 p-3 text-xs text-foreground"
-                    >
-                      <Hand className="mt-0.5 size-4 shrink-0 text-brand" />
-                      <div>
-                        <p className="font-medium">
-                          {tm('google.onboarding.desktop.awaitingHumanTitle')}
-                        </p>
-                        <p className="text-muted-foreground">
-                          {tm(`google.onboarding.checkpoint.${
-                            humanCheckpoint === 'google_signin_passkey'
-                              ? 'signin'
-                              : humanCheckpoint === 'policy_checkbox'
-                                ? 'policy'
-                                : 'consent'
-                          }`)}
-                        </p>
-                      </div>
-                    </div>
-                  )}
-
-                  {desktopError && (
-                    <p role="alert" className="text-xs text-destructive">{desktopError}</p>
-                  )}
-
-                  <div className="flex flex-wrap gap-2">
-                    {!desktopHandle ? (
-                      <>
-                        <Button
-                          type="button"
-                          variant="brand"
-                          disabled={desktopBusy}
-                          onClick={() => void handleStartDesktopAuto('assist')}
-                        >
-                          {desktopBusy ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
-                          {tm('google.onboarding.desktop.launchAssist')}
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          disabled={desktopBusy}
-                          onClick={() => void handleStartDesktopAuto('side_by_side')}
-                        >
-                          {tm('google.onboarding.desktop.launchSideBySide')}
-                        </Button>
-                      </>
-                    ) : (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        onClick={() => void handleHandoffToExternal()}
-                      >
-                        <ArrowRightLeft className="size-4" />
-                        {tm('google.onboarding.desktop.handoffToUser')}
-                      </Button>
-                    )}
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      onClick={() => void handleHandoffToExternal()}
-                    >
-                      {tm('google.onboarding.desktop.switchToExternal')}
-                    </Button>
-                  </div>
-                </div>
-              )}
-            </CardContent>
-          </Card>
+          <GoogleDesktopAutoPanel
+            isDesktop={isDesktop}
+            desktopDriverAvailable={desktopDriverAvailable}
+            desktopHandle={desktopHandle}
+            desktopBusy={desktopBusy}
+            builderState={builderState}
+            humanCheckpoint={humanCheckpoint}
+            completedCheckpoints={completedCheckpoints}
+            zeroExposureActive={zeroExposureActive}
+            lockedProjectId={progress.lockedProjectId}
+            projectIdRenamedFrom={projectIdRenamedFrom}
+            desktopError={desktopError}
+            existingAppAvailable={existingApp.available}
+            onStartDesktopAuto={(mode) => void handleStartDesktopAuto(mode)}
+            onHandoffToExternal={() => void handleHandoffToExternal()}
+            onCancelDesktopAuto={() => void handleCancelDesktopAuto()}
+            onSwitchToExternal={() => setProgress((p) => ({ ...p, entryMode: 'external_stepper', step: 1 }))}
+            onReuseExisting={() => handleSelectEntry('reuse_existing')}
+          />
         )}
 
         {/* Step 1B: Track 3 External Browser Stepper + Dynamic Project ID Lock + JSON Dropzone */}
         {progress.step === 1 && progress.entryMode === 'external_stepper' && (
-          <GoogleExternalStepper
-            accountEmail={progress.accountEmail}
-            onAccountEmailChange={(email) => setProgress((p) => ({ ...p, accountEmail: email }))}
-            accountKind={progress.accountKind}
-            onAccountKindChange={(kind) =>
-              setProgress((p) => ({
-                ...p,
-                accountKind: kind,
-                path: kind === 'workspace_internal' ? 'internal' : 'external',
-              }))
-            }
-            lockedProjectId={progress.lockedProjectId}
-            onLockedProjectIdChange={(projectId) => setProgress((p) => ({ ...p, lockedProjectId: projectId }))}
-            testingMode={progress.testing}
-            onTestingModeChange={(testing) => setProgress((p) => ({ ...p, testing }))}
-            homeRedirectUri={redirectUri}
-            requiredScopes={requiredScopes}
-            chatRead={chatRead}
-            onChatReadChange={setChatRead}
-            onSaveChatRead={saveChatRead}
-            busy={busy}
-            onJsonImported={handleJsonImported}
-            onManualConnected={() => go(3)}
-            onSwitchToServiceAccount={() => handleSelectNonOAuthPath('delegation')}
-          />
+          <div className="space-y-3">
+            {degradationNotice && (
+              <div
+                role="status"
+                data-testid="google-degraded-fallback-notice"
+                className="flex items-start gap-2 rounded-xl border border-warning/40 bg-warning/10 p-3 text-xs text-foreground"
+              >
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
+                <span>{degradationNotice}</span>
+              </div>
+            )}
+            <GoogleExternalStepper
+              accountEmail={progress.accountEmail}
+              onAccountEmailChange={(email) => setProgress((p) => ({ ...p, accountEmail: email }))}
+              accountKind={progress.accountKind}
+              onAccountKindChange={(kind) =>
+                setProgress((p) => ({
+                  ...p,
+                  accountKind: kind,
+                  path: kind === 'workspace_internal' ? 'internal' : 'external',
+                }))
+              }
+              lockedProjectId={progress.lockedProjectId}
+              onLockedProjectIdChange={(projectId) => setProgress((p) => ({ ...p, lockedProjectId: projectId }))}
+              testingMode={progress.testing}
+              onTestingModeChange={(testing) => setProgress((p) => ({ ...p, testing }))}
+              homeRedirectUri={redirectUri}
+              requiredScopes={requiredScopes}
+              chatRead={chatRead}
+              onChatReadChange={setChatRead}
+              onSaveChatRead={saveChatRead}
+              busy={busy}
+              onJsonImported={handleJsonImported}
+              onManualConnected={() => go(3)}
+              onSwitchToServiceAccount={() => handleSelectNonOAuthPath('delegation')}
+            />
+          </div>
         )}
 
         {/* Step 1C: Non-OAuth Enterprise Paths (Service Account Delegation / Apps Script Bridge) */}
@@ -819,19 +859,67 @@ export function GoogleSetupWizard({
         {progress.step === 2 && (
           <div className="space-y-4">
             {isOAuth ? (
-              <GoogleConnectCard
-                existingApp={existingApp}
-                connection={connection}
-                revocationLocked={revocationLocked}
-                testingMode={progress.testing}
-                stepUrls={stepUrls}
-                consumeEphemeralCredentials={consumeEphemeralCredentials}
-                onAuthorized={() => {
-                  setConnection((prev) => ({ ...prev, connected: true, status: 'connected' }));
-                  go(3);
-                }}
-                onConfigureApp={() => setProgress((p) => ({ ...p, entryMode: 'external_stepper', step: 1 }))}
-              />
+              <>
+                {preflightReusedApp && (
+                  <div
+                    role="status"
+                    data-testid="google-preflight-reused-banner"
+                    className="flex items-start gap-2 rounded-xl border border-success/40 bg-success/10 p-3 text-xs text-foreground"
+                  >
+                    <Repeat className="mt-0.5 size-4 shrink-0 text-success" />
+                    <span>{tm('google.onboarding.desktop.preflightReusedBanner')}</span>
+                  </div>
+                )}
+
+                {humanCheckpoint === 'oauth_consent' && !connection.connected && (
+                  <div
+                    role="status"
+                    data-testid="google-human-checkpoint-banner"
+                    className="space-y-2 rounded-xl border border-brand/40 bg-brand/10 p-3 text-xs text-foreground"
+                  >
+                    <div className="flex items-start gap-2">
+                      <Hand className="mt-0.5 size-4 shrink-0 text-brand" />
+                      <div>
+                        <p className="font-medium">
+                          {tm('google.onboarding.desktop.awaitingHumanTitle')}
+                        </p>
+                        <p className="text-muted-foreground">
+                          {tm('google.onboarding.checkpoint.consent')}
+                        </p>
+                      </div>
+                    </div>
+                    {pendingConnectActionUrl && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          void openExternalUrl(pendingConnectActionUrl, {
+                            allowedOrigins: [GOOGLE_ACCOUNTS_ORIGIN],
+                          })
+                        }
+                      >
+                        <ExternalLink className="size-3.5" />
+                        {tm('google.onboarding.popupBlocked.openLink')}
+                      </Button>
+                    )}
+                  </div>
+                )}
+
+                <GoogleConnectCard
+                  existingApp={existingApp}
+                  connection={connection}
+                  revocationLocked={revocationLocked}
+                  testingMode={progress.testing}
+                  stepUrls={stepUrls}
+                  consumeEphemeralCredentials={consumeEphemeralCredentials}
+                  onAuthorized={() => {
+                    setConnection((prev) => ({ ...prev, connected: true, status: 'connected' }));
+                    go(3);
+                  }}
+                  onConfigureApp={() => setProgress((p) => ({ ...p, entryMode: 'external_stepper', step: 1 }))}
+                />
+              </>
             ) : (
               <GoogleCredentialPaths
                 initialMode={progress.path === 'bridge' ? 'apps_script' : 'service_account'}
@@ -905,9 +993,14 @@ export function GoogleSetupWizard({
               <Button onClick={() => go(2)}>{t('next')}</Button>
             )}
             {progress.step === 2 && (
-              <Button variant="outline" disabled={busy} onClick={() => void alreadyConnected()}>
-                {t('alreadyConnected')}
-              </Button>
+              <>
+                {isOAuth && connection.connected && (
+                  <Button onClick={() => go(3)}>{t('next')}</Button>
+                )}
+                <Button variant="outline" disabled={busy} onClick={() => void alreadyConnected()}>
+                  {t('alreadyConnected')}
+                </Button>
+              </>
             )}
             {progress.step === 3 && (
               <Button onClick={() => go(4)}>{t('next')}</Button>
