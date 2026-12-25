@@ -19,6 +19,14 @@ on:
         description: Desktop release tag (desktop-vX.Y.Z)
         required: true
         type: string
+      publish_only:
+        description: Resume publication from a completed desktop build run
+        type: boolean
+        default: false
+      source_run_id:
+        description: Source desktop-release run ID for publish-only recovery
+        type: string
+        default: ""
 
 concurrency:
   group: desktop-release-${{ github.event.inputs.tag || github.ref_name }}
@@ -34,6 +42,7 @@ jobs:
 
   build-source:
     needs: delivery-gate
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only == true) }}
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.select.outputs.commit }}
@@ -47,6 +56,7 @@ jobs:
 
   release-draft:
     needs: build-source
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only == true) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -115,6 +125,7 @@ jobs:
 
   build:
     needs: [delivery-gate, build-source, release-draft]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only == true) }}
     permissions:
       contents: write
     strategy:
@@ -381,16 +392,92 @@ jobs:
           overwrite: true
 
   publish:
-    needs: [build, build-source, release-draft]
+    needs: [delivery-gate, build, build-source, release-draft]
+    if: >-
+      ${{ !cancelled() && needs.delivery-gate.result == 'success' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.publish_only == true) ||
+           (needs.build.result == 'success' && needs.build-source.result == 'success' &&
+            needs.release-draft.result == 'success')) }}
     runs-on: ubuntu-22.04
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
-          ref: ${{ needs.build-source.outputs.commit }}
+          ref: ${{ needs.delivery-gate.outputs.commit }}
           persist-credentials: false
+      - name: Verify the source desktop build and recover its receipt
+        id: recovery
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_only == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_REF: ${{ github.ref }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_COMMIT: ${{ needs.delivery-gate.outputs.commit }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$WORKFLOW_REF" == refs/heads/main && "$REF_PROTECTED" == true ]]
+          [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ && "$SOURCE_RUN_ID" != "$GITHUB_RUN_ID" ]]
+          [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          endpoint="$repo/actions/runs/$SOURCE_RUN_ID"
+          workflow_id=$(gh api "$repo/actions/workflows/desktop-release.yml" |
+            jq -er 'select(.path == ".github/workflows/desktop-release.yml") | .id | numbers')
+          source=$(gh api "$endpoint")
+          jq -e --arg run "$SOURCE_RUN_ID" --arg workflow "$workflow_id" --arg repo "$GITHUB_REPOSITORY" \
+            --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" '
+              (.id | tostring) == $run and (.workflow_id | tostring) == $workflow and
+              .path == ".github/workflows/desktop-release.yml" and
+              .repository.full_name == $repo and .head_repository.full_name == $repo and
+              .status == "completed" and
+              ((.event == "workflow_dispatch" and .head_branch == "main") or
+               (.event == "push" and .head_branch == $tag and .head_sha == $commit))
+            ' <<<"$source" >/dev/null
+          source_sha=$(jq -er '.head_sha | strings' <<<"$source")
+          attempt=$(jq -er '.run_attempt | numbers' <<<"$source")
+          [[ "$source_sha" =~ ^[a-f0-9]{40}$ && "$attempt" =~ ^[1-9][0-9]*$ ]]
+          gh api "$repo/compare/$source_sha...$GITHUB_SHA" |
+            jq -e --arg sha "$source_sha" '
+              (.status == "ahead" or .status == "identical") and .merge_base_commit.sha == $sha
+            ' >/dev/null
+          gh api --paginate --slurp "$endpoint/attempts/$attempt/jobs?per_page=100" |
+            jq -e '
+              [.[].jobs[]] as $jobs |
+              ["delivery-gate / validate", "build-source", "release-draft",
+               "build (macos-latest, aarch64-apple-darwin)", "build (macos-latest, x86_64-apple-darwin)",
+               "build (windows-latest, x86_64-pc-windows-msvc)", "build (ubuntu-22.04, x86_64-unknown-linux-gnu)"]
+              as $required |
+              ([$jobs[] | select(.name | startswith("build ("))] | length == 4) and
+              all($required[]; . as $name |
+                [$jobs[] | select(.name == $name)] |
+                length == 1 and .[0].status == "completed" and .[0].conclusion == "success")
+            ' >/dev/null
+          # The run API omits dispatch inputs. The draft marker and receipt bind the executed tag to this run.
+          marker="Desktop release candidate $RELEASE_COMMIT (workflow run $SOURCE_RUN_ID)."
+          id=$(gh api --paginate --slurp "$repo/releases?per_page=100" |
+            jq -er --arg tag "$RELEASE_TAG" --arg marker "$marker" '
+              [ .[][] | select(.tag_name == $tag) ] | select(length == 1) | .[0] |
+              select(.draft == true and .body == $marker) | .id | numbers
+            ')
+          [[ "$id" =~ ^[1-9][0-9]*$ ]]
+          gh api --paginate --slurp "$endpoint/artifacts?per_page=100&name=windows-desktop-receipt" |
+            jq -e --arg run "$SOURCE_RUN_ID" --arg sha "$source_sha" '
+              [ .[].artifacts[] | select(.name == "windows-desktop-receipt") ] |
+              length == 1 and .[0].expired == false and
+              (.[0].workflow_run.id | tostring) == $run and .[0].workflow_run.head_sha == $sha
+            ' >/dev/null
+          gh run download "$SOURCE_RUN_ID" -R "$GITHUB_REPOSITORY" -n windows-desktop-receipt -D verified-windows
+          jq -e --arg id "$id" --arg tag "$RELEASE_TAG" '.release_id == $id and .tag == $tag' \
+            verified-windows/windows-desktop-receipt.json >/dev/null
+          printf 'release_id=%s\nrun_id=%s\n' "$id" "$SOURCE_RUN_ID" >> "$GITHUB_OUTPUT"
+
       - name: Read verified Windows desktop receipt
+        if: "!(github.event_name == 'workflow_dispatch' && inputs.publish_only == true)"
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: windows-desktop-receipt
@@ -404,25 +491,33 @@ jobs:
           fi
           command -v unsquashfs
           command -v dpkg-deb
-          if ! command -v minisign >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq minisign
-          fi
-          command -v minisign
+          minisign_dir=$(mktemp -d "$RUNNER_TEMP/minisign.XXXXXX")
+          archive="$minisign_dir/minisign-0.12-linux.tar.gz"
+          curl --fail --silent --show-error --location \
+            https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' 9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73 "$archive" |
+            sha256sum --check --strict
+          tar -xzf "$archive" -C "$minisign_dir" minisign-linux/x86_64/minisign
+          install -m 0755 "$minisign_dir/minisign-linux/x86_64/minisign" "$minisign_dir/minisign"
+          "$minisign_dir/minisign" -v
+          printf '%s\n' "$minisign_dir" >> "$GITHUB_PATH"
 
       - name: Verify the draft Linux installers and publish the desktop release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-          RELEASE_COMMIT: ${{ needs.build-source.outputs.commit }}
-          RELEASE_ID: ${{ needs.release-draft.outputs.id }}
+          RELEASE_COMMIT: ${{ needs.delivery-gate.outputs.commit }}
+          RELEASE_ID: ${{ steps.recovery.outputs.release_id || needs.release-draft.outputs.id }}
+          DRAFT_RUN_ID: ${{ steps.recovery.outputs.run_id || github.run_id }}
           VERIFY_RELEASE_TAG: *verify_desktop_release_tag
         run: |
           set -euo pipefail
           [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
           [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]]
-          marker="Desktop release candidate $RELEASE_COMMIT (workflow run $GITHUB_RUN_ID)."
+          [[ "$DRAFT_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          marker="Desktop release candidate $RELEASE_COMMIT (workflow run $DRAFT_RUN_ID)."
           endpoint="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
           verify_draft() {
             gh api "$endpoint" | jq -e --arg tag "$RELEASE_TAG" --arg marker "$marker" '
@@ -493,7 +588,7 @@ jobs:
   # latest.json and the updater check would 404 forever. After all platform
   # builds land, republish the merged latest.json under the fixed tag.
   updater-manifest:
-    needs: [publish, build-source]
+    needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
