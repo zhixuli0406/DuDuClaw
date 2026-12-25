@@ -184,8 +184,24 @@ STR06_PREFILTER_RE = re.compile(
     r"(?:TODO\s*\(|practical|feasible|expensive|protection|acceptable|good|skip)",
     re.IGNORECASE,
 )
-COMMENT_PREFIX_RE = re.compile(r"^\s*(?:/\*+|//+|\*+/?|\*/)\s*")
+COMMENT_PREFIX_RE = re.compile(r"^\s*(?:/\*+!?|//+!?|\*+/?|\*/)\s*")
 COMMENT_SUFFIX_RE = re.compile(r"\s*\*+/\s*$")
+
+EXPLICIT_TEST_HELPER_STEMS: frozenset[str] = frozenset(
+    {
+        "tests",
+        "test",
+        "test_support",
+        "test_fixtures",
+        "test_hooks",
+        "test_channel_provider",
+        "test_exec",
+    }
+)
+
+
+class ScanError(RuntimeError):
+    """Fail-closed operational error (missing scan root/dirs or unreadable files)."""
 
 
 @dataclass(frozen=True)
@@ -230,11 +246,10 @@ def is_test_rust_path(rel_path: str) -> bool:
         return True
     stem = path.stem
     return (
-        stem in {"tests", "test", "test_support"}
+        stem in EXPLICIT_TEST_HELPER_STEMS
         or stem.endswith("_tests")
         or stem.endswith("_test")
         or stem.startswith("tests_")
-        or stem.startswith("test_")
     )
 
 
@@ -493,6 +508,72 @@ def mask_cfg_test_items(code_only: str) -> str:
     return "".join(masked)
 
 
+def _is_generic_angle_open(code: str, angle_pos: int, scan_start: int) -> bool:
+    """Return True when ``code[angle_pos] == '<'`` opens a generic/turbofish list.
+
+    Distinguishes generic type arguments and turbofish (``HashMap<K, V>``,
+    ``foo::<A, B>()``) from bare less-than comparisons (``n < 10``) so a
+    comparison inside a ``#[cfg(test)]`` initializer never swallows sibling
+    production fields.
+    """
+    length = len(code)
+    if angle_pos + 1 < length and code[angle_pos + 1] in {"=", "<"}:
+        return False
+
+    # Condition A: attached immediately to an identifier (`Type<`) or turbofish (`::<`).
+    attached_ident = angle_pos > scan_start and (
+        code[angle_pos - 1].isalnum() or code[angle_pos - 1] == "_"
+    )
+    prev_non_ws = angle_pos - 1
+    while prev_non_ws >= scan_start and code[prev_non_ws].isspace():
+        prev_non_ws -= 1
+    is_turbofish = prev_non_ws >= scan_start + 1 and code[prev_non_ws - 1 : prev_non_ws + 1] == "::"
+    if not attached_ident and not is_turbofish:
+        return False
+
+    # Condition B: balanced lookahead confirms a matching `>` before expression/block terminators.
+    depth = 1
+    paren = 0
+    bracket = 0
+    pos = angle_pos + 1
+    while pos < length:
+        ch = code[pos]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            if paren == 0:
+                return False
+            paren -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            if bracket == 0:
+                return False
+            bracket -= 1
+        elif paren == 0 and bracket == 0:
+            if ch in {";", "{", "}"}:
+                return False
+            if ch == ":" and code[pos - 1 : pos + 1] != "::" and code[pos : pos + 2] != "::":
+                # Standalone `:` (e.g. next struct field `other: x > 5`) cannot appear in generics.
+                return False
+            if ch in {"&", "|"} and pos + 1 < length and code[pos + 1] == ch:
+                return False
+            if ch == "<":
+                next_ch = code[pos + 1] if pos + 1 < length else ""
+                if next_ch in {"=", "<"}:
+                    return False
+                depth += 1
+            elif ch == ">":
+                prev_ch = code[pos - 1]
+                next_ch = code[pos + 1] if pos + 1 < length else ""
+                if prev_ch not in {"-", "="} and next_ch != "=":
+                    depth -= 1
+                    if depth == 0:
+                        return True
+        pos += 1
+    return False
+
+
 def _scan_cfg_test_end(code: str, idx: int, kind: str) -> int:
     length = len(code)
     paren_depth = 0
@@ -609,15 +690,15 @@ def _scan_cfg_test_end(code: str, idx: int, kind: str) -> int:
         if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
             if ch == "<":
                 next_ch = code[end + 1] if end + 1 < length else ""
-                if next_ch not in {"=", "<"}:
-                    angle_depth += 1
-                else:
+                if next_ch in {"=", "<"}:
                     end += 1
+                elif _is_generic_angle_open(code, end, idx):
+                    angle_depth += 1
             elif ch == ">":
                 prev_ch = code[end - 1] if end > idx else ""
                 next_ch = code[end + 1] if end + 1 < length else ""
-                if prev_ch not in {"-", "="} and next_ch != "=":
-                    angle_depth = max(0, angle_depth - 1)
+                if prev_ch not in {"-", "="} and next_ch != "=" and angle_depth > 0:
+                    angle_depth -= 1
             elif ch == ";":
                 return end + 1
             elif ch == "," and angle_depth == 0:
@@ -627,10 +708,22 @@ def _scan_cfg_test_end(code: str, idx: int, kind: str) -> int:
     return end
 
 
-def _iter_files_pruned(base_dir: Path, suffix: str | None = None) -> Iterable[Path]:
-    if not base_dir.exists():
-        return
-    for dirpath, dirnames, filenames in os.walk(base_dir):
+def _require_directory(path: Path, description: str) -> None:
+    if not path.is_dir():
+        raise ScanError(f"Required {description} does not exist or is not a directory: {path}")
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise ScanError(f"Failed to traverse scan directory: {exc}") from exc
+
+
+def _iter_files_pruned(
+    base_dir: Path,
+    suffix: str | None = None,
+    description: str = "scan directory",
+) -> Iterable[Path]:
+    _require_directory(base_dir, description)
+    for dirpath, dirnames, filenames in os.walk(base_dir, onerror=_raise_walk_error):
         dirnames[:] = sorted(d for d in dirnames if d not in STR05_SKIP_DIRS)
         current = Path(dirpath)
         for filename in sorted(filenames):
@@ -639,16 +732,31 @@ def _iter_files_pruned(base_dir: Path, suffix: str | None = None) -> Iterable[Pa
             yield current / filename
 
 
-def _iter_rust_files(root: Path, base_dir: Path) -> Iterable[Path]:
-    del root
-    return _iter_files_pruned(base_dir, suffix=".rs")
+def _iter_rust_files(root: Path, base_dir: Path, description: str) -> Iterable[Path]:
+    _require_directory(root, "repository root")
+    return _iter_files_pruned(base_dir, suffix=".rs", description=description)
 
 
-def _read_text_utf8(path: Path) -> str | None:
+def _read_rust_source(path: Path, rel_path: str) -> str:
+    """Read a Rust source file fail-closed; never swallow OSError or invalid UTF-8."""
     try:
         return path.read_text(encoding="utf-8")
-    except (UnicodeDecodeError, OSError):
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ScanError(f"Failed to read Rust source '{rel_path}': {exc}") from exc
+
+
+def _read_public_text_file(path: Path, rel_path: str) -> str | None:
+    """Read a public tree file for STR-05.
+
+    Binary files (non-UTF-8) return ``None``, while filesystem ``OSError``
+    failures raise ``ScanError`` (fail-closed).
+    """
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
         return None
+    except OSError as exc:
+        raise ScanError(f"Failed to read file '{rel_path}': {exc}") from exc
 
 
 # ── Rule STR-01 ─────────────────────────────────────────────────────────────
@@ -822,11 +930,9 @@ def check_str_01_text(source: str, rel_path: str) -> list[Violation]:
 def check_str_01(root: Path) -> list[Violation]:
     """Scan crates/ non-test production Rust code for STR-01 violations."""
     violations: list[Violation] = []
-    for path in _iter_rust_files(root, root / "crates"):
+    for path in _iter_rust_files(root, root / "crates", "STR-01 crates/ directory"):
         rel_path = path.relative_to(root).as_posix()
-        text = _read_text_utf8(path)
-        if text is None:
-            continue
+        text = _read_rust_source(path, rel_path)
         violations.extend(check_str_01_text(text, rel_path))
     return violations
 
@@ -984,13 +1090,11 @@ def check_str_02(root: Path) -> list[Violation]:
     """Scan dept_grants/ and autopilot_* authorization paths for STR-02 violations."""
     violations: list[Violation] = []
     gateway_src = root / "crates/duduclaw-gateway/src"
-    for path in _iter_rust_files(root, gateway_src):
+    for path in _iter_rust_files(root, gateway_src, "STR-02 gateway src directory"):
         rel_path = path.relative_to(root).as_posix()
         if not _is_str02_target(rel_path):
             continue
-        text = _read_text_utf8(path)
-        if text is None:
-            continue
+        text = _read_rust_source(path, rel_path)
         violations.extend(check_str_02_text(text, rel_path))
     return violations
 
@@ -1044,14 +1148,15 @@ def check_str_05_text(text: str, rel_path: str) -> list[Violation]:
 
 def check_str_05(root: Path) -> list[Violation]:
     """Scan crates/, docs/, scripts/, and web/src/ for STR-05 leaks."""
+    _require_directory(root, "repository root")
     violations: list[Violation] = []
     for rel_dir in STR05_SCAN_ROOTS:
         scan_dir = root / rel_dir
-        for path in _iter_files_pruned(scan_dir):
-            text = _read_text_utf8(path)
+        for path in _iter_files_pruned(scan_dir, description=f"STR-05 {rel_dir}/ directory"):
+            rel_path = path.relative_to(root).as_posix()
+            text = _read_public_text_file(path, rel_path)
             if text is None:
                 continue
-            rel_path = path.relative_to(root).as_posix()
             violations.extend(check_str_05_text(text, rel_path))
     return violations
 
@@ -1217,11 +1322,16 @@ def check_str_06(
     current_version: tuple[int, int] | None = None,
 ) -> list[Violation]:
     """Scan Rust comments under crates/ for STR-06 violations."""
+    _require_directory(root, "repository root")
+    _require_directory(root / "crates", "STR-06 crates/ directory")
+
     resolved_version = current_version
     if resolved_version is None:
         try:
             resolved_version = read_workspace_version(root)
-        except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        except OSError as exc:
+            raise ScanError(f"Failed to read Cargo.toml: {exc}") from exc
+        except (ValueError, tomllib.TOMLDecodeError) as exc:
             return [
                 Violation(
                     rule="STR-06",
@@ -1246,11 +1356,9 @@ def check_str_06(
         ]
 
     violations: list[Violation] = []
-    for path in _iter_rust_files(root, root / "crates"):
+    for path in _iter_rust_files(root, root / "crates", "STR-06 crates/ directory"):
         rel_path = path.relative_to(root).as_posix()
-        text = _read_text_utf8(path)
-        if text is None:
-            continue
+        text = _read_rust_source(path, rel_path)
         violations.extend(check_str_06_text(text, rel_path, resolved_version))
     return violations
 
@@ -1264,6 +1372,7 @@ def run_checks(
     current_version: tuple[int, int] | None = None,
 ) -> list[Violation]:
     """Run the selected Second-Time Rule checks against ``root``."""
+    _require_directory(root, "repository root")
     selected = tuple(dict.fromkeys(rules))
     unknown = [rule for rule in selected if rule not in ALL_RULES]
     if unknown:
@@ -1340,7 +1449,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 2
 
-    violations = run_checks(args.root, rules=rules, current_version=current_version)
+    try:
+        violations = run_checks(args.root, rules=rules, current_version=current_version)
+    except ScanError as exc:
+        if args.json:
+            payload = {
+                "rules": list(rules),
+                "error": str(exc),
+                "violation_count": None,
+                "counts_by_rule": {},
+                "violations": [],
+            }
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"Security invariants ERROR: {exc}", file=sys.stderr)
+        return 2
+
     counts = Counter(v.rule for v in violations)
 
     if args.json:

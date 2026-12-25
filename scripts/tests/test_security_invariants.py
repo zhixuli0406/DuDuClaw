@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -247,6 +248,85 @@ class Str01RedirectPolicyGuardTests(unittest.TestCase):
                 with self.subTest(path=rel_path, snippet=snippet):
                     self.assertIn(snippet, prod_code)
 
+    def test_bare_less_than_comparison_in_cfg_test_field_does_not_mask_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_tree(
+                root,
+                {
+                    "crates/duduclaw-gateway/src/cmp_field.rs": (
+                        "pub fn build(n: usize, x: usize) {\n"
+                        "    let _cfg = Config {\n"
+                        "        #[cfg(test)]\n"
+                        "        flag: n < 10,\n"
+                        "        #[cfg(test)]\n"
+                        "        compact: n<10,\n"
+                        "        other: x > 5,\n"
+                        "        prod: reqwest::redirect::Policy::custom(|a| a.follow()),\n"
+                        "    };\n"
+                        "}\n"
+                        "pub struct GenericHolder {\n"
+                        "    #[cfg(test)]\n"
+                        "    map: std::collections::HashMap<String, usize>,\n"
+                        "    #[cfg(test)]\n"
+                        "    turbo: Vec<usize>,\n"
+                        "}\n"
+                        "pub fn after_generic() {\n"
+                        "    let _ = reqwest::redirect::Policy::limited(4);\n"
+                        "}\n"
+                    ),
+                },
+            )
+            violations = guard.check_str_01(root)
+            self.assertEqual(
+                [(v.path, v.line) for v in violations],
+                [
+                    ("crates/duduclaw-gateway/src/cmp_field.rs", 8),
+                    ("crates/duduclaw-gateway/src/cmp_field.rs", 18),
+                ],
+            )
+
+    def test_production_test_runner_module_is_scanned_and_real_file_has_no_false_positives(
+        self,
+    ) -> None:
+        self.assertFalse(guard.is_test_rust_path("crates/duduclaw-fork/src/test_runner.rs"))
+        self.assertFalse(guard.is_test_rust_path("crates/duduclaw-gateway/src/test_client.rs"))
+        for test_path in (
+            "crates/duduclaw-auth/src/test_support.rs",
+            "crates/duduclaw-gateway/src/knowledge/test_fixtures.rs",
+            "crates/duduclaw-gateway/src/responsibility/test_hooks.rs",
+            "crates/duduclaw-gateway/src/test_channel_provider.rs",
+            "crates/duduclaw-gateway/src/test_exec.rs",
+            "crates/duduclaw-cli/src/memory_forget_cmd/tests_gate.rs",
+            "crates/duduclaw-gateway/src/foo_tests.rs",
+            "crates/duduclaw-gateway/src/foo_test.rs",
+            "crates/duduclaw-gateway/tests/integration.rs",
+        ):
+            with self.subTest(path=test_path):
+                self.assertTrue(guard.is_test_rust_path(test_path))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_tree(
+                root,
+                {
+                    "crates/duduclaw-fork/src/test_runner.rs": (
+                        "pub fn run() {\n"
+                        "    let _ = reqwest::redirect::Policy::custom(|a| a.follow());\n"
+                        "}\n"
+                    ),
+                },
+            )
+            violations = guard.check_str_01(root)
+            self.assertEqual(
+                [(v.path, v.line) for v in violations],
+                [("crates/duduclaw-fork/src/test_runner.rs", 2)],
+            )
+
+        real_rel = "crates/duduclaw-fork/src/test_runner.rs"
+        real_text = (ROOT / real_rel).read_text(encoding="utf-8")
+        self.assertEqual(guard.check_str_01_text(real_text, real_rel), [])
+
 
 class Str02OwnerConsistencyGuardTests(unittest.TestCase):
     def test_blocks_direct_created_by_user_id_reads(self) -> None:
@@ -378,6 +458,7 @@ class Str05LocalPathLeakGuardTests(unittest.TestCase):
                         'const P9: &str = "/Users/test/repo";\n'
                     ),
                     "docs/guides/example.md": "Use `/Users/YOU/.duduclaw/keys/sa.json`.\n",
+                    "scripts/ok.py": "VALUE = 1\n",
                     "web/src/i18n/en.json": '{"hint": "/Users/alex/.duduclaw/keys/sa.json"}\n',
                 },
             )
@@ -425,6 +506,10 @@ class Str05LocalPathLeakGuardTests(unittest.TestCase):
             _write_tree(
                 root,
                 {
+                    "crates/duduclaw-core/src/lib.rs": "pub fn ok() {}\n",
+                    "docs/README.md": "# Docs\n",
+                    "scripts/ok.py": "OK = True\n",
+                    "web/src/index.ts": "export const ok = true;\n",
                     "wiki/internal.md": f"{users_prefix}devperson/Project/private\n",
                 },
             )
@@ -563,6 +648,32 @@ class Str06CommentGuardTests(unittest.TestCase):
                 ],
             )
 
+    def test_detects_multiline_inner_doc_comments_with_bang_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_tree(
+                root,
+                {
+                    "Cargo.toml": '[workspace.package]\nversion = "1.89.0"\n',
+                    "crates/duduclaw-gateway/src/inner_doc.rs": (
+                        "//! DNS re-pinning on redirect is not\n"
+                        "//! practical here.\n"
+                        "/*! This fallback offers reasonable\n"
+                        " *  protection against SSRF.\n"
+                        " */\n"
+                        "pub fn f() {}\n"
+                    ),
+                },
+            )
+            violations = guard.check_str_06(root)
+            self.assertEqual(
+                [(v.path, v.line) for v in violations],
+                [
+                    ("crates/duduclaw-gateway/src/inner_doc.rs", 1),
+                    ("crates/duduclaw-gateway/src/inner_doc.rs", 3),
+                ],
+            )
+
 
 class CliBehaviorTests(unittest.TestCase):
     def test_cli_exit_codes_rule_selection_and_json_output(self) -> None:
@@ -577,6 +688,9 @@ class CliBehaviorTests(unittest.TestCase):
                         "    let _ = reqwest::redirect::Policy::limited(5);\n"
                         "}\n"
                     ),
+                    "docs/README.md": "# Docs\n",
+                    "scripts/ok.py": "OK = True\n",
+                    "web/src/index.ts": "export const ok = true;\n",
                 },
             )
 
@@ -603,6 +717,63 @@ class CliBehaviorTests(unittest.TestCase):
                 "crates/duduclaw-gateway/src/web_fetch.rs",
             )
             self.assertEqual(payload["violations"][0]["line"], 2)
+
+    def test_missing_root_and_missing_required_dirs_fail_closed_with_exit_2(self) -> None:
+        missing = Path("/nonexistent-duduclaw-root-xyz-12345")
+        for flag in ("--str-01", "--str-02", "--str-05", "--str-06"):
+            with self.subTest(flag=flag):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    rc = guard.main(["--root", str(missing), flag])
+                self.assertEqual(rc, 2)
+                self.assertIn("ERROR", stderr.getvalue())
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = guard.main(["--root", str(missing), "--str-01", "--json"])
+        self.assertEqual(rc, 2)
+        payload = json.loads(stdout.getvalue())
+        self.assertIn("does not exist", payload["error"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_root = Path(tmp)
+            for flag in ("--str-01", "--str-02", "--str-05", "--str-06"):
+                with self.subTest(empty_root_flag=flag):
+                    stdout = io.StringIO()
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        rc = guard.main(["--root", str(empty_root), flag])
+                    self.assertEqual(rc, 2)
+                    self.assertIn("ERROR", stderr.getvalue())
+
+    def test_unreadable_rust_source_fails_closed_with_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_tree(
+                root,
+                {
+                    "Cargo.toml": '[workspace.package]\nversion = "1.89.0"\n',
+                    "crates/duduclaw-gateway/src/dept_grants/rules.rs": "pub fn ok() {}\n",
+                },
+            )
+            real_read_text = Path.read_text
+
+            def failing_read_text(self: Path, *args: object, **kwargs: object) -> str:
+                if self.name == "rules.rs":
+                    raise PermissionError("simulated EACCES")
+                return real_read_text(self, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", failing_read_text):
+                for flag in ("--str-01", "--str-02", "--str-06"):
+                    with self.subTest(unreadable_flag=flag):
+                        stdout = io.StringIO()
+                        stderr = io.StringIO()
+                        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                            rc = guard.main(["--root", str(root), flag])
+                        self.assertEqual(rc, 2)
+                        self.assertIn("simulated EACCES", stderr.getvalue())
 
 
 if __name__ == "__main__":
