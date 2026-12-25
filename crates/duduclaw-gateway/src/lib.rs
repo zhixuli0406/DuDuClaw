@@ -325,6 +325,7 @@ pub mod autopilot_template;
 pub mod autopilot_window;
 mod autopilot_webhook;
 pub mod cep_matcher;
+pub mod cron_config;
 pub mod cron_scheduler;
 pub mod cron_store;
 pub mod cron_templates;
