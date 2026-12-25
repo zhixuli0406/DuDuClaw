@@ -604,9 +604,9 @@ duduclaw-gateway/google_workspace/native_confirmation.rs::request_confirmation#1
 duduclaw-gateway/google_workspace/native_legacy.rs::confirmed_request#1|model-transport|Model/HTTP transport candidate; retained for sink review|337ce5d2c75ca7f3|transport:request=1,transport:send=1,transport:status=1
 duduclaw-gateway/googlechat.rs::get_scoped_token#1|model-transport|Model/HTTP transport candidate; retained for sink review|c73df8e9c670edcc|publication:write=1,transport:post=1,transport:status=2
 duduclaw-gateway/googlechat.rs::handle_message#1|model-transport|Authenticates the Google Chat request and route before queuing the turn|bc27e9ad4c2b48f4|transport:spawn=1
-duduclaw-gateway/googlechat.rs::post_message_json#1|model-transport|Model/HTTP transport candidate; retained for sink review|158145323ad7e151|transport:post=1,transport:status=2
+duduclaw-gateway/googlechat.rs::post_message_json#1|model-transport|Model/HTTP transport candidate; retained for sink review|5437076188c0973b|transport:post=1,transport:status=2
 duduclaw-gateway/googlechat.rs::replace_placeholder#1|model-transport|Model/HTTP transport candidate; retained for sink review|e1dbdae93b3010bd|transport:post=1
-duduclaw-gateway/googlechat.rs::send_ledger_message#1|model-transport|Reviewed security boundary; classification and source pinned in the 75112 receipts|a846ebb816fc9127|transport:post=1,transport:status=1
+duduclaw-gateway/googlechat.rs::send_ledger_message#1|model-transport|Reviewed security boundary; classification and source pinned in the 75112 receipts|faa3a6099a4346d8|transport:post=1,transport:status=1
 duduclaw-gateway/googlechat.rs::start_googlechat_webhook#1|model-transport|Model/HTTP transport candidate; retained for sink review|f90e16bcce873741|transport:post=1
 duduclaw-gateway/googlechat_agents.rs::router#1|model-transport|Model/HTTP transport candidate; retained for sink review|28471e41633c53c4|transport:post=1
 duduclaw-gateway/googlechat_inbox.rs::discard_pending#1|model-transport|Model/HTTP transport candidate; retained for sink review|aa0a01f4c0d08a6f|transport:execute=1

@@ -25,6 +25,31 @@ mod tests {
         }
         assert!(!crate::google_personal::scopes::permitted("google_chat_send", &["https://www.googleapis.com/auth/chat.bot".into()]));
     }
+    #[test]
+    fn body_declares_chat_markup_syntax_with_and_without_thread() {
+        let plain = parse(&json!({"space": "spaces/A", "text": "*bold*"})).unwrap();
+        assert_eq!(
+            plain.body(),
+            json!({
+                "text": "*bold*",
+                "markupSyntax": crate::googlechat::GOOGLE_CHAT_MARKUP_SYNTAX_CHAT,
+            })
+        );
+        let threaded = parse(&json!({
+            "space": "spaces/A",
+            "text": "*bold*",
+            "thread": "spaces/A/threads/T",
+        }))
+        .unwrap();
+        assert_eq!(
+            threaded.body(),
+            json!({
+                "text": "*bold*",
+                "markupSyntax": crate::googlechat::GOOGLE_CHAT_MARKUP_SYNTAX_CHAT,
+                "thread": {"name": "spaces/A/threads/T"},
+            })
+        );
+    }
 }
 
 pub const GUIDANCE: &str = "請管理員啟用 Google Chat 傳送，並由本人在「我的連線」開放 Chat 傳送權限；每次傳送都需要本人確認。";
@@ -59,7 +84,10 @@ pub(crate) fn parse(args: &Value) -> Result<SendArgs, String> {
 }
 impl SendArgs {
     pub(crate) fn body(&self) -> Value {
-        let mut body = json!({"text": self.text});
+        let mut body = json!({
+            "text": self.text,
+            "markupSyntax": crate::googlechat::GOOGLE_CHAT_MARKUP_SYNTAX_CHAT,
+        });
         if let Some(thread) = &self.thread { body["thread"] = json!({"name":thread}); }
         body
     }
