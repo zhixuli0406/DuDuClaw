@@ -564,6 +564,7 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p 'test_*distributor*.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_delivery.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_workflow_guards.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_verify_pypi_release.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_npm_pack_permissions.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_managed_webhook_release.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_signing.py' -v

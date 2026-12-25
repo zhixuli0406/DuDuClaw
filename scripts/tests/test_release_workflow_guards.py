@@ -238,6 +238,109 @@ class ReleaseWorkflowGuardsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "could not establish"):
             GUARD.npm_registry_status(archive, response, 1)
 
+    def run_npm_readback(self, scenario):
+        script = (ROOT / "npm/scripts/publish.sh").read_text()
+        start = script.index("publish_pkg()")
+        end = script.index("# Step 3: Publish platform packages", start)
+        harness = r"""
+set -euo pipefail
+unset SECONDS
+SECONDS=0
+VERSION=1.89.0
+DRY_RUN=
+DUDUCLAW_RELEASE_ASSET_TAG=v1.89.0
+NPM_DIR="$PWD/npm"
+stage="$PWD/stage"
+mkdir "$stage"
+sleep() {
+  printf 'sleep %s\n' "$1" >> events
+  SECONDS=$((SECONDS + $1))
+}
+python3() {
+  if [[ "$4" != npm-pack ]]; then "$PYTHON" "$@"; fi
+}
+npm() {
+  case "$1" in
+    pack)
+      dir=${5##*/}
+      printf '%s' "$dir" > "$4/package.tgz"
+      ;;
+    publish)
+      dir=${2%/*}
+      dir=${dir##*/}
+      printf 'publish %s\n' "$dir" >> events
+      touch "$dir.published"
+      ;;
+    view)
+      dir=${2%@*}
+      dir=${dir##*/}
+      printf 'view %s\n' "$dir" >> events
+      if [[ "$SCENARIO" == wrong-before && "$dir" == duduclaw ]] ||
+         [[ "$SCENARIO" == wrong-after && "$dir" == linux-x64 && -e "$dir.published" ]]; then
+        echo '"sha512-wrong"'
+      elif [[ "$SCENARIO" == forbidden && "$dir" == linux-x64 && -e "$dir.published" ]]; then
+        echo '{"error":{"code":"E403"}}'
+        return 1
+      elif [[ "$dir" == darwin-arm64 ]] ||
+           [[ -e "$dir.published" && -e "$dir.polled" &&
+              ( "$SCENARIO" != timeout || "$dir" != linux-x64 ) ]]; then
+        "$PYTHON" -c 'import base64,hashlib,json,sys; print(json.dumps("sha512-" + base64.b64encode(hashlib.sha512(sys.argv[1].encode()).digest()).decode()))' "$dir"
+      else
+        if [[ -e "$dir.published" ]]; then touch "$dir.polled"; fi
+        echo '{"error":{"code":"E404"}}'
+        return 1
+      fi
+      ;;
+    *) return 99 ;;
+  esac
+}
+"""
+        result = subprocess.run(
+            ["bash", "-c", harness + script[start:end]], cwd=self.directory,
+            env=dict(os.environ, SCENARIO=scenario, PYTHON=sys.executable,
+                     RELEASE_ASSET_GUARD=str(ROOT / "scripts/release_asset_guards.py")),
+            text=True, capture_output=True, timeout=90,
+        )
+        return result, (self.directory / "events").read_text().splitlines()
+
+    def test_npm_platforms_publish_together_before_wrapper_and_skip_identical(self):
+        result, events = self.run_npm_readback("success")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        platforms = ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"]
+        self.assertEqual(events, [
+            *(f"view {name}" for name in [*platforms, "duduclaw"]),
+            *(f"publish {name}" for name in platforms[1:]),
+            *(f"view {name}" for name in platforms),
+            "sleep 15",
+            *(f"view {name}" for name in platforms[1:]),
+            "publish duduclaw", "view duduclaw", "sleep 15", "view duduclaw",
+        ])
+        self.assertIn("SKIP: @duduclaw/darwin-arm64@1.89.0", result.stdout)
+
+    def test_npm_preflight_mismatch_stops_before_any_publish(self):
+        result, events = self.run_npm_readback("wrong-before")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("differs from the checked tarball", result.stderr)
+        self.assertFalse(any(event.startswith(("publish ", "sleep ")) for event in events))
+
+    def test_npm_platform_timeout_cannot_publish_wrapper(self):
+        result, events = self.run_npm_readback("timeout")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("npm readback timed out for v1.89.0 (unchecked: linux-x64)", result.stderr)
+        self.assertEqual([event for event in events if event.startswith("sleep ")], ["sleep 15"] * 60)
+        self.assertNotIn("publish duduclaw", events)
+
+    def test_npm_readback_mismatch_or_registry_error_stops_before_wrapper(self):
+        for scenario, message in (("wrong-after", "differs from the checked tarball"),
+                                  ("forbidden", "could not establish")):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                self.directory = Path(directory)
+                result, events = self.run_npm_readback(scenario)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("publish duduclaw", events)
+                self.assertFalse(any(event.startswith("sleep ") for event in events))
+
     def test_computer_use_manifest_requires_named_guarded_archives(self):
         image = (ROOT / ".github/workflows/computer-use-image.yml").read_text()
         merge = image.split("  merge:", 1)[1]

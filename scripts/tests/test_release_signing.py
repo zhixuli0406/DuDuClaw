@@ -116,6 +116,36 @@ class ReleaseSigningTests(unittest.TestCase):
         self.assertEqual(self.jobs['pypi-publish']['permissions']['id-token'], 'write')
         self.assertNotIn('id-token', self.workflow['permissions'])
 
+    def test_npm_only_preserves_gate_and_loads_only_the_workflow_script(self):
+        recovery = "github.event_name == 'workflow_dispatch' && inputs.npm_only == true"
+        dispatch = self.workflow['on']['workflow_dispatch']['inputs']['npm_only']
+        self.assertEqual((dispatch['type'], dispatch['default']), ('boolean', 'false'))
+        for job in ('build', 'sign', 'release', 'kb-model-bundles', 'pypi-publish'):
+            self.assertEqual(self.jobs[job]['if'], '${{ !(' + recovery + ') }}')
+        gate = self.jobs['delivery-gate']
+        self.assertNotIn('if', gate)
+        self.assertEqual(gate['with']['tag'], '${{ github.event.inputs.tag || github.ref_name }}')
+        npm = self.jobs['npm-publish']
+        self.assertEqual(npm['needs'], ['release', 'delivery-gate'])
+        self.assertEqual(' '.join(npm['if'].split()),
+                         "${{ !cancelled() && needs.delivery-gate.result == 'success' && "
+                         "((" + recovery + ") || needs.release.result == 'success') }}")
+        checkout = self.action('npm-publish', 'checkout')
+        self.assertEqual(checkout['with']['ref'], '${{ needs.delivery-gate.outputs.commit }}')
+        load = next(step for step in npm['steps'] if step.get('name', '').startswith('Load the npm recovery'))
+        self.assertEqual(load['if'], recovery)
+        self.assertEqual(load['env']['WORKFLOW_SHA'], '${{ github.sha }}')
+        self.assertEqual(load['env']['REF_PROTECTED'], '${{ github.ref_protected }}')
+        self.assertIn('[[ "$WORKFLOW_REF" == refs/heads/main && "$REF_PROTECTED" == true ]]', load['run'])
+        self.assertIn('git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"', load['run'])
+        self.assertEqual([line for line in load['run'].splitlines() if line.startswith('git checkout')],
+                         ['git checkout "$WORKFLOW_SHA" -- npm/scripts/publish.sh'])
+        download = next(step for step in npm['steps'] if step.get('name') == 'Download the published originals for npm')
+        self.assertLess(npm['steps'].index(checkout), npm['steps'].index(load))
+        self.assertLess(npm['steps'].index(load), npm['steps'].index(download))
+        self.assertIn('gh release download "$DUDUCLAW_RELEASE_ASSET_TAG"', download['run'])
+        self.assertNotIn('DUDUCLAW_RELEASE_ASSET_TAG', self.jobs['build']['env'])
+
     def release_archive(self, root, name, version):
         path = root / name
         payload = MARKER.HEADER + version.encode('ascii') + MARKER.SUFFIX
