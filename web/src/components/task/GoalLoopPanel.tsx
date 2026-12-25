@@ -43,7 +43,7 @@ export function PauseReasonChip({ reason }: { reason?: string | null }) {
     ? (reason as PauseReasonToken)
     : 'unknown';
   return (
-    <span className="inline-flex items-center rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+    <span className="inline-flex items-center rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">
       {intl.formatMessage({ id: `goals.pauseReason.${token}` })}
     </span>
   );
@@ -111,12 +111,12 @@ export function CriteriaLedgerView({ ledger }: { ledger: CriteriaLedger }) {
         {intl.formatMessage({ id: 'goals.ledger.summary' }, { n: total, done, blocked })}
       </p>
       {ledger.mode === 'enforce' && (
-        <p className="text-[11px] text-muted-foreground/80">
+        <p className="text-xs text-muted-foreground">
           {intl.formatMessage({ id: 'goals.ledger.enforce' })}
         </p>
       )}
       {ledger.invalid_reports > 0 && (
-        <p className="text-[11px] text-muted-foreground/80">
+        <p className="text-xs text-muted-foreground">
           {intl.formatMessage({ id: 'goals.ledger.invalidReport' })}
         </p>
       )}
@@ -127,12 +127,12 @@ export function CriteriaLedgerView({ ledger }: { ledger: CriteriaLedger }) {
           return (
             <li key={u.id} className="rounded-md border border-border/60 bg-background/50 px-2 py-1.5">
               <div className="flex items-start gap-2">
-                <span className="mt-0.5 shrink-0 rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
+                <span className="mt-0.5 shrink-0 rounded bg-secondary px-1.5 py-0.5 font-mono text-xs font-medium tabular-nums text-foreground">
                   {u.handle}
                 </span>
                 <span className="min-w-0 flex-1 whitespace-pre-wrap text-foreground">{u.text}</span>
                 <span
-                  className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${LEDGER_STATUS_STYLE[status]}`}
+                  className={`shrink-0 rounded-full border px-2 py-0.5 text-xs font-medium ${LEDGER_STATUS_STYLE[status]}`}
                 >
                   {intl.formatMessage({ id: `goals.ledger.status.${status}` })}
                 </span>
@@ -439,7 +439,7 @@ export function GoalRoundTimeline({ task, timeline }: { task: TaskInfo; timeline
                       </p>
                       {n.round.aspects.filter((a) => a.criterion).map((a) => (
                         <div key={a.name} className="flex items-start gap-2">
-                          <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
+                          <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 font-mono text-xs font-medium tabular-nums text-foreground">
                             {a.name}
                           </span>
                           <span

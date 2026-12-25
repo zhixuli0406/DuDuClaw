@@ -130,7 +130,7 @@ export function InboxRow(props: InboxRowProps) {
             </span>
           )}
           {item.channel && (
-            <span className="truncate rounded bg-muted px-1 text-[10px] font-medium">{item.channel}</span>
+            <span className="truncate rounded bg-muted px-1.5 text-xs font-medium">{item.channel}</span>
           )}
           {processed && (
             <span title={labels.processedTooltip} aria-label={labels.processedTooltip} className="inline-flex shrink-0">

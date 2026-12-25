@@ -1055,7 +1055,7 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
 
       {/* Fatigue hint (compact). */}
       {(approvedToday > 0 || batches.length > 0) && (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-surface-border px-3 py-1.5 text-[11px] text-muted-foreground" role="status">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-surface-border px-3 py-1.5 text-xs text-muted-foreground" role="status">
           {approvedToday > 0 && (
             <span className={cn(approvedToday >= FATIGUE_NUDGE_THRESHOLD && 'font-medium text-warning')}>
               {intl.formatMessage({ id: 'approval.fatigue.today' }, { count: approvedToday })}
@@ -1120,7 +1120,7 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
       </div>
       {/* Keyboard shortcuts (j/k/Enter…) are meaningless on touch devices —
           hide the hint below the md breakpoint / on the mobile layout (#8). */}
-      <p className="hidden shrink-0 border-t border-surface-border px-3 py-1.5 text-[11px] text-muted-foreground/70 md:block">
+      <p className="hidden shrink-0 border-t border-surface-border px-3 py-1.5 text-xs text-muted-foreground md:block">
         {t('inbox.keyboardHint')}
       </p>
     </div>

@@ -169,7 +169,7 @@ function GoalSpend({ task }: { task: TaskInfo }) {
   if (!cap) return null;
   const money = (cents: number) => intl.formatNumber(cents / 100, { style: 'currency', currency: 'USD' });
   return (
-    <p className="text-xs text-muted-foreground">
+    <p className="text-xs tabular-nums text-muted-foreground">
       {intl.formatMessage({ id: task.measured_spent_cents == null ? 'goals.cost.unavailable' : 'goals.cost.spent' }, {
         spent: money(task.measured_spent_cents ?? 0), cap: money(cap),
       })}
@@ -216,7 +216,7 @@ function GoalCost({ task, onChanged }: { task: TaskInfo; onChanged: () => void }
               value={newCap}
               disabled={busy}
               onChange={(e) => setNewCap(e.target.value)}
-              className="h-8 w-40 text-xs"
+              className="h-8 w-40 text-xs tabular-nums"
             />
           </div>
           <Button variant="outline" size="sm" disabled={!canRaise || busy} onClick={() => void raiseAndRetry()}>

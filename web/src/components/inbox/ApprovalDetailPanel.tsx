@@ -248,8 +248,8 @@ function ActionGrantSection({ grant, expiresAt, t }: { grant: ActionGrantView; e
             <p className="text-xs">{t('approval.grant.expires')}: <time dateTime={new Date(expiresAt * 1000).toISOString()}>{formatDateTime(expiresAt * 1000, { locale: intl.locale, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' })}</time></p>
           )}
         </div>
-        <p className="text-[11px] text-muted-foreground">
-          {t('approval.grant.digest')} <Mono className="text-[11px]">{grant.digest.slice(0, 16)}</Mono>
+        <p className="text-xs text-muted-foreground">
+          {t('approval.grant.digest')} <Mono className="text-xs tabular-nums">{grant.digest.slice(0, 16)}</Mono>
         </p>
       </div>
     </Section>
@@ -779,7 +779,7 @@ function GenericApprovalView({
             <Row label={t('approval.plan.tools')}>
               <span className="flex flex-wrap justify-end gap-1">
                 {facts.tools.map((tool) => (
-                  <Mono key={tool} className="rounded bg-muted px-1 text-[11px]">
+                  <Mono key={tool} className="rounded bg-muted px-1 text-xs">
                     {tool}
                   </Mono>
                 ))}
@@ -790,7 +790,7 @@ function GenericApprovalView({
             <Row label={t('approval.plan.targets')}>
               <span className="flex flex-col items-end gap-0.5">
                 {facts.targets.map((target) => (
-                  <span key={target} className="max-w-full truncate text-[11px]" title={target}>
+                  <span key={target} className="max-w-full truncate text-xs" title={target}>
                     {target}
                   </span>
                 ))}
@@ -830,7 +830,7 @@ function GenericApprovalView({
                 </Row>
               )}
             </div>
-            <pre className="max-h-64 overflow-auto rounded-lg bg-muted p-2 text-[11px] leading-relaxed text-muted-foreground">
+            <pre className="max-h-64 overflow-auto rounded-lg bg-muted p-2 text-xs leading-relaxed text-muted-foreground">
               {payload}
             </pre>
           </div>
@@ -1241,14 +1241,14 @@ function SkillCreateApprovalView({
             <p className="px-0.5 text-xs text-muted-foreground">{t('inbox.skillCreate.noFindings')}</p>
           )}
           {sr?.sandbox_trial && !sr.sandbox_trial.ran && (
-            <p className="px-0.5 text-[11px] text-muted-foreground/70">{t('inbox.skillCreate.sandboxSkipped')}</p>
+            <p className="px-0.5 text-xs text-muted-foreground">{t('inbox.skillCreate.sandboxSkipped')}</p>
           )}
         </div>
       </Section>
 
       {/* The artifact that installs on approve — reviewed verbatim */}
       <Section title={t('inbox.skillCreate.skillMd')}>
-        <pre className="max-h-72 overflow-auto rounded-lg bg-muted p-2 text-[11px] leading-relaxed text-muted-foreground">
+        <pre className="max-h-72 overflow-auto rounded-lg bg-muted p-2 text-xs leading-relaxed text-muted-foreground">
           {payload.skill_md}
         </pre>
       </Section>

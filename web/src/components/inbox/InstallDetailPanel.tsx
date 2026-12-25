@@ -197,7 +197,7 @@ export function InstallDetailPanel({
             ))}
           </ul>
         )}
-        <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
+        <div className="flex items-center gap-1 text-xs text-muted-foreground">
           <Clock className="size-3 shrink-0" />
           {timeAgo(request.created_at)}
           {request.manager_by && <span className="ml-2">{t('install.request.managerSigned')}</span>}

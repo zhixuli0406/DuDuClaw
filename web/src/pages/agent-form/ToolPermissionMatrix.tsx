@@ -373,12 +373,12 @@ export function ToolPermissionMatrix({
                         <div className="flex items-center gap-1.5">
                           <span className="truncate font-mono text-xs font-medium text-foreground">{tool.name}</span>
                           {changed && (
-                            <Badge variant="secondary" className="shrink-0 px-1 py-0 text-[10px]">
+                            <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-xs">
                               {t('agents.perm.matrix.changed')}
                             </Badge>
                           )}
                         </div>
-                        <p className="truncate text-[11px] text-muted-foreground">{tool.description}</p>
+                        <p className="truncate text-xs text-muted-foreground">{tool.description}</p>
                       </div>
                       <span
                         className="flex justify-center"
