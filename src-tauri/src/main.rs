@@ -9,6 +9,7 @@
 
 mod distributor_brand;
 mod gateway_picker;
+mod google_headed_browser;
 mod lifecycle;
 mod mascot_window;
 mod pet_gen;
@@ -63,6 +64,7 @@ fn main() {
         .init();
 
     let manager = Arc::new(SidecarManager::new());
+    let headed_browser_manager = Arc::new(google_headed_browser::HeadedBrowserManager::new());
 
     tauri::Builder::default()
         // Single instance: a second launch focuses the existing window (§D2.1).
@@ -78,9 +80,14 @@ fn main() {
             None,
         ))
         .manage(manager.clone())
+        .manage(headed_browser_manager.clone())
         .invoke_handler(tauri::generate_handler![
             open_main_window,
             open_external_url,
+            google_headed_browser::google_headed_browser_probe,
+            google_headed_browser::google_headed_browser_launch,
+            google_headed_browser::google_headed_browser_cdp_endpoint,
+            google_headed_browser::google_headed_browser_cleanup,
             pet_gen::pet_list,
             pet_gen::pet_generate,
             pet_gen::pet_active_get,
@@ -175,6 +182,12 @@ fn main() {
         .expect("error while building DuDuClaw desktop")
         .run(move |app, event| {
             if let RunEvent::ExitRequested { .. } = event {
+                // Terminate and securely wipe any isolated headed OAuth browser session.
+                if let Some(browser_mgr) =
+                    app.try_state::<Arc<google_headed_browser::HeadedBrowserManager>>()
+                {
+                    browser_mgr.cleanup_all("app_exit");
+                }
                 // Whether the app owns its gateway decides if quitting may
                 // install a staged update (see `install_pending_on_quit`).
                 let relation = updater::gateway_relation(app);
