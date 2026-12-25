@@ -592,6 +592,11 @@ jobs:
     # Run after publish succeeds even when publish_only skipped upstream build
     # jobs; implicit success() skips a job if any transitive ancestor skipped.
     if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    # Serialize shared desktop-updater and repository Latest pointer mutations
+    # across concurrent releases without blocking per-tag publish jobs.
+    concurrency:
+      group: desktop-updater-shared-pointers
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -603,25 +608,72 @@ jobs:
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$RELEASE_TAG" =~ ^desktop-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          new_version="${RELEASE_TAG#desktop-v}"
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --pattern latest.json --output latest.json
-          jq -e --arg tag "$RELEASE_TAG" --arg prefix "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/" '
-            type == "object" and
-            (.version | type == "string" and length > 0) and
-            ("desktop-v" + .version) == $tag and
-            (.platforms | type == "object" and length > 0) and
-            all(.platforms[];
-              (.url | type == "string" and startswith($prefix) and (length > ($prefix | length)) and (.[($prefix | length):] | test("[/?#\\s]") | not)) and
-              (.signature | type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0)))
+          jq -se --arg tag "$RELEASE_TAG" --arg prefix "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/" '
+            length == 1 and (.[0] |
+              type == "object" and
+              (.version | type == "string" and test("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")) and
+              ("desktop-v" + .version) == $tag and
+              (.platforms | type == "object" and length > 0) and
+              all(.platforms[];
+                (.url | type == "string" and startswith($prefix) and (length > ($prefix | length)) and (.[($prefix | length):] | test("[/?#\\s]") | not)) and
+                (.signature | type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0))))
           ' latest.json >/dev/null
-          if ! gh release view desktop-updater --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+
+          # Distinguish explicit HTTP 404 from API or network errors (fail closed).
+          updater_err=$(mktemp)
+          trap 'rm -f "$updater_err" current-latest.json' EXIT
+          if updater_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/desktop-updater" 2>"$updater_err"); then
+            updater_exists=true
+          elif grep -q 'HTTP 404' "$updater_err"; then
+            updater_exists=false
+            updater_json=""
+          else
+            cat "$updater_err" >&2
+            exit 1
+          fi
+
+          if [[ "$updater_exists" == false ]]; then
             # prerelease so it never becomes the repo's "latest" release (the
             # install scripts resolve core binaries through /releases/latest).
             gh release create desktop-updater --repo "$GITHUB_REPOSITORY" \
               --prerelease --title "Desktop updater manifest" \
               --notes "Moving pointer for the desktop auto-updater. latest.json here always describes the newest desktop release; installers live on the desktop-v* releases."
+          else
+            current_asset_id=$(jq -ser '
+              if length == 1 and (.[0] | type == "object") then
+                [((.[0].assets // [])[]) | select(.name == "latest.json" and .state == "uploaded")] |
+                if length == 0 then ""
+                elif length == 1 then (.[0].id | numbers | tostring)
+                else error("multiple latest.json assets")
+                end
+              else
+                error("invalid desktop-updater release response")
+              end
+            ' <<<"$updater_json")
+            if [[ -n "$current_asset_id" ]]; then
+              [[ "$current_asset_id" =~ ^[0-9]+$ ]]
+              gh api -H 'Accept: application/octet-stream' \
+                "repos/$GITHUB_REPOSITORY/releases/assets/$current_asset_id" > current-latest.json
+              current_version=$(jq -ser '
+                if length == 1 and (.[0] | type == "object" and (.version | type == "string" and test("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))) then
+                  .[0].version
+                else
+                  error("invalid current desktop-updater latest.json")
+                end
+              ' current-latest.json)
+              if jq -ne --arg new "$new_version" --arg cur "$current_version" '
+                ($new | split(".") | map(tonumber)) < ($cur | split(".") | map(tonumber))
+              ' >/dev/null; then
+                echo "Preserving newer desktop-updater manifest v$current_version over delayed v$new_version."
+                exit 0
+              fi
+            fi
           fi
+
           gh release upload desktop-updater latest.json --repo "$GITHUB_REPOSITORY" --clobber
 
       # A desktop-v* release publishes minutes AFTER its paired CLI v* release,
@@ -629,7 +681,7 @@ jobs:
       # an installer-only release and every deployed gateway's update check
       # mis-parses the tag (2026-07-29 field report: "vdesktop-v1.46.2" shown
       # as latest and wrongly reported up-to-date). Hand "Latest" back to the
-      # CLI release; if it doesn't exist yet, just unmark this one.
+      # highest published CLI release only if this desktop release holds Latest.
       - name: Restore the CLI release as the repo's "Latest"
         shell: bash
         env:
@@ -637,10 +689,47 @@ jobs:
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          CLI_TAG="${RELEASE_TAG#desktop-}"
-          if gh release view "$CLI_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$CLI_TAG" --repo "$GITHUB_REPOSITORY" --latest
+          [[ "$RELEASE_TAG" =~ ^desktop-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          latest_err=$(mktemp)
+          trap 'rm -f "$latest_err"' EXIT
+          if latest_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>"$latest_err"); then
+            current_latest_tag=$(jq -ser '
+              if length == 1 and (.[0] | type == "object" and (.tag_name | type == "string" and length > 0)) then
+                .[0].tag_name
+              else
+                error("invalid /releases/latest response")
+              end
+            ' <<<"$latest_json")
+          elif grep -q 'HTTP 404' "$latest_err"; then
+            echo "No repository Latest release is set; leaving Latest unchanged."
+            exit 0
+          else
+            cat "$latest_err" >&2
+            exit 1
+          fi
+
+          if [[ "$current_latest_tag" != "$RELEASE_TAG" ]]; then
+            echo "Repository Latest is $current_latest_tag (not $RELEASE_TAG); preserving current Latest."
+            exit 0
+          fi
+
+          releases_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          target_cli_tag=$(jq -ser '
+            if length == 1 and (.[0] | type == "array") then
+              [
+                (.[0] | add // [])[] |
+                select(.draft == false and .prerelease == false and
+                       (.tag_name | type == "string" and test("^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))) |
+                {tag: .tag_name, ver: (.tag_name | ltrimstr("v") | split(".") | map(tonumber))}
+              ] |
+              if length == 0 then "" else (max_by(.ver).tag) end
+            else
+              error("invalid /releases response")
+            end
+          ' <<<"$releases_json")
+
+          if [[ -n "$target_cli_tag" ]]; then
+            gh release edit "$target_cli_tag" --repo "$GITHUB_REPOSITORY" --latest
           else
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --latest=false
           fi
