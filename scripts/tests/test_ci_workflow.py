@@ -652,6 +652,147 @@ export -f gh
                         if method == "POST":
                             self.assertEqual(output.read_text(), "id=42\n")
 
+    def test_desktop_publish_pins_minisign_before_extracting_it(self):
+        text = (ROOT / ".github/workflows/desktop-release.yml").read_text()
+        self.assertNotRegex(text, r"apt(?:-get)?[^\n]*install[^\n]*\bminisign\b")
+        workflow = yaml.load(text, Loader=yaml.BaseLoader)
+        steps = workflow["jobs"]["publish"]["steps"]
+        prepare = next(step["run"] for step in steps if step.get("name") == "Prepare Linux installer readers")
+        checks = (
+            "https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz",
+            '9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73 "$archive"',
+            "sha256sum --check --strict", 'tar -xzf "$archive"', "x86_64/minisign", '"$GITHUB_PATH"',
+        )
+        offsets = [prepare.index(check) for check in checks]
+        self.assertEqual(offsets, sorted(offsets))
+
+    def test_desktop_publish_recovery_preserves_the_normal_job_graph(self):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/desktop-release.yml").read_text(), Loader=yaml.BaseLoader
+        )
+        inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual((inputs["publish_only"]["type"], inputs["publish_only"]["default"]), ("boolean", "false"))
+        self.assertEqual((inputs["source_run_id"]["type"], inputs["source_run_id"]["default"]), ("string", ""))
+        jobs = workflow["jobs"]
+        recovery = "github.event_name == 'workflow_dispatch' && inputs.publish_only == true"
+        self.assertNotIn("if", jobs["delivery-gate"])
+        for name in ("build-source", "release-draft", "build"):
+            self.assertEqual(jobs[name]["if"], "${{ !(" + recovery + ") }}")
+        publish = jobs["publish"]
+        self.assertEqual(set(publish["needs"]), {"delivery-gate", "build", "build-source", "release-draft"})
+        self.assertIn("!cancelled() && needs.delivery-gate.result == 'success'", publish["if"])
+        self.assertIn("((" + recovery + ") ||", publish["if"])
+        for dependency in ("build", "build-source", "release-draft"):
+            self.assertIn(f"needs.{dependency}.result == 'success'", publish["if"])
+        self.assertEqual(publish["permissions"], {"actions": "read", "contents": "write"})
+        steps = publish["steps"]
+        normal_receipt = next(step for step in steps if step.get("name") == "Read verified Windows desktop receipt")
+        self.assertEqual(normal_receipt["if"], "!(" + recovery + ")")
+        self.assertEqual(normal_receipt["with"], {"name": "windows-desktop-receipt", "path": "verified-windows"})
+        self.assertEqual(next(step for step in steps if step.get("id") == "recovery")["if"], recovery)
+        final = steps[-1]
+        self.assertNotIn("if", final)
+        self.assertIn("steps.recovery.outputs.release_id || needs.release-draft.outputs.id", final["env"]["RELEASE_ID"])
+        self.assertIn("steps.recovery.outputs.run_id || github.run_id", final["env"]["DRAFT_RUN_ID"])
+        self.assertIn("workflow run $DRAFT_RUN_ID", final["run"])
+        self.assertEqual(jobs["updater-manifest"]["needs"], "publish")
+
+    def test_desktop_publish_recovery_rejects_untrusted_source_runs(self):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/desktop-release.yml").read_text(), Loader=yaml.BaseLoader
+        )
+        jobs = workflow["jobs"]
+        step = next(step for step in jobs["publish"]["steps"] if step.get("id") == "recovery")
+        tag = "desktop-v1.89.0"
+        commit, source_sha, current_sha = "a" * 40, "b" * 40, "c" * 40
+        root = "repos/owner/repo"
+        run = f"{root}/actions/runs/123"
+        source = dict(id=123, workflow_id=42, path=".github/workflows/desktop-release.yml",
+                      repository={"full_name": "owner/repo"}, head_repository={"full_name": "owner/repo"},
+                      event="workflow_dispatch", head_branch="main", head_sha=source_sha,
+                      status="completed", run_attempt=2)
+        job_names = ["delivery-gate / validate", "build-source", "release-draft"] + [
+            f"build ({entry['os']}, {entry['target']})"
+            for entry in jobs["build"]["strategy"]["matrix"]["include"]
+        ]
+        successful = [dict(name=name, status="completed", conclusion="success") for name in job_names]
+        release = dict(id=456, tag_name=tag, draft=True,
+                       body=f"Desktop release candidate {commit} (workflow run 123).")
+        artifact = dict(name="windows-desktop-receipt", expired=False, workflow_run=dict(id=123, head_sha=source_sha))
+        ancestry = f"{root}/compare/{source_sha}...{current_sha}"
+        jobs_path = f"{run}/attempts/2/jobs?per_page=100"
+        releases = f"{root}/releases?per_page=100"
+        artifacts = f"{run}/artifacts?per_page=100&name=windows-desktop-receipt"
+        routes = {
+            f"{root}/actions/workflows/desktop-release.yml": dict(id=42, path=source["path"]),
+            run: source,
+            ancestry: {"status": "ahead", "merge_base_commit": {"sha": source_sha}},
+            jobs_path: [{"jobs": successful[:3]}, {"jobs": successful[3:]}],
+            releases: [[release]],
+            artifacts: [{"artifacts": [artifact]}],
+        }
+        receipt = dict(release_id="456", tag=tag)
+        mock = r"""
+gh() {
+  printf '%s\n' "$*" >> "$TRACE"
+  case "$1" in
+    api) jq -ec --arg route "${!#}" '.[$route]' <<<"$API_RESPONSES" ;;
+    run)
+      [[ "$*" == "run download 123 -R owner/repo -n windows-desktop-receipt -D verified-windows" ]]
+      mkdir verified-windows
+      printf '%s\n' "$RECEIPT" > verified-windows/windows-desktop-receipt.json
+      ;;
+    *) return 99 ;;
+  esac
+}
+"""
+        for name, env_changes, api_changes, receipt_data, expected in (
+            ("dispatch", {}, {}, receipt, True),
+            ("tag push", {}, {run: dict(source, event="push", head_branch=tag, head_sha=commit),
+                              f"{root}/compare/{commit}...{current_sha}":
+                                  {"status": "ahead", "merge_base_commit": {"sha": commit}},
+                              artifacts: [{"artifacts": [dict(artifact, workflow_run=dict(id=123, head_sha=commit))]}]},
+             receipt, True),
+            ("unprotected", {"REF_PROTECTED": "false"}, {}, receipt, False),
+            ("wrong ref", {"WORKFLOW_REF": "refs/tags/" + tag}, {}, receipt, False),
+            ("wrong event", {"GITHUB_EVENT_NAME": "push"}, {}, receipt, False),
+            ("missing tag", {"RELEASE_TAG": ""}, {}, receipt, False),
+            ("invalid run", {"SOURCE_RUN_ID": "../123"}, {}, receipt, False),
+            ("wrong workflow", {}, {run: dict(source, workflow_id=99)}, receipt, False),
+            ("fork", {}, {run: dict(source, head_repository={"full_name": "other/repo"})}, receipt, False),
+            ("running", {}, {run: dict(source, status="in_progress")}, receipt, False),
+            ("wrong source branch", {}, {run: dict(source, head_branch="feature")}, receipt, False),
+            ("wrong pushed tag", {}, {run: dict(source, event="push", head_branch="desktop-v1.88.0")}, receipt, False),
+            ("untrusted commit", {}, {ancestry: dict(routes[ancestry], status="diverged")}, receipt, False),
+            ("missing build", {}, {jobs_path: [{"jobs": successful[:-1]}]}, receipt, False),
+            ("failed build", {}, {jobs_path: [{"jobs": successful[:-1] +
+                                               [dict(successful[-1], conclusion="failure")]}]}, receipt, False),
+            ("duplicate job", {}, {jobs_path: [{"jobs": successful + successful[:1]}]}, receipt, False),
+            ("wrong marker", {}, {releases: [[dict(release, body="another run")]]}, receipt, False),
+            ("published", {}, {releases: [[dict(release, draft=False)]]}, receipt, False),
+            ("duplicate tag", {}, {releases: [[release, release]]}, receipt, False),
+            ("expired artifact", {}, {artifacts: [{"artifacts": [dict(artifact, expired=True)]}]}, receipt, False),
+            ("wrong receipt tag", {}, {}, dict(receipt, tag="desktop-v1.88.0"), False),
+            ("wrong receipt release", {}, {}, dict(receipt, release_id="789"), False),
+        ):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "output"
+                trace = Path(directory) / "trace"
+                env = dict(os.environ, GITHUB_REPOSITORY="owner/repo", GITHUB_EVENT_NAME="workflow_dispatch",
+                           WORKFLOW_REF="refs/heads/main", REF_PROTECTED="true", GITHUB_RUN_ID="999",
+                           RELEASE_TAG=tag, RELEASE_COMMIT=commit, SOURCE_RUN_ID="123",
+                           GITHUB_SHA=current_sha, GITHUB_OUTPUT=str(output), TRACE=str(trace),
+                           API_RESPONSES=json.dumps(routes | api_changes), RECEIPT=json.dumps(receipt_data))
+                env.update(env_changes)
+                result = subprocess.run(["bash", "-c", mock + step["run"]], cwd=directory,
+                                        env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
+                self.assertEqual(output.exists(), expected)
+                if expected:
+                    self.assertEqual(output.read_text(), "release_id=456\nrun_id=123\n")
+                elif name not in {"wrong receipt tag", "wrong receipt release"} and trace.exists():
+                    self.assertNotIn("run download", trace.read_text())
+
     def test_release_toolchain_pin_is_desktop_only(self):
         workflows = {
             name: yaml.load((ROOT / f".github/workflows/{name}.yml").read_text(),
