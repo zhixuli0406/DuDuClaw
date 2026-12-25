@@ -555,7 +555,9 @@ async fn complete_pending_exchange(
         .map_err(|_| CallbackFailure::Google("other"))?;
     let enc_refresh =
         encrypt_strict(home, refresh_plain).map_err(|_| CallbackFailure::Google("other"))?;
-    let granted_scopes = tokens.granted_scopes.unwrap_or(pending.requested_scopes);
+    let granted_scopes = tokens
+        .granted_scopes
+        .unwrap_or_else(|| pending.requested_scopes.clone());
     let account_id = format!("sub:{}", info.sub);
     let now = chrono::Utc::now().to_rfc3339();
 

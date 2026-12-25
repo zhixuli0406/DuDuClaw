@@ -231,7 +231,6 @@ pub struct BrowserSpawnSpec {
     pub initial_url: String,
     pub cdp_port: u16,
     pub profile_dir: PathBuf,
-    pub download_dir: PathBuf,
 }
 
 /// Running browser process handle returned by `BrowserProcessLauncher::spawn_browser`.
@@ -436,7 +435,6 @@ impl HeadedBrowserManager {
             initial_url: validated_url.as_str().to_string(),
             cdp_port,
             profile_dir,
-            download_dir: download_dir.clone(),
         };
 
         let mut spawned = match self.launcher.spawn_browser(&spec) {
@@ -731,6 +729,7 @@ pub fn is_valid_gcp_project_id(value: &str) -> bool {
 }
 
 /// Safely construct a parameterized `console.cloud.google.com` URL enforcing `hl=en`.
+#[cfg(test)]
 pub fn build_gcp_console_url(
     path: &str,
     project_id: Option<&str>,
