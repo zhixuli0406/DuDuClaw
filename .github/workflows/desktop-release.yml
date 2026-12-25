@@ -59,24 +59,56 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
           RELEASE_COMMIT: ${{ needs.build-source.outputs.commit }}
+          VERIFY_RELEASE_TAG: &verify_desktop_release_tag |
+            fail() { printf '::error::%s\n' "$1" >&2; exit 1; }
+            repo="repos/$GITHUB_REPOSITORY"
+            ref="refs/tags/$RELEASE_TAG"
+            ref_json=$(gh api "$repo/git/ref/tags/$RELEASE_TAG") || fail "GET /git/ref/tags/$RELEASE_TAG failed"
+            object=$(jq -ce --arg ref "$ref" 'select(.ref == $ref) | .object' <<<"$ref_json") ||
+              fail "GET /git/ref/tags/$RELEASE_TAG returned an invalid ref"
+            for ((depth = 0; depth < 16; depth++)); do
+              sha=$(jq -er '.sha | select(type == "string" and length == 40 and test("^[a-f0-9]{40}$"))' <<<"$object") ||
+                fail "Invalid Git object SHA for $ref"
+              case "$(jq -r '.type' <<<"$object")" in
+                commit)
+                  [[ "$sha" == "$RELEASE_COMMIT" ]] || fail "$ref does not resolve to the signed release commit"
+                  exit 0
+                  ;;
+                tag)
+                  tag_json=$(gh api "$repo/git/tags/$sha") || fail "GET /git/tags/$sha failed"
+                  object=$(jq -ce --arg sha "$sha" 'select(.sha == $sha) | .object' <<<"$tag_json") ||
+                    fail "GET /git/tags/$sha returned an invalid tag object"
+                  ;;
+                *) fail "Unexpected Git object type for $ref" ;;
+              esac
+            done
+            fail "Too many annotated tags for $ref"
         run: |
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
           marker="Desktop release candidate $RELEASE_COMMIT (workflow run $GITHUB_RUN_ID)."
-          matches=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
-            jq -c --arg tag "$RELEASE_TAG" 'add // [] | map(select(.tag_name == $tag))')
+          releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100") || {
+            echo '::error::GET /releases failed' >&2
+            exit 1
+          }
+          matches=$(jq -c --arg tag "$RELEASE_TAG" 'add // [] | map(select(.tag_name == $tag))' <<<"$releases")
+          # Resolve the existing tag independently of GitHub's release target metadata.
+          bash -euo pipefail -c "$VERIFY_RELEASE_TAG"
           case "$(jq 'length' <<<"$matches")" in
             0)
               draft=$(gh api "repos/$GITHUB_REPOSITORY/releases" --method POST \
-                -f tag_name="$RELEASE_TAG" -f target_commitish="$RELEASE_COMMIT" \
-                -f name="DuDuClaw Desktop $RELEASE_TAG" -f body="$marker" -F draft=true)
+                -f tag_name="$RELEASE_TAG" \
+                -f name="DuDuClaw Desktop $RELEASE_TAG" -f body="$marker" -F draft=true) || {
+                echo '::error::POST /releases failed' >&2
+                exit 1
+              }
               ;;
             1) draft=$(jq -c '.[0]' <<<"$matches") ;;
             *) exit 1 ;;
           esac
-          id=$(jq -er --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" --arg marker "$marker" '
-            select(.draft == true and .tag_name == $tag and .target_commitish == $commit and .body == $marker) | .id
+          id=$(jq -er --arg tag "$RELEASE_TAG" --arg marker "$marker" '
+            select(.draft == true and .tag_name == $tag and .body == $marker) | .id
           ' <<<"$draft")
           [[ "$id" =~ ^[0-9]+$ ]]
           echo "id=$id" >> "$GITHUB_OUTPUT"
@@ -384,6 +416,7 @@ jobs:
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
           RELEASE_COMMIT: ${{ needs.build-source.outputs.commit }}
           RELEASE_ID: ${{ needs.release-draft.outputs.id }}
+          VERIFY_RELEASE_TAG: *verify_desktop_release_tag
         run: |
           set -euo pipefail
           [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
@@ -392,8 +425,8 @@ jobs:
           marker="Desktop release candidate $RELEASE_COMMIT (workflow run $GITHUB_RUN_ID)."
           endpoint="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
           verify_draft() {
-            gh api "$endpoint" | jq -e --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" --arg marker "$marker" '
-              .draft and .tag_name == $tag and .target_commitish == $commit and .body == $marker
+            gh api "$endpoint" | jq -e --arg tag "$RELEASE_TAG" --arg marker "$marker" '
+              .draft == true and .tag_name == $tag and .body == $marker
             ' > /dev/null
           }
           inventory() {
@@ -450,14 +483,7 @@ jobs:
           python3 -I -B scripts/verify-linux-desktop-notices.py --deb "$tmp/desktop.deb" --appimage "$tmp/desktop.AppImage"
           [[ "$(inventory)" == "$before" ]]
           verify_draft
-          # The release delivery gate already validated the signed tag. Recheck
-          # that the current tag still resolves to the checkout before publishing.
-          refs=$(git ls-remote origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")
-          resolved=$(awk -v ref="refs/tags/$RELEASE_TAG" '
-            $2 == ref { tag=$1 } $2 == ref "^{}" { peeled=$1 }
-            END { print (peeled ? peeled : tag) }
-          ' <<<"$refs")
-          [[ "$resolved" == "$RELEASE_COMMIT" ]]
+          bash -euo pipefail -c "$VERIFY_RELEASE_TAG"
           gh api "$endpoint" --method PATCH -F draft=false -f make_latest=false |
             jq -e --arg tag "$RELEASE_TAG" '.draft == false and .tag_name == $tag' >/dev/null
 
