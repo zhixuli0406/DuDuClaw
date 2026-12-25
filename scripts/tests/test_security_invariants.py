@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -286,23 +287,31 @@ class Str01RedirectPolicyGuardTests(unittest.TestCase):
                 ],
             )
 
-    def test_production_test_runner_module_is_scanned_and_real_file_has_no_false_positives(
+    def test_production_test_named_modules_are_scanned_and_no_prod_file_is_skipped(
         self,
     ) -> None:
-        self.assertFalse(guard.is_test_rust_path("crates/duduclaw-fork/src/test_runner.rs"))
-        self.assertFalse(guard.is_test_rust_path("crates/duduclaw-gateway/src/test_client.rs"))
+        for prod_path in (
+            "crates/duduclaw-fork/src/test_runner.rs",
+            "crates/duduclaw-gateway/src/handlers/channels_test.rs",
+            "crates/duduclaw-gateway/src/responsibility/test_hooks.rs",
+            "crates/duduclaw-gateway/src/test_client.rs",
+            "crates/duduclaw-gateway/src/rpc_test.rs",
+        ):
+            with self.subTest(prod_path=prod_path):
+                self.assertFalse(guard.is_test_rust_path(prod_path))
+
         for test_path in (
             "crates/duduclaw-auth/src/test_support.rs",
             "crates/duduclaw-gateway/src/knowledge/test_fixtures.rs",
-            "crates/duduclaw-gateway/src/responsibility/test_hooks.rs",
             "crates/duduclaw-gateway/src/test_channel_provider.rs",
             "crates/duduclaw-gateway/src/test_exec.rs",
             "crates/duduclaw-cli/src/memory_forget_cmd/tests_gate.rs",
             "crates/duduclaw-gateway/src/foo_tests.rs",
-            "crates/duduclaw-gateway/src/foo_test.rs",
             "crates/duduclaw-gateway/tests/integration.rs",
+            "crates/duduclaw-gateway/benches/perf.rs",
+            "crates/duduclaw-cli/examples/demo.rs",
         ):
-            with self.subTest(path=test_path):
+            with self.subTest(test_path=test_path):
                 self.assertTrue(guard.is_test_rust_path(test_path))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -315,17 +324,88 @@ class Str01RedirectPolicyGuardTests(unittest.TestCase):
                         "    let _ = reqwest::redirect::Policy::custom(|a| a.follow());\n"
                         "}\n"
                     ),
+                    "crates/duduclaw-gateway/src/handlers/channels_test.rs": (
+                        "pub fn handle_channels_test() {\n"
+                        "    let _ = reqwest::redirect::Policy::custom(|a| a.follow());\n"
+                        "}\n"
+                    ),
+                    "crates/duduclaw-gateway/src/responsibility/test_hooks.rs": (
+                        "#[cfg(not(test))]\n"
+                        "pub fn prod_hook() {\n"
+                        "    let _ = reqwest::redirect::Policy::limited(5);\n"
+                        "}\n"
+                        "#[cfg(test)]\n"
+                        "mod imp {\n"
+                        "    pub fn test_only() {\n"
+                        "        let _ = reqwest::redirect::Policy::custom(|a| a.stop());\n"
+                        "    }\n"
+                        "}\n"
+                    ),
                 },
             )
             violations = guard.check_str_01(root)
             self.assertEqual(
                 [(v.path, v.line) for v in violations],
-                [("crates/duduclaw-fork/src/test_runner.rs", 2)],
+                [
+                    ("crates/duduclaw-fork/src/test_runner.rs", 2),
+                    ("crates/duduclaw-gateway/src/handlers/channels_test.rs", 2),
+                    ("crates/duduclaw-gateway/src/responsibility/test_hooks.rs", 3),
+                ],
             )
 
-        real_rel = "crates/duduclaw-fork/src/test_runner.rs"
-        real_text = (ROOT / real_rel).read_text(encoding="utf-8")
-        self.assertEqual(guard.check_str_01_text(real_text, real_rel), [])
+        for real_rel in (
+            "crates/duduclaw-fork/src/test_runner.rs",
+            "crates/duduclaw-gateway/src/handlers/channels_test.rs",
+            "crates/duduclaw-gateway/src/responsibility/test_hooks.rs",
+        ):
+            real_text = (ROOT / real_rel).read_text(encoding="utf-8")
+            with self.subTest(real_rel=real_rel):
+                self.assertEqual(guard.check_str_01_text(real_text, real_rel), [])
+                self.assertEqual(guard.check_str_02_text(real_text, real_rel), [])
+
+        # Repository-wide invariant: no non-cfg(test) production module in crates/
+        # may be skipped by is_test_rust_path.
+        all_rs = {
+            p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8")
+            for p in sorted((ROOT / "crates").rglob("*.rs"))
+        }
+        mod_decl_re = re.compile(
+            r"(?:^|\n)((?:[ \t]*#\[[^\]]+\][ \t]*\n)*)[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*;"
+        )
+        path_attr_re = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
+        leaked_prod_modules: list[tuple[str, str]] = []
+        for parent_rel, text in all_rs.items():
+            if guard.is_test_rust_path(parent_rel):
+                continue
+            code_only, _ = guard.parse_rust_source(text)
+            prod_parent = guard.mask_cfg_test_items(code_only)
+            parent_dir = Path(parent_rel).parent
+            parent_stem = Path(parent_rel).stem
+            for match in mod_decl_re.finditer(text):
+                attrs = match.group(1)
+                mod_name = match.group(2)
+                if re.search(r"\btest\b|test-support", attrs):
+                    continue
+                if not prod_parent[match.start() : match.end()].strip():
+                    continue
+                candidates = []
+                path_match = path_attr_re.search(attrs)
+                if path_match:
+                    candidates.append(parent_dir / path_match.group(1))
+                    candidates.append(parent_dir / parent_stem / path_match.group(1))
+                candidates.extend(
+                    [
+                        parent_dir / f"{mod_name}.rs",
+                        parent_dir / mod_name / "mod.rs",
+                        parent_dir / parent_stem / f"{mod_name}.rs",
+                        parent_dir / parent_stem / mod_name / "mod.rs",
+                    ]
+                )
+                for candidate in candidates:
+                    cand_rel = candidate.as_posix()
+                    if cand_rel in all_rs and guard.is_test_rust_path(cand_rel):
+                        leaked_prod_modules.append((cand_rel, parent_rel))
+        self.assertEqual(leaked_prod_modules, [])
 
 
 class Str02OwnerConsistencyGuardTests(unittest.TestCase):

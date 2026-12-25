@@ -190,14 +190,13 @@ COMMENT_SUFFIX_RE = re.compile(r"\s*\*+/\s*$")
 EXPLICIT_TEST_HELPER_STEMS: frozenset[str] = frozenset(
     {
         "tests",
-        "test",
         "test_support",
         "test_fixtures",
-        "test_hooks",
         "test_channel_provider",
         "test_exec",
     }
 )
+CARGO_NON_PROD_SUBDIRS: frozenset[str] = frozenset({"tests", "benches", "examples"})
 
 
 class ScanError(RuntimeError):
@@ -240,15 +239,23 @@ def _snippet_at(lines: Sequence[str], line_no: int) -> str:
 
 
 def is_test_rust_path(rel_path: str) -> bool:
-    """Return True when a repository-relative Rust path is test-only."""
+    """Return True when a repository-relative Rust path is test-only.
+
+    Avoids broad singular ``test_*`` / ``*_test`` filename matching so real
+    production modules such as ``test_runner.rs``, ``channels_test.rs``, and
+    ``test_hooks.rs`` are always scanned (with inline ``#[cfg(test)]`` items
+    stripped by ``mask_cfg_test_items``).
+    """
     path = Path(rel_path)
-    if "tests" in path.parts:
+    parts = path.parts
+    if len(parts) >= 3 and parts[0] == "crates" and parts[2] in CARGO_NON_PROD_SUBDIRS:
+        return True
+    if "tests" in parts:
         return True
     stem = path.stem
     return (
         stem in EXPLICIT_TEST_HELPER_STEMS
         or stem.endswith("_tests")
-        or stem.endswith("_test")
         or stem.startswith("tests_")
     )
 
