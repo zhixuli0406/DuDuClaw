@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::dept_grants::{DeptGrantView, GrantAction, GrantGroup, record_grant_use};
-use crate::dept_grants::rules::{department_notify_destinations, validate_department_rule};
+use crate::dept_grants::rules::{
+    department_notify_destinations, validate_department_rule, validate_department_rule_update,
+};
 use super::autopilot_rpc::{autopilot_create_definition, autopilot_update_definition};
 
 const DENIED: &str = "permission denied";
@@ -132,13 +134,17 @@ impl MethodHandler {
                 if params.get("owner_department").is_some_and(|v| v.as_str() != Some(department.as_str())) {
                     return Err(DENIED.into());
                 }
+                let previous_owner = crate::autopilot_approval::task_owner(&row).map(str::to_owned);
+                let previous_action = row.action.clone();
                 row = autopilot_update_definition(&self.home_dir, params, &row)?;
                 if params.get("metadata").is_some() {
                     row.metadata = optional_json(params, "metadata");
                 }
                 row.updated_by_user_id = Some(ctx.user_id.clone());
                 row.updated_at = Some(Utc::now().to_rfc3339());
-                validate_department_rule(self, view, &row).await?;
+                validate_department_rule_update(
+                    self, view, previous_owner.as_deref(), &previous_action, &row,
+                ).await?;
                 fence.write_department_rule(&row)?;
                 (json!({"rule": autopilot_rule_to_json(&row)}), Some(GrantAction::Edit))
             }

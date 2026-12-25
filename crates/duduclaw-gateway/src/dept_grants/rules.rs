@@ -122,6 +122,31 @@ async fn department_notify_candidates(
 pub(crate) async fn validate_department_rule(
     h: &MethodHandler, view: Option<&DeptGrantView>, row: &AutopilotRuleRow,
 ) -> Result<(), String> {
+    validate_department_rule_inner(h, view, row, None).await
+}
+
+/// Validate a department rule update against the previous effective owner and
+/// action. Cross-owner updates may use department employee targets, may never
+/// replace the notify destination with the editor's own personal DM, and may
+/// preserve an unchanged personal DM only while disabling the rule and only
+/// when the previous owner remains active and eligible at or below the caller's
+/// privilege tier (never letting a Manager borrow an Admin's DM).
+pub(crate) async fn validate_department_rule_update(
+    h: &MethodHandler,
+    view: Option<&DeptGrantView>,
+    previous_owner: Option<&str>,
+    previous_action: &str,
+    row: &AutopilotRuleRow,
+) -> Result<(), String> {
+    validate_department_rule_inner(h, view, row, Some((previous_owner, previous_action))).await
+}
+
+async fn validate_department_rule_inner(
+    h: &MethodHandler,
+    view: Option<&DeptGrantView>,
+    row: &AutopilotRuleRow,
+    previous: Option<(Option<&str>, &str)>,
+) -> Result<(), String> {
     let department = row.owner_department.as_deref().ok_or(DENIED)?;
     if !duduclaw_core::is_valid_department(department)
         || view.is_some_and(|v| v.is_empty()
@@ -170,7 +195,9 @@ pub(crate) async fn validate_department_rule(
                 let chat_id = step.get("chat_id").and_then(Value::as_str).ok_or(DENIED)?;
                 if notify_destinations.is_none() {
                     let owner = crate::autopilot_approval::task_owner(row).ok_or(DENIED)?;
-                    notify_destinations = Some(department_notify_candidates(h, view, department, owner).await?);
+                    notify_destinations = Some(
+                        allowed_notify_candidates(h, view, department, owner, row, &action, previous).await?
+                    );
                 }
                 if !notify_destinations.as_ref().ok_or(DENIED)?.iter()
                     .any(|dest| dest.channel == channel && dest.chat_id == chat_id)
@@ -180,6 +207,102 @@ pub(crate) async fn validate_department_rule(
         }
     }
     Ok(())
+}
+
+async fn allowed_notify_candidates(
+    h: &MethodHandler,
+    view: Option<&DeptGrantView>,
+    department: &str,
+    owner: &str,
+    row: &AutopilotRuleRow,
+    current_action: &Value,
+    previous: Option<(Option<&str>, &str)>,
+) -> Result<Vec<DepartmentNotifyCandidate>, String> {
+    let mut candidates = department_notify_candidates(h, view, department, owner).await?;
+    let Some((previous_owner, previous_action_raw)) = previous else {
+        return Ok(candidates);
+    };
+    let previous_action: Value = serde_json::from_str(previous_action_raw).map_err(|_| DENIED)?;
+    let previous_has_foreign_dm =
+        action_has_notify_outside_candidates(&previous_action, &candidates)?;
+    if previous_owner == Some(owner) && !previous_has_foreign_dm {
+        return Ok(candidates);
+    }
+    // Cross-owner updates (or rules that still carry another user's personal DM)
+    // must never replace the notify destination with the editor's own DM.
+    candidates.retain(|dest| dest.kind == "agent");
+    if !row.enabled && current_action == &previous_action {
+        if let Some(prev) = previous_owner {
+            if previous_owner_dm_preservable(h, view, department, prev).await? {
+                let db = h.user_db().await.ok_or(DENIED)?;
+                let prev_dms = db.verified_dm_destinations_for_user(prev).map_err(|_| DENIED)?;
+                for destination in prev_dms {
+                    if candidates.iter().any(|dest|
+                        dest.channel == destination.channel && dest.chat_id == destination.channel_user_id)
+                    {
+                        continue;
+                    }
+                    candidates.push(DepartmentNotifyCandidate {
+                        channel: destination.channel,
+                        chat_id: destination.channel_user_id,
+                        kind: "self",
+                        agent_id: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+fn action_has_notify_outside_candidates(
+    action: &Value,
+    candidates: &[DepartmentNotifyCandidate],
+) -> Result<bool, String> {
+    let steps = action.get("steps").and_then(Value::as_array).ok_or(DENIED)?;
+    for step in steps {
+        if !matches!(step.get("type").and_then(Value::as_str), Some("notify" | "proactive_notify")) {
+            continue;
+        }
+        let channel = step.get("channel").and_then(Value::as_str).ok_or(DENIED)?;
+        let chat_id = step.get("chat_id").and_then(Value::as_str).ok_or(DENIED)?;
+        if !candidates.iter().any(|dest| dest.channel == channel && dest.chat_id == chat_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn previous_owner_dm_preservable(
+    h: &MethodHandler,
+    view: Option<&DeptGrantView>,
+    department: &str,
+    prev: &str,
+) -> Result<bool, String> {
+    if prev.trim().is_empty() || prev == "system" || prev.chars().any(char::is_control) {
+        return Ok(false);
+    }
+    let is_personal = h.resolve_edition_profile().await.is_personal();
+    let db = h.user_db().await.ok_or(DENIED)?;
+    let user = db.get_user(prev).map_err(|_| DENIED)?;
+    let Some(user) = user else { return Ok(false); };
+    if user.status != UserStatus::Active {
+        return Ok(false);
+    }
+    match user.role {
+        // A department-scoped Manager (view.is_some()) must never borrow or
+        // preserve an Admin's personal DM destination.
+        UserRole::Admin => Ok(view.is_none()),
+        UserRole::Manager => {
+            if is_personal {
+                return Ok(false);
+            }
+            let grants = db.dept_grants_for_user(prev).map_err(|_| DENIED)?;
+            Ok(grants.iter().any(|(dept, groups)|
+                dept == department && groups.contains(&GrantGroup::Automation)))
+        }
+        UserRole::Employee => Ok(false),
+    }
 }
 
 
