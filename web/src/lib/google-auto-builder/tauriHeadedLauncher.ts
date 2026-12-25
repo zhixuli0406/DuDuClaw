@@ -1,19 +1,25 @@
 /**
  * Typed Tauri IPC bridge contract for launching a headed Chromium/Chrome
- * browser session for the RM-247 WP3/WP4 Google OAuth App Auto-Builder.
+ * browser session for the RM-247 WP3/WP4/WP5 Google OAuth App Auto-Builder.
  *
  * Security & Isolation Invariants:
  * 1. Physical isolation: strictly enforces `user-headed-oauth-builder` domain
  *    and refuses headless mode, Docker `computer_use_sessions`, or LLM vision.
- * 2. Zero-Exposure & No-Screenshot contract: compile-time `never` guards and a
+ * 2. Zero arbitrary local executable paths: the IPC request accepts ONLY a
+ *    closed `HeadedBrowserFamily` enum (`chrome | chromium | edge | brave | arc`)
+ *    or `null` for OS auto-detection — never a filesystem path string.
+ * 3. Zero-Exposure & No-Screenshot contract: compile-time `never` guards and a
  *    frozen IPC command allowlist ensure this launcher exposes zero screenshot,
- *    DOM snapshot, or arbitrary eval interfaces and never handles or returns
- *    plaintext `client_secret` values. All error messages pass through
- *    `redactSecretText`.
- * 3. Loopback-only CDP boundary: CDP endpoints returned from Tauri are verified
- *    via `URL` parsing against exact loopback hostnames (`127.0.0.1`,
- *    `localhost`, `[::1]`) and unprivileged ports (`1024..65535`).
- * 4. Fail-closed fallback: outside Tauri or upon any probe/launch/validation
+ *    DOM snapshot, or arbitrary eval interfaces; outbound requests and inbound
+ *    wire responses are recursively inspected to reject any sensitive secret
+ *    keys/values (`client_secret`, `password`, `cookie`, `refresh_token`,
+ *    `access_token`, `authorization`, `session_token`, `GOCSPX-`, `Bearer `,
+ *    `1//...`), and all surfaced errors pass through `redactLauncherText`.
+ * 4. Loopback-only CDP boundary: CDP endpoints returned from Tauri require a
+ *    validated integer `cdp_port` (`1024..65535`), exact loopback hostnames
+ *    (`127.0.0.1`, `localhost`, `[::1]`), exact `session_id` match, no query or
+ *    fragment, and `/devtools/` or `/json` path prefix.
+ * 5. Fail-closed fallback: outside Tauri or upon any probe/launch/validation
  *    error, the launcher automatically degrades to `external_stepper` with a
  *    complete `StepCardFallbackPlan`.
  */
@@ -55,12 +61,61 @@ const ALLOWED_LAUNCHER_COMMANDS = new Set<string>(
   Object.values(TAURI_HEADED_LAUNCHER_COMMANDS),
 );
 
+/** Closed set of selectable Chromium-family desktop browsers (zero path strings). */
+export const ALLOWED_HEADED_BROWSER_FAMILIES = [
+  'chrome',
+  'chromium',
+  'edge',
+  'brave',
+  'arc',
+] as const;
+
+export type HeadedBrowserFamily = (typeof ALLOWED_HEADED_BROWSER_FAMILIES)[number];
+export type WireBrowserFamily = HeadedBrowserFamily | 'unknown';
+
+const ALLOWED_BROWSER_FAMILY_SET = new Set<string>(ALLOWED_HEADED_BROWSER_FAMILIES);
+const ALLOWED_LAUNCH_HOSTS = new Set<string>([
+  'console.cloud.google.com',
+  'accounts.google.com',
+]);
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const ALLOWED_CDP_PROTOCOLS = new Set(['http:', 'ws:']);
 const MIN_UNPRIVILEGED_PORT = 1024;
 const MAX_TCP_PORT = 65535;
+const MAX_CLEANUP_REASON_LEN = 128;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+const FORBIDDEN_SENSITIVE_KEY_RE =
+  /^(client_?secret|secret|password|passwd|cookie|set_cookie|authorization|auth_header|refresh_?token|access_?token|id_?token|session_?token|private_?key|raw_?json|credentials_?json)$/i;
+const SENSITIVE_VALUE_RE =
+  /(GOCSPX-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._~+/-]+=*|\b1\/\/[A-Za-z0-9_-]{16,}|(?:client_secret|refresh_token|access_token|session_token|password|cookie)\s*[:=]\s*[^\s&"',;]+)/i;
+
+const BEARER_TOKEN_RE = /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi;
+const HEADER_SECRET_RE = /((?:authorization|cookie)\s*:\s*)([^\r\n;,"']+)/gi;
+const KV_SECRET_RE =
+  /((?:refresh_token|access_token|session_token|password|cookie)\s*=\s*)([^\s&"',;]+)/gi;
+const GOOGLE_REFRESH_TOKEN_RE = /\b1\/\/[A-Za-z0-9_-]{16,}\b/g;
+
+const FORBIDDEN_SYSTEM_DIR_PREFIXES_POSIX = [
+  '/etc',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/system',
+  '/library',
+  '/proc',
+  '/sys',
+  '/dev',
+];
+
+const FORBIDDEN_SYSTEM_DIR_PREFIXES_WIN = [
+  'c:\\windows',
+  'c:/windows',
+  'c:\\program files',
+  'c:/program files',
+];
 
 export type TauriInvokeFn = (
   cmd: string,
@@ -77,42 +132,55 @@ export type TauriHeadedFallbackReason =
   | 'not_tauri_runtime'
   | 'command_not_registered'
   | 'browser_not_found'
+  | 'unsupported_platform'
   | 'isolation_violation'
+  | 'invalid_browser_family'
   | 'invalid_initial_url'
   | 'invalid_cdp_endpoint'
   | 'invalid_isolated_dir'
+  | 'sensitive_payload_rejected'
+  | 'session_mismatch'
   | 'ipc_error';
 
+/** Zero-Exposure sentinel mixin prohibiting secret fields on IPC wire payloads. */
+interface ZeroExposureWireGuard {
+  readonly client_secret?: never;
+  readonly password?: never;
+  readonly cookie?: never;
+  readonly refresh_token?: never;
+  readonly access_token?: never;
+  readonly authorization?: never;
+}
+
 /** Wire response from Rust command `google_headed_browser_probe`. */
-export interface TauriHeadedProbeWireResponse {
+export interface TauriHeadedProbeWireResponse extends ZeroExposureWireGuard {
   readonly supported: boolean;
-  readonly browser_executable?: string | null;
-  readonly browser_family?: 'chrome' | 'chromium' | 'edge' | 'brave' | 'unknown' | null;
+  readonly browser_family?: WireBrowserFamily | null;
   readonly platform?: string | null;
   readonly reason?: string | null;
 }
 
-/** Wire request to Rust command `google_headed_browser_launch`. */
-export interface TauriHeadedLaunchWireRequest {
+/** Wire request to Rust command `google_headed_browser_launch` (zero path strings). */
+export interface TauriHeadedLaunchWireRequest extends ZeroExposureWireGuard {
   readonly initial_url: string;
   readonly isolation_domain: typeof ISOLATION_DOMAIN;
   readonly headless: false;
   readonly enforce_dir_mode_0700: true;
-  readonly preferred_browser_executable?: string | null;
+  readonly preferred_browser_family?: HeadedBrowserFamily | null;
 }
 
 /** Wire response from Rust command `google_headed_browser_launch`. */
-export interface TauriHeadedLaunchWireResponse {
+export interface TauriHeadedLaunchWireResponse extends ZeroExposureWireGuard {
   readonly session_id: string;
   readonly cdp_port: number;
   readonly cdp_ws_url: string;
   readonly isolated_download_dir: string;
-  readonly browser_executable?: string | null;
+  readonly browser_family?: WireBrowserFamily | null;
   readonly pid?: number | null;
 }
 
 /** Wire response from Rust command `google_headed_browser_cdp_endpoint`. */
-export interface TauriCdpEndpointWireResponse {
+export interface TauriCdpEndpointWireResponse extends ZeroExposureWireGuard {
   readonly session_id: string;
   readonly running: boolean;
   readonly cdp_port: number;
@@ -120,7 +188,7 @@ export interface TauriCdpEndpointWireResponse {
 }
 
 /** Wire response from Rust command `google_headed_browser_cleanup`. */
-export interface TauriHeadedCleanupWireResponse {
+export interface TauriHeadedCleanupWireResponse extends ZeroExposureWireGuard {
   readonly session_id: string;
   readonly process_terminated: boolean;
   readonly temp_dir_removed: boolean;
@@ -129,8 +197,7 @@ export interface TauriHeadedCleanupWireResponse {
 
 export interface TauriHeadedProbeResult {
   readonly available: boolean;
-  readonly browserExecutable?: string;
-  readonly browserFamily?: 'chrome' | 'chromium' | 'edge' | 'brave' | 'unknown';
+  readonly browserFamily?: WireBrowserFamily;
   readonly fallbackMode: 'tauri_headed' | 'external_stepper';
   readonly reason?: TauriHeadedFallbackReason;
   readonly message?: string;
@@ -148,14 +215,14 @@ export interface TauriHeadedSession {
   readonly cdpPort: number;
   readonly cdpWsUrl: string;
   readonly isolatedDownloadDir: string;
-  readonly browserExecutable?: string;
+  readonly browserFamily?: WireBrowserFamily;
   readonly isolationDomain: typeof ISOLATION_DOMAIN;
 }
 
 export interface TauriHeadedLaunchRequest {
   readonly initialUrl: string;
   readonly isolationContext?: IsolationContext;
-  readonly preferredBrowserExecutable?: string;
+  readonly preferredBrowserFamily?: HeadedBrowserFamily;
   readonly gatewayBaseUrl?: string;
   readonly lockedProjectId?: string;
   readonly authUser?: string;
@@ -206,6 +273,74 @@ function defaultGetTauriRuntime(): TauriHeadedRuntime | undefined {
   return (window as unknown as { __TAURI__?: TauriHeadedRuntime }).__TAURI__;
 }
 
+/**
+ * Redact `GOCSPX-*`, `Bearer`, `Authorization:`, `Cookie:`, `refresh_token`,
+ * `access_token`, `password`, and `client_secret` tokens from any error string.
+ */
+export function redactLauncherText(input: string): string {
+  let out = redactSecretText(input);
+  out = out.replace(BEARER_TOKEN_RE, 'Bearer [REDACTED_SECRET]');
+  out = out.replace(HEADER_SECRET_RE, '$1[REDACTED_SECRET]');
+  out = out.replace(KV_SECRET_RE, '$1[REDACTED_SECRET]');
+  out = out.replace(GOOGLE_REFRESH_TOKEN_RE, '[REDACTED_SECRET]');
+  return out;
+}
+
+/**
+ * Recursively inspect a wire payload or request object and reject any
+ * forbidden sensitive key or secret-shaped value (fail-closed).
+ */
+export function containsSensitiveWireData(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+): boolean {
+  if (typeof value === 'string') {
+    return SENSITIVE_VALUE_RE.test(value);
+  }
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return false;
+  }
+  if (seen.has(value)) {
+    return false;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => containsSensitiveWireData(item, seen));
+  }
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_SENSITIVE_KEY_RE.test(key) && val !== undefined) {
+      return true;
+    }
+    if (containsSensitiveWireData(val, seen)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidUnprivilegedPort(port: unknown): port is number {
+  return (
+    typeof port === 'number'
+    && Number.isInteger(port)
+    && port >= MIN_UNPRIVILEGED_PORT
+    && port <= MAX_TCP_PORT
+  );
+}
+
+function sanitizeCleanupReason(rawReason: string | undefined): string | null {
+  if (rawReason === undefined) return 'session_finished';
+  const trimmed = rawReason.trim();
+  if (
+    !trimmed
+    || trimmed.length > MAX_CLEANUP_REASON_LEN
+    || CONTROL_CHAR_RE.test(trimmed)
+    || SENSITIVE_VALUE_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
 function classifyIpcError(err: unknown): {
   readonly reason: TauriHeadedFallbackReason;
   readonly message: string;
@@ -216,11 +351,12 @@ function classifyIpcError(err: unknown): {
       : typeof err === 'string'
         ? err
         : 'Tauri IPC invocation failed.';
-  const safeMessage = redactSecretText(rawMessage);
+  const safeMessage = redactLauncherText(rawMessage);
   const lower = safeMessage.toLowerCase();
 
   if (
-    lower.includes('command') && (lower.includes('not found') || lower.includes('not allowed') || lower.includes('unknown'))
+    lower.includes('command')
+    && (lower.includes('not found') || lower.includes('not allowed') || lower.includes('unknown'))
   ) {
     return { reason: 'command_not_registered', message: safeMessage };
   }
@@ -232,9 +368,9 @@ function classifyIpcError(err: unknown): {
 
 /**
  * Strictly validate a loopback CDP endpoint URL (`ws://` or `http://` on
- * `127.0.0.1`, `localhost`, or `[::1]`, unprivileged port `1024..65535`).
- * Fails closed by returning `null` on any malformed, non-loopback, or
- * credential-bearing URL.
+ * `127.0.0.1`, `localhost`, or `[::1]`, unprivileged port `1024..65535`, no
+ * query string/fragment/credentials, `/devtools/` or `/json` path prefix).
+ * Fails closed by returning `null` on any invalid or non-loopback URL.
  */
 export function validateLoopbackCdpEndpoint(
   rawUrl: string,
@@ -263,7 +399,12 @@ export function validateLoopbackCdpEndpoint(
   if (!ALLOWED_CDP_PROTOCOLS.has(parsed.protocol)) {
     return null;
   }
-  if (parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') {
+  if (
+    parsed.username !== ''
+    || parsed.password !== ''
+    || parsed.search !== ''
+    || parsed.hash !== ''
+  ) {
     return null;
   }
   const hostname = parsed.hostname.toLowerCase();
@@ -271,15 +412,10 @@ export function validateLoopbackCdpEndpoint(
     return null;
   }
   const port = Number(parsed.port);
-  if (
-    !parsed.port
-    || !Number.isInteger(port)
-    || port < MIN_UNPRIVILEGED_PORT
-    || port > MAX_TCP_PORT
-  ) {
+  if (!parsed.port || !isValidUnprivilegedPort(port)) {
     return null;
   }
-  if (expectedPort !== undefined && port !== expectedPort) {
+  if (expectedPort !== undefined && (!isValidUnprivilegedPort(expectedPort) || port !== expectedPort)) {
     return null;
   }
   const lowerPath = parsed.pathname.toLowerCase();
@@ -302,7 +438,8 @@ export function validateLoopbackCdpEndpoint(
 /**
  * Strictly validate an isolated temporary download directory path returned by
  * the native desktop shell. Rejects empty paths, relative paths, control chars,
- * and directory traversal segments (`..`).
+ * traversal segments (`..`), root/system directories, and paths that lack a
+ * controlled `duduclaw-` isolated directory segment.
  */
 export function validateIsolatedTempDirPath(rawPath: string): string | null {
   if (typeof rawPath !== 'string') return null;
@@ -313,8 +450,33 @@ export function validateIsolatedTempDirPath(rawPath: string): string | null {
   if (!isPosixAbsolute && !isWindowsAbsolute) {
     return null;
   }
-  const segments = trimmed.split(/[\\/]+/);
-  if (segments.some((seg) => seg === '..')) {
+  const segments = trimmed.split(/[\\/]+/).filter(Boolean);
+  if (segments.length < 2) {
+    // Reject root `/` or `C:\` and single-segment top-level dirs like `/etc`.
+    return null;
+  }
+  if (segments.some((seg) => seg === '..' || seg === '.')) {
+    return null;
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (isPosixAbsolute) {
+    for (const prefix of FORBIDDEN_SYSTEM_DIR_PREFIXES_POSIX) {
+      if (lower === prefix || lower.startsWith(`${prefix}/`)) {
+        return null;
+      }
+    }
+  }
+  if (isWindowsAbsolute) {
+    for (const prefix of FORBIDDEN_SYSTEM_DIR_PREFIXES_WIN) {
+      if (lower === prefix || lower.startsWith(`${prefix}\\`) || lower.startsWith(`${prefix}/`)) {
+        return null;
+      }
+    }
+  }
+
+  const hasControlledPrefix = segments.some((seg) => seg.toLowerCase().startsWith('duduclaw-'));
+  if (!hasControlledPrefix) {
     return null;
   }
   return trimmed;
@@ -389,7 +551,7 @@ export function buildExternalStepperFallbackPlan(params: {
   ];
 
   return {
-    reason: redactSecretText(params.reason),
+    reason: redactLauncherText(params.reason),
     failedState: 'launch_headed_browser',
     lockedProjectId: safeProjectId,
     requiredRedirectUris,
@@ -406,8 +568,8 @@ export interface TauriHeadedBrowserLauncherOptions {
  * Typed, Zero-Exposure Tauri IPC launcher for the headed Chromium/Chrome
  * auto-builder session.
  *
- * Compile-time `never` guards prohibit screenshot, snapshot, or raw DOM-read
- * methods from ever being added to this contract.
+ * Compile-time `declare readonly ...?: never` guards prohibit screenshot,
+ * snapshot, or raw DOM-read methods without emitting runtime properties.
  */
 export class TauriHeadedBrowserLauncher {
   declare readonly screenshot?: never;
@@ -435,6 +597,9 @@ export class TauriHeadedBrowserLauncher {
     if (!ALLOWED_LAUNCHER_COMMANDS.has(command)) {
       throw new Error(`Blocked Tauri IPC command: "${command}" is not allowlisted.`);
     }
+    if (args !== undefined && containsSensitiveWireData(args)) {
+      throw new Error('sensitive_payload_rejected: outbound IPC arguments contain forbidden secret material.');
+    }
     const invoke = this.getInvoke();
     if (!invoke) {
       throw new Error('not_tauri_runtime');
@@ -457,12 +622,23 @@ export class TauriHeadedBrowserLauncher {
       const wire = await this.invokeAllowlisted<TauriHeadedProbeWireResponse | null>(
         TAURI_HEADED_LAUNCHER_COMMANDS.probe,
       );
+      if (containsSensitiveWireData(wire)) {
+        return {
+          available: false,
+          fallbackMode: 'external_stepper',
+          reason: 'sensitive_payload_rejected',
+          message: 'Blocked native probe response containing unexpected sensitive fields.',
+        };
+      }
       if (!wire || typeof wire !== 'object' || wire.supported !== true) {
-        const rawReason = typeof wire?.reason === 'string' ? redactSecretText(wire.reason) : '';
+        const rawReason = typeof wire?.reason === 'string' ? redactLauncherText(wire.reason) : '';
+        const lowerReason = rawReason.toLowerCase();
         const reason: TauriHeadedFallbackReason =
-          rawReason.toLowerCase().includes('not found') || rawReason.toLowerCase().includes('missing')
+          !rawReason || lowerReason.includes('not found') || lowerReason.includes('not_found') || lowerReason.includes('missing')
             ? 'browser_not_found'
-            : 'browser_not_found';
+            : lowerReason.includes('unsupported') || lowerReason.includes('platform')
+              ? 'unsupported_platform'
+              : 'ipc_error';
         return {
           available: false,
           fallbackMode: 'external_stepper',
@@ -474,10 +650,6 @@ export class TauriHeadedBrowserLauncher {
       return {
         available: true,
         fallbackMode: 'tauri_headed',
-        browserExecutable:
-          typeof wire.browser_executable === 'string' && wire.browser_executable.trim()
-            ? wire.browser_executable.trim()
-            : undefined,
         browserFamily: wire.browser_family ?? undefined,
       };
     } catch (err) {
@@ -495,8 +667,10 @@ export class TauriHeadedBrowserLauncher {
    * Launch an isolated, headed Chromium/Chrome window bound to a loopback CDP
    * port with an OS-enforced `0700` temporary download directory.
    *
-   * On any non-Tauri runtime, isolation violation, invalid loopback CDP port,
-   * or IPC error, fails closed and returns `{ ok: false, fallbackMode: 'external_stepper', fallbackPlan }`.
+   * Never accepts an arbitrary local executable path; only accepts an optional
+   * closed `HeadedBrowserFamily` enum. On any non-Tauri runtime, isolation
+   * violation, invalid loopback CDP port, sensitive payload, or IPC error,
+   * fails closed and degrades to `external_stepper`.
    */
   async launch(request: TauriHeadedLaunchRequest): Promise<TauriHeadedLaunchOutcome> {
     const buildDegraded = (
@@ -506,7 +680,7 @@ export class TauriHeadedBrowserLauncher {
       ok: false,
       fallbackMode: 'external_stepper',
       reason,
-      message: redactSecretText(message),
+      message: redactLauncherText(message),
       fallbackPlan: buildExternalStepperFallbackPlan({
         reason,
         gatewayBaseUrl: request.gatewayBaseUrl,
@@ -516,6 +690,13 @@ export class TauriHeadedBrowserLauncher {
         includeMeetApi: request.includeMeetApi,
       }),
     });
+
+    if (containsSensitiveWireData(request)) {
+      return buildDegraded(
+        'sensitive_payload_rejected',
+        'Blocked launch request containing forbidden sensitive keys or secrets.',
+      );
+    }
 
     const isolationContext: IsolationContext = request.isolationContext ?? {
       domain: ISOLATION_DOMAIN,
@@ -532,9 +713,26 @@ export class TauriHeadedBrowserLauncher {
       );
     }
 
+    if (
+      request.preferredBrowserFamily !== undefined
+      && !ALLOWED_BROWSER_FAMILY_SET.has(request.preferredBrowserFamily)
+    ) {
+      return buildDegraded(
+        'invalid_browser_family',
+        'Blocked unsupported browser family selection.',
+      );
+    }
+
     let validatedInitialUrl: string;
     try {
-      validatedInitialUrl = validateAllowedGoogleUrl(request.initialUrl).toString();
+      const parsed = validateAllowedGoogleUrl(request.initialUrl);
+      if (!ALLOWED_LAUNCH_HOSTS.has(parsed.hostname.toLowerCase())) {
+        return buildDegraded(
+          'invalid_initial_url',
+          'Initial launch URL host is restricted to Google Cloud Console or Google Accounts.',
+        );
+      }
+      validatedInitialUrl = parsed.toString();
     } catch (err) {
       return buildDegraded(
         'invalid_initial_url',
@@ -554,7 +752,7 @@ export class TauriHeadedBrowserLauncher {
       isolation_domain: ISOLATION_DOMAIN,
       headless: false,
       enforce_dir_mode_0700: true,
-      preferred_browser_executable: request.preferredBrowserExecutable ?? null,
+      preferred_browser_family: request.preferredBrowserFamily ?? null,
     };
 
     try {
@@ -572,9 +770,24 @@ export class TauriHeadedBrowserLauncher {
         return buildDegraded('ipc_error', 'Native launcher returned an invalid session identifier.');
       }
 
+      if (containsSensitiveWireData(wire)) {
+        await this.cleanup(wire.session_id, { reason: 'sensitive_payload_rejected' });
+        return buildDegraded(
+          'sensitive_payload_rejected',
+          'Blocked native launch response containing forbidden sensitive fields.',
+        );
+      }
+
+      if (!isValidUnprivilegedPort(wire.cdp_port)) {
+        await this.cleanup(wire.session_id, { reason: 'invalid_cdp_endpoint' });
+        return buildDegraded(
+          'invalid_cdp_endpoint',
+          'Native launcher returned a missing or invalid CDP port.',
+        );
+      }
+
       const validatedCdp = validateLoopbackCdpEndpoint(wire.cdp_ws_url, wire.cdp_port);
       if (!validatedCdp) {
-        // Fail closed and proactively clean up the orphaned native session.
         await this.cleanup(wire.session_id, { reason: 'invalid_cdp_endpoint' });
         return buildDegraded(
           'invalid_cdp_endpoint',
@@ -587,7 +800,7 @@ export class TauriHeadedBrowserLauncher {
         await this.cleanup(wire.session_id, { reason: 'invalid_isolated_dir' });
         return buildDegraded(
           'invalid_isolated_dir',
-          'Native launcher returned an unsafe or relative download directory path.',
+          'Native launcher returned an unsafe or uncontrolled download directory path.',
         );
       }
 
@@ -596,10 +809,7 @@ export class TauriHeadedBrowserLauncher {
         cdpPort: validatedCdp.port,
         cdpWsUrl: validatedCdp.url,
         isolatedDownloadDir: validatedDir,
-        browserExecutable:
-          typeof wire.browser_executable === 'string' && wire.browser_executable.trim()
-            ? wire.browser_executable.trim()
-            : undefined,
+        browserFamily: wire.browser_family ?? undefined,
         isolationDomain: ISOLATION_DOMAIN,
       };
       this.activeSessions.set(session.sessionId, session);
@@ -617,7 +827,8 @@ export class TauriHeadedBrowserLauncher {
 
   /**
    * Query the loopback CDP port & WebSocket endpoint for an active headed
-   * browser session. Strictly rejects non-loopback hosts or privileged ports.
+   * browser session. Strictly verifies `cdp_port`, `session_id` equality,
+   * loopback host, and absence of sensitive fields.
    */
   async queryCdpEndpoint(sessionId: string): Promise<TauriCdpEndpointResult> {
     if (!SAFE_SESSION_ID_RE.test(sessionId)) {
@@ -650,6 +861,30 @@ export class TauriHeadedBrowserLauncher {
           message: 'CDP endpoint query returned an empty response.',
         };
       }
+      if (containsSensitiveWireData(wire)) {
+        return {
+          ok: false,
+          fallbackMode: 'external_stepper',
+          reason: 'sensitive_payload_rejected',
+          message: 'Blocked CDP endpoint response containing forbidden sensitive fields.',
+        };
+      }
+      if (wire.session_id !== sessionId) {
+        return {
+          ok: false,
+          fallbackMode: 'external_stepper',
+          reason: 'session_mismatch',
+          message: 'Native shell returned a mismatched headed browser session ID.',
+        };
+      }
+      if (!isValidUnprivilegedPort(wire.cdp_port)) {
+        return {
+          ok: false,
+          fallbackMode: 'external_stepper',
+          reason: 'invalid_cdp_endpoint',
+          message: 'Blocked missing or invalid CDP port returned from native shell.',
+        };
+      }
       const validated = validateLoopbackCdpEndpoint(wire.cdp_ws_url, wire.cdp_port);
       if (!validated) {
         return {
@@ -661,7 +896,7 @@ export class TauriHeadedBrowserLauncher {
       }
       return {
         ok: true,
-        sessionId: wire.session_id || sessionId,
+        sessionId: wire.session_id,
         running: wire.running === true,
         cdpPort: validated.port,
         cdpWsUrl: validated.url,
@@ -697,6 +932,17 @@ export class TauriHeadedBrowserLauncher {
         message: 'Invalid headed browser session ID.',
       };
     }
+    const safeReason = sanitizeCleanupReason(options?.reason);
+    if (!safeReason) {
+      return {
+        cleaned: false,
+        processTerminated: false,
+        tempDirRemoved: false,
+        filesWiped: 0,
+        reason: 'sensitive_payload_rejected',
+        message: 'Cleanup reason contains invalid control characters or sensitive material.',
+      };
+    }
     if (!this.getInvoke()) {
       return {
         cleaned: false,
@@ -714,9 +960,19 @@ export class TauriHeadedBrowserLauncher {
         {
           session_id: sessionId,
           cleanup_mode: 'secure_wipe_and_remove',
-          reason: options?.reason ?? 'session_finished',
+          reason: safeReason,
         },
       );
+      if (containsSensitiveWireData(wire)) {
+        return {
+          cleaned: false,
+          processTerminated: false,
+          tempDirRemoved: false,
+          filesWiped: 0,
+          reason: 'sensitive_payload_rejected',
+          message: 'Blocked cleanup response containing forbidden sensitive fields.',
+        };
+      }
       return {
         cleaned: wire?.temp_dir_removed === true,
         processTerminated: wire?.process_terminated === true,
@@ -755,6 +1011,7 @@ export interface TauriHeadedConnectorOptions {
   readonly gatewayBaseUrl?: string;
   readonly lockedProjectId?: string;
   readonly authUser?: string;
+  readonly preferredBrowserFamily?: HeadedBrowserFamily;
   readonly onFallbackDegraded?: (outcome: Extract<TauriHeadedLaunchOutcome, { ok: false }>) => void;
 }
 
@@ -773,6 +1030,7 @@ export function createTauriHeadedBrowserConnector(
       const outcome = await launcher.launch({
         initialUrl: launchOptions.initialUrl,
         isolationContext: launchOptions.isolationContext,
+        preferredBrowserFamily: options.preferredBrowserFamily,
         gatewayBaseUrl: options.gatewayBaseUrl,
         lockedProjectId: options.lockedProjectId,
         authUser: options.authUser,
@@ -790,7 +1048,7 @@ export function createTauriHeadedBrowserConnector(
       } catch (err) {
         await launcher.cleanup(session.sessionId, { reason: 'cdp_connect_failed' });
         throw new Error(
-          redactSecretText(err instanceof Error ? err.message : 'Failed to connect to loopback CDP endpoint.'),
+          redactLauncherText(err instanceof Error ? err.message : 'Failed to connect to loopback CDP endpoint.'),
         );
       }
 
@@ -811,7 +1069,6 @@ export function createTauriHeadedBrowserConnector(
       return {
         sessionId: session.sessionId,
         transport: guardedTransport,
-        browserExecutable: session.browserExecutable,
         cdpEndpoint: session.cdpWsUrl,
       };
     },

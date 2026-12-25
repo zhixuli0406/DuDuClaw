@@ -226,21 +226,54 @@ describe('GoogleEnterpriseHandoffCard — Enterprise Admin UI & RBAC fail-closed
     );
   });
 
-  it('fails closed for unauthenticated users (null user) as non-admin read-only without self-connect when app missing', () => {
+  it('fails closed for unauthenticated users (null user): renders nothing even when existingApp is available and isAdmin prop is true', () => {
     useAuthStore.setState({ user: null });
 
     renderWithProviders(
       <GoogleEnterpriseHandoffCard
         edition="enterprise"
-        existingApp={{ available: false, client_id: '', has_secret: false, secret_masked: '' }}
+        isAdmin
+        lockedProjectId="corp-shared-482913"
+        existingApp={READY_APP}
         connection={DISCONNECTED_STAGE}
+        redirectUriPlan={ENTERPRISE_REDIRECT_PLAN}
       />,
     );
 
     expect(screen.queryByTestId('google-enterprise-handoff-card')).not.toBeInTheDocument();
-    expect(screen.getByTestId('google-enterprise-handoff-member-readonly')).toBeInTheDocument();
+    expect(screen.queryByTestId('google-enterprise-handoff-member-readonly')).not.toBeInTheDocument();
     expect(screen.queryByTestId('enterprise-member-self-connect-link')).not.toBeInTheDocument();
   });
+
+  it.each(['employee', 'manager'] as const)(
+    'never allows isAdmin={true} prop to escalate a %s user above auth store role',
+    (role) => {
+      useAuthStore.setState({
+        user: {
+          id: `${role}-1`,
+          email: `${role}@corp.example`,
+          display_name: role,
+          role,
+          status: 'active',
+        },
+      });
+
+      renderWithProviders(
+        <GoogleEnterpriseHandoffCard
+          edition="enterprise"
+          isAdmin
+          lockedProjectId="corp-shared-482913"
+          existingApp={READY_APP}
+          connection={DISCONNECTED_STAGE}
+          redirectUriPlan={ENTERPRISE_REDIRECT_PLAN}
+        />,
+      );
+
+      expect(screen.queryByTestId('google-enterprise-handoff-card')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('enterprise-handoff-actions')).not.toBeInTheDocument();
+      expect(screen.getByTestId('google-enterprise-handoff-member-readonly')).toBeInTheDocument();
+    },
+  );
 
   it('fails closed when revocation lock is active by hiding all handoff actions', () => {
     renderWithProviders(

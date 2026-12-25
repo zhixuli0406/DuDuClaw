@@ -12,9 +12,8 @@
 //!    are rejected fail-closed.
 //! 4. Zero-shell-injection process launch: spawns locally discovered browser
 //!    binaries directly via `std::process::Command::new` with an explicit
-//!    argument array — never `sh -c` or `cmd /C`. Arbitrary caller-supplied
-//!    executable paths are rejected unless they canonicalize to a locally
-//!    discovered browser binary.
+//!    argument array — never `sh -c` or `cmd /C`. Callers may ONLY supply an
+//!    optional closed `BrowserFamily` enum (never a filesystem path string).
 //! 5. Loopback-only CDP & `0700` isolated temp dir: binds remote debugging
 //!    exclusively to `127.0.0.1` on an ephemeral unprivileged port (`>= 1024`),
 //!    tracks bounded sessions (`MAX_CONCURRENT_SESSIONS = 1`), and securely
@@ -78,8 +77,16 @@ const ALLOWED_CONSOLE_PREFIX_PATHS: &[&str] = &[
     "/iam-admin/serviceaccounts/",
 ];
 
+const ALLOWED_LAUNCH_HOSTS: &[&str] = &[
+    "console.cloud.google.com",
+    "accounts.google.com",
+];
+
 const SENSITIVE_SUBSTRINGS_LOWER: &[&str] = &[
     "gocspx-",
+    "bearer ",
+    "authorization:",
+    "cookie:",
     "client_secret=",
     "\"client_secret\"",
     "refresh_token=",
@@ -97,18 +104,17 @@ const SENSITIVE_SUBSTRINGS_LOWER: &[&str] = &[
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Wire response for `google_headed_browser_probe`.
-/// Field names match WP4 `TauriHeadedProbeWireResponse` exactly.
+/// Field names match WP4/WP5 `TauriHeadedProbeWireResponse` exactly (never exposes local paths).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct HeadedBrowserProbeResponse {
     pub supported: bool,
-    pub browser_executable: Option<String>,
     pub browser_family: Option<String>,
     pub platform: Option<String>,
     pub reason: Option<String>,
 }
 
-/// Wire request structure for `google_headed_browser_launch` (also used in serde
-/// round-trip tests against WP4 `TauriHeadedLaunchWireRequest`).
+/// Wire request structure for `google_headed_browser_launch` (strict closed enum, zero path strings).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HeadedBrowserLaunchRequest {
@@ -117,18 +123,19 @@ pub struct HeadedBrowserLaunchRequest {
     pub headless: bool,
     pub enforce_dir_mode_0700: bool,
     #[serde(default)]
-    pub preferred_browser_executable: Option<String>,
+    pub preferred_browser_family: Option<BrowserFamily>,
 }
 
 /// Wire response for `google_headed_browser_launch`.
-/// Field names match WP4 `TauriHeadedLaunchWireResponse` exactly.
+/// Field names match WP4/WP5 `TauriHeadedLaunchWireResponse` exactly (never exposes local paths).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct HeadedBrowserLaunchResponse {
     pub session_id: String,
     pub cdp_port: u16,
     pub cdp_ws_url: String,
     pub isolated_download_dir: String,
-    pub browser_executable: Option<String>,
+    pub browser_family: Option<String>,
     pub pid: Option<u32>,
 }
 
@@ -170,27 +177,26 @@ pub struct HeadedBrowserCleanupResponse {
     pub files_wiped: u32,
 }
 
-/// Supported Chromium-family desktop browsers for headed OAuth onboarding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Closed enum of supported Chromium-family desktop browsers (zero path strings).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum BrowserFamily {
     Chrome,
     Chromium,
     Edge,
     Brave,
     Arc,
-    Unknown,
 }
 
 impl BrowserFamily {
-    /// Map to the wire string union expected by WP4 `TauriHeadedProbeWireResponse`.
+    /// Map to the wire string union expected by WP4/WP5 `TauriHeadedProbeWireResponse`.
     pub fn as_wire_str(self) -> &'static str {
         match self {
             Self::Chrome => "chrome",
-            // Arc is Chromium-based; map to "chromium" for the TS wire union.
-            Self::Chromium | Self::Arc => "chromium",
+            Self::Chromium => "chromium",
             Self::Edge => "edge",
             Self::Brave => "brave",
-            Self::Unknown => "unknown",
+            Self::Arc => "arc",
         }
     }
 }
@@ -354,7 +360,6 @@ impl HeadedBrowserManager {
         if let Some(first) = browsers.into_iter().next() {
             HeadedBrowserProbeResponse {
                 supported: true,
-                browser_executable: Some(first.executable.to_string_lossy().into_owned()),
                 browser_family: Some(first.family.as_wire_str().to_string()),
                 platform: Some(current_platform_name().to_string()),
                 reason: None,
@@ -362,7 +367,6 @@ impl HeadedBrowserManager {
         } else {
             HeadedBrowserProbeResponse {
                 supported: false,
-                browser_executable: None,
                 browser_family: None,
                 platform: Some(current_platform_name().to_string()),
                 reason: Some("browser_not_found".to_string()),
@@ -383,10 +387,7 @@ impl HeadedBrowserManager {
             return Err("browser_not_found: no supported Chromium/Chrome browser found".to_string());
         }
 
-        let selected_browser = select_trusted_browser(
-            &browsers,
-            request.preferred_browser_executable.as_deref(),
-        )?;
+        let selected_browser = select_trusted_browser(&browsers, request.preferred_browser_family)?;
 
         // Reap exited sessions before enforcing the bounded concurrency cap.
         {
@@ -443,7 +444,7 @@ impl HeadedBrowserManager {
             cdp_port: spawned.cdp_port,
             cdp_ws_url: spawned.cdp_ws_url.clone(),
             isolated_download_dir: download_dir.to_string_lossy().into_owned(),
-            browser_executable: Some(selected_browser.executable.to_string_lossy().into_owned()),
+            browser_family: Some(selected_browser.family.as_wire_str().to_string()),
             pid,
         };
 
@@ -608,7 +609,8 @@ pub fn google_headed_browser_probe(
 }
 
 /// Launch a headed Chromium/Chrome session in an isolated `0700` temp directory
-/// bound to a loopback-only CDP port.
+/// bound to a loopback-only CDP port. Accepts only an optional closed
+/// `BrowserFamily` enum (never a filesystem path).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn google_headed_browser_launch(
     window: WebviewWindow,
@@ -617,7 +619,7 @@ pub async fn google_headed_browser_launch(
     isolation_domain: String,
     headless: bool,
     enforce_dir_mode_0700: bool,
-    preferred_browser_executable: Option<String>,
+    preferred_browser_family: Option<BrowserFamily>,
 ) -> Result<HeadedBrowserLaunchResponse, String> {
     ensure_main_window(&window)?;
     let manager = Arc::clone(state.inner());
@@ -626,7 +628,7 @@ pub async fn google_headed_browser_launch(
         isolation_domain,
         headless,
         enforce_dir_mode_0700,
-        preferred_browser_executable,
+        preferred_browser_family,
     };
     tauri::async_runtime::spawn_blocking(move || manager.launch_sync(request))
         .await
@@ -779,8 +781,12 @@ pub fn validate_loopback_cdp_ws_url(raw_url: &str, expected_port: u16) -> Result
     if parsed.scheme() != "ws" {
         return Err("invalid_cdp_endpoint: only ws:// loopback endpoints are allowed".to_string());
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
-        return Err("invalid_cdp_endpoint: credentials and fragments are forbidden".to_string());
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("invalid_cdp_endpoint: credentials, queries, and fragments are forbidden".to_string());
     }
     let host = parsed
         .host_str()
@@ -812,11 +818,10 @@ pub fn validate_launch_request(request: &HeadedBrowserLaunchRequest) -> Result<(
     if !request.enforce_dir_mode_0700 {
         return Err("isolation_violation: 0700 directory isolation is mandatory".to_string());
     }
-    let _ = validate_allowed_google_url(&request.initial_url)?;
-    if let Some(preferred) = request.preferred_browser_executable.as_deref() {
-        if contains_control_chars(preferred) || contains_sensitive_material(preferred) {
-            return Err("invalid_preferred_browser".to_string());
-        }
+    let parsed = validate_allowed_google_url(&request.initial_url)?;
+    let host = parsed.host_str().map(|h| h.to_ascii_lowercase()).unwrap_or_default();
+    if !ALLOWED_LAUNCH_HOSTS.contains(&host.as_str()) {
+        return Err("invalid_initial_url: launch host restricted to Google Cloud Console or Accounts".to_string());
     }
     Ok(())
 }
@@ -853,15 +858,24 @@ fn has_traversal_tokens(value: &str) -> bool {
 /// Detect accidental `client_secret`, OAuth token, cookie, or password material.
 pub fn contains_sensitive_material(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    SENSITIVE_SUBSTRINGS_LOWER
+    if SENSITIVE_SUBSTRINGS_LOWER
         .iter()
         .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    value.contains("1//")
 }
 
-/// Redact `GOCSPX-*` tokens and key-value secrets before surfacing errors or logs.
+/// Redact `GOCSPX-*`, `Bearer`, `Authorization:`, `Cookie:`, `1//*`, and
+/// key-value secrets before surfacing errors or logs.
 pub fn redact_sensitive_text(input: &str) -> String {
     let mut out = redact_prefixed_token(input, "GOCSPX-");
+    out = redact_prefixed_token(&out, "1//");
+    out = redact_key_value(&out, "Bearer ");
     for key in [
+        "authorization:",
+        "cookie:",
         "client_secret=",
         "refresh_token=",
         "access_token=",
@@ -918,29 +932,20 @@ fn redact_key_value(input: &str, key_eq: &str) -> String {
 
 fn select_trusted_browser(
     discovered: &[DiscoveredBrowser],
-    preferred: Option<&str>,
+    preferred: Option<BrowserFamily>,
 ) -> Result<DiscoveredBrowser, String> {
-    let Some(preferred_raw) = preferred.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(wanted) = preferred else {
         return discovered
             .first()
             .cloned()
             .ok_or_else(|| "browser_not_found".to_string());
     };
 
-    // Fail closed: caller may ONLY select among locally discovered trusted browser binaries.
-    let preferred_path = Path::new(preferred_raw);
-    let preferred_canon = fs::canonicalize(preferred_path).ok();
-    for candidate in discovered {
-        if candidate.executable == preferred_path {
-            return Ok(candidate.clone());
-        }
-        if let (Some(pref_c), Ok(cand_c)) = (&preferred_canon, fs::canonicalize(&candidate.executable)) {
-            if *pref_c == cand_c {
-                return Ok(candidate.clone());
-            }
-        }
-    }
-    Err("untrusted_browser_executable: preferred binary is not a locally discovered browser".to_string())
+    discovered
+        .iter()
+        .find(|candidate| candidate.family == wanted)
+        .cloned()
+        .ok_or_else(|| format!("browser_not_found: requested family {} is not installed", wanted.as_wire_str()))
 }
 
 fn current_platform_name() -> &'static str {
@@ -1527,7 +1532,7 @@ mod tests {
             isolation_domain: ISOLATION_DOMAIN.to_string(),
             headless: false,
             enforce_dir_mode_0700: true,
-            preferred_browser_executable: None,
+            preferred_browser_family: Some(BrowserFamily::Chrome),
         };
         let launched = mgr.launch_sync(req.clone()).expect("first session launches");
         assert_eq!(mgr.active_session_count(), 1);
@@ -1585,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn fails_closed_on_isolation_violation_untrusted_binary_and_non_loopback_cdp() {
+    fn fails_closed_on_isolation_violation_missing_family_and_non_loopback_cdp() {
         let base = make_test_base_dir("failclosed");
         let launcher = Arc::new(FakeLauncher::with_chrome());
         let mgr = HeadedBrowserManager::with_launcher(launcher, base.clone());
@@ -1597,7 +1602,7 @@ mod tests {
                 isolation_domain: "computer_use_sessions".to_string(),
                 headless: false,
                 enforce_dir_mode_0700: true,
-                preferred_browser_executable: None,
+                preferred_browser_family: None,
             })
             .unwrap_err();
         assert!(err.contains("isolation_violation"));
@@ -1609,22 +1614,41 @@ mod tests {
                 isolation_domain: ISOLATION_DOMAIN.to_string(),
                 headless: true,
                 enforce_dir_mode_0700: true,
-                preferred_browser_executable: None,
+                preferred_browser_family: None,
             })
             .unwrap_err();
         assert!(err.contains("isolation_violation"));
 
-        // Arbitrary executable path rejected (prevents RCE)
+        // Uninstalled requested browser family fails closed cleanly
         let err = mgr
             .launch_sync(HeadedBrowserLaunchRequest {
                 initial_url: "https://console.cloud.google.com/projectcreate?hl=en".to_string(),
                 isolation_domain: ISOLATION_DOMAIN.to_string(),
                 headless: false,
                 enforce_dir_mode_0700: true,
-                preferred_browser_executable: Some("/bin/sh".to_string()),
+                preferred_browser_family: Some(BrowserFamily::Brave),
             })
             .unwrap_err();
-        assert!(err.contains("untrusted_browser_executable"));
+        assert!(err.contains("browser_not_found"));
+
+        // myaccount.google.com is not allowed as initial launch target
+        let err = mgr
+            .launch_sync(HeadedBrowserLaunchRequest {
+                initial_url: "https://myaccount.google.com/permissions".to_string(),
+                isolation_domain: ISOLATION_DOMAIN.to_string(),
+                headless: false,
+                enforce_dir_mode_0700: true,
+                preferred_browser_family: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("invalid_initial_url"));
+
+        // CDP endpoint with query string is rejected
+        assert!(validate_loopback_cdp_ws_url(
+            "ws://127.0.0.1:49222/devtools/browser/abc?token=leak",
+            49222
+        )
+        .is_err());
 
         // Non-loopback CDP endpoint rolls back process & temp dir
         let evil_launcher = Arc::new(FakeLauncher {
@@ -1644,7 +1668,7 @@ mod tests {
                 isolation_domain: ISOLATION_DOMAIN.to_string(),
                 headless: false,
                 enforce_dir_mode_0700: true,
-                preferred_browser_executable: None,
+                preferred_browser_family: None,
             })
             .unwrap_err();
         assert!(err.contains("invalid_cdp_endpoint"));
@@ -1657,27 +1681,42 @@ mod tests {
     #[test]
     fn zero_exposure_redaction_and_wp4_serde_contract_roundtrip() {
         let canary = ["GOCSPX", "wp5", "canary", "7777"].join("-");
-        let raw_err = format!("failed client_secret=topsecret123 debug={canary} refresh_token=rt_99");
+        let refresh_canary = ["1//", "test", "refresh", "000000000000"].join("");
+        let raw_err = format!(
+            "failed client_secret=topsecret123 debug={canary} Bearer tok_demo_0000 Cookie:sid=secret99 refresh_token={refresh_canary}"
+        );
         let redacted = redact_sensitive_text(&raw_err);
         assert!(!redacted.contains(&canary));
         assert!(!redacted.contains("topsecret123"));
-        assert!(!redacted.contains("rt_99"));
+        assert!(!redacted.contains("tok_demo_0000"));
+        assert!(!redacted.contains("secret99"));
+        assert!(!redacted.contains(&refresh_canary));
         assert!(redacted.contains("[REDACTED_SECRET]"));
 
-        // Verify exact snake_case JSON wire contract matching WP4 `tauriHeadedLauncher.ts`.
+        // Verify exact snake_case JSON wire contract matching WP4/WP5 `tauriHeadedLauncher.ts`.
         let launch_json = r#"{
             "initial_url": "https://console.cloud.google.com/projectcreate?hl=en",
             "isolation_domain": "user-headed-oauth-builder",
             "headless": false,
             "enforce_dir_mode_0700": true,
-            "preferred_browser_executable": null
+            "preferred_browser_family": "chrome"
         }"#;
         let parsed_req: HeadedBrowserLaunchRequest =
             serde_json::from_str(launch_json).expect("deserialize launch request");
         assert_eq!(parsed_req.isolation_domain, ISOLATION_DOMAIN);
+        assert_eq!(parsed_req.preferred_browser_family, Some(BrowserFamily::Chrome));
         assert!(!parsed_req.headless);
 
-        // Unknown fields must be rejected (`#[serde(deny_unknown_fields)]`).
+        // Arbitrary executable path field and secret fields must be rejected (`#[serde(deny_unknown_fields)]`).
+        let path_injection_json = r#"{
+            "initial_url": "https://console.cloud.google.com/projectcreate?hl=en",
+            "isolation_domain": "user-headed-oauth-builder",
+            "headless": false,
+            "enforce_dir_mode_0700": true,
+            "preferred_browser_executable": "/bin/sh"
+        }"#;
+        assert!(serde_json::from_str::<HeadedBrowserLaunchRequest>(path_injection_json).is_err());
+
         let bad_req_json = r#"{
             "initial_url": "https://console.cloud.google.com/projectcreate?hl=en",
             "isolation_domain": "user-headed-oauth-builder",
@@ -1689,22 +1728,21 @@ mod tests {
 
         let probe_val = serde_json::to_value(HeadedBrowserProbeResponse {
             supported: true,
-            browser_executable: Some("/usr/bin/chromium".to_string()),
             browser_family: Some("chromium".to_string()),
             platform: Some("linux".to_string()),
             reason: None,
         })
         .unwrap();
         assert_eq!(probe_val["supported"], true);
-        assert_eq!(probe_val["browser_executable"], "/usr/bin/chromium");
         assert_eq!(probe_val["browser_family"], "chromium");
+        assert!(probe_val.get("browser_executable").is_none());
 
         let launch_resp_val = serde_json::to_value(HeadedBrowserLaunchResponse {
             session_id: "ghb-1234".to_string(),
             cdp_port: 49222,
             cdp_ws_url: "ws://127.0.0.1:49222/devtools/browser/abc".to_string(),
             isolated_download_dir: "/tmp/duduclaw-headed-oauth-ghb-1234/downloads".to_string(),
-            browser_executable: Some("/usr/bin/chromium".to_string()),
+            browser_family: Some("chromium".to_string()),
             pid: Some(1234),
         })
         .unwrap();
@@ -1718,6 +1756,7 @@ mod tests {
             launch_resp_val["isolated_download_dir"],
             "/tmp/duduclaw-headed-oauth-ghb-1234/downloads"
         );
+        assert!(launch_resp_val.get("browser_executable").is_none());
 
         let endpoint_val = serde_json::to_value(HeadedBrowserCdpEndpointResponse {
             session_id: "ghb-1234".to_string(),

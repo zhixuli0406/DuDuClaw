@@ -50,6 +50,9 @@ export function validateAllowedGoogleUrl(rawUrl: string): URL {
   if (parsed.username !== '' || parsed.password !== '') {
     throw new Error('Blocked navigation: embedded credentials are forbidden.');
   }
+  if (parsed.port !== '') {
+    throw new Error('Blocked navigation: non-default ports are forbidden.');
+  }
   const hostname = parsed.hostname.toLowerCase();
   const isAllowed = (ALLOWED_GCP_HOSTS as readonly string[]).includes(hostname);
   if (!isAllowed) {

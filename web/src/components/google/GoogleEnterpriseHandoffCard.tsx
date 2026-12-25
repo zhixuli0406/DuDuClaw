@@ -20,6 +20,7 @@ import { openExternalUrl } from '@/lib/external-link';
 import {
   buildGcpStepUrls,
   deriveAllRedirectUris,
+  GCP_CONSOLE_ORIGIN,
   validateGcpProjectId,
   type CallbackKind,
   type GoogleConnectionStageInfo,
@@ -137,7 +138,10 @@ export function evaluateEnterpriseRedirectChecklist(params: {
 export interface GoogleEnterpriseHandoffCardProps {
   /** Authoritative edition gate — only renders for Enterprise edition. */
   edition: 'personal' | 'enterprise';
-  /** Optional explicit admin override; defaults fail-closed from auth store. */
+  /**
+   * Optional narrowing-only admin override (`false` forces read-only mode).
+   * Cannot escalate a non-admin or unauthenticated auth-store user.
+   */
   isAdmin?: boolean;
   /** Locked GCP Project ID confirmed during onboarding. */
   lockedProjectId?: string | null;
@@ -200,8 +204,9 @@ export function GoogleEnterpriseHandoffCard({
   const intl = useIntl();
   const t = (id: string, values?: Record<string, string | number>) =>
     intl.formatMessage({ id }, values);
-  const storeIsAdmin = useAuthStore((s) => s.user?.role === 'admin');
-  const isAdmin = isAdminProp !== undefined ? isAdminProp : storeIsAdmin;
+  const user = useAuthStore((s) => s.user);
+  // Fail-closed RBAC: props may only narrow permissions, never escalate past auth store.
+  const isAdmin = user?.role === 'admin' && isAdminProp !== false;
 
   const [copiedKey, setCopiedKey] = useState<'project' | 'memberUrl' | null>(null);
   const [copyError, setCopyError] = useState('');
@@ -232,7 +237,7 @@ export function GoogleEnterpriseHandoffCard({
     [safeProjectId, authUser],
   );
 
-  if (edition !== 'enterprise') {
+  if (edition !== 'enterprise' || !user) {
     return null;
   }
 
@@ -534,7 +539,11 @@ export function GoogleEnterpriseHandoffCard({
               type="button"
               size="sm"
               variant="outline"
-              onClick={() => void openExternalUrl(stepUrls.clientsList)}
+              onClick={() =>
+                void openExternalUrl(stepUrls.clientsList, {
+                  allowedOrigins: [GCP_CONSOLE_ORIGIN],
+                })
+              }
             >
               <ExternalLink className="size-3.5" />
               {t('google.onboarding.recovery.missing_redirect_uris.action')}

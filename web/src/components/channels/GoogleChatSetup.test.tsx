@@ -74,6 +74,7 @@ describe('Google Chat setup', () => {
         subscription=""
         onSubscriptionChange={vi.fn()}
         projectId="corp-shared-482913"
+        projectNumber="123456789"
       />,
     );
 
@@ -86,12 +87,25 @@ describe('Google Chat setup', () => {
       'href',
       'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=corp-shared-482913&hl=en',
     );
+    expect(
+      screen.getByRole('link', { name: 'Open Google Chat app configuration' }),
+    ).toHaveAttribute(
+      'href',
+      'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=corp-shared-482913',
+    );
 
     await user.click(screen.getByRole('checkbox', { name: /Reuse this shared Project ID/i }));
     expect(screen.queryByText(/--project-id 'corp-shared-482913'/)).not.toBeInTheDocument();
+    // After unchecking reuse, the Chat app config link must fall back to projectNumber instead of shared projectId.
+    expect(
+      screen.getByRole('link', { name: 'Open Google Chat app configuration' }),
+    ).toHaveAttribute(
+      'href',
+      'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=123456789',
+    );
   });
 
-  it('fails closed and ignores invalid shared GCP Project IDs', () => {
+  it('fails closed and ignores invalid shared GCP Project IDs even when projectNumber is present', () => {
     expect(
       bootstrapCommand('http', 'https://chat.example/webhook/googlechat', undefined, "bad';rm -rf /"),
     ).not.toContain('--project-id');
@@ -103,8 +117,15 @@ describe('Google Chat setup', () => {
         subscription=""
         onSubscriptionChange={vi.fn()}
         projectId="../evil"
+        projectNumber="987654321"
       />,
     );
     expect(screen.queryByTestId('googlechat-shared-project-banner')).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('link', { name: 'Open Google Chat app configuration' }),
+    ).toHaveAttribute(
+      'href',
+      'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=987654321',
+    );
   });
 });

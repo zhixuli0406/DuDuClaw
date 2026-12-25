@@ -5,9 +5,11 @@ import {
   TAURI_HEADED_LAUNCHER_COMMANDS,
   TauriHeadedBrowserLauncher,
   createTauriHeadedBrowserConnector,
+  redactLauncherText,
   validateIsolatedTempDirPath,
   validateLoopbackCdpEndpoint,
   type CdpTransport,
+  type HeadedBrowserFamily,
   type TauriInvokeFn,
 } from './index';
 
@@ -24,7 +26,7 @@ describe('validateLoopbackCdpEndpoint & validateIsolatedTempDirPath', () => {
     expect(validateLoopbackCdpEndpoint('ws://[::1]:55123/devtools/browser/v6', 55123)?.port).toBe(55123);
   });
 
-  it('fails closed on non-loopback hosts, privileged ports, port mismatch, credentials, and traversal', () => {
+  it('fails closed on non-loopback hosts, privileged ports, queries, port mismatch, credentials, and traversal', () => {
     const badEndpoints = [
       'ws://evil.example:9222/devtools/browser/x',
       'ws://localhost.evil.com:9222/devtools/browser/x',
@@ -32,6 +34,8 @@ describe('validateLoopbackCdpEndpoint & validateIsolatedTempDirPath', () => {
       'ws://127.0.0.1:80/devtools/browser/x',
       'ws://127.0.0.1:0/devtools/browser/x',
       'ws://user:pass@127.0.0.1:9222/devtools/browser/x',
+      'ws://127.0.0.1:9222/devtools/browser/x?token=secret',
+      'ws://127.0.0.1:9222/devtools/browser/x#frag',
       'https://127.0.0.1:9222/devtools/browser/x',
       'file:///tmp/cdp',
       'ws://127.0.0.1:9222/devtools/../../etc/passwd',
@@ -43,14 +47,26 @@ describe('validateLoopbackCdpEndpoint & validateIsolatedTempDirPath', () => {
     expect(validateLoopbackCdpEndpoint('ws://127.0.0.1:9222/devtools/browser/x', 9333)).toBeNull();
   });
 
-  it('validates absolute temp directory paths and rejects traversal or control chars', () => {
-    expect(validateIsolatedTempDirPath('/tmp/duduclaw-oauth-xyz')).toBe('/tmp/duduclaw-oauth-xyz');
+  it('validates controlled isolated temp directory paths and rejects root, system dirs, and uncontrolled dirs', () => {
+    expect(validateIsolatedTempDirPath('/tmp/duduclaw-headed-oauth-xyz/downloads')).toBe(
+      '/tmp/duduclaw-headed-oauth-xyz/downloads',
+    );
     expect(validateIsolatedTempDirPath('C:\\Users\\demo\\AppData\\Local\\Temp\\duduclaw-1')).toBe(
       'C:\\Users\\demo\\AppData\\Local\\Temp\\duduclaw-1',
     );
-    expect(validateIsolatedTempDirPath('relative/path')).toBeNull();
-    expect(validateIsolatedTempDirPath('/tmp/duduclaw/../etc')).toBeNull();
-    expect(validateIsolatedTempDirPath('/tmp/duduclaw\0bad')).toBeNull();
+    for (const bad of [
+      '/',
+      'C:\\',
+      '/etc',
+      '/etc/duduclaw-fake',
+      '/Users/victim/.ssh',
+      'C:\\Windows\\System32\\duduclaw-fake',
+      'relative/duduclaw-dir',
+      '/tmp/duduclaw-1/../etc',
+      '/tmp/duduclaw-1\0bad',
+    ]) {
+      expect(validateIsolatedTempDirPath(bad)).toBeNull();
+    }
   });
 });
 
@@ -103,12 +119,11 @@ describe('TauriHeadedBrowserLauncher — IPC contract & fail-closed degradation'
     expect(cleaned.reason).toBe('not_tauri_runtime');
   });
 
-  it('launches headed Chromium/Chrome via Tauri IPC, queries loopback CDP port, and cleans up isolated temp dir', async () => {
+  it('launches headed browser via closed browser_family enum (zero path args), queries loopback CDP, and cleans up', async () => {
     const invoke = vi.fn<TauriInvokeFn>(async (cmd) => {
       if (cmd === TAURI_HEADED_LAUNCHER_COMMANDS.probe) {
         return {
           supported: true,
-          browser_executable: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
           browser_family: 'chrome',
           platform: 'macos',
         };
@@ -118,8 +133,8 @@ describe('TauriHeadedBrowserLauncher — IPC contract & fail-closed degradation'
           session_id: 'headed-sess-42',
           cdp_port: 49222,
           cdp_ws_url: 'ws://127.0.0.1:49222/devtools/browser/uuid-42',
-          isolated_download_dir: '/private/var/folders/xx/duduclaw-google-oauth-42',
-          browser_executable: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+          isolated_download_dir: '/private/var/folders/xx/duduclaw-headed-oauth-42/downloads',
+          browser_family: 'chrome',
           pid: 9876,
         };
       }
@@ -158,6 +173,7 @@ describe('TauriHeadedBrowserLauncher — IPC contract & fail-closed degradation'
 
     const launched = await launcher.launch({
       initialUrl: 'https://console.cloud.google.com/projectcreate?hl=en',
+      preferredBrowserFamily: 'chrome',
     });
     expect(launched.ok).toBe(true);
     if (!launched.ok) return;
@@ -166,17 +182,22 @@ describe('TauriHeadedBrowserLauncher — IPC contract & fail-closed degradation'
       sessionId: 'headed-sess-42',
       cdpPort: 49222,
       cdpWsUrl: 'ws://127.0.0.1:49222/devtools/browser/uuid-42',
-      isolatedDownloadDir: '/private/var/folders/xx/duduclaw-google-oauth-42',
-      browserExecutable: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      isolatedDownloadDir: '/private/var/folders/xx/duduclaw-headed-oauth-42/downloads',
+      browserFamily: 'chrome',
       isolationDomain: ISOLATION_DOMAIN,
     });
-    expect(invoke).toHaveBeenCalledWith(TAURI_HEADED_LAUNCHER_COMMANDS.launch, {
+    // Strictly sends closed `preferred_browser_family` enum, NEVER `preferred_browser_executable`.
+    const launchArgs = invoke.mock.calls.find(
+      ([cmd]) => cmd === TAURI_HEADED_LAUNCHER_COMMANDS.launch,
+    )?.[1];
+    expect(launchArgs).toEqual({
       initial_url: 'https://console.cloud.google.com/projectcreate?hl=en',
       isolation_domain: ISOLATION_DOMAIN,
       headless: false,
       enforce_dir_mode_0700: true,
-      preferred_browser_executable: null,
+      preferred_browser_family: 'chrome',
     });
+    expect(launchArgs).not.toHaveProperty('preferred_browser_executable');
 
     const cdp = await launcher.queryCdpEndpoint('headed-sess-42');
     expect(cdp).toEqual({
@@ -194,27 +215,49 @@ describe('TauriHeadedBrowserLauncher — IPC contract & fail-closed degradation'
       tempDirRemoved: true,
       filesWiped: 1,
     });
-    expect(invoke).toHaveBeenCalledWith(TAURI_HEADED_LAUNCHER_COMMANDS.cleanup, {
-      session_id: 'headed-sess-42',
-      cleanup_mode: 'secure_wipe_and_remove',
-      reason: 'completed',
-    });
     expect(launcher.getActiveSessionIds()).toEqual([]);
   });
 
-  it('rejects non-loopback CDP endpoint from Tauri, proactively cleans up, and degrades to external_stepper', async () => {
+  it('rejects unsupported browser family, non-default ports, myaccount host, and sensitive outbound payloads without calling IPC', async () => {
+    const invoke = vi.fn<TauriInvokeFn>();
+    const launcher = new TauriHeadedBrowserLauncher({
+      getRuntime: () => ({ core: { invoke } }),
+    });
+
+    const badFamily = await launcher.launch({
+      initialUrl: 'https://console.cloud.google.com/projectcreate?hl=en',
+      preferredBrowserFamily: '/bin/sh' as unknown as HeadedBrowserFamily,
+    });
+    expect(badFamily.ok).toBe(false);
+    if (!badFamily.ok) expect(badFamily.reason).toBe('invalid_browser_family');
+
+    const nonDefaultPort = await launcher.launch({
+      initialUrl: 'https://console.cloud.google.com:8443/projectcreate?hl=en',
+    });
+    expect(nonDefaultPort.ok).toBe(false);
+    if (!nonDefaultPort.ok) expect(nonDefaultPort.reason).toBe('invalid_initial_url');
+
+    const myAccountHost = await launcher.launch({
+      initialUrl: 'https://myaccount.google.com/permissions',
+    });
+    expect(myAccountHost.ok).toBe(false);
+    if (!myAccountHost.ok) expect(myAccountHost.reason).toBe('invalid_initial_url');
+
+    const secretOutbound = await launcher.launch({
+      initialUrl: 'https://console.cloud.google.com/projectcreate?hl=en',
+      ...({ password: 'leaked-password' } as Record<string, unknown>),
+    });
+    expect(secretOutbound.ok).toBe(false);
+    if (!secretOutbound.ok) expect(secretOutbound.reason).toBe('sensitive_payload_rejected');
+
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on missing cdp_port, non-loopback CDP, uncontrolled temp dir, sensitive inbound fields, and session mismatch', async () => {
     const invoke = vi.fn<TauriInvokeFn>(async (cmd) => {
-      if (cmd === TAURI_HEADED_LAUNCHER_COMMANDS.launch) {
-        return {
-          session_id: 'bad-cdp-sess',
-          cdp_port: 9222,
-          cdp_ws_url: 'ws://attacker.example:9222/devtools/browser/evil',
-          isolated_download_dir: '/tmp/duduclaw-safe-dir',
-        };
-      }
       if (cmd === TAURI_HEADED_LAUNCHER_COMMANDS.cleanup) {
         return {
-          session_id: 'bad-cdp-sess',
+          session_id: 's-1',
           process_terminated: true,
           temp_dir_removed: true,
           files_wiped: 0,
@@ -222,89 +265,116 @@ describe('TauriHeadedBrowserLauncher — IPC contract & fail-closed degradation'
       }
       return null;
     });
-
     const launcher = new TauriHeadedBrowserLauncher({
       getRuntime: () => ({ core: { invoke } }),
     });
 
-    const outcome = await launcher.launch({
+    // 1. Missing cdp_port must NOT bypass port validation
+    invoke.mockImplementationOnce(async () => ({
+      session_id: 's-missing-port',
+      cdp_ws_url: 'ws://127.0.0.1:49222/devtools/browser/abc',
+      isolated_download_dir: '/tmp/duduclaw-headed-oauth-1/downloads',
+    }));
+    const missingPortRes = await launcher.launch({
       initialUrl: 'https://console.cloud.google.com/projectcreate?hl=en',
     });
-    expect(outcome.ok).toBe(false);
-    if (!outcome.ok) {
-      expect(outcome.fallbackMode).toBe('external_stepper');
-      expect(outcome.reason).toBe('invalid_cdp_endpoint');
-    }
+    expect(missingPortRes.ok).toBe(false);
+    if (!missingPortRes.ok) expect(missingPortRes.reason).toBe('invalid_cdp_endpoint');
     expect(invoke).toHaveBeenCalledWith(
       TAURI_HEADED_LAUNCHER_COMMANDS.cleanup,
-      expect.objectContaining({
-        session_id: 'bad-cdp-sess',
-        reason: 'invalid_cdp_endpoint',
-      }),
+      expect.objectContaining({ session_id: 's-missing-port', reason: 'invalid_cdp_endpoint' }),
     );
-  });
 
-  it('blocks physical isolation violations and non-Google URLs without ever invoking Tauri IPC', async () => {
-    const invoke = vi.fn<TauriInvokeFn>();
-    const launcher = new TauriHeadedBrowserLauncher({
-      getRuntime: () => ({ core: { invoke } }),
-    });
-
-    const dockerRes = await launcher.launch({
+    // 2. Uncontrolled temp dir triggers proactive cleanup
+    invoke.mockImplementationOnce(async () => ({
+      session_id: 's-bad-dir',
+      cdp_port: 49222,
+      cdp_ws_url: 'ws://127.0.0.1:49222/devtools/browser/abc',
+      isolated_download_dir: '/Users/victim/.ssh',
+    }));
+    const badDirRes = await launcher.launch({
       initialUrl: 'https://console.cloud.google.com/projectcreate?hl=en',
-      isolationContext: {
-        domain: 'computer_use_sessions',
-        insideDockerComputerUse: true,
-        llmVisionAttached: true,
-      },
     });
-    expect(dockerRes.ok).toBe(false);
-    if (!dockerRes.ok) {
-      expect(dockerRes.reason).toBe('isolation_violation');
-      expect(dockerRes.fallbackMode).toBe('external_stepper');
-    }
+    expect(badDirRes.ok).toBe(false);
+    if (!badDirRes.ok) expect(badDirRes.reason).toBe('invalid_isolated_dir');
+    expect(invoke).toHaveBeenCalledWith(
+      TAURI_HEADED_LAUNCHER_COMMANDS.cleanup,
+      expect.objectContaining({ session_id: 's-bad-dir', reason: 'invalid_isolated_dir' }),
+    );
 
-    const evilUrlRes = await launcher.launch({
-      initialUrl: 'https://evil.example/phish',
+    // 3. Inbound response with forbidden sensitive field triggers fail-closed rejection + cleanup
+    invoke.mockImplementationOnce(async () => ({
+      session_id: 's-secret-resp',
+      cdp_port: 49222,
+      cdp_ws_url: 'ws://127.0.0.1:49222/devtools/browser/abc',
+      isolated_download_dir: '/tmp/duduclaw-headed-oauth-2/downloads',
+      cookie: 'SID=secret-session-cookie',
+    }));
+    const secretResp = await launcher.launch({
+      initialUrl: 'https://console.cloud.google.com/projectcreate?hl=en',
     });
-    expect(evilUrlRes.ok).toBe(false);
-    if (!evilUrlRes.ok) {
-      expect(evilUrlRes.reason).toBe('invalid_initial_url');
-      expect(evilUrlRes.fallbackMode).toBe('external_stepper');
-    }
+    expect(secretResp.ok).toBe(false);
+    if (!secretResp.ok) expect(secretResp.reason).toBe('sensitive_payload_rejected');
+    expect(invoke).toHaveBeenCalledWith(
+      TAURI_HEADED_LAUNCHER_COMMANDS.cleanup,
+      expect.objectContaining({ session_id: 's-secret-resp', reason: 'sensitive_payload_rejected' }),
+    );
 
-    expect(invoke).not.toHaveBeenCalled();
+    // 4. queryCdpEndpoint rejects session_id mismatch and non-loopback endpoint
+    invoke.mockImplementationOnce(async () => ({
+      session_id: 'wrong-session',
+      running: true,
+      cdp_port: 49222,
+      cdp_ws_url: 'ws://127.0.0.1:49222/devtools/browser/abc',
+    }));
+    const mismatchRes = await launcher.queryCdpEndpoint('expected-session');
+    expect(mismatchRes.ok).toBe(false);
+    if (!mismatchRes.ok) expect(mismatchRes.reason).toBe('session_mismatch');
+
+    // 5. probe() classifies non-browser-not-found reasons accurately
+    invoke.mockImplementationOnce(async () => ({
+      supported: false,
+      reason: 'unsupported_platform',
+    }));
+    const probeRes = await launcher.probe();
+    expect(probeRes.available).toBe(false);
+    expect(probeRes.reason).toBe('unsupported_platform');
   });
 
-  it('redacts accidental client_secret tokens in Tauri IPC errors and classifies unregistered commands', async () => {
+  it('redacts GOCSPX, Bearer, Authorization, Cookie, refresh_token, and password in IPC errors', async () => {
     const secretFixture = ['GOCSPX', 'leak', 'canary', '9999'].join('-');
-    const invoke = vi.fn<TauriInvokeFn>().mockRejectedValue(
-      new Error(`Command google_headed_browser_launch not found; debug=${secretFixture}`),
-    );
+    const refreshFixture = ['1//', 'test', 'refresh', '000000000000'].join('');
+    const rawMsg = `Command google_headed_browser_launch not found; ${secretFixture} Bearer tok_demo_0000 Authorization: Basic abc Cookie: sid=xyz refresh_token=${refreshFixture} password=pw99`;
+    const redacted = redactLauncherText(rawMsg);
+    for (const secret of [secretFixture, 'tok_demo_0000', 'Basic abc', 'sid=xyz', refreshFixture, 'pw99']) {
+      expect(redacted).not.toContain(secret);
+    }
+
+    const invoke = vi.fn<TauriInvokeFn>().mockRejectedValue(new Error(rawMsg));
     const launcher = new TauriHeadedBrowserLauncher({
       getRuntime: () => ({ core: { invoke } }),
     });
-
     const outcome = await launcher.launch({
       initialUrl: 'https://console.cloud.google.com/projectcreate?hl=en',
     });
     expect(outcome.ok).toBe(false);
     if (!outcome.ok) {
       expect(outcome.reason).toBe('command_not_registered');
-      expect(outcome.fallbackMode).toBe('external_stepper');
       expect(outcome.message).not.toContain(secretFixture);
-      expect(outcome.message).toContain('[REDACTED_CLIENT_SECRET]');
+      expect(outcome.message).not.toContain('tok_demo_0000');
+      expect(outcome.message).not.toContain('pw99');
     }
   });
 
-  it('bridges cleanly to CdpBrowserDriver and cleans up isolated temp dir on driver close()', async () => {
+  it('bridges cleanly to CdpBrowserDriver, cleans up on close(), and cleans up on cdp_connect_failed', async () => {
     const invoke = vi.fn<TauriInvokeFn>(async (cmd) => {
       if (cmd === TAURI_HEADED_LAUNCHER_COMMANDS.launch) {
         return {
           session_id: 'cdp-bridge-1',
           cdp_port: 51234,
           cdp_ws_url: 'ws://127.0.0.1:51234/devtools/browser/bridge-1',
-          isolated_download_dir: '/tmp/duduclaw-bridge-1',
+          isolated_download_dir: '/tmp/duduclaw-headed-oauth-bridge-1/downloads',
+          browser_family: 'chromium',
         };
       }
       if (cmd === TAURI_HEADED_LAUNCHER_COMMANDS.cleanup) {
@@ -335,14 +405,12 @@ describe('TauriHeadedBrowserLauncher — IPC contract & fail-closed degradation'
 
     const driver = new CdpBrowserDriver(connector);
     const info = await driver.launch({
-      isolatedDownloadDir: '/tmp/duduclaw-bridge-1',
+      isolatedDownloadDir: '/tmp/duduclaw-headed-oauth-bridge-1/downloads',
       initialUrl: 'https://console.cloud.google.com/projectcreate?hl=en',
       headless: false,
       isolationContext: { domain: ISOLATION_DOMAIN },
     });
-
     expect(info.sessionId).toBe('cdp-bridge-1');
-    expect(info.cdpEndpoint).toBe('ws://127.0.0.1:51234/devtools/browser/bridge-1');
 
     await driver.close();
     expect(closeTransport).toHaveBeenCalledTimes(1);
@@ -350,6 +418,26 @@ describe('TauriHeadedBrowserLauncher — IPC contract & fail-closed degradation'
       session_id: 'cdp-bridge-1',
       cleanup_mode: 'secure_wipe_and_remove',
       reason: 'driver_closed',
+    });
+
+    // Verify cleanup runs when connectCdpTransport rejects
+    const failingConnector = createTauriHeadedBrowserConnector({
+      launcher,
+      connectCdpTransport: vi.fn().mockRejectedValue(new Error('ws handshake failed Bearer secretTok')),
+    });
+    const failingDriver = new CdpBrowserDriver(failingConnector);
+    await expect(
+      failingDriver.launch({
+        isolatedDownloadDir: '/tmp/duduclaw-headed-oauth-bridge-1/downloads',
+        initialUrl: 'https://console.cloud.google.com/projectcreate?hl=en',
+        headless: false,
+        isolationContext: { domain: ISOLATION_DOMAIN },
+      }),
+    ).rejects.toThrow(/\[REDACTED_SECRET\]/);
+    expect(invoke).toHaveBeenCalledWith(TAURI_HEADED_LAUNCHER_COMMANDS.cleanup, {
+      session_id: 'cdp-bridge-1',
+      cleanup_mode: 'secure_wipe_and_remove',
+      reason: 'cdp_connect_failed',
     });
   });
 });

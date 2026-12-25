@@ -165,7 +165,7 @@ export function GoogleChatSetup({ connection, onConnectionChange, subscription, 
     </div>
     <p className="text-xs text-muted-foreground">{t('cloudHint')}</p>
     {project && <div className="space-y-2 border-t border-border pt-3">
-      <a className="text-sm text-primary underline" target="_blank" rel="noreferrer" href={`https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${encodeURIComponent(projectId || subscriptionProject || project)}`}>{t('openConfig')}</a>
+      <a className="text-sm text-primary underline" target="_blank" rel="noreferrer" href={`https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${encodeURIComponent(effectiveSharedProjectId || subscriptionProject || project)}`}>{t('openConfig')}</a>
       <p className="text-xs text-muted-foreground">{t('configHint')}</p>
       <Input type="email" value={email} onChange={e => setEmail(e.target.value)} aria-label={t('visibility')} placeholder={t('ownEmail')} />
       <pre className="whitespace-pre-wrap break-all rounded-md bg-secondary p-2 text-xs">{values}</pre>

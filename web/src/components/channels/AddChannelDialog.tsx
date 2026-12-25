@@ -149,8 +149,8 @@ export function AddChannelDialog({
     if (fixedType) {
       setChannelType(parsedPlatform ?? fixedType);
       setSelectedAgent(parsedAgent ?? lockedAgent ?? '');
-    } else if (open && initialType) {
-      setChannelType(initialType);
+    } else if (open) {
+      setChannelType(initialType ?? 'line');
     }
   }, [fixedType, initialType, open, parsedPlatform, parsedAgent, lockedAgent]);
 

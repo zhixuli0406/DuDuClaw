@@ -622,7 +622,7 @@ describe('Google setup wizard — security and verification invariants', () => {
       }),
     );
 
-    renderWizard();
+    const view = renderWizard();
 
     const handoffCard = await screen.findByTestId('google-enterprise-handoff-card');
     expect(handoffCard).toBeInTheDocument();
@@ -637,5 +637,22 @@ describe('Google setup wizard — security and verification invariants', () => {
       '3 / 3 verified',
     );
     expect(screen.getByTestId('enterprise-handoff-googlechat-btn')).toBeInTheDocument();
+
+    view.unmount();
+
+    // Verify Personal edition hides the Enterprise Handoff Card completely.
+    const enterpriseFixture = await googleOnboardingApi.inspect();
+    vi.mocked(googleOnboardingApi.inspect).mockResolvedValue({
+      ...enterpriseFixture,
+      edition: 'personal',
+      redirect_uris: {
+        ...enterpriseFixture.redirect_uris,
+        edition: 'personal',
+      },
+    });
+    renderWizard();
+    expect(await screen.findByTestId('google-connect-card')).toBeInTheDocument();
+    expect(screen.queryByTestId('google-enterprise-handoff-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('google-enterprise-handoff-member-readonly')).not.toBeInTheDocument();
   });
 });
