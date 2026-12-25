@@ -227,7 +227,7 @@ pub struct CronScheduler {
     run_now_admission: Arc<run_now_admission::RunNowAdmission>,
     pending_settlements: Arc<crate::cron_store::PendingSettlements>,
     worker_instance_id: String,
-    was_lock_holder: std::sync::atomic::AtomicBool,
+    recovery_state: tokio::sync::Mutex<bool>,
     queue_notify: Arc<Notify>,
     interactive_gate: Arc<crate::interactive_activity::InteractiveActivityGate>,
     last_queue_full_notice_unix: std::sync::atomic::AtomicI64,
@@ -263,7 +263,7 @@ impl CronScheduler {
             run_now_admission: Arc::new(run_now_admission::RunNowAdmission::default()),
             pending_settlements: Arc::new(crate::cron_store::PendingSettlements::new()),
             worker_instance_id: uuid::Uuid::new_v4().to_string(),
-            was_lock_holder: std::sync::atomic::AtomicBool::new(false),
+            recovery_state: tokio::sync::Mutex::new(false),
             queue_notify: Arc::new(Notify::new()),
             interactive_gate,
             last_queue_full_notice_unix: std::sync::atomic::AtomicI64::new(0),
@@ -998,6 +998,11 @@ async fn dispatch_cron_task_inner(
     if let Some(reason) = cron_fire_time_refusal(home_dir, &task, scoped_principal).await {
         warn!(id = %task.id, "cron fire refused: Personal employee not handed over by its owner");
         let _ = store.record_run(&task.id, false, Some(reason)).await;
+        queue_dispatch::record_queue_outcome(
+            crate::cron_store::QueueRunStatus::Failed,
+            None,
+            Some(reason.to_string()),
+        );
         return;
     }
     // Dashboard-created or manually run work must retain a current direct Operator binding.
@@ -1017,7 +1022,13 @@ async fn dispatch_cron_task_inner(
     match cron_autonomy_check(home_dir, registry, &task.agent_id).await {
         Ok(agent) => effective_task.agent_id = agent,
         Err(reason) => {
-            let recorded = if crate::entry_gate::background_refusal_code(&reason).is_some() {
+            let is_refusal = crate::entry_gate::background_refusal_code(&reason).is_some();
+            let recorded = if is_refusal {
+                queue_dispatch::record_queue_outcome(
+                    crate::cron_store::QueueRunStatus::Failed,
+                    None,
+                    Some(reason.clone()),
+                );
                 store.record_run(&task.id, false, Some(&reason)).await
             } else { store.record_autonomy_skip(&task.id, &reason).await };
             if let Err(error) = recorded {
@@ -1078,6 +1089,11 @@ async fn dispatch_effective_cron_task(
                     let _ = store
                         .record_run(&task.id, false, Some(WORKFLOW_MANUAL_REQUEST_ID_REQUIRED))
                         .await;
+                    queue_dispatch::record_queue_outcome(
+                        crate::cron_store::QueueRunStatus::Failed,
+                        None,
+                        Some(WORKFLOW_MANUAL_REQUEST_ID_REQUIRED.to_string()),
+                    );
                     return;
                 }
             };
@@ -1086,6 +1102,11 @@ async fn dispatch_effective_cron_task(
             if let Err(error) = outcome {
                 warn!(id=%task.id,"workflow cron enqueue refused: {error}");
                 let _ = store.record_run(&task.id, false, Some(&error)).await;
+                queue_dispatch::record_queue_outcome(
+                    crate::cron_store::QueueRunStatus::Failed,
+                    None,
+                    Some(error),
+                );
             }
             return;
         },
@@ -1094,7 +1115,13 @@ async fn dispatch_effective_cron_task(
             warn!(id=%task.id,"workflow cron binding unreadable: {error}");
             // Unreadable binding: refuse visibly, never fall back to the
             // legacy prompt path.
-            let _ = store.record_run(&task.id, false, Some(&format!("workflow cron binding unreadable: {error}"))).await;
+            let msg = format!("workflow cron binding unreadable: {error}");
+            let _ = store.record_run(&task.id, false, Some(&msg)).await;
+            queue_dispatch::record_queue_outcome(
+                crate::cron_store::QueueRunStatus::Failed,
+                None,
+                Some(msg),
+            );
             return;
         },
     }
@@ -1136,6 +1163,11 @@ async fn dispatch_effective_cron_task(
                 task.notify_chat_id.as_deref().unwrap_or(""), &task.id,
             );
             warn!(id=%task.id, %error, "cron routed launch withheld");
+            queue_dispatch::record_queue_outcome(
+                crate::cron_store::QueueRunStatus::Failed,
+                None,
+                Some(error),
+            );
             return;
         }
     };
@@ -1351,6 +1383,11 @@ async fn execute_cron_task(
             if let Err(record_error) = store.record_run(&task.id, false, Some(&error)).await {
                 warn!(id = %task.id, %record_error, "failed to record cron identity failure");
             }
+            queue_dispatch::record_queue_outcome(
+                crate::cron_store::QueueRunStatus::Failed,
+                None,
+                Some(error),
+            );
             return;
         }
     };

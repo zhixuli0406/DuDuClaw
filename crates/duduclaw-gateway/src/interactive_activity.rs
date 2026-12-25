@@ -120,6 +120,12 @@ pub struct InteractiveTurnGuard {
 
 impl Drop for InteractiveTurnGuard {
     fn drop(&mut self) {
+        // Store the idle timestamp before decrementing active_turns so a
+        // concurrent reader observing active_turns == 0 always sees a fresh
+        // cooldown anchor instead of a stale/zero value.
+        self.gate
+            .last_idle_unix_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Release);
         let prev = self.gate.active_turns.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             self.gate

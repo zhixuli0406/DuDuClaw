@@ -159,56 +159,68 @@ impl CronScheduler {
     }
 
     /// Gate producer/dispatcher/recovery on `gateway_instance::held`. On a
-    /// `false -> true` lock-acquisition edge, runs `recover_on_startup` once
-    /// before allowing any scheduling or dispatch work.
+    /// `false -> true` lock-acquisition edge, serializes `recover_on_startup`
+    /// under `recovery_state` so concurrent producer/dispatcher tasks wait
+    /// until startup recovery succeeds before scheduling or dispatching work.
     pub(crate) async fn ensure_lock_held_and_recover(&self, now_unix: i64) -> bool {
         if !self.is_lock_held() {
-            self.was_lock_holder.store(false, Ordering::Release);
+            let mut recovered = self.recovery_state.lock().await;
+            *recovered = false;
             return false;
         }
-        if !self.was_lock_holder.swap(true, Ordering::AcqRel) {
+        let report_opt = {
+            let mut recovered = self.recovery_state.lock().await;
+            if !self.is_lock_held() {
+                *recovered = false;
+                return false;
+            }
+            if *recovered {
+                return true;
+            }
             match self
                 .store
                 .recover_on_startup(now_unix, &self.worker_instance_id)
                 .await
             {
                 Ok(report) => {
-                    info!(
-                        recovered_queued = report.recovered_queued.len(),
-                        cancelled_stale = report.cancelled_stale_queued,
-                        timed_out = report.timed_out_queued.len(),
-                        interrupted = report.interrupted_running.len(),
-                        receipt_recovered = report.recovered_via_receipt.len(),
-                        delivery_uncertain = report.delivery_uncertain.len(),
-                        "cron_run_queue startup recovery completed on gateway lock acquisition"
-                    );
-                    for expired in &report.timed_out_queued {
-                        notify_queue_timeout(&self.home_dir, expired).await;
-                    }
-                    if !report.recovered_queued.is_empty() {
-                        self.queue_notify.notify_one();
-                    }
-                    for row in report
-                        .interrupted_running
-                        .iter()
-                        .chain(report.delivery_uncertain.iter())
-                        .chain(report.recovered_via_receipt.iter())
-                    {
-                        emit_cron_queue_event(
-                            &self.home_dir,
-                            "recovered",
-                            &row.task_id,
-                            Some(&row.id),
-                        )
-                        .await;
-                    }
+                    *recovered = true;
+                    Some(report)
                 }
                 Err(err) => {
                     warn!(error = %err, "cron_run_queue startup recovery failed; retrying next tick");
-                    // Reset edge flag so the next tick retries recovery cleanly.
-                    self.was_lock_holder.store(false, Ordering::Release);
                     return false;
                 }
+            }
+        };
+        if let Some(report) = report_opt {
+            info!(
+                recovered_queued = report.recovered_queued.len(),
+                cancelled_stale = report.cancelled_stale_queued,
+                timed_out = report.timed_out_queued.len(),
+                interrupted = report.interrupted_running.len(),
+                receipt_recovered = report.recovered_via_receipt.len(),
+                delivery_uncertain = report.delivery_uncertain.len(),
+                "cron_run_queue startup recovery completed on gateway lock acquisition"
+            );
+            for expired in &report.timed_out_queued {
+                notify_queue_timeout(&self.home_dir, expired).await;
+            }
+            if !report.recovered_queued.is_empty() {
+                self.queue_notify.notify_one();
+            }
+            for row in report
+                .interrupted_running
+                .iter()
+                .chain(report.delivery_uncertain.iter())
+                .chain(report.recovered_via_receipt.iter())
+            {
+                emit_cron_queue_event(
+                    &self.home_dir,
+                    "recovered",
+                    &row.task_id,
+                    Some(&row.id),
+                )
+                .await;
             }
         }
         true
@@ -321,6 +333,7 @@ impl CronScheduler {
                         "cron_run_queue full; skipping schedule enqueue"
                     );
                     report.queue_full += 1;
+                    advanced_anchors.push((task.id.clone(), routed, slot));
                     self.maybe_notify_queue_full(
                         &task,
                         owner_user_id.as_deref(),

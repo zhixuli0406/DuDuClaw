@@ -657,10 +657,11 @@ async fn plan_first_interactive_deferral_does_not_block_tasks_beyond_per_tick_an
 
     // Pause sales-rep autonomy so when anti-starvation releases plan_first goals
     // past the deferral gate, they advance cleanly without invoking an external planner LLM.
-    duduclaw_core::autonomy_gate::pause(
+    duduclaw_core::autonomy_gate::set_pause(
         dir.path(),
         Some("sales-rep"),
         "verify_starvation_release",
+        &o.admin,
     )
     .unwrap();
 

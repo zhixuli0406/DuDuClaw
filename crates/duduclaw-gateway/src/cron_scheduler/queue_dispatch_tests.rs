@@ -455,3 +455,126 @@ async fn cron_config_drives_dynamic_concurrency_gate_limit() {
         .await;
     assert_eq!(scheduler.concurrency_gate.limit(), 6);
 }
+
+#[tokio::test]
+async fn concurrent_lock_acquisition_serializes_startup_recovery_once() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    write_active_agent(home.path(), "worker");
+    let store = Arc::new(CronStore::open(home.path()).unwrap());
+
+    let t_orphan = CronTaskRow::new(
+        "t-orphan-race".into(),
+        "Orphan Race Task".into(),
+        "worker".into(),
+        "0 9 * * *".into(),
+        "orphan race".into(),
+    );
+    store.insert(&t_orphan).await.unwrap();
+
+    let slot_ts = Utc.with_ymd_and_hms(2026, 4, 22, 9, 0, 0).unwrap().timestamp();
+    let orphan_row = match store
+        .enqueue_run(
+            EnqueueRequest::scheduled("t-orphan-race", slot_ts, None, None),
+            slot_ts,
+            1800,
+            200,
+        )
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Enqueued(r) => r,
+        other => panic!("{other:?}"),
+    };
+    store
+        .claim_next_run("boot-crashed-1", slot_ts + 1, None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let lock_held = Arc::new(AtomicBool::new(false));
+    let scheduler = Arc::new(new_test_scheduler(
+        home.path(),
+        Arc::clone(&store),
+        Arc::clone(&lock_held),
+    ));
+
+    // Hold a short SQLite write transaction on cron_tasks.db so Task A stays
+    // inside `recover_on_startup` when Task B arrives concurrently.
+    let db_path = home.path().join("cron_tasks.db");
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let blocker = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let _ = locked_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        conn.execute_batch("COMMIT;").unwrap();
+    });
+    locked_rx.await.unwrap();
+
+    lock_held.store(true, Ordering::Release);
+    let now_ts = slot_ts + 10;
+
+    let sched_a = Arc::clone(&scheduler);
+    let task_a = tokio::spawn(async move { sched_a.ensure_lock_held_and_recover(now_ts).await });
+
+    // Give Task A time to acquire `recovery_state` and block on SQLite write lock.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let started_b = std::time::Instant::now();
+    let ok_b = scheduler.ensure_lock_held_and_recover(now_ts).await;
+    let elapsed_b = started_b.elapsed();
+    assert!(ok_b);
+    assert!(
+        elapsed_b >= std::time::Duration::from_millis(80),
+        "second caller returned before recovery finished: {elapsed_b:?}"
+    );
+
+    // Immediately upon Task B returning, orphan settlement must already be visible
+    // and executed exactly once.
+    let orphan_after = store.get_queued_run(&orphan_row.id).await.unwrap().unwrap();
+    assert_eq!(orphan_after.status, QueueRunStatus::Failed);
+    assert_eq!(
+        orphan_after.substatus,
+        Some(QueueRunSubstatus::InterruptedByRestart)
+    );
+    let task_after = store.get("t-orphan-race").await.unwrap().unwrap();
+    assert_eq!(task_after.failure_count, 1);
+
+    assert!(task_a.await.unwrap());
+    blocker.join().unwrap();
+
+    // Losing the gateway lock resets `recovery_state` so a subsequent lock
+    // acquisition runs recovery again.
+    lock_held.store(false, Ordering::Release);
+    assert!(!scheduler.ensure_lock_held_and_recover(now_ts + 1).await);
+
+    let orphan_row_2 = match store
+        .enqueue_run(
+            EnqueueRequest::scheduled("t-orphan-race", slot_ts + 3600, None, None),
+            slot_ts + 3600,
+            1800,
+            200,
+        )
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Enqueued(r) => r,
+        other => panic!("{other:?}"),
+    };
+    store
+        .claim_next_run("boot-crashed-2", slot_ts + 3601, None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    lock_held.store(true, Ordering::Release);
+    assert!(scheduler.ensure_lock_held_and_recover(slot_ts + 3610).await);
+    let orphan_after_2 = store.get_queued_run(&orphan_row_2.id).await.unwrap().unwrap();
+    assert_eq!(orphan_after_2.status, QueueRunStatus::Failed);
+    assert_eq!(
+        orphan_after_2.substatus,
+        Some(QueueRunSubstatus::InterruptedByRestart)
+    );
+    let task_after_2 = store.get("t-orphan-race").await.unwrap().unwrap();
+    assert_eq!(task_after_2.failure_count, 2);
+}
