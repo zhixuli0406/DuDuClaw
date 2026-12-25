@@ -14441,6 +14441,7 @@
   "google.onboarding.json.importedTitle": "Google 應用程式憑證已通過驗證並入庫",
   "google.onboarding.json.clientTypeLabel": "用戶端類型",
   "google.onboarding.json.clientTypeWeb": "網頁應用程式（Web application）",
+  "google.onboarding.json.clientTypeInstalled": "桌面應用程式（Installed）",
   "google.onboarding.json.nextConnectHint": "請注意：目前僅完成「憑證入庫」，尚未完成帳號 OAuth 授權；請接續下一步完成帳號授權。",
   "google.onboarding.json.missingRedirectsTitle": "此 JSON 檔中缺少以下 DuDuClaw Redirect URI，請補填至 Google Cloud：",
   "google.onboarding.json.openClientsToFix": "前往 Google Cloud Clients 修正",

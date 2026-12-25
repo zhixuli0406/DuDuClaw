@@ -70,9 +70,9 @@ export function mapHumanNodeToCheckpoint(node: HumanNodeKind): {
 } {
   switch (node) {
     case 'google_signin':
-      return { step: 'account', reason: 'google_signin_passkey' };
+      return { step: 'account', reason: 'google_login' };
     case 'oauth_consent':
-      return { step: 'branding', reason: 'policy_checkbox' };
+      return { step: 'branding', reason: 'policy_terms' };
     case 'oauth_authorization':
       return { step: 'connect', reason: 'oauth_consent' };
   }

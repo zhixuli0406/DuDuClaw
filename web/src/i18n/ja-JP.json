@@ -14441,6 +14441,7 @@
   "google.onboarding.json.importedTitle": "Google アプリ認証情報の検証と取り込みが完了しました",
   "google.onboarding.json.clientTypeLabel": "クライアント種別",
   "google.onboarding.json.clientTypeWeb": "ウェブアプリケーション（Web）",
+  "google.onboarding.json.clientTypeInstalled": "デスクトップアプリ（Installed）",
   "google.onboarding.json.nextConnectHint": "認証情報は保存されましたが、Google アカウントの認可はまだ完了していません。次のステップでアカウントを連携してください。",
   "google.onboarding.json.missingRedirectsTitle": "この JSON ファイルに次の DuDuClaw リダイレクト URI が含まれていません：",
   "google.onboarding.json.openClientsToFix": "Google Cloud Clients を開いて修正",

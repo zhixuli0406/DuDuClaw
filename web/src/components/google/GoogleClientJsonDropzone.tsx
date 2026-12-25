@@ -40,6 +40,12 @@ export interface ImportedGoogleClientResult {
 export interface GoogleClientJsonDropzoneProps {
   expectedRedirectUris: readonly string[];
   clientsConsoleUrl: string;
+  /**
+   * Whether WP1 permits `installed` (Desktop) client JSON (strictly Personal
+   * edition pure loopback mode with no public_url, M-7). Defaults to `false`
+   * (fail-closed).
+   */
+  allowInstalled?: boolean;
   onImported: (result: ImportedGoogleClientResult) => void;
   onSwitchToServiceAccount?: () => void;
 }
@@ -64,6 +70,7 @@ function isRpcMethodMissing(err: unknown): boolean {
   const msg = typeof record.message === 'string' ? record.message.toLowerCase() : '';
   return (
     code === 'method_not_found'
+    || code === 'unknown_method'
     || code === 'not_found'
     || msg.includes('method not found')
     || msg.includes('unknown method')
@@ -81,6 +88,7 @@ function isRpcMethodMissing(err: unknown): boolean {
 export function GoogleClientJsonDropzone({
   expectedRedirectUris,
   clientsConsoleUrl,
+  allowInstalled = false,
   onImported,
   onSwitchToServiceAccount,
 }: GoogleClientJsonDropzoneProps) {
@@ -101,7 +109,9 @@ export function GoogleClientJsonDropzone({
     setSubmitError('');
     setCopiedMissing(false);
 
-    const validated = validateGoogleClientSecretJson(rawText, expectedRedirectUris);
+    const validated = validateGoogleClientSecretJson(rawText, expectedRedirectUris, {
+      allowInstalled,
+    });
     if (!validated.ok) {
       setSummary(null);
       setErrorCode(validated.code);
@@ -110,20 +120,32 @@ export function GoogleClientJsonDropzone({
 
     setBusy(true);
     try {
-      const response = await googleOnboardingApi.importClientJson(validated.submitPayload.rawJson);
+      const response = await googleOnboardingApi.importClientJson(
+        validated.submitPayload.rawJson,
+        { allowInstalled },
+      );
+      const clientId = response.client_id || validated.summary.clientId;
+      const secretMasked = response.client_secret_masked || validated.summary.secretMasked;
+      const missingRedirectUris =
+        response.missing_recommended_uris ?? validated.summary.missingRedirectUris;
+      const projectId = response.project_id ?? validated.summary.projectId;
+      const clientType = response.client_type || validated.summary.clientType;
+
       setSummary({
         ...validated.summary,
-        clientId: response.client_id || validated.summary.clientId,
-        secretMasked: response.secret_masked || validated.summary.secretMasked,
-        missingRedirectUris: response.missing_redirect_uris ?? validated.summary.missingRedirectUris,
+        clientType,
+        clientId,
+        secretMasked,
+        projectId,
+        missingRedirectUris,
       });
       setPasteValue('');
       setPasteOpen(false);
       onImported({
-        clientId: response.client_id || validated.summary.clientId,
-        secretMasked: response.secret_masked || validated.summary.secretMasked,
-        projectId: validated.summary.projectId,
-        missingRedirectUris: response.missing_redirect_uris ?? validated.summary.missingRedirectUris,
+        clientId,
+        secretMasked,
+        projectId,
+        missingRedirectUris,
         importedViaBackend: true,
       });
     } catch (err) {
@@ -363,7 +385,11 @@ export function GoogleClientJsonDropzone({
               </div>
               <div className="flex flex-wrap gap-x-2">
                 <dt className="text-muted-foreground">{t('google.onboarding.json.clientTypeLabel')}</dt>
-                <dd>{t('google.onboarding.json.clientTypeWeb')}</dd>
+                <dd>
+                  {summary.clientType === 'installed'
+                    ? t('google.onboarding.json.clientTypeInstalled')
+                    : t('google.onboarding.json.clientTypeWeb')}
+                </dd>
               </div>
               <div className="flex flex-wrap gap-x-2">
                 <dt className="text-muted-foreground">{t('google.field.clientSecret')}</dt>

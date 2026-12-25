@@ -5,7 +5,13 @@ import '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
 import { useAuthStore } from '@/stores/auth-store';
 import { api } from '@/lib/api';
-import { googleOnboardingApi, type GoogleOnboardingInspectResponse } from '@/lib/google-onboarding';
+import {
+  CORE_WORKSPACE_API_IDS,
+  googleOnboardingApi,
+  type GoogleClientJsonImportResponse,
+  type GoogleOnboardingInspectResponse,
+  type PersonalAccountSummary,
+} from '@/lib/google-onboarding';
 import { createDashboardGatewayTransport } from '@/lib/google-auto-builder-gateway';
 import type { AutoBuilderRuntimeDependencies } from '@/lib/google-auto-builder-driver';
 import type {
@@ -19,6 +25,25 @@ import { GoogleSetupWizard, GOOGLE_SETUP_STORAGE } from './GoogleSetupWizard';
 const HOME_REDIRECT = 'http://127.0.0.1:18889/api/mcp/oauth/callback';
 const PERSONAL_REDIRECT = 'http://127.0.0.1:18889/api/me/google/callback';
 const SIGNIN_REDIRECT = 'http://127.0.0.1:18889/api/login/google/callback';
+
+const ALLOWED_WP1_UPDATE_KEYS = new Set([
+  'mode',
+  'step',
+  'advance',
+  'target_email',
+  'account_type',
+  'provisional_project_id',
+  'project_id_input',
+  'clear_project_lock',
+  'reuse_existing_app',
+  'include_chat_api',
+  'include_meet_api',
+  'publish_mode',
+  'awaiting_human_action',
+  'clear_human_action',
+  'record_step_failure',
+  'clear_step_failure',
+]);
 
 function createInMemoryCaptureFs(dirPath: string) {
   const files = new Map<string, Uint8Array>();
@@ -82,33 +107,160 @@ function createInMemoryCaptureFs(dirPath: string) {
   };
 }
 
-function createInspectResponse(
-  overrides: Partial<GoogleOnboardingInspectResponse> = {},
-): GoogleOnboardingInspectResponse {
+function makeAccountSummary(email: string, accountId = 'acc-1'): PersonalAccountSummary {
   return {
-    existing_app: {
-      available: false,
-      client_id: '',
-      has_secret: false,
-      secret_masked: '',
-      redirect_uris_complete: true,
-      missing_redirect_uris: [],
+    account_id: accountId,
+    google_sub: 'sub-1',
+    email,
+    hosted_domain: 'company.test',
+    oauth_client_id: 'e2e-auto-client.apps.googleusercontent.com',
+    status: 'connected',
+    source: 'multi_account_vault',
+    is_default: true,
+    can_refresh: true,
+    access_token_valid: true,
+    needs_reconnect: false,
+    testing_warning: false,
+    connected_at: '2026-12-25T00:00:00Z',
+    scopes: ['openid', 'email'],
+    bound_agents: [],
+  };
+}
+
+function createWp1InspectResponse(options: {
+  edition?: 'personal' | 'enterprise';
+  baseUrl?: string;
+  appAvailable?: boolean;
+  clientId?: string;
+  secretMasked?: string;
+  connected?: boolean;
+  accountEmail?: string | null;
+  revokeLocked?: boolean;
+} = {}): GoogleOnboardingInspectResponse {
+  const edition = options.edition ?? 'personal';
+  const baseUrl = options.baseUrl ?? 'http://127.0.0.1:18889';
+  const homeUri = `${baseUrl}/api/mcp/oauth/callback`;
+  const personalUri = `${baseUrl}/api/me/google/callback`;
+  const signinUri = `${baseUrl}/api/login/google/callback`;
+  const appAvailable = options.appAvailable ?? false;
+  const connected = options.connected ?? false;
+  const revokeLocked = options.revokeLocked ?? false;
+  const clientId = appAvailable ? (options.clientId ?? 'existing-reuse-app.apps.googleusercontent.com') : null;
+  const secretMasked = appAvailable ? (options.secretMasked ?? '••••a7b8') : null;
+  const connectedAccounts =
+    connected && options.accountEmail ? [makeAccountSummary(options.accountEmail)] : [];
+
+  return {
+    edition,
+    resumable: appAvailable,
+    state: {
+      schema_version: 1,
+      session_id: 'wp1-e2e-sess',
+      mode: 'assist',
+      step: connected ? 'done' : appAvailable ? 'connect' : 'account',
+      account_type: 'unknown',
+      target_email: options.accountEmail ?? null,
+      provisional_project_id: null,
+      locked_project_id: null,
+      project_id_locked_at: null,
+      reuse_existing_app: appAvailable,
+      include_chat_api: false,
+      include_meet_api: false,
+      publish_mode: 'testing',
+      imported_client_type: appAvailable ? 'web' : null,
+      imported_redirect_uris: appAvailable ? [homeUri, personalUri, signinUri] : [],
+      awaiting_human_action: null,
+      step_failures: {},
+      last_diagnostic_code: null,
+      created_at: '2026-12-25T00:00:00Z',
+      updated_at: '2026-12-25T00:00:00Z',
     },
-    connection: {
-      connected: false,
-      account_email: null,
-      status: 'disconnected',
-      connected_accounts: [],
+    preflight: {
+      has_existing_app: appAvailable,
+      existing_app_usable: appAvailable,
+      existing_app_client_id: clientId,
+      existing_app_secret_masked: secretMasked,
+      existing_app_redirect_uris_complete: appAvailable,
+      missing_required_redirect_uris: [],
+      missing_recommended_redirect_uris: [],
+      can_reuse_existing_app: appAvailable && !revokeLocked,
+      recommended_path: revokeLocked
+        ? 'resolve_revoke_lock'
+        : appAvailable
+          ? connected
+            ? 'reuse_connect'
+            : 'complete_connect'
+          : 'create_new_app',
+    },
+    client_status: {
+      configured: appAvailable,
+      has_secret: appAvailable,
+      client_id: clientId,
+      client_secret_masked: secretMasked,
+      client_type: appAvailable ? 'web' : null,
+      redirect_uri: homeUri,
+    },
+    connection_status: {
+      connected,
+      home_connected: connected,
+      home_needs_reconnect: false,
+      home_testing_warning: false,
+      home_error_code: null,
+      home_connected_at: connected ? '2026-12-25T00:00:00Z' : null,
+      integration_enabled: true,
+      selected_credential_path: 'oauth',
+      connected_account_count: connectedAccounts.length,
+      connected_accounts: connectedAccounts,
+      enterprise_personal_connection_count: 0,
+      revoke_uncertain_locked: revokeLocked,
     },
     redirect_uris: {
-      home: HOME_REDIRECT,
-      personal: PERSONAL_REDIRECT,
-      signin: SIGNIN_REDIRECT,
+      edition,
+      base_url: baseUrl,
+      using_public_url: edition === 'enterprise',
+      public_url_error: null,
+      all: [
+        {
+          kind: 'home',
+          path: '/api/mcp/oauth/callback',
+          uri: homeUri,
+          required_now: true,
+          recommended_register_now: true,
+        },
+        {
+          kind: 'personal',
+          path: '/api/me/google/callback',
+          uri: personalUri,
+          required_now: edition === 'enterprise',
+          recommended_register_now: true,
+        },
+        {
+          kind: 'signin',
+          path: '/api/login/google/callback',
+          uri: signinUri,
+          required_now: false,
+          recommended_register_now: true,
+        },
+      ],
+      required: edition === 'enterprise' ? [homeUri, personalUri] : [homeUri],
+      recommended: [personalUri, signinUri],
     },
-    edition: 'personal',
-    revocation_locked: false,
-    saved_state: null,
-    ...overrides,
+    step_urls: {
+      project_create: 'https://console.cloud.google.com/projectcreate?hl=en',
+      enable_apis: null,
+      branding: null,
+      audience: null,
+      scopes: null,
+      clients: null,
+      client_create: null,
+      enabled_api_ids: [...CORE_WORKSPACE_API_IDS],
+      required_scopes: [],
+    },
+    recovery: {
+      two_strike_handoff_recommended: false,
+      handoff_target_mode: null,
+      active_blockers: [],
+    },
   };
 }
 
@@ -275,17 +427,14 @@ beforeEach(() => {
     service_account: { configured: false, error: '' },
     apps_script: { configured: false, error: '' },
   });
-  vi.spyOn(googleOnboardingApi, 'update').mockResolvedValue({
-    state: {
-      step: 'account',
-      mode: 'assist',
-      account_email: '',
-      account_kind: 'personal_gmail',
-      provisional_project_id: '',
-      locked_project_id: '',
-      testing_mode: true,
-      consecutive_failures: 0,
-    },
+  vi.spyOn(googleOnboardingApi, 'update').mockImplementation(async (patch) => {
+    // Enforce WP1 `#[serde(deny_unknown_fields)]` invariant across every E2E run (M-4).
+    for (const key of Object.keys(patch)) {
+      if (!ALLOWED_WP1_UPDATE_KEYS.has(key)) {
+        throw new Error(`Unexpected non-WP1 update patch key: ${key}`);
+      }
+    }
+    return createWp1InspectResponse();
   });
 });
 
@@ -293,32 +442,16 @@ afterEach(() => {
   delete (window as unknown as { __TAURI__?: unknown }).__TAURI__;
 });
 
-describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBuilderStateMachine', () => {
+describe('WP2 + WP3 End-to-End Integration — WP1-Aligned GoogleSetupWizard & GoogleAutoBuilderStateMachine', () => {
   it('short-circuits via Pre-flight existing app reuse without launching the headed browser and syncs Stage-2 authorization', async () => {
     let oauthAuthorized = false;
     vi.spyOn(googleOnboardingApi, 'inspect').mockImplementation(async () =>
-      createInspectResponse({
-        existing_app: {
-          available: true,
-          client_id: 'existing-reuse-app.apps.googleusercontent.com',
-          has_secret: true,
-          secret_masked: '••••a7b8',
-          redirect_uris_complete: true,
-          missing_redirect_uris: [],
-        },
-        connection: oauthAuthorized
-          ? {
-              connected: true,
-              account_email: 'owner@company.test',
-              status: 'connected',
-              connected_accounts: [{ email: 'owner@company.test' }],
-            }
-          : {
-              connected: false,
-              account_email: null,
-              status: 'disconnected',
-              connected_accounts: [],
-            },
+      createWp1InspectResponse({
+        appAvailable: true,
+        clientId: 'existing-reuse-app.apps.googleusercontent.com',
+        secretMasked: '••••a7b8',
+        connected: oauthAuthorized,
+        accountEmail: oauthAuthorized ? 'owner@company.test' : null,
       }),
     );
 
@@ -345,19 +478,16 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
       />,
     );
 
-    // Enter via P0 "Start automatic setup" button to exercise WP3 Pre-flight reuse shortcut
     await waitFor(() =>
       expect(screen.getByRole('button', { name: /Start automatic setup/i })).toBeInTheDocument(),
     );
     await userEvent.click(screen.getByRole('button', { name: /Start automatic setup/i }));
     await userEvent.click(screen.getByRole('button', { name: /Open guided browser/i }));
 
-    // Must jump straight to Stage-2 Connect Card with Pre-flight reuse banner and ZERO browser launches
     expect(await screen.findByTestId('google-preflight-reused-banner')).toBeInTheDocument();
     expect(await screen.findByTestId('google-connect-card')).toBeInTheDocument();
     expect(browser.spies.launch).not.toHaveBeenCalled();
 
-    // Two-stage decoupling: credentials stored, account NOT authorized yet
     expect(screen.getByTestId('google-stage-credentials')).toHaveTextContent('Credentials stored');
     expect(screen.getByTestId('google-stage-credentials')).toHaveTextContent(
       'existing-reuse-app.apps.googleusercontent.com',
@@ -365,7 +495,6 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
     expect(screen.getByTestId('google-stage-authorization')).toHaveTextContent('Not authorized yet');
     await waitFor(() => expect(openedActions).toHaveLength(1));
 
-    // Complete final OAuth authorization -> WP3 background poll completes and flips Stage 2 to Authorized
     oauthAuthorized = true;
     await waitFor(() =>
       expect(screen.getByTestId('google-stage-authorization')).toHaveTextContent('Authorized'),
@@ -375,7 +504,6 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
   });
 
   it('runs all 3 human checkpoints with auto-resume, dynamic Project ID rename, Zero-Exposure capture, two-stage Connect sync, and zero secret leakage in DOM/storage/console', async () => {
-    // Dynamically assembled synthetic secret so static secret scanners never false-positive.
     const syntheticSecret = ['SYNTH', 'E2E', 'ZERO', 'EXPOSURE', '9f42'].join('_');
     const consoleSpies = [
       vi.spyOn(console, 'log').mockImplementation(() => {}),
@@ -389,49 +517,41 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
     let oauthAuthorized = false;
 
     vi.spyOn(googleOnboardingApi, 'inspect').mockImplementation(async () =>
-      createInspectResponse({
-        existing_app: importedOnGateway
-          ? {
-              available: true,
-              client_id: 'e2e-auto-client.apps.googleusercontent.com',
-              has_secret: true,
-              secret_masked: '••••9f42',
-              redirect_uris_complete: true,
-              missing_redirect_uris: [],
-            }
-          : {
-              available: false,
-              client_id: '',
-              has_secret: false,
-              secret_masked: '',
-            },
-        connection: oauthAuthorized
-          ? {
-              connected: true,
-              account_email: 'owner@company.test',
-              status: 'connected',
-              connected_accounts: [{ email: 'owner@company.test' }],
-            }
-          : {
-              connected: false,
-              account_email: null,
-              status: 'disconnected',
-              connected_accounts: [],
-            },
+      createWp1InspectResponse({
+        appAvailable: importedOnGateway,
+        clientId: 'e2e-auto-client.apps.googleusercontent.com',
+        secretMasked: '••••9f42',
+        connected: oauthAuthorized,
+        accountEmail: oauthAuthorized ? 'owner@company.test' : null,
       }),
     );
 
-    const importSpy = vi.spyOn(googleOnboardingApi, 'importClientJson').mockImplementation(async () => {
-      importedOnGateway = true;
-      return {
-        client_imported: true,
-        client_id: 'e2e-auto-client.apps.googleusercontent.com',
-        secret_masked: '••••9f42',
-        connected_accounts: [],
-        missing_redirect_uris: [],
-        next_step: 'connect',
-      };
-    });
+    const importSpy = vi.spyOn(googleOnboardingApi, 'importClientJson').mockImplementation(
+      async (): Promise<GoogleClientJsonImportResponse> => {
+        importedOnGateway = true;
+        const snapshot = createWp1InspectResponse({
+          appAvailable: true,
+          clientId: 'e2e-auto-client.apps.googleusercontent.com',
+          secretMasked: '••••9f42',
+          connected: false,
+          accountEmail: null,
+        });
+        return {
+          client_imported: true,
+          client_type: 'web',
+          client_id: 'e2e-auto-client.apps.googleusercontent.com',
+          client_secret_masked: '••••9f42',
+          project_id: 'duduclaw-auto-48291',
+          registered_redirect_uris: [HOME_REDIRECT, PERSONAL_REDIRECT, SIGNIN_REDIRECT],
+          missing_recommended_uris: [],
+          warnings: [],
+          connected: false,
+          connected_accounts: [],
+          next_step: 'connect',
+          onboarding: snapshot,
+        };
+      },
+    );
 
     const isolatedDir = '/tmp/duduclaw-oauth-0700';
     const memFs = createInMemoryCaptureFs(isolatedDir);
@@ -478,7 +598,7 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
     await userEvent.click(screen.getByRole('button', { name: /Start automatic setup/i }));
     await userEvent.click(screen.getByRole('button', { name: /Open guided browser/i }));
 
-    // Human Node 1: Google Sign-In / Passkey
+    // Human Node 1: Google Sign-In / Passkey (WP1 `google_login`)
     await waitFor(() =>
       expect(screen.getByTestId('google-checkpoint-signin')).toHaveAttribute(
         'data-checkpoint-status',
@@ -491,7 +611,7 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
 
     browser.completeSignIn();
 
-    // Dynamic Project ID renamed by GCP (`duduclaw-auto` -> `duduclaw-auto-48291`) + Human Node 2
+    // Dynamic Project ID renamed by GCP (`duduclaw-auto` -> `duduclaw-auto-48291`) + Human Node 2 (WP1 `policy_terms`)
     await waitFor(() =>
       expect(screen.getByTestId('google-checkpoint-signin')).toHaveAttribute(
         'data-checkpoint-status',
@@ -515,11 +635,11 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
       /AI-powered agent/i,
     );
 
-    // Complete Human Node 2 -> OAuth client created -> Zero-Exposure download & masked upload -> Step 2 Connect Card
     browser.completeConsent();
 
     expect(await screen.findByTestId('google-connect-card')).toBeInTheDocument();
     expect(importSpy).toHaveBeenCalledTimes(1);
+    expect(importSpy).toHaveBeenCalledWith(expect.any(String), { allowInstalled: false });
     expect(browser.spies.engageZeroExposureLock).toHaveBeenCalledTimes(1);
     expect(browser.spies.fillOAuthClientForm).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -543,7 +663,7 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
       /Click Allow on the final Google OAuth consent screen/i,
     );
 
-    // Zero-Exposure assertion mid-flow: zero secret in DOM, storage, or console
+    // Zero-Exposure assertion mid-flow
     expect(document.body.innerHTML).not.toContain(syntheticSecret);
     expect(document.body.textContent ?? '').not.toContain(syntheticSecret);
     expect(sessionStorage.getItem(GOOGLE_SETUP_STORAGE) ?? '').not.toContain(syntheticSecret);
@@ -564,8 +684,45 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
     expect(collectConsoleCalls(consoleSpies)).not.toContain(syntheticSecret);
   });
 
+  it('blocks auto-builder at Pre-flight fail-closed when WP1 reports connection_status.revoke_uncertain_locked (M-2)', async () => {
+    vi.spyOn(googleOnboardingApi, 'inspect').mockResolvedValue(
+      createWp1InspectResponse({
+        appAvailable: true,
+        clientId: 'locked-client.apps.googleusercontent.com',
+        secretMasked: '••••1122',
+        revokeLocked: true,
+      }),
+    );
+
+    const browser = createControlledBrowserDriver({});
+    const memFs = createInMemoryCaptureFs('/tmp/duduclaw-oauth-0700');
+
+    renderWithProviders(
+      <GoogleSetupWizard
+        open
+        onOpenChange={vi.fn()}
+        autoBuilderRuntime={{
+          driver: browser.driver,
+          fs: memFs.fs,
+          isolatedDownloadDir: '/tmp/duduclaw-oauth-0700',
+          pollIntervalMs: 10,
+          humanNodeTimeoutMs: 5_000,
+        }}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Start automatic setup/i })).toBeInTheDocument(),
+    );
+    await userEvent.click(screen.getByRole('button', { name: /Start automatic setup/i }));
+    await userEvent.click(screen.getByRole('button', { name: /Open guided browser/i }));
+
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(browser.spies.launch).not.toHaveBeenCalled();
+  });
+
   it('degrades seamlessly to External Browser Stepper when runtime is unsupported on Desktop', async () => {
-    vi.spyOn(googleOnboardingApi, 'inspect').mockResolvedValue(createInspectResponse());
+    vi.spyOn(googleOnboardingApi, 'inspect').mockResolvedValue(createWp1InspectResponse());
 
     renderWithProviders(
       <GoogleSetupWizard
@@ -588,7 +745,7 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
   });
 
   it('cancels an active auto-builder session cleanly and degrades to External Stepper preserving locked Project ID', async () => {
-    vi.spyOn(googleOnboardingApi, 'inspect').mockResolvedValue(createInspectResponse());
+    vi.spyOn(googleOnboardingApi, 'inspect').mockResolvedValue(createWp1InspectResponse());
     const browser = createControlledBrowserDriver({
       draftProjectId: 'duduclaw-cancel',
       finalProjectId: 'duduclaw-cancel-7788',
@@ -623,14 +780,12 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
     );
     browser.completeSignIn();
 
-    // Pause at Human Node 2 after Project ID is locked
     await waitFor(() =>
       expect(screen.getByTestId('google-auto-locked-project')).toHaveTextContent(
         'duduclaw-cancel-7788',
       ),
     );
 
-    // Click Cancel & switch to step-by-step cards
     await userEvent.click(screen.getByTestId('google-desktop-cancel-button'));
 
     expect(await screen.findByTestId('google-external-stepper')).toBeInTheDocument();
@@ -640,7 +795,7 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
   });
 
   it('auto-degrades to External Stepper after 2-strike automation failure while preserving locked Project ID', async () => {
-    vi.spyOn(googleOnboardingApi, 'inspect').mockResolvedValue(createInspectResponse());
+    vi.spyOn(googleOnboardingApi, 'inspect').mockResolvedValue(createWp1InspectResponse());
     const browser = createControlledBrowserDriver({
       draftProjectId: 'duduclaw-degrade',
       finalProjectId: 'duduclaw-degrade-5511',
@@ -677,7 +832,6 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
     );
     browser.completeSignIn();
 
-    // After 2 failed attempts in enable_required_apis, auto-degrades to External Stepper with Project ID intact
     expect(await screen.findByTestId('google-external-stepper')).toBeInTheDocument();
     expect(screen.getByTestId('google-degraded-fallback-notice')).toBeInTheDocument();
     expect(screen.getByTestId('locked-project-badge')).toHaveTextContent('duduclaw-degrade-5511');
@@ -687,39 +841,25 @@ describe('WP2 + WP3 End-to-End Integration — GoogleSetupWizard & GoogleAutoBui
 
   it('scrubs synthetic client_secret from GatewayTransport import errors and preserves reverse-proxy subpaths', async () => {
     const syntheticSecret = ['SYNTH', 'TRANSPORT', 'ERR', '77c1'].join('_');
+    const enterpriseInspect = createWp1InspectResponse({
+      edition: 'enterprise',
+      baseUrl: 'https://corp.example.com/duduclaw',
+    });
+
     const transport = createDashboardGatewayTransport({
       onboardingApi: {
-        inspect: vi.fn().mockResolvedValue(
-          createInspectResponse({
-            edition: 'enterprise',
-            redirect_uris: {
-              home: 'https://corp.example.com/duduclaw/api/mcp/oauth/callback',
-              personal: 'https://corp.example.com/duduclaw/api/me/google/callback',
-              signin: 'https://corp.example.com/duduclaw/api/login/google/callback',
-            },
-          }),
-        ),
+        inspect: vi.fn().mockResolvedValue(enterpriseInspect),
         importClientJson: vi
           .fn()
           .mockRejectedValue(new Error(`Rejected secret ${syntheticSecret} by upstream`)),
-        update: vi.fn().mockResolvedValue({
-          state: {
-            step: 'account',
-            mode: 'assist',
-            account_email: '',
-            account_kind: 'personal_gmail',
-            provisional_project_id: '',
-            locked_project_id: '',
-            testing_mode: true,
-            consecutive_failures: 0,
-          },
-        }),
+        update: vi.fn().mockResolvedValue(enterpriseInspect),
       },
     });
 
     const inspection = await transport.inspectOnboardingState();
     expect(inspection.deploymentMode).toBe('remote_enterprise');
     expect(inspection.gatewayBaseUrl).toBe('https://corp.example.com/duduclaw');
+    expect(inspection.uncertainRevokeLockActive).toBe(false);
     expect(inspection.existingApp.redirectUris).toEqual([
       'https://corp.example.com/duduclaw/api/mcp/oauth/callback',
       'https://corp.example.com/duduclaw/api/me/google/callback',

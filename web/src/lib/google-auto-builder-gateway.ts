@@ -1,15 +1,19 @@
 /**
- * Dashboard-side WP1-decoupled GatewayTransport adapter for WP3
+ * Dashboard-side WP1-aligned GatewayTransport adapter for WP3
  * `GoogleAutoBuilderStateMachine`.
  *
- * Bridges WP3's `GatewayTransport` contract to WP2's typed Gateway RPC helpers
- * (`googleOnboardingApi` + `api.mcp` fallback) without coupling WP3 to WP1's
- * internal wire schema or transport mechanism.
+ * Bridges WP3's `GatewayTransport` contract directly to WP1's authoritative
+ * Gateway RPC schemas (`google.onboarding.inspect`, `google.onboarding.update`,
+ * `google.client.import_json`, `google.personal_accounts.connect_start`) via
+ * `googleOnboardingApi`, with graceful fallback to legacy `api.mcp` endpoints
+ * ONLY when a pre-WP1 gateway reports `method_not_found`/`unknown_method`.
  *
  * Security invariants:
  * - Zero-Exposure: plaintext `client_secret` is never logged, stored in React
  *   state, or echoed in thrown error messages (always scrubbed via
  *   `redactSecretText`).
+ * - Fail-Closed: revocation lock is evaluated via `isRevocationLocked(inspected)`
+ *   so missing/malformed `connection_status.revoke_uncertain_locked` denies.
  * - Fail-Closed: gateway base URL is derived strictly from the live gateway's
  *   reported Home callback URI (never guessed).
  */
@@ -17,9 +21,13 @@
 import { api } from '@/lib/api';
 import {
   deriveAllRedirectUris,
+  extractHomeRedirectUri,
   googleOnboardingApi,
-  type GoogleOnboardingState,
+  isRevocationLocked,
+  type GoogleOnboardingUpdatePatch,
   type OnboardingStepId,
+  type PersonalAccountSummary,
+  type Wp1AccountType,
 } from '@/lib/google-onboarding';
 import {
   buildRequiredRedirectUris,
@@ -33,11 +41,26 @@ import {
   type GatewayImportResult,
   type GatewayOnboardingInspection,
   type GatewayTransport,
+  type GoogleAccountType,
   type SanitizedProgressUpdate,
   type ValidatedGoogleClientPayload,
 } from '@/lib/google-auto-builder';
 
 const HOME_CALLBACK_SUFFIX = '/api/mcp/oauth/callback';
+
+function isRpcMethodMissing(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { code?: unknown; message?: unknown };
+  const code = typeof record.code === 'string' ? record.code.toLowerCase() : '';
+  const msg = typeof record.message === 'string' ? record.message.toLowerCase() : '';
+  return (
+    code === 'method_not_found'
+    || code === 'unknown_method'
+    || code === 'not_found'
+    || msg.includes('method not found')
+    || msg.includes('unknown method')
+  );
+}
 
 /**
  * Extract the canonical gateway base URL (preserving reverse-proxy subpaths)
@@ -63,13 +86,20 @@ export function deriveGatewayBaseUrlFromHomeRedirect(homeRedirectUri: string): s
   }
 }
 
-function extractSecretLast4(masked: string | undefined): string {
+function extractSecretLast4(masked: string | null | undefined): string {
   if (!masked) return '****';
   const cleaned = masked.replace(/[^a-zA-Z0-9_-]/g, '');
   if (cleaned.length >= 4) {
     return cleaned.slice(-4);
   }
   return '****';
+}
+
+function extractConnectedAccountIdentifiers(accounts: readonly PersonalAccountSummary[]): string[] {
+  return accounts
+    .filter((acc) => acc.status === 'connected')
+    .map((acc) => acc.email || acc.account_id)
+    .filter((id): id is string => Boolean(id));
 }
 
 function mapBuilderStateToOnboardingStep(state: BuilderState): OnboardingStepId {
@@ -90,11 +120,25 @@ function mapBuilderStateToOnboardingStep(state: BuilderState): OnboardingStepId 
     case 'upload_to_gateway_masked':
       return 'client';
     case 'await_oauth_authorization':
-    case 'completed':
     case 'degraded_to_step_cards':
     case 'cancelled':
     case 'failed':
       return 'connect';
+    case 'completed':
+      return 'done';
+  }
+}
+
+function mapWp3AccountTypeToWp1(accountType: GoogleAccountType | undefined): Wp1AccountType | undefined {
+  switch (accountType) {
+    case 'personal_gmail':
+      return 'personal';
+    case 'google_workspace':
+      return 'workspace_internal';
+    case 'unknown':
+      return 'unknown';
+    default:
+      return undefined;
   }
 }
 
@@ -104,7 +148,7 @@ export interface DashboardGatewayTransportOptions {
   readonly onboardingApi?: Pick<
     typeof googleOnboardingApi,
     'inspect' | 'importClientJson' | 'update'
-  >;
+  > & Partial<Pick<typeof googleOnboardingApi, 'personalConnectStart'>>;
   readonly mcpApi?: Pick<
     typeof api.mcp,
     'oauthProviders' | 'oauthStatus' | 'oauthStart'
@@ -112,8 +156,8 @@ export interface DashboardGatewayTransportOptions {
 }
 
 /**
- * Create a WP1-decoupled `GatewayTransport` backed by the Dashboard's existing
- * WebSocket RPC layer (`googleOnboardingApi` with pre-WP1 `api.mcp` fallback).
+ * Create a WP1-aligned `GatewayTransport` backed by the Dashboard's WebSocket
+ * RPC layer (`googleOnboardingApi` with pre-WP1 `api.mcp` fallback).
  */
 export function createDashboardGatewayTransport(
   options: DashboardGatewayTransportOptions = {},
@@ -125,6 +169,8 @@ export function createDashboardGatewayTransport(
     ? normalizeGatewayBaseUrl(options.gatewayBaseUrl)
     : '';
   let resolvedDeploymentMode: GatewayDeploymentMode = options.deploymentMode ?? 'local';
+  let resolvedEdition: 'personal' | 'enterprise' =
+    resolvedDeploymentMode === 'remote_enterprise' ? 'enterprise' : 'personal';
 
   const requireGatewayBaseUrl = (): string => {
     if (!resolvedBaseUrl) {
@@ -145,41 +191,61 @@ export function createDashboardGatewayTransport(
     async inspectOnboardingState(): Promise<GatewayOnboardingInspection> {
       try {
         const inspected = await onboardingApi.inspect();
-        const derivedBase = deriveGatewayBaseUrlFromHomeRedirect(inspected.redirect_uris?.home ?? '');
+        resolvedEdition = inspected.edition;
+        resolvedDeploymentMode =
+          inspected.edition === 'enterprise' ? 'remote_enterprise' : 'local';
+
+        const homeUri = extractHomeRedirectUri(inspected);
+        const derivedBase =
+          deriveGatewayBaseUrlFromHomeRedirect(homeUri)
+          ?? (inspected.redirect_uris.base_url
+            ? normalizeGatewayBaseUrl(inspected.redirect_uris.base_url)
+            : null);
         if (derivedBase) {
           resolvedBaseUrl = derivedBase;
         }
-        if (inspected.edition === 'enterprise') {
-          resolvedDeploymentMode = 'remote_enterprise';
-        }
         const baseUrl = requireGatewayBaseUrl();
         const canonicalRedirects = buildRequiredRedirectUris(baseUrl);
-        const missingSet = new Set(inspected.existing_app.missing_redirect_uris ?? []);
+        const missingSet = new Set([
+          ...inspected.preflight.missing_required_redirect_uris,
+          ...inspected.preflight.missing_recommended_redirect_uris,
+        ]);
         const presentRedirects = canonicalRedirects.filter((uri) => !missingSet.has(uri));
 
-        const connectedAccounts = inspected.connection.connected_accounts?.length
-          ? inspected.connection.connected_accounts.map((acc) => acc.email).filter(Boolean)
-          : inspected.connection.connected && inspected.connection.account_email
-            ? [inspected.connection.account_email]
-            : [];
+        const connectedAccounts = extractConnectedAccountIdentifiers(
+          inspected.connection_status.connected_accounts,
+        );
+
+        // Fail-closed revocation lock check (M-2).
+        const revokeLocked = isRevocationLocked(inspected);
+        const clientId =
+          inspected.client_status.client_id
+          ?? inspected.preflight.existing_app_client_id
+          ?? undefined;
+        const secretMasked =
+          inspected.client_status.client_secret_masked
+          ?? inspected.preflight.existing_app_secret_masked;
 
         return {
           deploymentMode: resolvedDeploymentMode,
           gatewayBaseUrl: baseUrl,
-          uncertainRevokeLockActive: Boolean(inspected.revocation_locked),
+          uncertainRevokeLockActive: revokeLocked,
           existingApp: {
-            usable: Boolean(inspected.existing_app.available),
-            clientId: inspected.existing_app.client_id || undefined,
-            secretLast4: extractSecretLast4(inspected.existing_app.secret_masked),
-            hasSecret: Boolean(inspected.existing_app.has_secret),
-            redirectUris: inspected.existing_app.redirect_uris_complete === false
-              ? presentRedirects
-              : [...canonicalRedirects],
+            usable: Boolean(inspected.preflight.existing_app_usable),
+            clientId,
+            secretLast4: extractSecretLast4(secretMasked),
+            hasSecret: Boolean(inspected.client_status.has_secret),
+            redirectUris: inspected.preflight.existing_app_redirect_uris_complete
+              ? [...canonicalRedirects]
+              : presentRedirects,
             connectedAccounts,
           },
         };
-      } catch {
-        // Pre-WP1 gateway fallback: derive inspection from `mcp.oauth.*`.
+      } catch (err) {
+        if (!isRpcMethodMissing(err)) {
+          throw err;
+        }
+        // Pre-WP1 gateway fallback ONLY on method_not_found / unknown_method.
         const [providersResult, statusResult] = await Promise.all([
           mcpApi.oauthProviders(),
           mcpApi.oauthStatus('google'),
@@ -226,21 +292,27 @@ export function createDashboardGatewayTransport(
       });
 
       try {
-        const imported = await onboardingApi.importClientJson(canonicalJson);
-        const connectedAccounts = (imported.connected_accounts ?? [])
-          .map((item) => item.email)
-          .filter(Boolean);
+        const imported = await onboardingApi.importClientJson(canonicalJson, {
+          allowInstalled: payload.clientType === 'installed',
+        });
+        const connectedAccounts = extractConnectedAccountIdentifiers(
+          imported.connected_accounts ?? [],
+        );
+        const connected = Boolean(imported.connected && connectedAccounts.length > 0);
         return {
           clientImported: Boolean(imported.client_imported),
           metadata: {
             clientId: imported.client_id,
-            secretLast4: extractSecretLast4(imported.secret_masked),
+            secretLast4: extractSecretLast4(imported.client_secret_masked),
             hasSecret: true,
             encryptedPrefix: 'enc:v1:',
-            redirectUris: [...payload.redirectUris],
+            redirectUris:
+              imported.registered_redirect_uris.length > 0
+                ? [...imported.registered_redirect_uris]
+                : [...payload.redirectUris],
           },
           connectedAccounts,
-          oauthStatus: connectedAccounts.length > 0
+          oauthStatus: connected
             ? 'connected'
             : 'credentials_stored_awaiting_oauth',
         };
@@ -255,17 +327,19 @@ export function createDashboardGatewayTransport(
     async checkOAuthConnectionStatus(expectedEmail?: string): Promise<GatewayConnectionStatus> {
       try {
         const inspected = await onboardingApi.inspect();
-        const connectedAccounts = inspected.connection.connected_accounts?.length
-          ? inspected.connection.connected_accounts.map((acc) => acc.email).filter(Boolean)
-          : inspected.connection.connected && inspected.connection.account_email
-            ? [inspected.connection.account_email]
-            : [];
+        const locked = isRevocationLocked(inspected);
+        const connectedAccounts = extractConnectedAccountIdentifiers(
+          inspected.connection_status.connected_accounts,
+        );
         const connected = Boolean(
-          inspected.connection.connected
-          && inspected.connection.status === 'connected'
+          !locked
+          && inspected.connection_status.connected
+          && !inspected.connection_status.home_needs_reconnect
           && (!expectedEmail || connectedAccounts.length === 0 || connectedAccounts.includes(expectedEmail)),
         );
-        const clientImported = Boolean(inspected.existing_app.available);
+        const clientImported = Boolean(
+          inspected.client_status.configured && inspected.client_status.has_secret,
+        );
         return {
           clientImported,
           connected,
@@ -276,7 +350,10 @@ export function createDashboardGatewayTransport(
               ? 'credentials_stored_awaiting_oauth'
               : 'unconfigured',
         };
-      } catch {
+      } catch (err) {
+        if (!isRpcMethodMissing(err)) {
+          throw err;
+        }
         const status = await mcpApi.oauthStatus('google');
         const connected = Boolean(status.authenticated && !status.needs_reconnect);
         const accountLabel = expectedEmail || 'connected-google-account';
@@ -294,6 +371,31 @@ export function createDashboardGatewayTransport(
     ): Promise<ConnectActionPayload> {
       const baseUrl = requireGatewayBaseUrl();
       const [homeRedirectUri] = buildRequiredRedirectUris(baseUrl);
+
+      if (
+        options.accountPurpose === 'additional'
+        && resolvedEdition === 'personal'
+        && onboardingApi.personalConnectStart
+      ) {
+        try {
+          const started = await onboardingApi.personalConnectStart({
+            acknowledge_google_data: true,
+            login_hint: options.loginHint,
+          });
+          return {
+            actionType: 'open_system_browser_oauth',
+            authorizationUrl: started.authorization_url,
+            loginHint: options.loginHint,
+            requiredRedirectUri: started.redirect_uri || homeRedirectUri,
+            accountPurpose: options.accountPurpose,
+          };
+        } catch (err) {
+          if (!isRpcMethodMissing(err)) {
+            throw err;
+          }
+        }
+      }
+
       const { auth_url } = await mcpApi.oauthStart('google', undefined, undefined, true);
       return {
         actionType: 'open_system_browser_oauth',
@@ -305,11 +407,15 @@ export function createDashboardGatewayTransport(
     },
 
     async persistOnboardingProgress(update: SanitizedProgressUpdate): Promise<void> {
-      const patch: Partial<GoogleOnboardingState> = {
-        step: mapBuilderStateToOnboardingStep(update.state),
+      // Strictly send ONLY WP1 OnboardingUpdatePatch keys (deny_unknown_fields, M-4).
+      const accountType = mapWp3AccountTypeToWp1(update.accountType);
+      const patch: GoogleOnboardingUpdatePatch = {
         mode: 'assist',
-        ...(update.lockedProjectId ? { locked_project_id: update.lockedProjectId } : {}),
-        ...(update.accountEmail ? { account_email: update.accountEmail } : {}),
+        step: mapBuilderStateToOnboardingStep(update.state),
+        reuse_existing_app: update.reusedExistingApp,
+        ...(update.lockedProjectId ? { project_id_input: update.lockedProjectId } : {}),
+        ...(update.accountEmail ? { target_email: update.accountEmail } : {}),
+        ...(accountType ? { account_type: accountType } : {}),
       };
       await onboardingApi.update(patch);
     },

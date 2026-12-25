@@ -25,12 +25,12 @@ const CHECKPOINTS: ReadonlyArray<{
   labelKey: string;
 }> = [
   {
-    reason: 'google_signin_passkey',
+    reason: 'google_login',
     testId: 'google-checkpoint-signin',
     labelKey: 'google.onboarding.checkpoint.signin',
   },
   {
-    reason: 'policy_checkbox',
+    reason: 'policy_terms',
     testId: 'google-checkpoint-policy',
     labelKey: 'google.onboarding.checkpoint.policy',
   },
@@ -276,9 +276,9 @@ export function GoogleDesktopAutoPanel({
                   </p>
                   <p className="text-muted-foreground">
                     {tm(`google.onboarding.checkpoint.${
-                      humanCheckpoint === 'google_signin_passkey'
+                      humanCheckpoint === 'google_login'
                         ? 'signin'
-                        : humanCheckpoint === 'policy_checkbox'
+                        : humanCheckpoint === 'policy_terms'
                           ? 'policy'
                           : 'consent'
                     }`)}

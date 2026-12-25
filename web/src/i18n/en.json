@@ -14441,6 +14441,7 @@
   "google.onboarding.json.importedTitle": "Google app credentials validated and ready",
   "google.onboarding.json.clientTypeLabel": "Client type",
   "google.onboarding.json.clientTypeWeb": "Web application",
+  "google.onboarding.json.clientTypeInstalled": "Desktop application (Installed)",
   "google.onboarding.json.nextConnectHint": "Credentials are stored, but no Google account is authorized yet. Complete the Connect Account step next.",
   "google.onboarding.json.missingRedirectsTitle": "Some DuDuClaw redirect URIs are missing from this JSON file:",
   "google.onboarding.json.openClientsToFix": "Open Google Cloud Clients to update",

@@ -49,6 +49,7 @@ export interface GoogleExternalStepperProps {
   onTestingModeChange: (testing: boolean) => void;
   homeRedirectUri: string;
   requiredScopes: readonly string[];
+  allowInstalledClient?: boolean;
   chatRead: boolean;
   onChatReadChange: (enabled: boolean) => void;
   onSaveChatRead: () => void;
@@ -80,6 +81,7 @@ export function GoogleExternalStepper({
   onTestingModeChange,
   homeRedirectUri,
   requiredScopes,
+  allowInstalledClient = false,
   chatRead,
   onChatReadChange,
   onSaveChatRead,
@@ -486,6 +488,7 @@ export function GoogleExternalStepper({
       <GoogleClientJsonDropzone
         expectedRedirectUris={redirectUris ? redirectUris.all : []}
         clientsConsoleUrl={stepUrls.clientsList}
+        allowInstalled={allowInstalledClient}
         onImported={(result) => {
           if (result.projectId && !lockedProjectId) {
             setProjectInput(result.projectId);

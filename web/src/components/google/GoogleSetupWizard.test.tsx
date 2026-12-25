@@ -5,7 +5,10 @@ import '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
 import { useAuthStore } from '@/stores/auth-store';
 import { api } from '@/lib/api';
-import { googleOnboardingApi } from '@/lib/google-onboarding';
+import {
+  googleOnboardingApi,
+  type GoogleOnboardingInspectResponse,
+} from '@/lib/google-onboarding';
 import type { DesktopOnboardingEvent, GoogleDesktopOnboardingDriver } from '@/lib/google-onboarding-bridge';
 import { GoogleSetupWizard, GOOGLE_SETUP_STORAGE } from './GoogleSetupWizard';
 
@@ -106,7 +109,7 @@ describe('Google setup wizard — v1.90.0 three-path onboarding', () => {
         type: 'awaiting_human_action',
         sessionId: 'sess-1',
         step: 'account',
-        reason: 'google_signin_passkey',
+        reason: 'google_login',
       });
     });
     expect(await screen.findByTestId('google-human-checkpoint-banner')).toHaveTextContent(/Sign in to Google/i);
@@ -160,11 +163,21 @@ describe('Google setup wizard — v1.90.0 three-path onboarding', () => {
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
     vi.spyOn(googleOnboardingApi, 'importClientJson').mockResolvedValue({
       client_imported: true,
+      client_type: 'web',
       client_id: 'fresh-client.apps.googleusercontent.com',
-      secret_masked: '••••8899',
+      client_secret_masked: '••••8899',
+      project_id: 'duduclaw-live-482913',
+      registered_redirect_uris: [
+        'http://localhost:9999/api/mcp/oauth/callback',
+        'http://localhost:9999/api/me/google/callback',
+        'http://localhost:9999/api/login/google/callback',
+      ],
+      missing_recommended_uris: [],
+      warnings: [],
+      connected: false,
       connected_accounts: [],
-      missing_redirect_uris: [],
       next_step: 'connect',
+      onboarding: {} as GoogleOnboardingInspectResponse,
     });
 
     renderWizard();
@@ -230,6 +243,111 @@ describe('Google setup wizard — v1.90.0 three-path onboarding', () => {
     const saved = JSON.parse(sessionStorage.getItem(GOOGLE_SETUP_STORAGE)!);
     expect(saved.path).toBe('delegation');
     expect(saved).not.toHaveProperty('secret');
+  });
+
+  it('fails closed and displays revocation lock when WP1 inspect reports connection_status.revoke_uncertain_locked (M-2)', async () => {
+    vi.mocked(googleOnboardingApi.inspect).mockResolvedValue({
+      edition: 'personal',
+      resumable: true,
+      state: {
+        schema_version: 1,
+        session_id: 'sess-lock',
+        mode: 'assist',
+        step: 'connect',
+        account_type: 'personal',
+        target_email: null,
+        provisional_project_id: null,
+        locked_project_id: null,
+        project_id_locked_at: null,
+        reuse_existing_app: true,
+        include_chat_api: false,
+        include_meet_api: false,
+        publish_mode: 'testing',
+        imported_client_type: 'web',
+        imported_redirect_uris: [],
+        awaiting_human_action: null,
+        step_failures: {},
+        last_diagnostic_code: null,
+        created_at: '2026-12-25T00:00:00Z',
+        updated_at: '2026-12-25T00:00:00Z',
+      },
+      preflight: {
+        has_existing_app: true,
+        existing_app_usable: true,
+        existing_app_client_id: 'locked-app.apps.googleusercontent.com',
+        existing_app_secret_masked: '••••3344',
+        existing_app_redirect_uris_complete: true,
+        missing_required_redirect_uris: [],
+        missing_recommended_redirect_uris: [],
+        can_reuse_existing_app: false,
+        recommended_path: 'resolve_revoke_lock',
+      },
+      client_status: {
+        configured: true,
+        has_secret: true,
+        client_id: 'locked-app.apps.googleusercontent.com',
+        client_secret_masked: '••••3344',
+        client_type: 'web',
+        redirect_uri: 'http://localhost:9999/api/mcp/oauth/callback',
+      },
+      connection_status: {
+        connected: false,
+        home_connected: false,
+        home_needs_reconnect: false,
+        home_testing_warning: false,
+        home_error_code: null,
+        home_connected_at: null,
+        integration_enabled: true,
+        selected_credential_path: 'oauth',
+        connected_account_count: 0,
+        connected_accounts: [],
+        enterprise_personal_connection_count: 0,
+        revoke_uncertain_locked: true,
+      },
+      redirect_uris: {
+        edition: 'personal',
+        base_url: 'http://localhost:9999',
+        using_public_url: false,
+        public_url_error: null,
+        all: [
+          {
+            kind: 'home',
+            path: '/api/mcp/oauth/callback',
+            uri: 'http://localhost:9999/api/mcp/oauth/callback',
+            required_now: true,
+            recommended_register_now: true,
+          },
+        ],
+        required: ['http://localhost:9999/api/mcp/oauth/callback'],
+        recommended: [],
+      },
+      step_urls: {
+        project_create: 'https://console.cloud.google.com/projectcreate?hl=en',
+        enable_apis: null,
+        branding: null,
+        audience: null,
+        scopes: null,
+        clients: null,
+        client_create: null,
+        enabled_api_ids: [],
+        required_scopes: [],
+      },
+      recovery: {
+        two_strike_handoff_recommended: false,
+        handoff_target_mode: null,
+        active_blockers: [],
+      },
+    });
+
+    sessionStorage.setItem(
+      GOOGLE_SETUP_STORAGE,
+      JSON.stringify({ path: 'external', entryMode: 'reuse_existing', step: 2, testing: true }),
+    );
+    renderWizard();
+
+    expect(await screen.findByTestId('google-recovery-revocation_locked')).toBeInTheDocument();
+    expect(screen.getByTestId('google-stage-authorization')).toHaveTextContent(/revocation lock/i);
+    expect(screen.queryByTestId('google-connect-action-card')).not.toBeInTheDocument();
   });
 });
 

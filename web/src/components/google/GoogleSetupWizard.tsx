@@ -10,8 +10,15 @@ import { api, type GoogleServiceProbe } from '@/lib/api';
 import { isTauriDesktop, openExternalUrl } from '@/lib/external-link';
 import {
   buildGcpStepUrls,
+  deriveConnectionStageFromInspect,
+  deriveExistingAppFromInspect,
+  extractHomeRedirectUri,
+  fromWp1AccountType,
   GOOGLE_ACCOUNTS_ORIGIN,
   googleOnboardingApi,
+  isInstalledJsonAllowedForInspect,
+  isRevocationLocked,
+  normalizeHumanCheckpoint,
   type AccountKind,
   type GoogleConnectionStageInfo,
   type GoogleExistingAppInfo,
@@ -200,6 +207,7 @@ export function GoogleSetupWizard({
   const [existingApp, setExistingApp] = useState<GoogleExistingAppInfo>(EMPTY_APP);
   const [connection, setConnection] = useState<GoogleConnectionStageInfo>(EMPTY_CONNECTION);
   const [revocationLocked, setRevocationLocked] = useState(false);
+  const [allowInstalledClient, setAllowInstalledClient] = useState(false);
 
   // Desktop environment & WP3 native driver state (strictly non-secret)
   const isDesktop = isTauriDesktop();
@@ -251,60 +259,93 @@ export function GoogleSetupWizard({
     });
 
     setRedirectUri('');
-    void Promise.all([
-      api.mcp.oauthProviders(),
-      api.mcp.oauthStatus('google'),
-    ]).then(([providersResult, statusResult]) => {
-      if (!active) return;
-      const provider = providersResult.providers.find((p) => p.provider_id === 'google');
-      if (provider?.redirect_uri) setRedirectUri(provider.redirect_uri);
-      const clientId = provider?.client_id ?? '';
-      const hasSecret = provider?.has_client_secret ?? false;
-      setExistingApp({
-        available: Boolean(provider?.configured && clientId),
-        client_id: clientId,
-        has_secret: hasSecret,
-        secret_masked: provider?.client_secret_masked ?? '',
-      });
-      setConnection({
-        connected: Boolean(statusResult.authenticated && !statusResult.needs_reconnect),
-        account_email: null,
-        status: statusResult.needs_reconnect
-          ? 'needs_reconnect'
-          : statusResult.authenticated
-            ? 'connected'
-            : 'disconnected',
-        testing_warning: statusResult.testing_warning,
-        error_code: statusResult.error_code ?? null,
-      });
-    }).catch(() => {
-      if (active) setError(tm('google.error.load'));
-    });
+    setAllowInstalledClient(false);
 
-    // Best-effort WP1 state hydration when gateway supports `google.onboarding.inspect`.
+    const isRpcMethodMissing = (err: unknown): boolean => {
+      if (!err || typeof err !== 'object') return false;
+      const rec = err as { code?: unknown; message?: unknown };
+      const code = typeof rec.code === 'string' ? rec.code.toLowerCase() : '';
+      const msg = typeof rec.message === 'string' ? rec.message.toLowerCase() : '';
+      return (
+        code === 'method_not_found'
+        || code === 'unknown_method'
+        || code === 'not_found'
+        || msg.includes('method not found')
+        || msg.includes('unknown method')
+      );
+    };
+
+    const loadLegacyState = () =>
+      Promise.all([
+        api.mcp.oauthProviders(),
+        api.mcp.oauthStatus('google'),
+      ]).then(([providersResult, statusResult]) => {
+        if (!active) return;
+        const provider = providersResult.providers.find((p) => p.provider_id === 'google');
+        if (provider?.redirect_uri) setRedirectUri(provider.redirect_uri);
+        const clientId = provider?.client_id ?? '';
+        const hasSecret = provider?.has_client_secret ?? false;
+        setExistingApp({
+          available: Boolean(provider?.configured && clientId),
+          client_id: clientId,
+          has_secret: hasSecret,
+          secret_masked: provider?.client_secret_masked ?? '',
+        });
+        setConnection({
+          connected: Boolean(statusResult.authenticated && !statusResult.needs_reconnect),
+          account_email: null,
+          status: statusResult.needs_reconnect
+            ? 'needs_reconnect'
+            : statusResult.authenticated
+              ? 'connected'
+              : 'disconnected',
+          testing_warning: statusResult.testing_warning,
+          error_code: statusResult.error_code ?? null,
+        });
+        setRevocationLocked(false);
+      }).catch(() => {
+        if (active) setError(tm('google.error.load'));
+      });
+
+    // Authoritative WP1 state hydration (`google.onboarding.inspect`), falling
+    // back to legacy `mcp.oauth.*` ONLY on pre-WP1 `method_not_found`.
     void googleOnboardingApi.inspect().then((inspected) => {
-      if (!active || !inspected) return;
-      if (inspected.redirect_uris?.home) {
-        setRedirectUri(inspected.redirect_uris.home);
-      }
-      if (inspected.existing_app) {
-        setExistingApp(inspected.existing_app);
-      }
-      if (inspected.connection) {
-        setConnection(inspected.connection);
-      }
-      setRevocationLocked(Boolean(inspected.revocation_locked));
-      if (inspected.saved_state) {
-        const saved = inspected.saved_state;
+      if (!active) return;
+      const locked = isRevocationLocked(inspected);
+      setRevocationLocked(locked);
+      setRedirectUri(extractHomeRedirectUri(inspected));
+      setExistingApp(deriveExistingAppFromInspect(inspected));
+      setConnection(deriveConnectionStageFromInspect(inspected));
+      setAllowInstalledClient(isInstalledJsonAllowedForInspect(inspected));
+      if (inspected.state) {
+        const saved = inspected.state;
+        const mappedKind = fromWp1AccountType(saved.account_type);
         setProgress((current) => ({
           ...current,
           lockedProjectId: current.lockedProjectId || saved.locked_project_id || '',
-          accountEmail: current.accountEmail || saved.account_email || '',
-          accountKind: saved.account_kind || current.accountKind,
+          accountEmail: current.accountEmail || saved.target_email || '',
+          accountKind: mappedKind ?? current.accountKind,
+          testing:
+            saved.publish_mode === 'production'
+              ? false
+              : saved.publish_mode === 'testing'
+                ? true
+                : current.testing,
         }));
+        const pendingCheckpoint = normalizeHumanCheckpoint(saved.awaiting_human_action);
+        if (pendingCheckpoint) {
+          setHumanCheckpoint(pendingCheckpoint);
+        }
       }
-    }).catch(() => {
-      /* Pre-WP1 gateway: gracefully rely on mcp.oauth.* & google.credentials.* data above. */
+    }).catch((err) => {
+      if (!active) return;
+      if (isRpcMethodMissing(err)) {
+        void loadLegacyState();
+        return;
+      }
+      // Fail closed on WP1 inspect failure so revocation locks cannot silently fail open.
+      setRevocationLocked(true);
+      setError(tm('google.error.load'));
     });
 
     return () => {
@@ -319,14 +360,18 @@ export function GoogleSetupWizard({
       if (event.type === 'builder_state_changed') {
         setBuilderState(event.to);
       } else if (event.type === 'awaiting_human_action') {
-        setHumanCheckpoint(event.reason);
+        const normalized = normalizeHumanCheckpoint(event.reason);
+        if (normalized) setHumanCheckpoint(normalized);
       } else if (event.type === 'human_action_completed') {
-        setCompletedCheckpoints((prev) => {
-          const next = new Set(prev);
-          next.add(event.reason);
-          return next;
-        });
-        setHumanCheckpoint((current) => (current === event.reason ? null : current));
+        const normalized = normalizeHumanCheckpoint(event.reason);
+        if (normalized) {
+          setCompletedCheckpoints((prev) => {
+            const next = new Set(prev);
+            next.add(normalized);
+            return next;
+          });
+          setHumanCheckpoint((current) => (current === normalized ? null : current));
+        }
       } else if (event.type === 'step_advanced') {
         setHumanCheckpoint(null);
       } else if (event.type === 'preflight_reused_existing_app') {
@@ -812,6 +857,7 @@ export function GoogleSetupWizard({
               onTestingModeChange={(testing) => setProgress((p) => ({ ...p, testing }))}
               homeRedirectUri={redirectUri}
               requiredScopes={requiredScopes}
+              allowInstalledClient={allowInstalledClient}
               chatRead={chatRead}
               onChatReadChange={setChatRead}
               onSaveChatRead={saveChatRead}

@@ -1,14 +1,15 @@
 /**
  * Pure domain logic, GCP deep-link builders, `client_secret_*.json` pre-flight
- * validation, and WP1 Gateway RPC contract adapters for the v1.90.0 (RM-247)
- * Google setup & onboarding flow.
+ * validation, and authoritative WP1 Gateway RPC contract adapters for the
+ * v1.90.0 (RM-247) Google setup & onboarding flow.
  *
  * Security invariants:
  * - Zero-Exposure: plaintext `client_secret` values are never logged, persisted
  *   to browser storage, or echoed into UI state/error messages.
  * - Fail-Closed: redirect URIs are never guessed when the gateway cannot report
  *   the active home callback URI; untrusted OAuth endpoints or non-Google client
- *   IDs are rejected before submission.
+ *   IDs are rejected before submission; missing or malformed revocation-lock
+ *   metadata defaults to LOCKED.
  */
 
 import { client } from '@/lib/ws-client';
@@ -23,22 +24,250 @@ export type OnboardingStepId =
   | 'links'
   | 'publish'
   | 'client'
-  | 'connect';
+  | 'connect'
+  | 'done';
+
+/** UI-level account classification selector. */
 export type AccountKind = 'personal_gmail' | 'workspace_internal' | 'workspace_external';
 
-/** Non-secret persisted progress metadata (matches WP1 `<home>/google-onboarding-state.json`). */
+/** Authoritative WP1 `state::AccountType` wire enum (`#[serde(rename_all = "snake_case")]`). */
+export type Wp1AccountType =
+  | 'unknown'
+  | 'personal'
+  | 'workspace_internal'
+  | 'workspace_external';
+
+/** Authoritative WP1 `state::PublishMode` wire enum. */
+export type PublishMode = 'undecided' | 'testing' | 'production';
+
+/** Authoritative WP1 `state::HumanCheckpoint` wire enum (M-8). */
+export type HumanCheckpoint = 'google_login' | 'policy_terms' | 'oauth_consent';
+
+/** Authoritative WP1 `state::ImportedClientType` wire enum. */
+export type ImportedClientType = 'web' | 'installed';
+
+/** Authoritative WP1 `RecommendedPath` wire enum. */
+export type RecommendedPath =
+  | 'resolve_revoke_lock'
+  | 'reuse_connect'
+  | 'complete_connect'
+  | 'create_new_app';
+
+/** Authoritative WP1 `redirect_uris::CallbackKind` wire enum. */
+export type CallbackKind = 'home' | 'personal' | 'signin';
+
+/** Authoritative WP1 `state::OnboardingState` persisted non-secret progress. */
 export interface GoogleOnboardingState {
-  step: OnboardingStepId;
+  schema_version: number;
+  session_id: string;
   mode: OnboardingTrack;
-  account_email: string;
-  account_kind: AccountKind;
-  provisional_project_id: string;
-  locked_project_id: string;
-  testing_mode: boolean;
-  consecutive_failures: number;
-  updated_at?: string;
+  step: OnboardingStepId;
+  account_type: Wp1AccountType;
+  target_email?: string | null;
+  provisional_project_id?: string | null;
+  locked_project_id?: string | null;
+  project_id_locked_at?: string | null;
+  reuse_existing_app: boolean;
+  include_chat_api: boolean;
+  include_meet_api: boolean;
+  publish_mode: PublishMode;
+  imported_client_type?: ImportedClientType | null;
+  imported_redirect_uris?: string[];
+  awaiting_human_action?: HumanCheckpoint | null;
+  step_failures?: Record<string, number>;
+  last_diagnostic_code?: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
+/** Authoritative WP1 `StepFailureInput` (`#[serde(deny_unknown_fields)]`). */
+export interface StepFailureInput {
+  step: OnboardingStepId;
+  diagnostic_code: string;
+}
+
+/** Authoritative WP1 `OnboardingUpdatePatch` (`#[serde(deny_unknown_fields)]`, M-4). */
+export interface GoogleOnboardingUpdatePatch {
+  mode?: OnboardingTrack;
+  step?: OnboardingStepId;
+  advance?: boolean;
+  target_email?: string;
+  account_type?: Wp1AccountType;
+  provisional_project_id?: string;
+  project_id_input?: string;
+  clear_project_lock?: boolean;
+  reuse_existing_app?: boolean;
+  include_chat_api?: boolean;
+  include_meet_api?: boolean;
+  publish_mode?: PublishMode;
+  awaiting_human_action?: HumanCheckpoint;
+  clear_human_action?: boolean;
+  record_step_failure?: StepFailureInput;
+  clear_step_failure?: OnboardingStepId;
+}
+
+/** Authoritative WP1 `PreflightSummary`. */
+export interface PreflightSummary {
+  has_existing_app: boolean;
+  existing_app_usable: boolean;
+  existing_app_client_id: string | null;
+  existing_app_secret_masked: string | null;
+  existing_app_redirect_uris_complete: boolean;
+  missing_required_redirect_uris: string[];
+  missing_recommended_redirect_uris: string[];
+  can_reuse_existing_app: boolean;
+  recommended_path: RecommendedPath;
+}
+
+/** Authoritative WP1 `ClientStatus`. */
+export interface ClientStatus {
+  configured: boolean;
+  has_secret: boolean;
+  client_id: string | null;
+  client_secret_masked: string | null;
+  client_type: ImportedClientType | null;
+  redirect_uri: string | null;
+}
+
+/** Authoritative WP1 `personal_accounts::PersonalAccountSummary`. */
+export interface PersonalAccountSummary {
+  account_id: string;
+  google_sub: string | null;
+  email: string | null;
+  hosted_domain: string | null;
+  oauth_client_id: string | null;
+  status: 'connected' | 'needs_reconnect';
+  source: 'multi_account_vault' | 'legacy_home_token';
+  is_default: boolean;
+  can_refresh: boolean;
+  access_token_valid: boolean;
+  needs_reconnect: boolean;
+  testing_warning: boolean;
+  connected_at: string | null;
+  scopes: string[];
+  bound_agents: string[];
+}
+
+/** Authoritative WP1 `ConnectionStatus` (M-2 & M-3). */
+export interface ConnectionStatus {
+  connected: boolean;
+  home_connected: boolean;
+  home_needs_reconnect: boolean;
+  home_testing_warning: boolean;
+  home_error_code: 'access_denied' | 'admin_policy_enforced' | 'invalid_scope' | 'other' | null;
+  home_connected_at: string | null;
+  integration_enabled: boolean;
+  selected_credential_path: string;
+  connected_account_count: number;
+  connected_accounts: PersonalAccountSummary[];
+  enterprise_personal_connection_count: number;
+  revoke_uncertain_locked: boolean;
+}
+
+/** Authoritative WP1 `redirect_uris::RedirectUriEntry`. */
+export interface RedirectUriEntry {
+  kind: CallbackKind;
+  path: string;
+  uri: string;
+  required_now: boolean;
+  recommended_register_now: boolean;
+}
+
+/** Authoritative WP1 `redirect_uris::RedirectUriPlan`. */
+export interface RedirectUriPlan {
+  edition: 'personal' | 'enterprise';
+  base_url: string | null;
+  using_public_url: boolean;
+  public_url_error: string | null;
+  all: RedirectUriEntry[];
+  required: string[];
+  recommended: string[];
+}
+
+/** Authoritative WP1 `state::GcpStepUrls`. */
+export interface Wp1GcpStepUrls {
+  project_create: string;
+  enable_apis: string | null;
+  branding: string | null;
+  audience: string | null;
+  scopes: string | null;
+  clients: string | null;
+  client_create: string | null;
+  enabled_api_ids: string[];
+  required_scopes: string[];
+}
+
+/** Authoritative WP1 `RecoveryBlocker` & `RecoveryHints`. */
+export interface RecoveryBlocker {
+  code: string;
+  message: string;
+  action: string;
+}
+
+export interface RecoveryHints {
+  two_strike_handoff_recommended: boolean;
+  handoff_target_mode: OnboardingTrack | null;
+  active_blockers: RecoveryBlocker[];
+}
+
+/** Authoritative WP1 `google.onboarding.inspect` / `update` / `reset` response (M-3 & M-6). */
+export interface GoogleOnboardingInspectResponse {
+  edition: 'personal' | 'enterprise';
+  resumable: boolean;
+  state: GoogleOnboardingState;
+  preflight: PreflightSummary;
+  client_status: ClientStatus;
+  connection_status: ConnectionStatus;
+  redirect_uris: RedirectUriPlan;
+  step_urls: Wp1GcpStepUrls;
+  recovery: RecoveryHints;
+}
+
+/** Authoritative WP1 `client_import::ImportWarning`. */
+export interface ImportWarning {
+  code: string;
+  message: string;
+}
+
+/** Authoritative WP1 `ImportJsonRequest` (`#[serde(deny_unknown_fields)]`, M-1). */
+export interface GoogleClientJsonImportRequest {
+  json_content?: string;
+  json_base64?: string;
+  allow_installed?: boolean;
+}
+
+/** Authoritative WP1 `google.client.import_json` response (M-5). */
+export interface GoogleClientJsonImportResponse {
+  client_imported: boolean;
+  client_type: ImportedClientType;
+  client_id: string;
+  client_secret_masked: string;
+  project_id: string | null;
+  registered_redirect_uris: string[];
+  missing_recommended_uris: string[];
+  warnings: ImportWarning[];
+  connected: boolean;
+  connected_accounts: PersonalAccountSummary[];
+  next_step: 'connect' | 'done';
+  onboarding: GoogleOnboardingInspectResponse;
+}
+
+/** Authoritative WP1 `ResetRequest` (`#[serde(deny_unknown_fields)]`, M-6). */
+export interface GoogleOnboardingResetRequest {
+  preserve_client?: boolean;
+}
+
+/** Authoritative WP1 `google.personal_accounts.connect_start` response. */
+export interface PersonalConnectStartResponse {
+  authorization_url: string;
+  state: string;
+  redirect_uri: string;
+  expires_in: number;
+  reusing_existing_app: boolean;
+  client_id: string;
+}
+
+/** UI view model for Stage-1 Google OAuth app credentials. */
 export interface GoogleExistingAppInfo {
   available: boolean;
   client_id: string;
@@ -48,13 +277,14 @@ export interface GoogleExistingAppInfo {
   missing_redirect_uris?: string[];
 }
 
+/** UI view model for Stage-2 Google account OAuth connection status. */
 export interface GoogleConnectionStageInfo {
   connected: boolean;
   account_email: string | null;
   status: 'disconnected' | 'connected' | 'needs_reconnect' | 'revocation_locked';
   testing_warning?: boolean;
   error_code?: 'access_denied' | 'admin_policy_enforced' | 'invalid_scope' | 'other' | null;
-  connected_accounts?: Array<{ email: string; sub?: string; is_default?: boolean }>;
+  connected_accounts?: Array<{ email: string | null; account_id?: string; sub?: string | null; is_default?: boolean }>;
 }
 
 export interface GoogleRedirectUris {
@@ -62,30 +292,6 @@ export interface GoogleRedirectUris {
   personal: string;
   signin: string;
   all: readonly [string, string, string];
-}
-
-/** WP1 `google.onboarding.inspect` response contract. */
-export interface GoogleOnboardingInspectResponse {
-  existing_app: GoogleExistingAppInfo;
-  connection: GoogleConnectionStageInfo;
-  redirect_uris: {
-    home: string;
-    personal: string;
-    signin: string;
-  };
-  edition: 'personal' | 'enterprise';
-  revocation_locked: boolean;
-  saved_state: GoogleOnboardingState | null;
-}
-
-/** WP1 `google.client.import_json` response contract. */
-export interface GoogleClientJsonImportResponse {
-  client_imported: boolean;
-  client_id: string;
-  secret_masked: string;
-  connected_accounts: Array<{ email: string }>;
-  missing_redirect_uris: string[];
-  next_step: 'connect';
 }
 
 export const GCP_CONSOLE_ORIGIN = 'https://console.cloud.google.com';
@@ -112,6 +318,162 @@ const ALLOWED_TOKEN_URI = 'https://oauth2.googleapis.com/token';
 const CLIENT_ID_SUFFIX = '.apps.googleusercontent.com';
 const CONTROL_CHAR_REGEX = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const WHITESPACE_OR_CONTROL_REGEX = /[\s\x00-\x1f\x7f]/;
+
+/** Map UI AccountKind to authoritative WP1 `AccountType`. */
+export function toWp1AccountType(kind: AccountKind): Wp1AccountType {
+  switch (kind) {
+    case 'personal_gmail':
+      return 'personal';
+    case 'workspace_internal':
+      return 'workspace_internal';
+    case 'workspace_external':
+      return 'workspace_external';
+  }
+}
+
+/** Map authoritative WP1 `AccountType` to UI AccountKind (`null` when `unknown`). */
+export function fromWp1AccountType(accountType: Wp1AccountType | null | undefined): AccountKind | null {
+  switch (accountType) {
+    case 'personal':
+      return 'personal_gmail';
+    case 'workspace_internal':
+      return 'workspace_internal';
+    case 'workspace_external':
+      return 'workspace_external';
+    default:
+      return null;
+  }
+}
+
+/**
+ * Normalize a human checkpoint string to WP1's authoritative `HumanCheckpoint`
+ * enum (`google_login` | `policy_terms` | `oauth_consent`). Returns `null` on
+ * unrecognized values (fail-closed).
+ */
+export function normalizeHumanCheckpoint(value: string | null | undefined): HumanCheckpoint | null {
+  switch (value) {
+    case 'google_login':
+    case 'google_signin_passkey':
+      return 'google_login';
+    case 'policy_terms':
+    case 'policy_checkbox':
+      return 'policy_terms';
+    case 'oauth_consent':
+      return 'oauth_consent';
+    default:
+      return null;
+  }
+}
+
+/**
+ * Fail-closed revocation-lock evaluation against WP1 `OnboardingInspect` (M-2).
+ *
+ * Returns `true` (LOCKED) whenever:
+ * - `connection_status.revoke_uncertain_locked` is NOT explicitly `false`
+ *   (including missing `connection_status` or `undefined` field), OR
+ * - `preflight.recommended_path === 'resolve_revoke_lock'`.
+ */
+export function isRevocationLocked(
+  inspected: Partial<GoogleOnboardingInspectResponse> | null | undefined,
+): boolean {
+  if (!inspected || typeof inspected !== 'object') {
+    return true;
+  }
+  if (inspected.preflight?.recommended_path === 'resolve_revoke_lock') {
+    return true;
+  }
+  const status = inspected.connection_status;
+  if (!status || typeof status !== 'object') {
+    return true;
+  }
+  return status.revoke_uncertain_locked !== false;
+}
+
+/**
+ * Extract the authoritative Home OAuth callback URI from WP1's `RedirectUriPlan`.
+ * Fails closed (`''`) when `public_url_error` is present or the home entry is missing.
+ */
+export function extractHomeRedirectUri(inspected: GoogleOnboardingInspectResponse): string {
+  if (inspected.redirect_uris.public_url_error) {
+    return '';
+  }
+  const homeEntry = inspected.redirect_uris.all.find((entry) => entry.kind === 'home');
+  return homeEntry?.uri?.trim() ?? '';
+}
+
+/**
+ * Whether WP1 permits importing an `installed` (Desktop) OAuth JSON file (M-7).
+ * Strictly limited to Personal edition pure loopback mode with no public_url.
+ */
+export function isInstalledJsonAllowedForInspect(
+  inspected: GoogleOnboardingInspectResponse | null | undefined,
+): boolean {
+  if (!inspected) return false;
+  return (
+    inspected.edition === 'personal'
+    && inspected.redirect_uris.using_public_url === false
+    && !inspected.redirect_uris.public_url_error
+  );
+}
+
+/** Derive UI Stage-1 app info from authoritative WP1 `OnboardingInspect` (M-3). */
+export function deriveExistingAppFromInspect(
+  inspected: GoogleOnboardingInspectResponse,
+): GoogleExistingAppInfo {
+  const preflight = inspected.preflight;
+  const clientStatus = inspected.client_status;
+  const clientId = clientStatus.client_id ?? preflight.existing_app_client_id ?? '';
+  const secretMasked = clientStatus.client_secret_masked ?? preflight.existing_app_secret_masked ?? '';
+  const missing = [
+    ...preflight.missing_required_redirect_uris,
+    ...preflight.missing_recommended_redirect_uris.filter(
+      (uri) => !preflight.missing_required_redirect_uris.includes(uri),
+    ),
+  ];
+
+  return {
+    available: Boolean(preflight.existing_app_usable || (clientStatus.configured && clientStatus.has_secret && clientId)),
+    client_id: clientId,
+    has_secret: Boolean(clientStatus.has_secret),
+    secret_masked: secretMasked,
+    redirect_uris_complete: preflight.existing_app_redirect_uris_complete,
+    missing_redirect_uris: missing,
+  };
+}
+
+/** Derive UI Stage-2 connection info from authoritative WP1 `OnboardingInspect` (M-2 & M-3). */
+export function deriveConnectionStageFromInspect(
+  inspected: GoogleOnboardingInspectResponse,
+): GoogleConnectionStageInfo {
+  const locked = isRevocationLocked(inspected);
+  const cs = inspected.connection_status;
+  const primaryAccount =
+    cs.connected_accounts.find((acc) => acc.is_default && acc.email)
+    ?? cs.connected_accounts.find((acc) => acc.email)
+    ?? null;
+
+  const status: GoogleConnectionStageInfo['status'] = locked
+    ? 'revocation_locked'
+    : cs.home_needs_reconnect
+      ? 'needs_reconnect'
+      : cs.connected
+        ? 'connected'
+        : 'disconnected';
+
+  return {
+    connected: !locked && Boolean(cs.connected && !cs.home_needs_reconnect),
+    account_email: primaryAccount?.email ?? null,
+    status,
+    testing_warning: cs.home_testing_warning,
+    error_code: cs.home_error_code ?? null,
+    connected_accounts: cs.connected_accounts.map((acc) => ({
+      email: acc.email,
+      account_id: acc.account_id,
+      sub: acc.google_sub,
+      is_default: acc.is_default,
+    })),
+  };
+}
 
 /** Validate a Google Cloud Project ID against GCP naming rules (6-30 lowercase alphanumeric/hyphen). */
 export function validateGcpProjectId(value: string): boolean {
@@ -280,7 +642,7 @@ export type ClientJsonValidationErrorCode =
 
 /** Safe, non-secret metadata extracted from a validated `client_secret_*.json` file. */
 export interface ClientJsonSafeSummary {
-  clientType: 'web';
+  clientType: ImportedClientType;
   clientId: string;
   projectId: string | null;
   secretMasked: string;
@@ -309,6 +671,28 @@ export type ClientJsonValidationResult =
       clientId?: string;
     };
 
+export interface ClientJsonValidationOptions {
+  /**
+   * Whether to accept Google `installed` (Desktop) JSON in addition to `web`.
+   * Fail-closed default is `false`; set `true` ONLY when WP1 explicitly
+   * confirms Personal edition pure loopback mode (`!using_public_url`, M-7).
+   */
+  allowInstalled?: boolean;
+}
+
+function isLoopbackInstalledRedirect(uri: string): boolean {
+  try {
+    const parsed = new URL(uri);
+    if (parsed.protocol !== 'http:' || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Client-side pre-flight validation for Google OAuth `client_secret_*.json`.
  * Mirrors WP1 server-side fail-closed rules without ever echoing or logging
@@ -317,7 +701,10 @@ export type ClientJsonValidationResult =
 export function validateGoogleClientSecretJson(
   rawText: string,
   expectedRedirectUris: readonly string[] = [],
+  options: ClientJsonValidationOptions = {},
 ): ClientJsonValidationResult {
+  const allowInstalled = options.allowInstalled === true;
+
   if (!rawText || !rawText.trim()) {
     return { ok: false, code: 'empty_input' };
   }
@@ -350,7 +737,7 @@ export function validateGoogleClientSecretJson(
     return { ok: false, code: 'unsupported_structure' };
   }
 
-  const kind = topKeys[0];
+  const kind: ImportedClientType = topKeys[0];
   const section = root[kind];
   if (!section || typeof section !== 'object' || Array.isArray(section)) {
     return { ok: false, code: 'unsupported_structure' };
@@ -367,7 +754,7 @@ export function validateGoogleClientSecretJson(
     return { ok: false, code: 'invalid_client_id' };
   }
 
-  if (kind === 'installed') {
+  if (kind === 'installed' && !allowInstalled) {
     return {
       ok: false,
       code: 'installed_not_supported_for_web',
@@ -397,13 +784,19 @@ export function validateGoogleClientSecretJson(
         .filter(Boolean)
     : [];
 
-  const redirectSet = new Set(redirectUris);
-  const missingRedirectUris = expectedRedirectUris.filter((uri) => uri && !redirectSet.has(uri));
+  let missingRedirectUris: string[];
+  if (kind === 'installed') {
+    const hasLoopback = redirectUris.length === 0 || redirectUris.some(isLoopbackInstalledRedirect);
+    missingRedirectUris = hasLoopback ? [] : [...expectedRedirectUris];
+  } else {
+    const redirectSet = new Set(redirectUris);
+    missingRedirectUris = expectedRedirectUris.filter((uri) => uri && !redirectSet.has(uri));
+  }
 
   return {
     ok: true,
     summary: {
-      clientType: 'web',
+      clientType: kind,
       clientId,
       projectId,
       secretMasked: maskSecretTail(clientSecret),
@@ -482,17 +875,43 @@ export function deriveRecoveryCards(params: {
 }
 
 /**
- * Typed RPC client for WP1 Google onboarding endpoints.
- * Callers treat `method_not_found` / RPC unavailability gracefully so WP2 runs
- * smoothly both against WP1-enabled gateways and older gateways.
+ * Typed RPC client aligned 100% with authoritative WP1 Google onboarding
+ * endpoints (`crates/duduclaw-gateway/src/handlers/google_onboarding_rpc.rs`).
+ *
+ * Callers treat `method_not_found` / `unknown_method` gracefully so pre-WP1
+ * gateways remain functional via legacy `mcp.oauth.*` endpoints.
  */
 export const googleOnboardingApi = {
   inspect: () =>
     client.call('google.onboarding.inspect', {}) as Promise<GoogleOnboardingInspectResponse>,
-  update: (state: Partial<GoogleOnboardingState>) =>
-    client.call('google.onboarding.update', state) as Promise<{ state: GoogleOnboardingState }>,
-  reset: () =>
-    client.call('google.onboarding.reset', {}) as Promise<{ reset: boolean }>,
-  importClientJson: (rawJson: string) =>
-    client.call('google.client.import_json', { client_json: rawJson }) as Promise<GoogleClientJsonImportResponse>,
+
+  update: (patch: GoogleOnboardingUpdatePatch) =>
+    client.call('google.onboarding.update', { ...patch }) as Promise<GoogleOnboardingInspectResponse>,
+
+  reset: (options: GoogleOnboardingResetRequest = { preserve_client: true }) =>
+    client.call('google.onboarding.reset', {
+      preserve_client: options.preserve_client ?? true,
+    }) as Promise<GoogleOnboardingInspectResponse>,
+
+  importClientJson: (
+    rawJson: string,
+    options?: { allowInstalled?: boolean },
+  ) =>
+    client.call('google.client.import_json', {
+      json_content: rawJson,
+      ...(options?.allowInstalled !== undefined ? { allow_installed: options.allowInstalled } : {}),
+    }) as Promise<GoogleClientJsonImportResponse>,
+
+  personalConnectStart: (params: {
+    acknowledge_google_data: boolean;
+    login_hint?: string;
+    make_default?: boolean;
+    bind_agent_id?: string;
+  }) =>
+    client.call('google.personal_accounts.connect_start', {
+      acknowledge_google_data: params.acknowledge_google_data,
+      ...(params.login_hint ? { login_hint: params.login_hint } : {}),
+      ...(params.make_default !== undefined ? { make_default: params.make_default } : {}),
+      ...(params.bind_agent_id ? { bind_agent_id: params.bind_agent_id } : {}),
+    }) as Promise<PersonalConnectStartResponse>,
 };

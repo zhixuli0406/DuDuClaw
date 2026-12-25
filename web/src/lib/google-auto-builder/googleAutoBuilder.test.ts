@@ -899,29 +899,60 @@ describe('RM-247 WP3 Headed Google Auto-Builder & Zero-Exposure Adversarial Suit
   });
 
   it('supports shared Enterprise remote Gateway transport and 2-strike auto-handoff degradation', async () => {
-    // Verify HttpRpcGatewayTransport works for remote Enterprise Gateway with reverse proxy prefix
-    // and redacts secrets if remote error echoes back client_secret.
+    // Verify HttpRpcGatewayTransport speaks authoritative WP1 REST endpoints
+    // (`/api/google/onboarding/*`) with reverse proxy prefix, fails closed on
+    // `connection_status.revoke_uncertain_locked`, and redacts secrets on error.
     const canary = makeCanarySecret('55019');
     const fetchSpy = vi.fn<typeof fetch>(async (url, init) => {
-      const body = JSON.parse(String(init?.body ?? '{}')) as { method: string };
-      expect(String(url)).toBe('https://enterprise.example.com/gw/api/rpc');
-      if (body.method === 'google.client.import_json') {
+      const target = String(url);
+      if (target === 'https://enterprise.example.com/gw/api/google/onboarding/import-json') {
+        expect(init?.method).toBe('POST');
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          json_content?: string;
+          allow_installed?: boolean;
+          client_json?: unknown;
+        };
+        expect(typeof body.json_content).toBe('string');
+        expect(body.allow_installed).toBe(false);
+        expect(body.client_json).toBeUndefined();
         return new Response(
           JSON.stringify({
             ok: false,
             error: { code: 'IMPORT_ERR', message: `remote rejected ${canary}` },
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
         );
       }
+      expect(target).toBe('https://enterprise.example.com/gw/api/google/onboarding/inspect');
+      expect(init?.method).toBe('GET');
       return new Response(
         JSON.stringify({
-          ok: true,
-          result: {
-            deploymentMode: 'remote_enterprise',
-            gatewayBaseUrl: 'https://enterprise.example.com/gw',
-            uncertainRevokeLockActive: false,
-            existingApp: { usable: false, hasSecret: false, redirectUris: [], connectedAccounts: [] },
+          edition: 'enterprise',
+          preflight: {
+            existing_app_usable: false,
+            existing_app_client_id: null,
+            existing_app_secret_masked: null,
+            existing_app_redirect_uris_complete: false,
+            missing_required_redirect_uris: [],
+            missing_recommended_redirect_uris: [],
+            recommended_path: 'create_new_app',
+          },
+          client_status: {
+            configured: false,
+            has_secret: false,
+            client_id: null,
+            client_secret_masked: null,
+          },
+          connection_status: {
+            connected: false,
+            home_needs_reconnect: false,
+            connected_accounts: [],
+            revoke_uncertain_locked: false,
+          },
+          redirect_uris: {
+            base_url: 'https://enterprise.example.com/gw',
+            public_url_error: null,
+            all: [],
           },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -936,6 +967,7 @@ describe('RM-247 WP3 Headed Google Auto-Builder & Zero-Exposure Adversarial Suit
     });
     const inspected = await remoteTransport.inspectOnboardingState();
     expect(inspected.deploymentMode).toBe('remote_enterprise');
+    expect(inspected.uncertainRevokeLockActive).toBe(false);
     expect(buildRequiredRedirectUris(inspected.gatewayBaseUrl)).toEqual([
       'https://enterprise.example.com/gw/api/mcp/oauth/callback',
       'https://enterprise.example.com/gw/api/me/google/callback',

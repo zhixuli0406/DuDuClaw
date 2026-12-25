@@ -13,7 +13,11 @@
  */
 
 import { isTauriDesktop } from '@/lib/external-link';
-import type { OnboardingStepId } from '@/lib/google-onboarding';
+import {
+  normalizeHumanCheckpoint,
+  type HumanCheckpoint,
+  type OnboardingStepId,
+} from '@/lib/google-onboarding';
 import type {
   BuilderState,
   OAuthVerificationStatus,
@@ -21,10 +25,8 @@ import type {
   StepCardFallbackPlan,
 } from '@/lib/google-auto-builder';
 
-export type HumanCheckpointReason =
-  | 'google_signin_passkey'
-  | 'policy_checkbox'
-  | 'oauth_consent';
+/** Aligned directly with authoritative WP1 `HumanCheckpoint` (`google_login` | `policy_terms` | `oauth_consent`, M-8). */
+export type HumanCheckpointReason = HumanCheckpoint;
 
 export type DesktopOnboardingEvent =
   | {
@@ -218,7 +220,14 @@ export const tauriDesktopOnboardingDriver: GoogleDesktopOnboardingDriver = {
     let unlisten: (() => void) | null = null;
     void listen('google-onboarding://event', (ev) => {
       if (!disposed && ev?.payload) {
-        listener(ev.payload);
+        const payload = ev.payload;
+        if (payload.type === 'awaiting_human_action' || payload.type === 'human_action_completed') {
+          const normalized = normalizeHumanCheckpoint(payload.reason);
+          if (!normalized) return;
+          listener({ ...payload, reason: normalized });
+          return;
+        }
+        listener(payload);
       }
     }).then((fn) => {
       if (disposed) fn();
