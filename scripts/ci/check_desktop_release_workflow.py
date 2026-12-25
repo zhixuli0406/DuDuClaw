@@ -149,7 +149,12 @@ def _unquote_scalar(raw: str, line_no: int = 0) -> str:
                         raise WorkflowParseError(
                             f"line {line_no}: invalid \\{nxt} escape in double-quoted scalar"
                         )
-                    out_d.append(chr(int(hex_part, 16)))
+                    codepoint = int(hex_part, 16)
+                    if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+                        raise WorkflowParseError(
+                            f"line {line_no}: out-of-range or surrogate Unicode escape \\{nxt}{hex_part}"
+                        )
+                    out_d.append(chr(codepoint))
                     idx += 2 + width
                 else:
                     raise WorkflowParseError(
@@ -656,21 +661,23 @@ def collect_status_functions(node: _ExprNode) -> set[str]:
 
 
 def _compare_values(left: Any, right: Any) -> bool:
-    """Compare GitHub Actions values (case-insensitive strings, reject mixed types)."""
+    """Compare GitHub Actions values (case-insensitive strings, reject all mixed types)."""
     if left is None and right is None:
         return True
-    if left is None and right == "":
-        return True
-    if right is None and left == "":
-        return True
-    if isinstance(left, bool) and isinstance(right, bool):
-        return left == right
-    if isinstance(left, str) and isinstance(right, str):
-        return left.lower() == right.lower()
     if left is None or right is None:
-        return False
+        raise ExpressionError(
+            f"mixed-type comparison is not supported: {type(left).__name__} vs {type(right).__name__}"
+        )
+    if type(left) is not type(right):
+        raise ExpressionError(
+            f"mixed-type comparison is not supported: {type(left).__name__} vs {type(right).__name__}"
+        )
+    if isinstance(left, bool):
+        return left == right
+    if isinstance(left, str):
+        return left.lower() == right.lower()
     raise ExpressionError(
-        f"mixed-type comparison is not supported: {type(left).__name__} vs {type(right).__name__}"
+        f"unsupported comparison operand type: {type(left).__name__}"
     )
 
 
@@ -1038,6 +1045,10 @@ def _validate_jobs_structure(jobs: Any) -> list[str]:
                             f"job {job_id!r} steps[{idx}] must be a mapping"
                         )
                         continue
+                    if "name" in step and not isinstance(step["name"], str):
+                        errors.append(
+                            f"job {job_id!r} steps[{idx}].name must be a string, got {type(step['name']).__name__}"
+                        )
                     if "run" in step and not isinstance(step["run"], str):
                         errors.append(
                             f"job {job_id!r} steps[{idx}].run must be a string, got {type(step['run']).__name__}"
@@ -1119,6 +1130,7 @@ def check_workflow_text(text: str) -> list[str]:
     expected_concurrency = {
         "group": "desktop-updater-shared-pointers",
         "cancel-in-progress": "false",
+        "queue": "max",
     }
     if updater_concurrency != expected_concurrency:
         errors.append(
@@ -1377,17 +1389,31 @@ def check_workflow_text(text: str) -> list[str]:
             f"updater-manifest must have exactly {len(EXPECTED_UPDATER_STEP_NAMES)} steps, got {len(steps)}"
         )
 
-    step_names = [
-        step.get("name") if isinstance(step, dict) else None for step in steps
-    ]
-    if len(set(step_names)) != len(step_names):
-        errors.append(
-            f"updater-manifest contains duplicate step names: {step_names!r}"
-        )
-    if tuple(step_names) != EXPECTED_UPDATER_STEP_NAMES:
-        errors.append(
-            f"updater-manifest steps must match exact names and order {list(EXPECTED_UPDATER_STEP_NAMES)!r}, got {step_names!r}"
-        )
+    step_names: list[str | None] = []
+    has_invalid_step_name = False
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            step_names.append(None)
+            continue
+        raw_name = step.get("name")
+        if not isinstance(raw_name, str):
+            errors.append(
+                f"updater-manifest.steps[{idx}].name must be a string, got {type(raw_name).__name__}"
+            )
+            has_invalid_step_name = True
+            step_names.append(None)
+        else:
+            step_names.append(raw_name)
+
+    if not has_invalid_step_name:
+        if len(set(step_names)) != len(step_names):
+            errors.append(
+                f"updater-manifest contains duplicate step names: {step_names!r}"
+            )
+        if tuple(step_names) != EXPECTED_UPDATER_STEP_NAMES:
+            errors.append(
+                f"updater-manifest steps must match exact names and order {list(EXPECTED_UPDATER_STEP_NAMES)!r}, got {step_names!r}"
+            )
 
     for idx, step in enumerate(steps):
         if not isinstance(step, dict):
@@ -1446,22 +1472,33 @@ def check_workflow_text(text: str) -> list[str]:
     # 9. Comment-stripped static checks on exact Republish and Restore steps.
     if len(steps) >= 2 and all(isinstance(s, dict) for s in steps[:2]):
         republish_run = strip_bash_comments(str(steps[0].get("run", "")))
+        if "grep -q 'HTTP 404'" in republish_run or 'grep -q "HTTP 404"' in republish_run:
+            errors.append(
+                "updater-manifest republish step must parse real HTTP status line via gh api --include, not grep stderr"
+            )
         republish_required = (
             'gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"',
             "--pattern latest.json --output latest.json",
             "jq -se ",
             "length == 1 and (.[0] |",
             '("desktop-v" + .version) == $tag',
-            ".platforms | type == \"object\" and length > 0",
+            '.platforms | type == "object" and length > 0',
             "startswith($prefix)",
             'test("[/?#\\\\s]") | not',
             '.signature | type == "string"',
-            'gh api "repos/$GITHUB_REPOSITORY/releases/tags/desktop-updater"',
-            "grep -q 'HTTP 404'",
+            'gh api --include "$endpoint"',
+            'gh_api_get "repos/$GITHUB_REPOSITORY/releases/tags/desktop-updater"',
+            '[[ "$HTTP_STATUS" == "404" ]]',
+            '[[ "$HTTP_STATUS" == "200" ]]',
             'gh release create desktop-updater --repo "$GITHUB_REPOSITORY"',
             "--prerelease",
+            '.tag_name == "desktop-updater" and (.assets | type == "array")',
+            'length == 1 and (.[0].state == "uploaded")',
             "jq -ser ",
+            "decision=$(jq -rn ",
             'split(".") | map(tonumber)',
+            '[[ "$decision" == "preserve" ]]',
+            '[[ "$decision" != "upload" ]]',
             'gh release upload desktop-updater latest.json --repo "$GITHUB_REPOSITORY" --clobber',
         )
         missing_republish = [
@@ -1475,25 +1512,33 @@ def check_workflow_text(text: str) -> list[str]:
             dl_pos = republish_run.index("gh release download")
             jq_pos = republish_run.index("jq -se ")
             api_pos = republish_run.index(
-                'gh api "repos/$GITHUB_REPOSITORY/releases/tags/desktop-updater"'
+                'gh_api_get "repos/$GITHUB_REPOSITORY/releases/tags/desktop-updater"'
             )
-            cmp_pos = republish_run.index('split(".") | map(tonumber)')
+            decision_pos = republish_run.index("decision=$(jq -rn ")
             upload_pos = republish_run.index(
                 'gh release upload desktop-updater latest.json --repo "$GITHUB_REPOSITORY" --clobber'
             )
-            if not (dl_pos < jq_pos < api_pos < cmp_pos < upload_pos):
+            if not (dl_pos < jq_pos < api_pos < decision_pos < upload_pos):
                 errors.append(
-                    "updater-manifest republish step must order download -> jq -se validation -> desktop-updater API check -> monotonic version compare -> upload --clobber"
+                    "updater-manifest republish step must order download -> jq -se validation -> desktop-updater HTTP status check -> explicit decision compare -> upload --clobber"
                 )
 
         restore_run = strip_bash_comments(str(steps[1].get("run", "")))
+        if "grep -q 'HTTP 404'" in restore_run or 'grep -q "HTTP 404"' in restore_run:
+            errors.append(
+                "updater-manifest restore-latest step must parse real HTTP status line via gh api --include, not grep stderr"
+            )
         restore_required = (
-            'gh api "repos/$GITHUB_REPOSITORY/releases/latest"',
+            'gh api --include "$endpoint"',
+            'gh_api_get "repos/$GITHUB_REPOSITORY/releases/latest"',
+            '[[ "$HTTP_STATUS" == "404" ]]',
+            '[[ "$HTTP_STATUS" == "200" ]]',
             "jq -ser ",
             "length == 1",
-            "grep -q 'HTTP 404'",
-            '[[ "$current_latest_tag" != "$RELEASE_TAG" ]]',
+            '[[ "$CURRENT_LATEST_TAG" != "$RELEASE_TAG" ]]',
             'gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100"',
+            'all(.[0][]; type == "array")',
+            '(.draft | type == "boolean") and (.prerelease | type == "boolean")',
             ".draft == false and .prerelease == false",
             "max_by(.ver)",
         )
@@ -1504,6 +1549,19 @@ def check_workflow_text(text: str) -> list[str]:
             errors.append(
                 f"updater-manifest restore-latest step missing effective guards: {missing_restore}"
             )
+        else:
+            first_read = restore_run.index('read_latest_tag "$latest_body"')
+            paginate_pos = restore_run.index(
+                'gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100"'
+            )
+            second_read = restore_run.find(
+                'read_latest_tag "$latest_body"', paginate_pos
+            )
+            edit_pos = restore_run.index('gh release edit "$target_cli_tag"')
+            if not (first_read < paginate_pos < second_read < edit_pos):
+                errors.append(
+                    "updater-manifest restore-latest step must re-read /releases/latest after pagination and before gh release edit"
+                )
         if not re.search(
             r'gh release edit "\$target_cli_tag" --repo "\$GITHUB_REPOSITORY" --latest(?:\s|$)',
             restore_run,

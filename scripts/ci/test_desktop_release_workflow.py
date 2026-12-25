@@ -59,14 +59,26 @@ class YamlSubsetParserTests(unittest.TestCase):
             "  first line\n"
             "  second line\n"
             "single: 'it''s ok'\n"
-            'double: "line1\\n\\u0041"\n'
+            'double: "line1\\n\\u0041\\U00000042"\n'
             "inline: [a, 'b', \"c\"]\n"
         )
         parsed = checker.parse_workflow_yaml(doc)
         self.assertEqual(parsed["folded"], "first line second line")
         self.assertEqual(parsed["single"], "it's ok")
-        self.assertEqual(parsed["double"], "line1\nA")
+        self.assertEqual(parsed["double"], "line1\nAB")
         self.assertEqual(parsed["inline"], ["a", "b", "c"])
+
+    def test_out_of_range_and_surrogate_unicode_escapes_return_structured_error(self):
+        for label, doc in (
+            ("above 0x10FFFF", 'name: "\\U00110000"\n'),
+            ("surrogate codepoint", 'name: "\\uD800"\n'),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(checker.WorkflowParseError, "out-of-range or surrogate"):
+                    checker.parse_workflow_yaml(doc)
+                errors = checker.check_workflow_text(doc)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("out-of-range or surrogate", errors[0])
 
     def test_duplicate_keys_fail_closed(self):
         doc = (
@@ -100,7 +112,7 @@ class YamlSubsetParserTests(unittest.TestCase):
                 with self.assertRaisesRegex(checker.WorkflowParseError, pattern):
                     checker.parse_workflow_yaml(doc)
 
-    def test_wrong_types_return_structured_errors_without_crashing(self):
+    def test_wrong_types_including_list_step_name_return_structured_errors(self):
         workflow_text = REPO_WORKFLOW.read_text(encoding="utf-8")
 
         # 1. updater-manifest.needs as a mapping instead of string/list.
@@ -121,7 +133,16 @@ class YamlSubsetParserTests(unittest.TestCase):
         errors = checker.check_workflow_text(if_seq)
         self.assertTrue(any("field 'if' must be a string" in e for e in errors), errors)
 
-        # 3. Extra needs on updater-manifest.
+        # 3. updater-manifest step.name as a list must NOT raise TypeError in set().
+        list_name = workflow_text.replace(
+            "      - name: Republish latest.json under the desktop-updater tag\n",
+            "      - name: [republish]\n",
+            1,
+        )
+        errors = checker.check_workflow_text(list_name)
+        self.assertTrue(any("steps[0].name must be a string" in e for e in errors), errors)
+
+        # 4. Extra needs on updater-manifest.
         extra_needs = workflow_text.replace(
             "  updater-manifest:\n    needs: publish\n",
             "  updater-manifest:\n    needs: [publish, build]\n",
@@ -133,7 +154,6 @@ class YamlSubsetParserTests(unittest.TestCase):
 
 class ExpressionEvaluatorTests(unittest.TestCase):
     def test_unary_not_binds_tighter_than_equality_and_rejects_mixed_types(self):
-        # Official GitHub Actions precedence: (!needs.publish.result) != 'success'.
         ast = checker.parse_expression("!needs.publish.result != 'success'")
         self.assertEqual(ast.kind, "!=")
         self.assertIsNotNone(ast.left)
@@ -147,6 +167,34 @@ class ExpressionEvaluatorTests(unittest.TestCase):
                 ancestor_results={"publish": "success"},
                 workflow_cancelled=False,
             )
+
+    def test_null_mixed_type_comparisons_are_rejected_and_null_eq_null_is_true(self):
+        self.assertTrue(
+            checker.evaluate_job_condition(
+                "${{ !cancelled() && null == null }}",
+                event_name="push",
+                inputs={},
+                needs_results={},
+                ancestor_results={},
+                workflow_cancelled=False,
+            )
+        )
+        for expr in (
+            "${{ !cancelled() && null == false }}",
+            "${{ !cancelled() && null == 'null' }}",
+            "${{ !cancelled() && null == '' }}",
+            "${{ !cancelled() && inputs.publish_only == false }}",
+        ):
+            with self.subTest(expr=expr):
+                with self.assertRaisesRegex(checker.ExpressionError, "mixed-type comparison"):
+                    checker.evaluate_job_condition(
+                        expr,
+                        event_name="push",
+                        inputs={},
+                        needs_results={},
+                        ancestor_results={},
+                        workflow_cancelled=False,
+                    )
 
     def test_string_equality_is_case_insensitive(self):
         expr = "${{ !cancelled() && needs.publish.result == 'SUCCESS' }}"
@@ -315,7 +363,6 @@ class WorkflowContractTests(unittest.TestCase):
     def test_regression_step_level_if_continue_on_error_swapped_and_duplicate_steps(self):
         head, tail = self.workflow_text.split("  updater-manifest:\n", 1)
 
-        # Step-level if skipping republish under publish_only.
         with_step_if = head + "  updater-manifest:\n" + tail.replace(
             "      - name: Republish latest.json under the desktop-updater tag\n",
             "      - name: Republish latest.json under the desktop-updater tag\n"
@@ -325,7 +372,6 @@ class WorkflowContractTests(unittest.TestCase):
         errors = checker.check_workflow_text(with_step_if)
         self.assertTrue(any("forbidden execution keys ['if']" in e for e in errors), errors)
 
-        # continue-on-error on republish.
         with_coe = head + "  updater-manifest:\n" + tail.replace(
             "      - name: Republish latest.json under the desktop-updater tag\n",
             "      - name: Republish latest.json under the desktop-updater tag\n"
@@ -335,12 +381,10 @@ class WorkflowContractTests(unittest.TestCase):
         errors = checker.check_workflow_text(with_coe)
         self.assertTrue(any("continue-on-error" in e for e in errors), errors)
 
-        # Swapped step order.
         steps_marker = "    steps:\n"
         before_steps, steps_body = tail.split(steps_marker, 1)
         second_marker = '      - name: Restore the CLI release as the repo\'s "Latest"\n'
         first_chunk, second_chunk = steps_body.split(second_marker, 1)
-        # Drop comment lines attached before second step cleanly by reassembling steps.
         first_step_only = first_chunk.split("\n      # A desktop-v* release", 1)[0] + "\n"
         swapped = (
             head
@@ -355,24 +399,38 @@ class WorkflowContractTests(unittest.TestCase):
         errors = checker.check_workflow_text(swapped)
         self.assertTrue(any("exact names and order" in e for e in errors), errors)
 
-        # Duplicate step names.
-        duplicated = (
-            head
-            + "  updater-manifest:\n"
-            + tail
-            + "\n"
-            + first_step_only
-        )
+        duplicated = head + "  updater-manifest:\n" + tail + "\n" + first_step_only
         errors = checker.check_workflow_text(duplicated)
         self.assertTrue(any("duplicate step names" in e for e in errors), errors)
 
-    def test_regression_missing_concurrency_on_updater_manifest_fails(self):
-        broken = self.workflow_text.replace(
-            "    concurrency:\n      group: desktop-updater-shared-pointers\n      cancel-in-progress: false\n",
-            "",
+    def test_regression_concurrency_missing_no_queue_and_single_queue_fail(self):
+        full_block = (
+            "    concurrency:\n"
+            "      group: desktop-updater-shared-pointers\n"
+            "      cancel-in-progress: false\n"
+            "      queue: max\n"
         )
-        errors = checker.check_workflow_text(broken)
-        self.assertTrue(any("updater-manifest.concurrency" in e for e in errors), errors)
+        for label, replacement in (
+            ("missing concurrency block", ""),
+            (
+                "missing queue field",
+                "    concurrency:\n"
+                "      group: desktop-updater-shared-pointers\n"
+                "      cancel-in-progress: false\n",
+            ),
+            (
+                "queue downgraded to single",
+                "    concurrency:\n"
+                "      group: desktop-updater-shared-pointers\n"
+                "      cancel-in-progress: false\n"
+                "      queue: single\n",
+            ),
+        ):
+            with self.subTest(case=label):
+                broken = self.workflow_text.replace(full_block, replacement, 1)
+                self.assertNotEqual(broken, self.workflow_text)
+                errors = checker.check_workflow_text(broken)
+                self.assertTrue(any("updater-manifest.concurrency" in e for e in errors), errors)
 
     def test_regression_if_condition_variants_fail(self):
         variants = (
@@ -406,6 +464,24 @@ class WorkflowContractTests(unittest.TestCase):
                 errors = checker.check_workflow_text(broken)
                 self.assertTrue(any("skipped or non-needed job" in e for e in errors), errors)
 
+    def test_regression_upload_before_validation_and_minisign_pin_removal_fail(self):
+        head, tail = self.workflow_text.split("  updater-manifest:\n", 1)
+        upload_line = '          gh release upload desktop-updater latest.json --repo "$GITHUB_REPOSITORY" --clobber\n'
+        reordered = head + "  updater-manifest:\n" + tail.replace(upload_line, "").replace(
+            "          jq -se ",
+            upload_line + "          jq -se ",
+            1,
+        )
+        errors = checker.check_workflow_text(reordered)
+        self.assertTrue(
+            any("must order download -> jq -se validation" in e for e in errors),
+            errors,
+        )
+
+        no_minisign = self.workflow_text.replace("sha256sum --check --strict", "true")
+        errors = checker.check_workflow_text(no_minisign)
+        self.assertTrue(any("minisign SHA256 verification" in e for e in errors), errors)
+
     def test_regression_commented_out_upload_and_wrong_latest_flag_fail(self):
         head, tail = self.workflow_text.split("  updater-manifest:\n", 1)
 
@@ -417,7 +493,6 @@ class WorkflowContractTests(unittest.TestCase):
         errors = checker.check_workflow_text(commented_upload)
         self.assertTrue(any("missing effective guards" in e for e in errors), errors)
 
-        # Turning --latest into --latest=false must not match standalone --latest.
         wrong_latest = head + "  updater-manifest:\n" + tail.replace(
             'gh release edit "$target_cli_tag" --repo "$GITHUB_REPOSITORY" --latest',
             'gh release edit "$target_cli_tag" --repo "$GITHUB_REPOSITORY" --latest=false',
@@ -464,15 +539,21 @@ class UpdaterManifestShellHarnessTests(unittest.TestCase):
         cls.restore_run = steps[1]["run"]
         cls.has_jq = shutil.which("jq") is not None
 
-    def _run_step(self, script: str, *, env_extra: dict[str, str]):
-        # Strict default-deny mock gh: validates exact subcommands, flags, and arg counts.
+    def _run_step(
+        self,
+        script: str,
+        *,
+        env_extra: dict[str, str],
+        extra_prelude: str = "",
+    ):
+        # Strict default-deny mock gh: validates exact subcommands, flags, and arg values.
         mock_gh = r"""
 gh() {
   printf '%s\n' "$*" >> "$GH_TRACE"
   if [[ "$1" == "release" && "$2" == "download" ]]; then
-    if [[ "$#" -ne 9 || "$4" != "--repo" || "$5" != "$GITHUB_REPOSITORY" || \
-          "$6" != "--pattern" || "$7" != "latest.json" || \
-          "$8" != "--output" || "$9" != "latest.json" ]]; then
+    if [[ "$#" -ne 9 || "$3" != "$RELEASE_TAG" || "$4" != "--repo" || \
+          "$5" != "$GITHUB_REPOSITORY" || "$6" != "--pattern" || \
+          "$7" != "latest.json" || "$8" != "--output" || "$9" != "latest.json" ]]; then
       echo "unexpected gh release download args: $*" >&2
       return 99
     fi
@@ -484,32 +565,49 @@ gh() {
     return 0
   fi
 
-  if [[ "$1" == "api" && "$2" == "repos/$GITHUB_REPOSITORY/releases/tags/desktop-updater" && "$#" -eq 2 ]]; then
-    case "${MOCK_UPDATER_STATUS:-200}" in
+  if [[ "$1" == "api" && "$2" == "--include" && "$3" == "repos/$GITHUB_REPOSITORY/releases/tags/desktop-updater" && "$#" -eq 3 ]]; then
+    case "${MOCK_UPDATER_MODE:-200}" in
       200)
-        printf '%s' "$MOCK_UPDATER_RELEASE_JSON"
+        printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n%s' "$MOCK_UPDATER_RELEASE_JSON"
+        return 0
+        ;;
+      100_then_200)
+        printf 'HTTP/1.1 100 Continue\r\n\r\nHTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n%s' "$MOCK_UPDATER_RELEASE_JSON"
         return 0
         ;;
       404)
+        printf 'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{"message":"Not Found"}'
         echo "gh: Not Found (HTTP 404)" >&2
         return 1
         ;;
-      500)
+      500_mentions_404)
+        printf 'HTTP/2.0 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n{"message":"upstream HTTP 404"}'
+        echo "gh: upstream HTTP 404 (HTTP 500)" >&2
+        return 1
+        ;;
+      500_spoofed_status_in_body)
+        printf 'HTTP/2.0 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\nHTTP/1.1 404 Not Found\r\n'
         echo "gh: Internal Server Error (HTTP 500)" >&2
         return 1
         ;;
       403)
+        printf 'HTTP/2.0 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{"message":"Forbidden"}'
         echo "gh: Forbidden (HTTP 403)" >&2
         return 1
         ;;
+      transport_fail)
+        echo "dial tcp: lookup api.github.com: no such host" >&2
+        return 1
+        ;;
       *)
+        echo "unknown MOCK_UPDATER_MODE: ${MOCK_UPDATER_MODE}" >&2
         return 98
         ;;
     esac
   fi
 
   if [[ "$1" == "api" && "$2" == "-H" && "$3" == "Accept: application/octet-stream" && \
-        "$4" == "repos/$GITHUB_REPOSITORY/releases/assets/"* && "$#" -eq 4 ]]; then
+        "$4" == "repos/$GITHUB_REPOSITORY/releases/assets/${MOCK_EXPECTED_ASSET_ID:-777}" && "$#" -eq 4 ]]; then
     if [[ "${MOCK_CURRENT_ASSET_FAIL:-0}" == "1" ]]; then
       echo "gh: Internal Server Error (HTTP 500)" >&2
       return 1
@@ -544,21 +642,41 @@ gh() {
     return 0
   fi
 
-  if [[ "$1" == "api" && "$2" == "repos/$GITHUB_REPOSITORY/releases/latest" && "$#" -eq 2 ]]; then
-    case "${MOCK_LATEST_STATUS:-200}" in
+  if [[ "$1" == "api" && "$2" == "--include" && "$3" == "repos/$GITHUB_REPOSITORY/releases/latest" && "$#" -eq 3 ]]; then
+    local idx=0
+    if [[ -f "$GH_LATEST_COUNT" ]]; then
+      idx=$(cat "$GH_LATEST_COUNT")
+    fi
+    printf '%s' "$((idx + 1))" > "$GH_LATEST_COUNT"
+    local mode="${MOCK_LATEST_MODE:-200}"
+    local body="$MOCK_LATEST_JSON"
+    if [[ "$idx" -ge 1 && -n "${MOCK_LATEST_MODE_SECOND:-}" ]]; then
+      mode="$MOCK_LATEST_MODE_SECOND"
+    fi
+    if [[ "$idx" -ge 1 && -n "${MOCK_LATEST_JSON_SECOND:-}" ]]; then
+      body="$MOCK_LATEST_JSON_SECOND"
+    fi
+    case "$mode" in
       200)
-        printf '%s' "$MOCK_LATEST_JSON"
+        printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n%s' "$body"
         return 0
         ;;
       404)
+        printf 'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{"message":"Not Found"}'
         echo "gh: Not Found (HTTP 404)" >&2
         return 1
         ;;
-      500)
-        echo "gh: Internal Server Error (HTTP 500)" >&2
+      500_mentions_404)
+        printf 'HTTP/2.0 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n{"message":"upstream HTTP 404"}'
+        echo "gh: upstream HTTP 404 (HTTP 500)" >&2
+        return 1
+        ;;
+      transport_fail)
+        echo "dial tcp: lookup api.github.com: no such host" >&2
         return 1
         ;;
       *)
+        echo "unknown MOCK_LATEST_MODE: $mode" >&2
         return 98
         ;;
     esac
@@ -580,6 +698,10 @@ gh() {
       echo "unexpected gh release edit args: $*" >&2
       return 99
     fi
+    if [[ "${MOCK_EDIT_FAIL:-0}" == "1" ]]; then
+      echo "gh: edit failed (HTTP 500)" >&2
+      return 1
+    fi
     return 0
   fi
 
@@ -590,15 +712,20 @@ export -f gh
 """
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "gh.trace"
+            latest_count = Path(tmp) / "latest.count"
             env = dict(
                 os.environ,
                 GITHUB_REPOSITORY="zhixuli0406/DuDuClaw",
                 RELEASE_TAG="desktop-v1.89.0",
                 GH_TOKEN="mock-token",
                 GH_TRACE=str(trace),
+                GH_LATEST_COUNT=str(latest_count),
                 MOCK_MANIFEST="",
                 MOCK_UPDATER_RELEASE_JSON=json.dumps(
-                    {"assets": [{"id": 777, "name": "latest.json", "state": "uploaded"}]}
+                    {
+                        "tag_name": "desktop-updater",
+                        "assets": [{"id": 777, "name": "latest.json", "state": "uploaded"}],
+                    }
                 ),
                 MOCK_CURRENT_MANIFEST="",
                 MOCK_LATEST_JSON=json.dumps({"tag_name": "desktop-v1.89.0"}),
@@ -606,7 +733,7 @@ export -f gh
             )
             env.update(env_extra)
             result = subprocess.run(
-                ["bash", "-c", mock_gh + "\n" + script],
+                ["bash", "-c", mock_gh + "\n" + extra_prelude + "\n" + script],
                 cwd=tmp,
                 env=env,
                 capture_output=True,
@@ -642,7 +769,7 @@ export -f gh
             env_extra={
                 "RELEASE_TAG": "desktop-v1.89.0",
                 "MOCK_MANIFEST": manifest_a,
-                "MOCK_UPDATER_STATUS": "200",
+                "MOCK_UPDATER_MODE": "200",
                 "MOCK_CURRENT_MANIFEST": manifest_b,
             },
         )
@@ -652,7 +779,7 @@ export -f gh
             calls1,
             [
                 "release download desktop-v1.89.0 --repo zhixuli0406/DuDuClaw --pattern latest.json --output latest.json",
-                "api repos/zhixuli0406/DuDuClaw/releases/tags/desktop-updater",
+                "api --include repos/zhixuli0406/DuDuClaw/releases/tags/desktop-updater",
                 "api -H Accept: application/octet-stream repos/zhixuli0406/DuDuClaw/releases/assets/777",
             ],
         )
@@ -661,13 +788,13 @@ export -f gh
             self.restore_run,
             env_extra={
                 "RELEASE_TAG": "desktop-v1.89.0",
-                "MOCK_LATEST_STATUS": "200",
+                "MOCK_LATEST_MODE": "200",
                 "MOCK_LATEST_JSON": json.dumps({"tag_name": "v1.90.0"}),
             },
         )
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertIn("preserving current Latest", res2.stdout)
-        self.assertEqual(calls2, ["api repos/zhixuli0406/DuDuClaw/releases/latest"])
+        self.assertEqual(calls2, ["api --include repos/zhixuli0406/DuDuClaw/releases/latest"])
 
     def test_cli_ahead_only_updates_desktop_manifest_and_preserves_cli_latest(self):
         if not self.has_jq:
@@ -680,7 +807,7 @@ export -f gh
             env_extra={
                 "RELEASE_TAG": "desktop-v1.89.0",
                 "MOCK_MANIFEST": manifest_new,
-                "MOCK_UPDATER_STATUS": "200",
+                "MOCK_UPDATER_MODE": "100_then_200",
                 "MOCK_CURRENT_MANIFEST": manifest_cur,
             },
         )
@@ -689,7 +816,7 @@ export -f gh
             calls1,
             [
                 "release download desktop-v1.89.0 --repo zhixuli0406/DuDuClaw --pattern latest.json --output latest.json",
-                "api repos/zhixuli0406/DuDuClaw/releases/tags/desktop-updater",
+                "api --include repos/zhixuli0406/DuDuClaw/releases/tags/desktop-updater",
                 "api -H Accept: application/octet-stream repos/zhixuli0406/DuDuClaw/releases/assets/777",
                 "release upload desktop-updater latest.json --repo zhixuli0406/DuDuClaw --clobber",
             ],
@@ -699,25 +826,24 @@ export -f gh
             self.restore_run,
             env_extra={
                 "RELEASE_TAG": "desktop-v1.89.0",
-                "MOCK_LATEST_STATUS": "200",
+                "MOCK_LATEST_MODE": "200",
                 "MOCK_LATEST_JSON": json.dumps({"tag_name": "v1.90.0"}),
             },
         )
         self.assertEqual(res2.returncode, 0, res2.stderr)
-        self.assertEqual(calls2, ["api repos/zhixuli0406/DuDuClaw/releases/latest"])
+        self.assertEqual(calls2, ["api --include repos/zhixuli0406/DuDuClaw/releases/latest"])
 
-    def test_same_version_rerun_numeric_upgrade_and_initial_404_creation(self):
+    def test_same_version_rerun_numeric_upgrade_delay_and_initial_404_creation(self):
         if not self.has_jq:
             self.skipTest("jq not available in PATH")
 
-        # Same-version rerun (1.89.0 -> 1.89.0) must allow --clobber.
         m189 = json.dumps(build_nine_platform_manifest("1.89.0"))
         res_same, calls_same = self._run_step(
             self.republish_run,
             env_extra={
                 "RELEASE_TAG": "desktop-v1.89.0",
                 "MOCK_MANIFEST": m189,
-                "MOCK_UPDATER_STATUS": "200",
+                "MOCK_UPDATER_MODE": "200",
                 "MOCK_CURRENT_MANIFEST": m189,
             },
         )
@@ -727,7 +853,6 @@ export -f gh
             "release upload desktop-updater latest.json --repo zhixuli0406/DuDuClaw --clobber",
         )
 
-        # Numeric semver upgrade (1.9.0 -> 1.10.0) must NOT treat "1.10.0" < "1.9.0".
         m19 = json.dumps(build_nine_platform_manifest("1.9.0"))
         m110 = json.dumps(build_nine_platform_manifest("1.10.0"))
         res_num, calls_num = self._run_step(
@@ -735,7 +860,7 @@ export -f gh
             env_extra={
                 "RELEASE_TAG": "desktop-v1.10.0",
                 "MOCK_MANIFEST": m110,
-                "MOCK_UPDATER_STATUS": "200",
+                "MOCK_UPDATER_MODE": "200",
                 "MOCK_CURRENT_MANIFEST": m19,
             },
         )
@@ -745,13 +870,12 @@ export -f gh
             "release upload desktop-updater latest.json --repo zhixuli0406/DuDuClaw --clobber",
         )
 
-        # Numeric semver delayed downgrade (1.9.0 < 1.10.0) must preserve 1.10.0.
         res_delay_num, calls_delay_num = self._run_step(
             self.republish_run,
             env_extra={
                 "RELEASE_TAG": "desktop-v1.9.0",
                 "MOCK_MANIFEST": m19,
-                "MOCK_UPDATER_STATUS": "200",
+                "MOCK_UPDATER_MODE": "200",
                 "MOCK_CURRENT_MANIFEST": m110,
             },
         )
@@ -759,33 +883,12 @@ export -f gh
         self.assertIn("Preserving newer desktop-updater manifest v1.10.0 over delayed v1.9.0", res_delay_num.stdout)
         self.assertFalse(any("release upload" in c for c in calls_delay_num), calls_delay_num)
 
-        # Existing desktop-updater release with 0 assets uploads directly.
-        res_empty, calls_empty = self._run_step(
-            self.republish_run,
-            env_extra={
-                "RELEASE_TAG": "desktop-v1.89.0",
-                "MOCK_MANIFEST": m189,
-                "MOCK_UPDATER_STATUS": "200",
-                "MOCK_UPDATER_RELEASE_JSON": json.dumps({"assets": []}),
-            },
-        )
-        self.assertEqual(res_empty.returncode, 0, res_empty.stderr)
-        self.assertEqual(
-            calls_empty,
-            [
-                "release download desktop-v1.89.0 --repo zhixuli0406/DuDuClaw --pattern latest.json --output latest.json",
-                "api repos/zhixuli0406/DuDuClaw/releases/tags/desktop-updater",
-                "release upload desktop-updater latest.json --repo zhixuli0406/DuDuClaw --clobber",
-            ],
-        )
-
-        # Explicit HTTP 404 creates --prerelease desktop-updater then uploads.
         res_404, calls_404 = self._run_step(
             self.republish_run,
             env_extra={
                 "RELEASE_TAG": "desktop-v1.89.0",
                 "MOCK_MANIFEST": m189,
-                "MOCK_UPDATER_STATUS": "404",
+                "MOCK_UPDATER_MODE": "404",
             },
         )
         self.assertEqual(res_404.returncode, 0, res_404.stderr)
@@ -799,66 +902,211 @@ export -f gh
             "release upload desktop-updater latest.json --repo zhixuli0406/DuDuClaw --clobber",
         )
 
-    def test_republish_fails_closed_on_double_json_api_errors_and_bad_manifests(self):
+    def test_republish_fails_closed_on_missing_empty_corrupt_assets_and_jq_compare_error(self):
         if not self.has_jq:
             self.skipTest("jq not available in PATH")
-        valid_obj = build_nine_platform_manifest("1.89.0")
-        valid_json = json.dumps(valid_obj)
+        valid_json = json.dumps(build_nine_platform_manifest("1.89.0"))
+        valid_cur = json.dumps(build_nine_platform_manifest("1.88.0"))
+
+        # F2: empty assets after interrupted clobber, missing assets key, starter state,
+        # wrong tag_name, and multiple assets must ALL fail closed with zero upload/create.
+        f2_cases = (
+            (
+                "empty assets after interrupted clobber",
+                {"tag_name": "desktop-updater", "assets": []},
+                "exactly one uploaded latest.json asset",
+            ),
+            (
+                "missing assets field",
+                {"tag_name": "desktop-updater"},
+                "invalid desktop-updater release response",
+            ),
+            (
+                "wrong release tag_name",
+                {"tag_name": "other-tag", "assets": [{"id": 777, "name": "latest.json", "state": "uploaded"}]},
+                "invalid desktop-updater release response",
+            ),
+            (
+                "starter incomplete asset state",
+                {"tag_name": "desktop-updater", "assets": [{"id": 777, "name": "latest.json", "state": "starter"}]},
+                "exactly one uploaded latest.json asset",
+            ),
+            (
+                "multiple latest.json assets",
+                {
+                    "tag_name": "desktop-updater",
+                    "assets": [
+                        {"id": 1, "name": "latest.json", "state": "uploaded"},
+                        {"id": 2, "name": "latest.json", "state": "uploaded"},
+                    ],
+                },
+                "exactly one uploaded latest.json asset",
+            ),
+        )
+        for label, release_obj, diag in f2_cases:
+            with self.subTest(case=label):
+                res, calls = self._run_step(
+                    self.republish_run,
+                    env_extra={
+                        "MOCK_MANIFEST": valid_json,
+                        "MOCK_UPDATER_MODE": "200",
+                        "MOCK_UPDATER_RELEASE_JSON": json.dumps(release_obj),
+                    },
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertNotEqual(res.returncode, 99, res.stderr)
+                self.assertIn(diag, res.stderr)
+                self.assertEqual(
+                    calls,
+                    [
+                        "release download desktop-v1.89.0 --repo zhixuli0406/DuDuClaw --pattern latest.json --output latest.json",
+                        "api --include repos/zhixuli0406/DuDuClaw/releases/tags/desktop-updater",
+                    ],
+                )
+
+        # F2: jq version comparison error must NOT fall through to upload.
+        jq_fail_prelude = r"""
+jq() {
+  if [[ "$1" == "-rn" ]]; then
+    echo "simulated jq comparison failure" >&2
+    return 5
+  fi
+  command jq "$@"
+}
+export -f jq
+"""
+        res_jq, calls_jq = self._run_step(
+            self.republish_run,
+            env_extra={
+                "MOCK_MANIFEST": valid_json,
+                "MOCK_UPDATER_MODE": "200",
+                "MOCK_CURRENT_MANIFEST": valid_cur,
+            },
+            extra_prelude=jq_fail_prelude,
+        )
+        self.assertEqual(res_jq.returncode, 5)
+        self.assertIn("simulated jq comparison failure", res_jq.stderr)
+        self.assertFalse(any("release upload" in c for c in calls_jq), calls_jq)
+
+    def test_republish_fails_closed_on_invalid_tags_http_errors_and_bad_manifests(self):
+        if not self.has_jq:
+            self.skipTest("jq not available in PATH")
+        valid_json = json.dumps(build_nine_platform_manifest("1.89.0"))
         double_json = valid_json + "\n" + valid_json
+
+        # F7: Invalid tags (including leading-zero 1.089.0 paired with matching 1.089.0 manifest)
+        # must fail immediately with ZERO gh calls.
+        for label, bad_tag, manifest_ver in (
+            ("invalid tag prefix", "v1.89.0", "1.89.0"),
+            ("leading zero tag with matching manifest", "desktop-v1.089.0", "1.089.0"),
+            ("shell metachar tag", "desktop-v1.89.0;id", "1.89.0"),
+        ):
+            with self.subTest(case=label):
+                res, calls = self._run_step(
+                    self.republish_run,
+                    env_extra={
+                        "RELEASE_TAG": bad_tag,
+                        "MOCK_MANIFEST": json.dumps(build_nine_platform_manifest(manifest_ver)),
+                    },
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertNotEqual(res.returncode, 99, res.stderr)
+                self.assertEqual(calls, [], f"expected zero gh calls for {label}, got {calls}")
+
+        bad_host_obj = build_nine_platform_manifest("1.89.0")
+        bad_host_obj["platforms"]["windows-x86_64"]["url"] = (
+            "https://evil.example/zhixuli0406/DuDuClaw/releases/download/desktop-v1.89.0/DuDuClaw.msi"
+        )
         bad_url_obj = build_nine_platform_manifest("1.89.0")
         bad_url_obj["platforms"]["linux-x86_64-deb"]["url"] += "?evil=1"
         blank_sig_obj = build_nine_platform_manifest("1.89.0")
         blank_sig_obj["platforms"]["darwin-aarch64"]["signature"] = "   "
 
-        bad_cases = (
-            ("invalid tag prefix", {"RELEASE_TAG": "v1.89.0", "MOCK_MANIFEST": valid_json}),
-            ("leading zero tag", {"RELEASE_TAG": "desktop-v1.089.0", "MOCK_MANIFEST": valid_json}),
-            ("download failure", {"MOCK_DOWNLOAD_FAIL": "1"}),
-            ("concatenated double json new", {"MOCK_MANIFEST": double_json, "MOCK_UPDATER_STATUS": "404"}),
-            ("wrong version new", {"MOCK_MANIFEST": json.dumps(build_nine_platform_manifest("1.88.0")), "MOCK_UPDATER_STATUS": "404"}),
-            ("empty platforms", {"MOCK_MANIFEST": json.dumps({"version": "1.89.0", "platforms": {}}), "MOCK_UPDATER_STATUS": "404"}),
-            ("query in platform url", {"MOCK_MANIFEST": json.dumps(bad_url_obj), "MOCK_UPDATER_STATUS": "404"}),
-            ("blank signature", {"MOCK_MANIFEST": json.dumps(blank_sig_obj), "MOCK_UPDATER_STATUS": "404"}),
-            ("desktop-updater HTTP 500", {"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_STATUS": "500"}),
-            ("desktop-updater HTTP 403", {"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_STATUS": "403"}),
-            ("create desktop-updater HTTP 500", {"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_STATUS": "404", "MOCK_CREATE_FAIL": "1"}),
-            ("upload latest.json HTTP 500", {"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_STATUS": "200", "MOCK_UPDATER_RELEASE_JSON": json.dumps({"assets": []}), "MOCK_UPLOAD_FAIL": "1"}),
-            ("current asset download 500", {"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_STATUS": "200", "MOCK_CURRENT_ASSET_FAIL": "1"}),
-            ("current manifest corrupt json", {"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_STATUS": "200", "MOCK_CURRENT_MANIFEST": "{bad"}),
-            ("current manifest double json", {"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_STATUS": "200", "MOCK_CURRENT_MANIFEST": double_json}),
+        # Manifest validation failures must stop right after download (1 gh call).
+        for label, payload in (
+            ("concatenated double json new", double_json),
+            ("wrong version new", json.dumps(build_nine_platform_manifest("1.88.0"))),
+            ("empty platforms", json.dumps({"version": "1.89.0", "platforms": {}})),
+            ("wrong url host", json.dumps(bad_host_obj)),
+            ("query in platform url", json.dumps(bad_url_obj)),
+            ("blank signature", json.dumps(blank_sig_obj)),
+        ):
+            with self.subTest(case=label):
+                res, calls = self._run_step(
+                    self.republish_run,
+                    env_extra={"MOCK_MANIFEST": payload, "MOCK_UPDATER_MODE": "404"},
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertNotEqual(res.returncode, 99, res.stderr)
+                self.assertEqual(
+                    calls,
+                    [
+                        "release download desktop-v1.89.0 --repo zhixuli0406/DuDuClaw --pattern latest.json --output latest.json"
+                    ],
+                )
+
+        # F4: HTTP 500 mentioning HTTP 404, spoofed body status line, 403, and transport failure.
+        for label, mode, expected_err in (
+            ("500 with HTTP 404 text in body and stderr", "500_mentions_404", "Unexpected HTTP status 500"),
+            ("500 with spoofed HTTP/1.1 404 line in body", "500_spoofed_status_in_body", "Unexpected HTTP status 500"),
+            ("HTTP 403 forbidden", "403", "Unexpected HTTP status 403"),
+            ("transport failure with no status line", "transport_fail", "no such host"),
+        ):
+            with self.subTest(case=label):
+                res, calls = self._run_step(
+                    self.republish_run,
+                    env_extra={"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_MODE": mode},
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertNotEqual(res.returncode, 99, res.stderr)
+                self.assertIn(expected_err, res.stderr)
+                self.assertEqual(
+                    calls,
+                    [
+                        "release download desktop-v1.89.0 --repo zhixuli0406/DuDuClaw --pattern latest.json --output latest.json",
+                        "api --include repos/zhixuli0406/DuDuClaw/releases/tags/desktop-updater",
+                    ],
+                )
+
+        # Current manifest download / parse errors and create / upload errors.
+        for label, extra, expected_last in (
             (
-                "multiple latest.json assets",
-                {
-                    "MOCK_MANIFEST": valid_json,
-                    "MOCK_UPDATER_STATUS": "200",
-                    "MOCK_UPDATER_RELEASE_JSON": json.dumps(
-                        {
-                            "assets": [
-                                {"id": 1, "name": "latest.json", "state": "uploaded"},
-                                {"id": 2, "name": "latest.json", "state": "uploaded"},
-                            ]
-                        }
-                    ),
-                },
+                "current asset download 500",
+                {"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_MODE": "200", "MOCK_CURRENT_ASSET_FAIL": "1"},
+                "api -H Accept: application/octet-stream repos/zhixuli0406/DuDuClaw/releases/assets/777",
             ),
-        )
-        for label, extra in bad_cases:
+            (
+                "current manifest corrupt json",
+                {"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_MODE": "200", "MOCK_CURRENT_MANIFEST": "{bad"},
+                "api -H Accept: application/octet-stream repos/zhixuli0406/DuDuClaw/releases/assets/777",
+            ),
+            (
+                "current manifest double json",
+                {"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_MODE": "200", "MOCK_CURRENT_MANIFEST": double_json},
+                "api -H Accept: application/octet-stream repos/zhixuli0406/DuDuClaw/releases/assets/777",
+            ),
+            (
+                "create desktop-updater HTTP 500",
+                {"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_MODE": "404", "MOCK_CREATE_FAIL": "1"},
+                "release create desktop-updater",
+            ),
+            (
+                "upload latest.json HTTP 500",
+                {"MOCK_MANIFEST": valid_json, "MOCK_UPDATER_MODE": "404", "MOCK_UPLOAD_FAIL": "1"},
+                "release upload desktop-updater latest.json --repo zhixuli0406/DuDuClaw --clobber",
+            ),
+        ):
             with self.subTest(case=label):
                 res, calls = self._run_step(self.republish_run, env_extra=extra)
-                self.assertNotEqual(res.returncode, 0, f"expected failure for {label}")
-                if label == "create desktop-updater HTTP 500":
-                    self.assertFalse(any("release upload" in c for c in calls), calls)
-                elif label != "upload latest.json HTTP 500":
-                    self.assertFalse(
-                        any("release upload" in c or "release create" in c for c in calls),
-                        f"mutated desktop-updater on {label}: {calls}",
-                    )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertNotEqual(res.returncode, 99, res.stderr)
+                self.assertTrue(calls and calls[-1].startswith(expected_last), calls)
 
-    def test_restore_latest_step_handoff_highest_cli_unmark_and_fail_closed(self):
+    def test_restore_latest_step_reread_race_validation_edit_failure_and_http_errors(self):
         if not self.has_jq:
             self.skipTest("jq not available in PATH")
 
-        # 1. Desktop holds Latest; highest published CLI is v1.10.0 (ignoring draft v1.99.0 and prerelease v2.0.0).
+        # 1. Desktop holds Latest; highest published CLI is v1.10.0; re-read confirms unchanged.
         releases_pages = [
             [
                 {"tag_name": "v1.9.0", "draft": False, "prerelease": False},
@@ -874,7 +1122,7 @@ export -f gh
             self.restore_run,
             env_extra={
                 "RELEASE_TAG": "desktop-v1.9.0",
-                "MOCK_LATEST_STATUS": "200",
+                "MOCK_LATEST_MODE": "200",
                 "MOCK_LATEST_JSON": json.dumps({"tag_name": "desktop-v1.9.0"}),
                 "MOCK_RELEASES_JSON": json.dumps(releases_pages),
             },
@@ -883,18 +1131,42 @@ export -f gh
         self.assertEqual(
             calls_hi,
             [
-                "api repos/zhixuli0406/DuDuClaw/releases/latest",
+                "api --include repos/zhixuli0406/DuDuClaw/releases/latest",
                 "api --paginate --slurp repos/zhixuli0406/DuDuClaw/releases?per_page=100",
+                "api --include repos/zhixuli0406/DuDuClaw/releases/latest",
                 "release edit v1.10.0 --repo zhixuli0406/DuDuClaw --latest",
             ],
         )
 
-        # 2. Desktop holds Latest; no published CLI exists -> unmark desktop release.
+        # 2. F3: Latest changes during pagination (concurrent CLI v1.11.0) -> preserve, zero edit calls.
+        res_race, calls_race = self._run_step(
+            self.restore_run,
+            env_extra={
+                "RELEASE_TAG": "desktop-v1.9.0",
+                "MOCK_LATEST_MODE": "200",
+                "MOCK_LATEST_JSON": json.dumps({"tag_name": "desktop-v1.9.0"}),
+                "MOCK_LATEST_MODE_SECOND": "200",
+                "MOCK_LATEST_JSON_SECOND": json.dumps({"tag_name": "v1.11.0"}),
+                "MOCK_RELEASES_JSON": json.dumps(releases_pages),
+            },
+        )
+        self.assertEqual(res_race.returncode, 0, res_race.stderr)
+        self.assertIn("Repository Latest changed to v1.11.0 during lookup", res_race.stdout)
+        self.assertEqual(
+            calls_race,
+            [
+                "api --include repos/zhixuli0406/DuDuClaw/releases/latest",
+                "api --paginate --slurp repos/zhixuli0406/DuDuClaw/releases?per_page=100",
+                "api --include repos/zhixuli0406/DuDuClaw/releases/latest",
+            ],
+        )
+
+        # 3. Desktop holds Latest; no published CLI exists -> unmark desktop release.
         res_none, calls_none = self._run_step(
             self.restore_run,
             env_extra={
                 "RELEASE_TAG": "desktop-v1.89.0",
-                "MOCK_LATEST_STATUS": "200",
+                "MOCK_LATEST_MODE": "200",
                 "MOCK_LATEST_JSON": json.dumps({"tag_name": "desktop-v1.89.0"}),
                 "MOCK_RELEASES_JSON": json.dumps(
                     [[{"tag_name": "v1.89.0", "draft": True, "prerelease": False}]]
@@ -907,25 +1179,97 @@ export -f gh
             "release edit desktop-v1.89.0 --repo zhixuli0406/DuDuClaw --latest=false",
         )
 
-        # 3. /releases/latest returns HTTP 404 -> no mutation, exits 0.
+        # 4. /releases/latest returns real HTTP 404 -> no mutation, exits 0.
         res_404, calls_404 = self._run_step(
             self.restore_run,
-            env_extra={"MOCK_LATEST_STATUS": "404"},
+            env_extra={"MOCK_LATEST_MODE": "404"},
         )
         self.assertEqual(res_404.returncode, 0, res_404.stderr)
-        self.assertEqual(calls_404, ["api repos/zhixuli0406/DuDuClaw/releases/latest"])
+        self.assertEqual(calls_404, ["api --include repos/zhixuli0406/DuDuClaw/releases/latest"])
 
-        # 4. Non-404 /releases/latest error or /releases failure -> fail closed, no edit.
-        for label, extra in (
-            ("latest HTTP 500", {"MOCK_LATEST_STATUS": "500"}),
-            ("latest double json", {"MOCK_LATEST_STATUS": "200", "MOCK_LATEST_JSON": '{"tag_name":"desktop-v1.89.0"}\n{"tag_name":"desktop-v1.89.0"}'}),
-            ("releases list HTTP 500", {"MOCK_LATEST_STATUS": "200", "MOCK_RELEASES_FAIL": "1"}),
-            ("invalid tag", {"RELEASE_TAG": "v1.89.0"}),
-        ):
+        # 5. F3 + F4 + F7 failure cases: non-array page [null], missing fields, edit failure,
+        #    500 mentioning HTTP 404, transport failure, double JSON, invalid tag.
+        fail_cases = (
+            (
+                "invalid tag zero gh calls",
+                {"RELEASE_TAG": "v1.89.0"},
+                [],
+                "",
+            ),
+            (
+                "latest 500 with HTTP 404 text",
+                {"MOCK_LATEST_MODE": "500_mentions_404"},
+                ["api --include repos/zhixuli0406/DuDuClaw/releases/latest"],
+                "Unexpected HTTP status 500",
+            ),
+            (
+                "latest transport failure",
+                {"MOCK_LATEST_MODE": "transport_fail"},
+                ["api --include repos/zhixuli0406/DuDuClaw/releases/latest"],
+                "no such host",
+            ),
+            (
+                "latest double json",
+                {
+                    "MOCK_LATEST_MODE": "200",
+                    "MOCK_LATEST_JSON": '{"tag_name":"desktop-v1.89.0"}\n{"tag_name":"desktop-v1.89.0"}',
+                },
+                ["api --include repos/zhixuli0406/DuDuClaw/releases/latest"],
+                "invalid /releases/latest response",
+            ),
+            (
+                "non-array page [null]",
+                {"MOCK_LATEST_MODE": "200", "MOCK_RELEASES_JSON": "[null]"},
+                [
+                    "api --include repos/zhixuli0406/DuDuClaw/releases/latest",
+                    "api --paginate --slurp repos/zhixuli0406/DuDuClaw/releases?per_page=100",
+                ],
+                "invalid /releases response",
+            ),
+            (
+                "missing draft/prerelease fields in release entry",
+                {"MOCK_LATEST_MODE": "200", "MOCK_RELEASES_JSON": '[[{"tag_name":"v1.89.0"}]]'},
+                [
+                    "api --include repos/zhixuli0406/DuDuClaw/releases/latest",
+                    "api --paginate --slurp repos/zhixuli0406/DuDuClaw/releases?per_page=100",
+                ],
+                "invalid release entry",
+            ),
+            (
+                "releases list HTTP 500",
+                {"MOCK_LATEST_MODE": "200", "MOCK_RELEASES_FAIL": "1"},
+                [
+                    "api --include repos/zhixuli0406/DuDuClaw/releases/latest",
+                    "api --paginate --slurp repos/zhixuli0406/DuDuClaw/releases?per_page=100",
+                ],
+                "HTTP 500",
+            ),
+            (
+                "gh release edit fails",
+                {
+                    "RELEASE_TAG": "desktop-v1.9.0",
+                    "MOCK_LATEST_MODE": "200",
+                    "MOCK_LATEST_JSON": json.dumps({"tag_name": "desktop-v1.9.0"}),
+                    "MOCK_RELEASES_JSON": json.dumps(releases_pages),
+                    "MOCK_EDIT_FAIL": "1",
+                },
+                [
+                    "api --include repos/zhixuli0406/DuDuClaw/releases/latest",
+                    "api --paginate --slurp repos/zhixuli0406/DuDuClaw/releases?per_page=100",
+                    "api --include repos/zhixuli0406/DuDuClaw/releases/latest",
+                    "release edit v1.10.0 --repo zhixuli0406/DuDuClaw --latest",
+                ],
+                "edit failed",
+            ),
+        )
+        for label, extra, expected_calls, expected_diag in fail_cases:
             with self.subTest(case=label):
                 res_err, calls_err = self._run_step(self.restore_run, env_extra=extra)
                 self.assertNotEqual(res_err.returncode, 0, f"expected failure for {label}")
-                self.assertFalse(any("release edit" in c for c in calls_err), calls_err)
+                self.assertNotEqual(res_err.returncode, 99, res_err.stderr)
+                self.assertEqual(calls_err, expected_calls, calls_err)
+                if expected_diag:
+                    self.assertIn(expected_diag, res_err.stderr)
 
 
 if __name__ == "__main__":
