@@ -150,7 +150,8 @@ pub fn parse_desktop_auto_update_from_toml(text: &str) -> Option<bool> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let header = line.split('#').next().unwrap_or("").trim();
+        if let Some(section) = header.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             in_desktop = section.trim().eq_ignore_ascii_case("desktop");
             continue;
         }
@@ -466,7 +467,7 @@ mod tests {
         assert!(auto_update_disabled_from(
             None,
             Some(r#"{"recent": []}"#),
-            Some("[gateway]\nauto_update = true\n[desktop]\nauto_update = false # air-gapped\n"),
+            Some("[gateway]\nauto_update = true\n[desktop] # air-gapped\nauto_update = false # opt-out\n"),
         ));
         assert!(!auto_update_disabled_from(
             None,

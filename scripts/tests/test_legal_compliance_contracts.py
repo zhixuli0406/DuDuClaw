@@ -163,6 +163,10 @@ class LegalComplianceContractsTests(unittest.TestCase):
         main_rs = (ROOT / "src-tauri/src/main.rs").read_text(encoding="utf-8")
         self.assertIn("updater::auto_update_disabled()", main_rs)
 
+        picker_rs = (ROOT / "src-tauri/src/gateway_picker.rs").read_text(encoding="utf-8")
+        self.assertIn("pub auto_update: Option<bool>", picker_rs)
+        self.assertIn("auto_update: prev.auto_update", picker_rs)
+
     def test_segmentation_pins_immutable_birefnet_commit_and_rust_sources_sanitized(self):
         seg_rs = (ROOT / "crates/duduclaw-pets/src/segmentation.rs").read_text(encoding="utf-8")
         self.assertIn("de15b22ba131738a16dff04aab8bdf8dc32e3ac1", seg_rs)

@@ -77,6 +77,11 @@ pub struct DesktopGatewayState {
     /// Most-recently-used gateways, newest first, capped at [`RECENT_MAX`].
     #[serde(default)]
     pub recent: Vec<GatewayRecord>,
+    /// Optional desktop auto-update opt-out (`false` disables background update
+    /// checks, staged downloads, and install-on-quit). Preserved across gateway
+    /// selections so `gateway_select` never clobbers an operator's preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
 }
 
 /// Path to the persisted desktop settings file.
@@ -130,6 +135,7 @@ pub fn with_selection(prev: &DesktopGatewayState, chosen: &GatewayRecord) -> Des
     DesktopGatewayState {
         last_gateway: Some(chosen.clone()),
         recent,
+        auto_update: prev.auto_update,
     }
 }
 
@@ -531,6 +537,45 @@ mod tests {
         // Missing file → default empty (fail-safe).
         let missing = read_state_from(&dir.join("nope.json"));
         assert_eq!(missing, DesktopGatewayState::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gateway_selection_preserves_auto_update_opt_out_on_disk() {
+        let dir = std::env::temp_dir().join(format!("ddc-gw-autoupdate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desktop.json");
+
+        // Operator pre-configures desktop.json to disable auto-update before first launch.
+        std::fs::write(&path, r#"{"auto_update": false}"#).unwrap();
+
+        // Simulate gateway_select persistence: read_state -> with_selection -> write_state.
+        let prev = read_state_from(&path);
+        assert_eq!(prev.auto_update, Some(false));
+        let next = with_selection(&prev, &rec("http://127.0.0.1:18889/"));
+        assert_eq!(next.auto_update, Some(false));
+        write_state_to(&path, &next).unwrap();
+
+        // Reload both as DesktopGatewayState and raw JSON, and verify updater policy.
+        let reloaded = read_state_from(&path);
+        assert_eq!(reloaded.auto_update, Some(false));
+        assert_eq!(
+            reloaded.last_gateway.as_ref().unwrap().url,
+            "http://127.0.0.1:18889/"
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed.get("auto_update").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert!(crate::updater::auto_update_disabled_from(
+            None,
+            Some(raw.as_str()),
+            None,
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
