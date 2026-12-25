@@ -126,7 +126,7 @@ serde_json::json!({
 
 | 項目 | 值 |
 |------|-----|
-| Binary | `/Users/lizhixu/Project/DuDuClaw/target/release/duduclaw` v1.9.3 |
+| Binary | `<repo>/target/release/duduclaw` v1.9.3 |
 | Build 結果 | 1 warning（OPT-QA-001 lifetime，非阻塞） |
 | API Key | `ddc_dev_e6f5...` (已遮罩) |
 | is_external | `true` |
@@ -143,7 +143,7 @@ serde_json::json!({
 {
   "mcpServers": {
     "duduclaw": {
-      "command": "/Users/lizhixu/Project/DuDuClaw/target/release/duduclaw",
+      "command": "<repo>/target/release/duduclaw",
       "args": ["mcp-server"],
       "env": {
         "DUDUCLAW_MCP_API_KEY": "ddc_dev_***[REDACTED]",

@@ -2,7 +2,7 @@
   "name": "@duduclaw/paperclip-adapter",
   "version": "0.1.0",
   "description": "Paperclip external adapter that runs DuDuClaw agents through the local duduclaw binary",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

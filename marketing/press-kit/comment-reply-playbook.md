@@ -30,7 +30,7 @@
 
 ### 1.6 "How is this not a hobby project?"
 
-> The README has 1716 passing tests, twenty-something Rust crates, a workspace that builds in 90 seconds on a Mac Studio, and a year of commits at >2/day average. If "hobby project" means "someone takes it seriously", sure. If you mean "no commercial seriousness", I literally just shipped a working PayUni integration and an Ed25519-signed CRL infrastructure last week.
+> The README has 1716 passing tests, forty Rust workspace crates, a workspace that builds cleanly from source, and continuous commits across every release. If "hobby project" means "someone takes engineering seriously", sure. If you mean "no commercial seriousness", we ship Ed25519-signed license and CRL verification infrastructure alongside an enterprise distribution channel.
 
 ---
 
@@ -104,13 +104,13 @@
 
 > They won't (they don't acquire one-person companies). And if they tried I'd say no — the whole point of multi-runtime is to NOT be at Anthropic's mercy. If they acquired me they'd own the moat they want broken.
 
-### 4.3 "Is the Cloud business viable at this price?"
+### 4.3 "How do commercial licensing and procurement work?"
 
-> At the gross level: yes. PayUni handles all the regulated stuff (cards, ATM, convenience store), takes 2.8% on domestic credit cards. NT$2,990/month Studio plan has ~NT$2,820 contribution margin. The constraint is not unit economics, it's customer acquisition — getting to 200 paying customers from a standing start is the actual challenge.
+> The Apache 2.0 core is free to self-host without vendor lock-in. Commercial licensing, enterprise deployment, training, and support are delivered through our authorized distributor (Future Corp., https://www.futurecorp.tw/) rather than direct checkout from the core engineering team, so the core team stays focused on engineering while enterprise buyers get local procurement, onboarding, and support.
 
-### 4.4 "You're underpricing yourself."
+### 4.4 "How is commercial pricing structured?"
 
-> Possibly. The pricing is based on "what would I pay if I were the customer". I'd pay NT$2,990 for Studio. I'd resent paying NT$8,000 for something I could replace by hiring an intern for two months. The price will go up when the moat is wider. Right now the moat is just my time, and my time is priced honestly.
+> Commercial plans and enterprise quotes are published and handled by our authorized distributor (Future Corp., https://www.futurecorp.tw/). You can always evaluate the full Apache 2.0 core on your own hardware first before engaging the distributor for commercial licensing or enterprise support.
 
 ---
 

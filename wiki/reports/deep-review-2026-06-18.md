@@ -310,4 +310,4 @@ client `connect()` 以 `new WebSocket('/ws/chat')` 開啟,無 JWT/token/handshak
 
 7. **LOW 清理與 zh-TW 本地化**:死碼刪除、log 修正、訊息本地化、邊界值守衛。
 
-相關檔案路徑均以上方 markdown 連結列出(皆為 repo 相對路徑;絕對路徑前綴為 `/Users/lizhixu/Project/DuDuClaw/`)。
+相關檔案路徑均以上方 markdown 連結列出(皆為 repo 相對路徑;絕對路徑前綴為 `<repo>/`)。

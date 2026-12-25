@@ -1,6 +1,6 @@
 # Autonomy pause 實作與驗證紀錄
 
-工作分支：`feat/autonomy-pause-20261028`。工作目錄：`/Users/lizhixu/Project/DuDuClaw-wt-autonomy-pause`。未提交、推送、合併或發布。
+工作分支：`feat/autonomy-pause-20261028`。工作目錄：`<repo>-wt-autonomy-pause`。未提交、推送、合併或發布。
 
 ## 儲存與 gate
 
@@ -106,7 +106,7 @@ pause/resume 先以 strict audit 寫 requested intent，寫入失敗不變更狀
 | 6 | `cargo test -j 4 -p duduclaw-core autonomy` | PASS，exit 0；14 passed / 0 failed / 0 ignored，含新增 scope future 大小回歸。log：`/tmp/autonomy-pause-test-core-20261029-2.log`。 |
 | 7 | `cargo check -j 4 -p duduclaw-core -p duduclaw-agent -p duduclaw-gateway -p duduclaw-cli --tests` | PASS，exit 0，1m22s；boxing 修補後 0 編譯錯誤，測試執行 0。log：`/tmp/autonomy-pause-check-20261029-4.log`。 |
 | 8 | `cargo build -j 4 -p duduclaw-cli` | PASS，exit 0，5m34s；補建 workflow `DUDUCLAW_P1_PILOT_BINARY` 前置 fixture，測試執行 0。log：`/tmp/autonomy-pause-pilot-build-20261029.log`。 |
-| 9 | `DUDUCLAW_P1_PILOT_BINARY=/Users/lizhixu/Project/DuDuClaw-wt-autonomy-pause/target/debug/duduclaw cargo test -j 4 -p duduclaw-gateway autonomy` | FAIL，exit 101；48 passed / 1 failed / 0 ignored。原 stack overflow 的 SQLite handoff 案例通過。唯一失敗為 workflow prepare/resume fixture 在 `pilot_test_factory.rs:59` bind localhost listener 時遭 sandbox `PermissionDenied/Operation not permitted`，尚未驗證實際 pause/execute；未修改測試或繞過權限限制。log：`/tmp/autonomy-pause-test-gateway-20261029-2.log`。 |
+| 9 | `DUDUCLAW_P1_PILOT_BINARY=<repo>-wt-autonomy-pause/target/debug/duduclaw cargo test -j 4 -p duduclaw-gateway autonomy` | FAIL，exit 101；48 passed / 1 failed / 0 ignored。原 stack overflow 的 SQLite handoff 案例通過。唯一失敗為 workflow prepare/resume fixture 在 `pilot_test_factory.rs:59` bind localhost listener 時遭 sandbox `PermissionDenied/Operation not permitted`，尚未驗證實際 pause/execute；未修改測試或繞過權限限制。log：`/tmp/autonomy-pause-test-gateway-20261029-2.log`。 |
 
 | 10 | `cargo test -j 4 -p duduclaw-gateway --lib autonomous_runtime` | test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 10219 filtered out; finished in 0.07s log：`/tmp/autonomy-path-autonomous_runtime.log`。 |
 | 11 | `cargo test -j 4 -p duduclaw-gateway --lib goal_loop` | test result: ok. 258 passed; 0 failed; 0 ignored; 0 measured; 9970 filtered out; finished in 2.51s log：`/tmp/autonomy-path-goal_loop.log`。 |
@@ -157,7 +157,7 @@ pause/resume 先以 strict audit 寫 requested intent，寫入失敗不變更狀
 
 ### Lib test failures 修補驗證（2026-10-29）
 
-本輪沿用指定 worktree／分支，沒有 commit、push 或建立／移除 worktree。每條 Cargo 指令均加 `CARGO_TARGET_DIR=/Users/lizhixu/Project/DuDuClaw-wt-autonomy-pause/target`，一次只執行一條、`-j 4`、限定套件；沒有 workspace fmt。只對實際修改的 Rust 檔執行 `rustfmt --edition 2024 --config skip_children=true`。
+本輪沿用指定 worktree／分支，沒有 commit、push 或建立／移除 worktree。每條 Cargo 指令均加 `CARGO_TARGET_DIR=<repo>-wt-autonomy-pause/target`，一次只執行一條、`-j 4`、限定套件；沒有 workspace fmt。只對實際修改的 Rust 檔執行 `rustfmt --edition 2024 --config skip_children=true`。
 
 | 次序 | 實際指令（上列 target 環境變數省略） | 結果 |
 |---|---|---|
@@ -165,7 +165,7 @@ pause/resume 先以 strict audit 寫 requested intent，寫入失敗不變更狀
 | TESTFIX-2 | `cargo test -j 4 -p duduclaw-cli --lib` | FAIL，exit 101；2260 passed / 18 failed / 4 ignored。其中 17 件為 sandbox 限制（16 socket bind、1 uv cache），另 1 件 responsibility approval fixture 的 internal key 沒有 employee env，已補隔離子程序，後續重測另列。log：`/tmp/autonomy-fix-cli-full.log`。 |
 | TESTFIX-3 | `cargo test -j 4 -p duduclaw-gateway --lib dispatch_engine` | PASS，exit 0；161 passed / 0 failed / 0 ignored；原 engine 與 grounding 兩件失敗皆通過。log：`/tmp/autonomy-fix-gateway-dispatch-engine.log`。 |
 | TESTFIX-4 | `cargo test -j 4 -p duduclaw-gateway --lib runtime_dispatch` | PASS，exit 0；12 passed / 0 failed / 0 ignored，含 isolated CLI measured-usage regression。log：`/tmp/autonomy-fix-gateway-runtime-dispatch.log`。 |
-| TESTFIX-5 | `DUDUCLAW_P1_PILOT_BINARY=/Users/lizhixu/Project/DuDuClaw-wt-autonomy-pause/target/debug/duduclaw cargo test -j 4 -p duduclaw-gateway --lib autonomy` | FAIL，exit 101；51 passed / 1 failed / 0 ignored。唯一失敗 `workflow::f1b_e2e_tests::autonomy_pause_after_prepare_preserves_effect_for_resume` 在 `pilot_test_factory.rs:59` localhost bind 遭 sandbox PermissionDenied；未繞過。log：`/tmp/autonomy-fix-gateway-autonomy.log`。 |
+| TESTFIX-5 | `DUDUCLAW_P1_PILOT_BINARY=<repo>-wt-autonomy-pause/target/debug/duduclaw cargo test -j 4 -p duduclaw-gateway --lib autonomy` | FAIL，exit 101；51 passed / 1 failed / 0 ignored。唯一失敗 `workflow::f1b_e2e_tests::autonomy_pause_after_prepare_preserves_effect_for_resume` 在 `pilot_test_factory.rs:59` localhost bind 遭 sandbox PermissionDenied；未繞過。log：`/tmp/autonomy-fix-gateway-autonomy.log`。 |
 | TESTFIX-6 | `cargo test -j 4 -p duduclaw-core --lib autonomy_gate` | PASS，exit 0；14 passed / 0 failed / 0 ignored；含 first-use、corrupt/missing state、bounded lock、handoff lease、權限保護。log：`/tmp/autonomy-fix-core-gate.log`。 |
 | TESTFIX-7 | `cargo test -j 4 -p duduclaw-cli --lib` | FAIL（環境限制），exit 101；2261 passed / 17 failed / 4 ignored。原始 28 項失敗全部通過，新增兩個 regression 也通過；17 件剩餘失敗均為 sandbox 拒絕（14 TCP bind、2 Unix socket bind、1 uv cache 存取）。log：`/tmp/autonomy-fix-cli-full-final.log`。 |
 
@@ -444,7 +444,7 @@ HIGH-2、autopilot/fork pause-after 測試涵蓋 target/caller/global：真正 m
 
 ### Lib test failures 根因與本輪修改（2026-10-29）
 
-原始證據：`/private/tmp/claude-501/-Users-lizhixu-Project/d8fa32c7-53b7-413b-bb44-6c4fee7c0f59/scratchpad/verify/{cli,gateway}.log`。本輪前快照及增量 diff 分別位於 `/tmp/autonomy-test-fix-20261029-before/`、`/tmp/autonomy-test-fix-review.diff`；前輪未提交內容保留。
+原始證據：`<scratchpad>/verify/{cli,gateway}.log`。本輪前快照及增量 diff 分別位於 `/tmp/autonomy-test-fix-20261029-before/`、`/tmp/autonomy-test-fix-review.diff`；前輪未提交內容保留。
 
 **正式程式修補：**
 

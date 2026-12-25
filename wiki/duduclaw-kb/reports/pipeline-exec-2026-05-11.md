@@ -64,7 +64,7 @@ agent: duduclaw-eng-agent
 
 ### DuDuClaw MCP Server 工具未載入
 
-- MCP Server 路徑：`/Users/lizhixu/.nvm/versions/node/v24.15.0/lib/node_modules/duduclaw/node_modules/@duduclaw/darwin-arm64/bin/duduclaw`
+- MCP Server 路徑：`~/.nvm/versions/node/v24.15.0/lib/node_modules/duduclaw/node_modules/@duduclaw/darwin-arm64/bin/duduclaw`
 - 版本：`duduclaw@1.12.3`
 - 設定位置：`~/.claude/settings.json` → `mcpServers.duduclaw`
 - **現象**：`ToolSearch` 查詢 `memory_episodic_pressure`、`skill_synthesis_status`、`skill_security_scan`、`skill_graduate`、`activity_post` 均無回傳，表示 Session 啟動時 MCP 連線未正常建立，或上述工具尚未在此版本的 MCP Server 中實作
@@ -80,7 +80,7 @@ agent: duduclaw-eng-agent
 
 1. **驗證 MCP Server 是否正常啟動**：
    ```bash
-   /Users/lizhixu/.nvm/versions/node/v24.15.0/lib/node_modules/duduclaw/node_modules/@duduclaw/darwin-arm64/bin/duduclaw mcp-server --list-tools
+   ~/.nvm/versions/node/v24.15.0/lib/node_modules/duduclaw/node_modules/@duduclaw/darwin-arm64/bin/duduclaw mcp-server --list-tools
    ```
 
 2. **確認工具清單是否包含所需工具**：

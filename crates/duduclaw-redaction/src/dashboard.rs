@@ -475,7 +475,7 @@ mod tests {
         let (m, _t) = fresh();
         let flag = ForceOverrideFlag::new(m.paths().override_flag.clone());
         flag.activate(
-            "lizhixu",
+            "operator-alice",
             vec!["line".into()],
             "test",
             &NullAuditSink,
@@ -483,7 +483,7 @@ mod tests {
         .unwrap();
         let s = handle_override_status(&m).unwrap();
         assert!(s.active);
-        assert!(s.banner.unwrap().contains("lizhixu"));
+        assert!(s.banner.unwrap().contains("operator-alice"));
     }
 
     #[test]

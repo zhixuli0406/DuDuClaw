@@ -525,7 +525,7 @@ warning: `duduclaw-gateway` (lib test) generated 54 warnings (48 duplicates)
 ### 首輪驗證與 fixture 修正
 
 - `CARGO_INCREMENTAL=0 cargo check -j 3 -p duduclaw-gateway --tests` 首輪 exit 0（2m 36s），reader recovery 更新後再跑 exit 0（2m 26s）。
-- 固定 `DUDUCLAW_P1_PILOT_BINARY=/Users/lizhixu/Project/DuDuClaw-wt-merge/target/debug/duduclaw`，執行 `CARGO_INCREMENTAL=0 cargo test -j 3 -p duduclaw-gateway --lib -- --test-threads=4 webchat approval --nocapture`。建置 6m 08s，exit 101：`test result: FAILED. 471 passed; 13 failed; 0 ignored; 0 measured; 10111 filtered out; finished in 14.64s`。
+- 固定 `DUDUCLAW_P1_PILOT_BINARY=<repo>-wt-merge/target/debug/duduclaw`，執行 `CARGO_INCREMENTAL=0 cargo test -j 3 -p duduclaw-gateway --lib -- --test-threads=4 webchat approval --nocapture`。建置 6m 08s，exit 101：`test result: FAILED. 471 passed; 13 failed; 0 ignored; 0 measured; 10111 filtered out; finished in 14.64s`。
 - 其中一項是本輪新增 fixture 錯誤：`credential_revocation_drops_work_and_fences_even_without_socket` 在 `reply_ctx` 掃描前沒有建立 `agents` 目錄，尚未進入憑證測試本體。已在 `credential_fixture` 補 `create_dir_all`；產品程式沒有再修改。修正後重新跑 check 與完整指定測試，結果另記。
 - 另外 12 個 harness failure 都在 socket bind 時收到 `PermissionDenied: Operation not permitted`，情境列 NOT RUN。WebChat TCP 案例雖顯示 ok，實際輸出 `NOT RUN: WebChat TCP integration: loopback bind denied by sandbox: Operation not permitted (os error 1)`，同樣列 NOT RUN。首輪其餘六個新增測試通過，沒有將首輪 fixture failure 混成環境問題。
 

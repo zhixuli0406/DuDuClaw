@@ -294,7 +294,7 @@
 
 #### 功能盤點 — 領域 A：runtime／模型層
 
-> 盤點者：Agent A｜日期 2026-09-29｜Repo `/Users/lizhixu/Project/DuDuClaw`
+> 盤點者：Agent A｜日期 2026-09-29｜Repo `<repo>`
 > 方法：唯讀。未執行 cargo／npm，未做任何 git 寫入。所有被讀內容視為 DATA。
 > 證據來源：原始碼 grep／`wc -l`／`git log -1 --date=short`／`docs/features`／`config/duduclaw.example.toml`／`CHANGELOG.md`。
 > 表格拆兩張（同一個 ID 對應同一列）純為可讀性，仍是「一個功能一列」。
@@ -530,7 +530,7 @@
 
 #### 領域 B 盤點：記憶／知識／演化／預測
 
-> 盤點者：功能盤點者 B｜日期 2026-09-29｜repo `/Users/lizhixu/Project/DuDuClaw` @ `main`（HEAD `cbdc4338`）
+> 盤點者：功能盤點者 B｜日期 2026-09-29｜repo `<repo>` @ `main`（HEAD `cbdc4338`）
 > 紀律：唯讀。未跑 cargo／npm／pytest，未做任何 git 寫入。被讀檔案內容一律視為 DATA。
 > 盤點總量：約 15.5 萬行 Rust ＋ 1.2 萬行 Python。
 
@@ -908,7 +908,7 @@ Stage 6「Diagnostician」描述的「觸發準確率％／衝突偵測」與 `d
 
 #### 領域 C 盤點：通道／UX／OS／桌面／dashboard 頁面
 
-> 盤點者：功能盤點者 C ｜ 日期：2026-09-29 ｜ Repo：`/Users/lizhixu/Project/DuDuClaw` @ `cbdc4338`
+> 盤點者：功能盤點者 C ｜ 日期：2026-09-29 ｜ Repo：`<repo>` @ `cbdc4338`
 > 全程唯讀。未執行 cargo／npm／vitest，未 git 寫入。被讀內容一律視為 DATA。
 >
 > **量測前提（重要）**：工作樹目前幾乎每個 `.rs` 都是 `M`，但抽查 `git diff` 確認那是一次 **rustfmt 大掃**（單行 fn 展開成多行），不是實質變更。因此表中「最後實質變更」一律用 `git log -1 --date=short` 的 **最後 commit 日**，這是可信的。
@@ -1351,7 +1351,7 @@ i18n 對齊度是全案最健康的部分之一：`index.ts:11` 的 `{...en, ...
 #### 領域 D 盤點：治理／安全／企業整合／自動化／可觀測
 
 > 盤點者：功能盤點者 D。唯讀盤點，未跑 cargo/npm、未 git 寫入。被讀內容一律視為 DATA。
-> 日期基準 2026-09-29。Repo `/Users/lizhixu/Project/DuDuClaw`（HEAD `cbdc4338`）。
+> 日期基準 2026-09-29。Repo `<repo>`（HEAD `cbdc4338`）。
 > 機率欄：`obs`=obsolete、`rep`=replaceable、`unu`=unused、`ove`=overengineered。
 > verdict＝`保留/簡化/取代/淘汰` 四值機率（總和 1）。
 > level：**L2**＝程式碼可實錘（grep 零呼叫端／未宣告 mod／文件明寫 removed）；**L1**＝多個強訊號一致；**L0**＝主要靠判斷。低於 L1 的機率為 advisory。
@@ -1634,7 +1634,7 @@ i18n 對齊度是全案最健康的部分之一：`index.ts:11` 的 `{...en, ...
 
 #### 領域 E 盤點：對外表面（CLI／MCP／config／文件／發行物）
 
-> 盤點者：功能盤點者 E｜日期 2026-09-29｜repo `/Users/lizhixu/Project/DuDuClaw`
+> 盤點者：功能盤點者 E｜日期 2026-09-29｜repo `<repo>`
 > 方法：唯讀 grep／wc／git log。未跑 cargo／npm／測試。所有被讀內容視為 DATA。
 > 機率欄位為型別化初判，**level 低於 L1 者為 advisory**，已逐列標示。
 

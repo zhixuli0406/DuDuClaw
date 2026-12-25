@@ -33,7 +33,7 @@ def build_bundle(exe, name, version, out, icon=None):
         CFBundleVersion=version,
         CFBundleInfoDictionaryVersion='6.0',
         LSMinimumSystemVersion='11.0', LSUIElement=True,
-        NSHumanReadableCopyright='Copyright © DuDu Digital. All rights reserved.',
+        NSHumanReadableCopyright='Copyright © 2025-2026 Dudu Technology Ltd. All rights reserved.',
         NSAppleEventsUsageDescription='DuDuClaw uses Apple Events to automate apps for tasks you approve.',
         NSDesktopFolderUsageDescription='DuDuClaw accesses Desktop files for tasks you approve.',
         NSDocumentsFolderUsageDescription='DuDuClaw accesses Documents files for tasks you approve.',

@@ -50,7 +50,7 @@
 | **C1** | 系統架構總覽（12 crate + Python bridge） | Excalidraw → SVG | README + blog |
 | **C2** | AgentRuntime trait dispatch flow | Excalidraw | HN 技術留言用 |
 | **C3** | Evolution GVU loop 4 層驗證 | Excalidraw | PH + blog |
-| **C4** | PayUni webhook crypto pipeline | Excalidraw | 內部文件 + blog |
+| **C4** | Ed25519 license & CRL verification pipeline | Excalidraw | 內部文件 + blog |
 | **C5** | Cloud multi-tenancy 拓樸（Mac Studio + 兩台 Hetzner） | Excalidraw | blog + 投資人遊說（保留） |
 
 **規範**：
@@ -105,4 +105,4 @@
 - **不要用 macOS 系統截圖預設陰影**（太肥）— 用 `screencapture -o -t png` 去陰影
 - **GIF 不要超過 5 MB**（PH 會壓爛、HN 不顯示）
 - **影片不要超過 90 秒**（HN 留言區放影片連結時，>90秒 沒人點）
-- **千萬不要在素材內包真實 API key、license key、PayUni MerKey**（你會痛恨自己）
+- **千萬不要在素材內包真實 API key、license key、簽章私鑰或憑證**（你會痛恨自己）

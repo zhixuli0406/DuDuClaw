@@ -2,7 +2,7 @@
 
 狀態：LOCAL_VERIFIED / REVIEW_PENDING。程式、測試、產品文件與 source manifest 已凍結；最後 source 的本地 gates 通過，獨立複審、跨包整合與真 LINE 帳號驗收尚未完成。沒有 commit、push、merge、release。
 
-- Worktree：`/Users/lizhixu/Project/DuDuClaw-wt-p0-ingress`
+- Worktree：`<repo>-wt-p0-ingress`
 - Branch：`fix/durable-line-ingress`
 - Base：fetch 後最新 `origin/main=303860bd`
 - 最新 source snapshot SHA-256：`6aea4d2b3cf835c31112d102659ef0a9d0f7187155c0533e34244d1547a054b4`

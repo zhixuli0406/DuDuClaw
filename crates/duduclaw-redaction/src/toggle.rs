@@ -427,7 +427,7 @@ mod tests {
         assert!(!flag.is_active());
 
         flag.activate(
-            "lizhixu",
+            "operator-alice",
             vec!["line_customer_support".into(), "discord_internal".into()],
             "emergency vault rotation",
             &audit,
@@ -436,12 +436,12 @@ mod tests {
         assert!(flag.is_active());
 
         let rec = flag.read().unwrap().unwrap();
-        assert_eq!(rec.operator, "lizhixu");
+        assert_eq!(rec.operator, "operator-alice");
         assert_eq!(rec.channels.len(), 2);
         assert_eq!(rec.reason, "emergency vault rotation");
 
         let banner = override_banner(&flag).unwrap().unwrap();
-        assert!(banner.contains("lizhixu"));
+        assert!(banner.contains("operator-alice"));
 
         flag.clear().unwrap();
         assert!(!flag.is_active());
