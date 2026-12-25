@@ -49,12 +49,13 @@ function renderMatrix(props: Props = {}) {
   return { onApply, ...utils, updateProps: (next: Props) => utils.rerender(view({ ...props, ...next })) };
 }
 
-// Base UI marks a disabled checkbox with `disabled` and/or `aria-disabled`.
 const isDisabled = (el: HTMLElement) =>
   el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('data-disabled');
 
-const use = (name: string) => screen.getByRole('checkbox', { name: `${name} can use` });
-const approval = (name: string) => screen.getByRole('checkbox', { name: `${name} needs approval` });
+const policyGroup = (name: string) =>
+  screen.getByRole('radiogroup', { name: `Permission policy for ${name}` });
+const modeRadio = (name: string, mode: 'Allow' | 'Ask' | 'Block') =>
+  within(policyGroup(name)).getByRole('radio', { name: mode });
 
 beforeEach(() => {
   vi.mocked(fetchCatalog).mockResolvedValue(CATALOG);
@@ -62,28 +63,76 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-describe('ToolPermissionMatrix', () => {
-  it('shows the catalog by category with N/M can-use counts', async () => {
+describe('ToolPermissionMatrix (3-state segmented control)', () => {
+  it('shows the catalog by category with N/M can-use counts and 3-state radio values', async () => {
     renderMatrix({ allowedTools: ['mcp__duduclaw__*'], deniedTools: ['write_file'] });
     await screen.findByText('read_file');
-    expect(screen.getByText('1/2 can use')).toBeInTheDocument(); // Documents
-    expect(screen.getByText('1/1 can use')).toBeInTheDocument(); // Channel
-    expect(use('read_file')).toBeChecked();
-    expect(use('write_file')).not.toBeChecked();
+    expect(screen.getByText('1/2 can use')).toBeInTheDocument();
+    expect(screen.getByText('1/1 can use')).toBeInTheDocument();
+    expect(modeRadio('read_file', 'Allow')).toHaveAttribute('aria-checked', 'true');
+    expect(modeRadio('write_file', 'Block')).toHaveAttribute('aria-checked', 'true');
     // Native tool is not covered by the MCP wildcard allowlist.
-    expect(use('Bash')).not.toBeChecked();
+    expect(modeRadio('Bash', 'Block')).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByText('read_file description')).toBeInTheDocument();
   });
 
-  it('disables approval while can-use is off, with an explanation', async () => {
-    renderMatrix({ deniedTools: ['write_file'] });
-    await screen.findByText('write_file');
-    expect(isDisabled(approval('write_file'))).toBe(true);
-    expect(approval('write_file').closest('span[title]')).toHaveAttribute(
-      'title',
-      en['agents.perm.matrix.approvalDisabled'],
-    );
-    expect(isDisabled(approval('read_file'))).toBe(false);
+  it('supports lossless 3-state round-trip transitions and keyboard arrow navigation', async () => {
+    const user = userEvent.setup();
+    renderMatrix();
+    await screen.findByText('read_file');
+
+    const allow = modeRadio('read_file', 'Allow');
+    const ask = modeRadio('read_file', 'Ask');
+    const block = modeRadio('read_file', 'Block');
+
+    expect(allow).toHaveAttribute('aria-checked', 'true');
+    expect(allow).toHaveAttribute('tabindex', '0');
+    expect(ask).toHaveAttribute('tabindex', '-1');
+
+    // Keyboard navigation: Allow -> Ask -> Block -> Allow
+    allow.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(ask).toHaveFocus();
+    expect(ask).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByText('1 unsaved changes')).toBeInTheDocument();
+
+    await user.keyboard('{ArrowRight}');
+    expect(block).toHaveFocus();
+    expect(block).toHaveAttribute('aria-checked', 'true');
+
+    await user.keyboard('{Home}');
+    expect(allow).toHaveFocus();
+    expect(allow).toHaveAttribute('aria-checked', 'true');
+    // Returning to baseline clears the unsaved draft cleanly.
+    expect(screen.queryByText(/unsaved changes/)).not.toBeInTheDocument();
+
+    await user.keyboard('{End}');
+    expect(block).toHaveFocus();
+    expect(block).toHaveAttribute('aria-checked', 'true');
+
+    await user.keyboard('{ArrowLeft}');
+    expect(ask).toHaveFocus();
+    expect(ask).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('shows honest Bash speed-bump boundary warning only when Bash is active without sandbox', async () => {
+    const user = userEvent.setup();
+    const { updateProps } = renderMatrix({ allowedTools: ['mcp__duduclaw__*'], sandboxEnabled: false });
+    await screen.findByText('Bash');
+    // Bash is blocked initially (not in MCP wildcard allowlist) -> no warning.
+    expect(screen.queryByTestId('bash-boundary-warning')).not.toBeInTheDocument();
+
+    // Enabling Bash without sandbox surfaces the honest boundary warning.
+    await user.click(modeRadio('Bash', 'Allow'));
+    expect(screen.getByTestId('bash-boundary-warning')).toHaveTextContent(en['agents.perm.matrix.bashBoundary.body']);
+
+    // Still shown when Bash is set to Ask without sandbox.
+    await user.click(modeRadio('Bash', 'Ask'));
+    expect(screen.getByTestId('bash-boundary-warning')).toBeInTheDocument();
+
+    // Hidden when task sandbox is enabled.
+    updateProps({ allowedTools: ['mcp__duduclaw__*'], sandboxEnabled: true });
+    expect(screen.queryByTestId('bash-boundary-warning')).not.toBeInTheDocument();
   });
 
   it('marks a changed row, confirms with counts and a per-tool diff, then applies only the changed lists', async () => {
@@ -91,9 +140,9 @@ describe('ToolPermissionMatrix', () => {
     const { onApply } = renderMatrix({ allowedTools: ['mcp__duduclaw__*'], deniedTools: ['read_file'] });
     await screen.findByText('write_file');
 
-    await user.click(use('write_file')); // allowed → not allowed
-    await user.click(use('read_file')); // denied → allowed
-    await user.click(approval('send_message')); // → needs approval
+    await user.click(modeRadio('write_file', 'Block'));
+    await user.click(modeRadio('read_file', 'Allow'));
+    await user.click(modeRadio('send_message', 'Ask'));
     expect(screen.getByText('3 unsaved changes')).toBeInTheDocument();
     expect(screen.getAllByText('Changed')).toHaveLength(3);
 
@@ -105,12 +154,10 @@ describe('ToolPermissionMatrix', () => {
     expect(within(dialog).getByText(/Cannot use → Can use$/)).toBeInTheDocument();
     expect(within(dialog).getByText(/Can use → Cannot use$/)).toBeInTheDocument();
     expect(within(dialog).getByText(/Can use → Can use, but approval is needed each time/)).toBeInTheDocument();
-    // Nothing is sent before the confirmation.
     expect(onApply).not.toHaveBeenCalled();
 
     await user.click(within(dialog).getByRole('button', { name: 'Confirm and save' }));
     expect(onApply).toHaveBeenCalledTimes(1);
-    // allowed_tools (wildcard) is NOT in the payload: it was never touched.
     expect(onApply).toHaveBeenCalledWith({
       denied_tools: ['mcp__duduclaw__write_file'],
       approval_required_tools: ['send_message'],
@@ -122,12 +169,12 @@ describe('ToolPermissionMatrix', () => {
     const user = userEvent.setup();
     const { onApply } = renderMatrix();
     await screen.findByText('read_file');
-    await user.click(use('read_file'));
+    await user.click(modeRadio('read_file', 'Block'));
     await user.click(screen.getByRole('button', { name: 'Save' }));
     await user.click(await screen.findByRole('button', { name: 'Back to editing' }));
     await user.click(screen.getByRole('button', { name: 'Discard changes' }));
     expect(screen.queryByText(/unsaved changes/)).not.toBeInTheDocument();
-    expect(use('read_file')).toBeChecked();
+    expect(modeRadio('read_file', 'Allow')).toHaveAttribute('aria-checked', 'true');
     expect(onApply).not.toHaveBeenCalled();
   });
 
@@ -136,8 +183,8 @@ describe('ToolPermissionMatrix', () => {
     const { onApply } = renderMatrix();
     await screen.findByText('read_file');
     await user.click(screen.getByRole('checkbox', { name: 'Select all “Documents” as can use' }));
-    expect(use('read_file')).not.toBeChecked();
-    expect(use('write_file')).not.toBeChecked();
+    expect(modeRadio('read_file', 'Block')).toHaveAttribute('aria-checked', 'true');
+    expect(modeRadio('write_file', 'Block')).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByText('0/2 can use')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Save' }));
     await user.click(await screen.findByRole('button', { name: 'Confirm and save' }));
@@ -158,20 +205,30 @@ describe('ToolPermissionMatrix', () => {
   it('locks a tool covered by a wildcard deny (never expands the wildcard)', async () => {
     renderMatrix({ deniedTools: ['mcp__duduclaw__*'] });
     await screen.findByText('read_file');
-    expect(isDisabled(use('read_file'))).toBe(true);
-    expect(use('read_file').closest('span[title]')).toHaveAttribute('title', en['agents.perm.matrix.allowLocked']);
+    expect(modeRadio('read_file', 'Block')).toHaveAttribute('aria-checked', 'true');
+    expect(isDisabled(modeRadio('read_file', 'Allow'))).toBe(true);
+    expect(isDisabled(modeRadio('read_file', 'Ask'))).toBe(true);
+    expect(modeRadio('read_file', 'Allow')).toHaveAttribute('title', en['agents.perm.matrix.allowLocked']);
+  });
+
+  it('locks Allow when an approval wildcard covers the tool, while still permitting Block', async () => {
+    renderMatrix({ approvalRequiredTools: ['read_*'] });
+    await screen.findByText('read_file');
+    expect(modeRadio('read_file', 'Ask')).toHaveAttribute('aria-checked', 'true');
+    expect(isDisabled(modeRadio('read_file', 'Allow'))).toBe(true);
+    expect(isDisabled(modeRadio('read_file', 'Block'))).toBe(false);
+    expect(modeRadio('read_file', 'Allow')).toHaveAttribute('title', en['agents.perm.matrix.approvalLocked']);
   });
 
   it('non-admin: read-only table, lock note, no select-all, no save bar', async () => {
     renderMatrix({ isAdmin: false, deniedTools: ['write_file'], approvalRequiredTools: ['send_message'] });
     await screen.findByText('read_file');
     expect(screen.getByText(/Only an administrator can change tool permissions/)).toBeInTheDocument();
-    for (const box of screen.getAllByRole('checkbox')) expect(isDisabled(box)).toBe(true);
+    for (const radio of screen.getAllByRole('radio')) expect(isDisabled(radio)).toBe(true);
     expect(screen.queryByRole('checkbox', { name: /Select all/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
-    // Current settings are still visible.
-    expect(use('write_file')).not.toBeChecked();
-    expect(approval('send_message')).toBeChecked();
+    expect(modeRadio('write_file', 'Block')).toHaveAttribute('aria-checked', 'true');
+    expect(modeRadio('send_message', 'Ask')).toHaveAttribute('aria-checked', 'true');
   });
 
   it('shows a retryable error when the catalog cannot be read', async () => {
@@ -203,9 +260,9 @@ describe('third-party permission groups', () => {
     const user = userEvent.setup();
     const { onApply } = renderMatrix({ agentId: 'bot' });
     expect(await screen.findByText(en['agents.perm.third.error'])).toBeInTheDocument();
-    expect(use('read_file')).toBeChecked();
+    expect(modeRadio('read_file', 'Allow')).toHaveAttribute('aria-checked', 'true');
     expect(screen.queryByRole('region', { name: /Third-party tools/ })).not.toBeInTheDocument();
-    await user.click(use('read_file'));
+    await user.click(modeRadio('read_file', 'Block'));
     await user.click(screen.getByRole('button', { name: 'Save' }));
     await user.click(await screen.findByRole('button', { name: 'Confirm and save' }));
     expect(onApply).toHaveBeenCalledWith({ denied_tools: ['mcp__duduclaw__read_file'] });
@@ -214,8 +271,17 @@ describe('third-party permission groups', () => {
   it('shows an empty state for an empty third-party list', async () => {
     renderMatrix({ agentId: 'bot' });
     expect(await screen.findByText(en['agents.perm.matrix.empty'])).toBeInTheDocument();
-    expect(use('read_file')).toBeChecked();
+    expect(modeRadio('read_file', 'Allow')).toHaveAttribute('aria-checked', 'true');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('surfaces default ask-each-time badge and read-only note for newly installed third-party tools', async () => {
+    thirdRows([thirdRow({ tool: 'list', effect: 'read', upstream_read_only_claim: true, default_policy: 'ask_all' })]);
+    renderMatrix({ agentId: 'bot' });
+    await screen.findByRole('region', { name: 'Third-party tools · crm' });
+    expect(screen.getByTestId('third-party-default-ask-badge')).toHaveTextContent(en['agents.perm.third.defaultAskBadge']);
+    expect(screen.getByText(en['agents.perm.third.readOnlyStillAsks'])).toBeInTheDocument();
+    expect(modeRadio('crm.list', 'Ask')).toHaveAttribute('aria-checked', 'true');
   });
 
   it('defaults missing policy to approval and missing company flags to locked', async () => {
@@ -226,14 +292,14 @@ describe('third-party permission groups', () => {
     const user = userEvent.setup();
     renderMatrix({ agentId: 'bot' });
     await screen.findByRole('region', { name: 'Third-party tools · crm' });
-    expect(approval('crm.put')).toBeChecked();
+    expect(modeRadio('crm.put', 'Ask')).toHaveAttribute('aria-checked', 'true');
     await user.type(screen.getByRole('textbox', { name: 'Search tools' }), 'github');
-    expect(use('github_issue')).not.toBeChecked();
-    expect(isDisabled(use('github_issue'))).toBe(true);
+    expect(modeRadio('github_issue', 'Block')).toHaveAttribute('aria-checked', 'true');
+    expect(isDisabled(modeRadio('github_issue', 'Allow'))).toBe(true);
     await user.clear(screen.getByRole('textbox', { name: 'Search tools' }));
     await user.type(screen.getByRole('textbox', { name: 'Search tools' }), 'gmail');
-    expect(use('gmail_search')).toBeChecked();
-    expect(isDisabled(use('gmail_search'))).toBe(false);
+    expect(modeRadio('gmail_search', 'Allow')).toHaveAttribute('aria-checked', 'true');
+    expect(isDisabled(modeRadio('gmail_search', 'Block'))).toBe(false);
   });
 
   it('clears stale third-party rows if refreshing returns undefined rows', async () => {
@@ -245,7 +311,7 @@ describe('third-party permission groups', () => {
     await user.click(screen.getByRole('button', { name: 'Fetch tool list' }));
     expect(await screen.findByText(en['agents.perm.third.error'])).toBeInTheDocument();
     expect(screen.queryByText('Tool list not fetched yet')).not.toBeInTheDocument();
-    expect(use('read_file')).toBeChecked();
+    expect(modeRadio('read_file', 'Allow')).toHaveAttribute('aria-checked', 'true');
   });
 
   it('groups by server and writes exact rules through the model, preserving built-in lists', async () => {
@@ -254,7 +320,7 @@ describe('third-party permission groups', () => {
     const { onApply } = renderMatrix({ agentId: 'bot', actionRules: [] });
     await screen.findByRole('region', { name: 'Third-party tools · crm' });
     expect(screen.getByRole('region', { name: 'Third-party tools · notes' })).toBeInTheDocument();
-    await user.click(approval('crm.put'));
+    await user.click(modeRadio('crm.put', 'Allow'));
     expect(onApply).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: 'Save' }));
     await user.click(await screen.findByRole('button', { name: 'Confirm and save' }));
@@ -270,9 +336,11 @@ describe('third-party permission groups', () => {
       { tool: 'mcp__crm__put', verdict: 'block' }, otherRule,
     ] });
     await screen.findByRole('region', { name: 'Third-party tools · crm' });
-    expect(isDisabled(approval('crm.put'))).toBe(true);
+    // With editable_use=true and editable_ask=false, unblocking reaches Ask (default_ask) while Allow stays locked.
+    expect(isDisabled(modeRadio('crm.put', 'Allow'))).toBe(true);
+    expect(isDisabled(modeRadio('crm.put', 'Ask'))).toBe(false);
 
-    await user.click(use('crm.put'));
+    await user.click(modeRadio('crm.put', 'Ask'));
     await user.click(screen.getByRole('button', { name: 'Save' }));
     await user.click(await screen.findByRole('button', { name: 'Confirm and save' }));
     expect(onApply).toHaveBeenLastCalledWith({ action_rules: [otherRule] });
@@ -282,11 +350,11 @@ describe('third-party permission groups', () => {
     updateProps({ actionRules: [otherRule], thirdPartyRefreshKey: 1 });
     await screen.findByRole('region', { name: 'Third-party tools · crm' });
     expect(api.tools.thirdPartyRows).toHaveBeenCalledTimes(2);
-    expect(approval('crm.put')).toBeChecked();
-    expect(isDisabled(approval('crm.put'))).toBe(false);
-    expect(use('crm.get')).not.toBeChecked();
+    expect(modeRadio('crm.put', 'Ask')).toHaveAttribute('aria-checked', 'true');
+    expect(isDisabled(modeRadio('crm.put', 'Allow'))).toBe(false);
+    expect(modeRadio('crm.get', 'Block')).toHaveAttribute('aria-checked', 'true');
 
-    await user.click(approval('crm.put'));
+    await user.click(modeRadio('crm.put', 'Allow'));
     await user.click(screen.getByRole('button', { name: 'Save' }));
     await user.click(await screen.findByRole('button', { name: 'Confirm and save' }));
     expect(onApply).toHaveBeenLastCalledWith({ action_rules: [otherRule, { tool: 'mcp__crm__put', verdict: 'allow' }] });
@@ -299,8 +367,9 @@ describe('third-party permission groups', () => {
       : [{ tool: 'mcp__crm__*', verdict: 'block' as const }];
     renderMatrix({ agentId: 'bot', actionRules: rules });
     await screen.findByText(en[`agents.perm.third.${reason}`]);
-    expect(isDisabled(use('crm.put'))).toBe(true);
-    expect(isDisabled(approval('crm.put'))).toBe(true);
+    expect(modeRadio('crm.put', 'Block')).toHaveAttribute('aria-checked', 'true');
+    expect(isDisabled(modeRadio('crm.put', 'Allow'))).toBe(true);
+    expect(isDisabled(modeRadio('crm.put', 'Ask'))).toBe(true);
     expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
   });
 
@@ -326,9 +395,9 @@ describe('third-party permission groups', () => {
     await screen.findByRole('region', { name: 'Third-party tools · crm' });
     expect(screen.getAllByText('Not enabled by company').length).toBeGreaterThan(0);
     for (const name of ['crm.put', 'gmail_search', 'github_issue']) {
-      expect(use(name)).not.toBeChecked();
-      expect(isDisabled(use(name))).toBe(true);
-      expect(isDisabled(approval(name))).toBe(true);
+      expect(modeRadio(name, 'Block')).toHaveAttribute('aria-checked', 'true');
+      expect(isDisabled(modeRadio(name, 'Allow'))).toBe(true);
+      expect(isDisabled(modeRadio(name, 'Ask'))).toBe(true);
     }
     expect(screen.getByRole('link', { name: 'Go to company tools' })).toHaveAttribute('href', '/manage/tools');
   });
@@ -347,8 +416,9 @@ describe('third-party permission groups', () => {
     const user = userEvent.setup();
     renderMatrix({ agentId: 'bot' });
     await screen.findByRole('region', { name: 'Third-party tools · crm' });
-    await user.click(approval('crm.put'));
-    await user.click(approval('crm.put'));
+    await user.click(modeRadio('crm.put', 'Allow'));
+    expect(screen.getByText('1 unsaved changes')).toBeInTheDocument();
+    await user.click(modeRadio('crm.put', 'Ask'));
     expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
   });
 
@@ -361,7 +431,6 @@ describe('third-party permission groups', () => {
     expect(api.tools.thirdPartyRows).toHaveBeenCalledTimes(2);
   });
 });
-
 
 it('marks only exact third-party overrides as managed by the permission table', () => {
   render(<IntlProvider messages={en} locale="en" defaultLocale="en">

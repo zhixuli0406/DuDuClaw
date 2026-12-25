@@ -177,6 +177,46 @@ describe('index.css hygiene, typography floor, and runtime compatibility', () =>
     expect(clean).toMatch(/\.console-transition\s*\{/);
   });
 
+  it('wraps global base element and :focus-visible rules inside @layer base so Tailwind v4 utilities win', () => {
+    const clean = stripCssComments(indexCss);
+    const layerBaseStart = clean.indexOf('@layer base');
+    expect(layerBaseStart).toBeGreaterThan(-1);
+
+    // Walk balanced braces to extract the exact @layer base { ... } block.
+    const openBrace = clean.indexOf('{', layerBaseStart);
+    expect(openBrace).toBeGreaterThan(-1);
+    let depth = 0;
+    let closeBrace = -1;
+    for (let i = openBrace; i < clean.length; i++) {
+      if (clean[i] === '{') depth++;
+      else if (clean[i] === '}') {
+        depth--;
+        if (depth === 0) {
+          closeBrace = i;
+          break;
+        }
+      }
+    }
+    expect(closeBrace).toBeGreaterThan(openBrace);
+
+    const layerBaseBody = clean.slice(openBrace + 1, closeBrace);
+    const outsideLayerBase = clean.slice(0, layerBaseStart) + clean.slice(closeBrace + 1);
+
+    // Base element rules and :focus-visible MUST live inside @layer base.
+    expect(layerBaseBody).toMatch(/\bhtml\s*\{/);
+    expect(layerBaseBody).toMatch(/\bbody\s*\{/);
+    expect(layerBaseBody).toMatch(/\bh1,\s*h2,\s*h3\s*\{/);
+    expect(layerBaseBody).toMatch(/:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--focus-ring\)/);
+    expect(layerBaseBody).toMatch(/::selection\s*\{/);
+
+    // Zero unlayered global base element or :focus-visible selectors outside @layer base.
+    expect(outsideLayerBase).not.toMatch(/(^|\n)\s*:focus-visible\s*\{/);
+    expect(outsideLayerBase).not.toMatch(/(^|\n)\s*html\s*\{/);
+    expect(outsideLayerBase).not.toMatch(/(^|\n)\s*body\s*\{/);
+    expect(outsideLayerBase).not.toMatch(/(^|\n)\s*h1,\s*h2,\s*h3\s*\{/);
+    expect(outsideLayerBase).not.toMatch(/(^|\n)\s*::selection\s*\{/);
+  });
+
   it('contains zero legacy Calm Glass / Liquid Glass remnants and zero CJK comments', () => {
     expect(indexCss).not.toMatch(/Calm Glass|Liquid Glass|Soft Play|--app-bg|--glass-|--panel-|--inbox-approval/);
     expect(indexCss).not.toMatch(/[\u4e00-\u9fff]/);

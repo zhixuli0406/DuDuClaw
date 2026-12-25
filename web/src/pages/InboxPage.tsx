@@ -79,7 +79,9 @@ import {
   filterByTab,
   filterByCategory,
   filterByStatus,
+  filterByDepartment,
   distinctStatuses,
+  distinctDepartments,
   excludeArchived,
   excludeProcessed,
   sinkProcessed,
@@ -170,6 +172,7 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
   }, [outcomes]);
   const [loadError, setLoadError] = useState<unknown>(null);
   const [prefs, setPrefs] = useState<InboxPrefs>(loadPrefs);
+  const [departmentFilter, setDepartmentFilter] = useState<string>('all');
   const [read, setRead] = useState<ReadonlySet<string>>(() => loadIdSet(READ_KEY));
   const [archived, setArchived] = useState<ReadonlySet<string>>(() => loadIdSet(ARCHIVED_KEY));
   // §C6: a second, independent triage axis from `read` — has the user
@@ -243,7 +246,12 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
     setNextNotificationPage(notificationsRes?.next_before ?? undefined);
 
     const nameMap: Record<string, string> = {};
-    for (const a of agentsRes?.agents ?? []) nameMap[a.name] = a.display_name || a.name;
+    const deptMap: Record<string, string> = {};
+    for (const a of agentsRes?.agents ?? []) {
+      nameMap[a.name] = a.display_name || a.name;
+      const dept = a.department?.trim();
+      if (dept) deptMap[a.name] = dept;
+    }
     setAgentNames(nameMap);
 
     const merged: RawEntry[] = [];
@@ -274,6 +282,7 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
           // the row says what it is in plain words instead.
           title: approvalListTitle(a, intl.formatMessage),
           agentId: a.agent_id,
+          department: deptMap[a.agent_id],
           timestamp: a.created_at,
           urgency: TYPE_URGENCY.approval,
           actionable: true,
@@ -291,6 +300,7 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
           id: `install:${req.id}`,
           type: 'install',
           title: req.title,
+          department: req.requester_department?.trim() || undefined,
           timestamp: req.created_at,
           urgency: TYPE_URGENCY.install,
           actionable: true,
@@ -312,6 +322,7 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
           type: 'blocked',
           title: task.title,
           agentId: task.assigned_to || undefined,
+          department: task.assigned_to ? deptMap[task.assigned_to] : undefined,
           timestamp: task.updated_at,
           urgency: TYPE_URGENCY.blocked,
           actionable: true,
@@ -328,6 +339,7 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
           type: 'budget',
           title: intl.formatMessage({ id: 'inbox.budget.title' }, { agent: nameMap[inc.agent_id] ?? inc.agent_id, scope: intl.formatMessage({ id: inc.scope === 'daily' ? 'inbox.budget.daily' : inc.scope === 'monthly' ? 'inbox.budget.monthly' : 'inbox.budget.period' }) }),
           agentId: inc.agent_id,
+          department: deptMap[inc.agent_id],
           timestamp: inc.ts,
           urgency: TYPE_URGENCY.budget,
           actionable: true,
@@ -340,13 +352,15 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
     // "沒送出去" item, and a failure a later recovery already resolved for
     // the same channel is dropped too (see `lib/home-overview.ts`).
     for (const ev of excludeRecoveredChannelFailures(failedRes?.events ?? [])) {
+      const resolvedAgentId = resolveFailureAgentId(ev.agent_id, agentsRes?.agents ?? []);
       merged.push({
         raw: ev,
         item: {
           id: `failed_run:${ev.agent_id}:${ev.timestamp}`,
           type: 'failed_run',
           title: failedRunTitle(ev, intl.formatMessage, nameMap[ev.agent_id] ?? ev.agent_id),
-          agentId: resolveFailureAgentId(ev.agent_id, agentsRes?.agents ?? []),
+          agentId: resolvedAgentId,
+          department: resolvedAgentId ? deptMap[resolvedAgentId] : undefined,
           channel: channelFailureChannel(ev),
           timestamp: ev.timestamp,
           urgency: TYPE_URGENCY.failed_run,
@@ -388,6 +402,7 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
               type: 'decision',
               title: d.question,
               agentId: name,
+              department: deptMap[name],
               timestamp: d.created_at ?? undefined,
               urgency: TYPE_URGENCY.decision,
               actionable: true,
@@ -655,18 +670,27 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
   const isUnread = useCallback((item: InboxItem) => item.type === 'notification' ? item.actionable : !read.has(item.id), [read]);
   const isProcessed = useCallback((item: InboxItem) => processed.has(item.id), [processed]);
 
+  const availableDepartments = useMemo(() => distinctDepartments(nonArchived), [nonArchived]);
+  const activeDepartment = departmentFilter !== 'all' && availableDepartments.includes(departmentFilter)
+    ? departmentFilter
+    : 'all';
+  const scopedNonArchived = useMemo(
+    () => filterByDepartment(nonArchived, activeDepartment),
+    [nonArchived, activeDepartment],
+  );
+
   // ── Tab population + grouping ────────────────────────────────────────────────
   // §C6 / 04 doc §E11: the action-required tabs ("我的"/"受阻") graduate a
   // processed item out entirely; every other tab keeps it (sunk to the
   // bottom via `sinkProcessed` below) rather than hiding it outright.
   const tabItems = useMemo(() => {
     const readIds = new Set(read);
-    for (const item of nonArchived) {
+    for (const item of scopedNonArchived) {
       if (item.type === 'notification' && !item.actionable) readIds.add(item.id);
     }
-    const base = filterByTab(nonArchived, prefs.tab, { readIds });
+    const base = filterByTab(scopedNonArchived, prefs.tab, { readIds });
     return ACTION_QUEUE_TABS.includes(prefs.tab) ? excludeProcessed(base, processed) : base;
-  }, [nonArchived, prefs.tab, read, processed]);
+  }, [scopedNonArchived, prefs.tab, read, processed]);
   const filtered = useMemo(() => {
     if (prefs.tab !== 'all') return tabItems;
     return filterByStatus(filterByCategory(tabItems, prefs.categoryFilter), prefs.statusFilter);
@@ -763,10 +787,10 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
 
   const tabItemsFor = useCallback(
     (tab: InboxTab) => {
-      const base = filterByTab(nonArchived, tab, { readIds: read });
+      const base = filterByTab(scopedNonArchived, tab, { readIds: read });
       return ACTION_QUEUE_TABS.includes(tab) ? excludeProcessed(base, processed) : base;
     },
-    [nonArchived, read, processed],
+    [scopedNonArchived, read, processed],
   );
 
   const canArchive = true;
@@ -1051,6 +1075,44 @@ function InboxPageContent({ memberId }: { memberId?: string }) {
           </TabsTab>)}
         </TabsList>
       </Tabs>
+      {availableDepartments.length > 0 && (
+        <div
+          role="group"
+          aria-label={t('inbox.filter.department')}
+          data-testid="inbox-department-filter"
+          className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-surface-border bg-surface-soft/50 px-2.5 py-1.5"
+        >
+          <button
+            type="button"
+            aria-pressed={activeDepartment === 'all'}
+            onClick={() => setDepartmentFilter('all')}
+            className={cn(
+              'console-transition shrink-0 rounded-md px-2 py-1 text-xs font-medium',
+              activeDepartment === 'all'
+                ? 'bg-primary text-primary-foreground'
+                : 'text-muted-foreground hover:bg-surface-hover hover:text-foreground',
+            )}
+          >
+            {t('inbox.filter.allDepartments')}
+          </button>
+          {availableDepartments.map((dept) => (
+            <button
+              key={dept}
+              type="button"
+              aria-pressed={activeDepartment === dept}
+              onClick={() => setDepartmentFilter(dept)}
+              className={cn(
+                'console-transition shrink-0 rounded-md px-2 py-1 text-xs font-medium',
+                activeDepartment === dept
+                  ? 'bg-primary text-primary-foreground'
+                  : 'text-muted-foreground hover:bg-surface-hover hover:text-foreground',
+              )}
+            >
+              {dept}
+            </button>
+          ))}
+        </div>
+      )}
       {decisionCoverage > DECISION_AGENT_CAP && <p role="status" className="px-3 py-2 text-xs text-muted-foreground">{intl.formatMessage({ id: 'inbox.decisionCoverage' }, { cap: DECISION_AGENT_CAP, total: decisionCoverage })}</p>}
 
       {/* Fatigue hint (compact). */}

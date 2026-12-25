@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
-import { ChevronRight, Lock, Search } from 'lucide-react';
+import { AlertTriangle, ChevronRight, Lock, Search } from 'lucide-react';
 import { api, type ActionRule, type BuiltinToolEntry, type ThirdPartyPermissionRows, type ThirdPartyPermissionRow } from '@/lib/api';
-import { rowState as thirdRowState, setPermission, blockServer, parsePermissionRows, type ThirdPartyTool } from './thirdPartyPermissionModel';
+import {
+  applyThirdPartyMode,
+  rowState as thirdRowState,
+  blockServer,
+  parsePermissionRows,
+  type ThirdPartyTool,
+} from './thirdPartyPermissionModel';
+import { ThreeStateToggle, type PermissionMode } from './ThreeStateToggle';
 import { cn } from '@/lib/utils';
 import {
   Badge,
@@ -38,6 +45,8 @@ interface ToolPermissionMatrixProps {
   deniedTools: ReadonlyArray<string>;
   approvalRequiredTools: ReadonlyArray<string>;
   actionRules?: ReadonlyArray<ActionRule>;
+  /** Whether the agent runs inside the isolated task sandbox (`[container] sandbox_enabled`). */
+  sandboxEnabled?: boolean;
   thirdPartyRefreshKey?: number;
   /** Only an admin may change anything; everyone else gets the read-only view. */
   isAdmin: boolean;
@@ -46,10 +55,10 @@ interface ToolPermissionMatrixProps {
 }
 
 /**
- * 工具權限 — one row per catalog tool, two columns (可使用 / 需審批). All the
- * mapping rules (allow/deny/wildcard/approval) live in `toolPermissionModel.ts`.
- * Edits stay local (a draft) until the operator confirms the dialog; the
- * confirmed lists go out through the page's normal `capabilities` save.
+ * Tool permission matrix — one row per catalog tool with a connected 3-state
+ * segmented control (Allow / Ask / Block). Mapping rules live in
+ * `toolPermissionModel.ts` and `thirdPartyPermissionModel.ts`. Edits stay in a
+ * local draft until confirmed in the dialog.
  */
 export function ToolPermissionMatrix({
   agentId,
@@ -58,6 +67,7 @@ export function ToolPermissionMatrix({
   deniedTools,
   approvalRequiredTools,
   actionRules,
+  sandboxEnabled = false,
   thirdPartyRefreshKey = 0,
   isAdmin,
   onApply,
@@ -79,7 +89,7 @@ export function ToolPermissionMatrix({
   const [third, setThird] = useState<ThirdPartyPermissionRows | null>(null);
   const [thirdError, setThirdError] = useState(false);
   const [refreshing, setRefreshing] = useState<string | null>(null);
-  const [ruleEdits, setRuleEdits] = useState<Array<{ row: ThirdPartyPermissionRow; field: 'use' | 'ask'; checked: boolean } | { server: string }>>([]);
+  const [ruleEdits, setRuleEdits] = useState<Array<{ row: ThirdPartyPermissionRow; mode: PermissionMode } | { server: string }>>([]);
 
   useEffect(() => {
     setRuleEdits([]);
@@ -119,9 +129,12 @@ export function ToolPermissionMatrix({
     } else {
       const row = third.rows.find((r) => r.server === edit.row.server && r.tool === edit.row.tool);
       if (!row) continue;
-      const original = edit.field === 'use' ? row.verdict !== 'block' : row.verdict === 'ask';
-      if (edit.checked !== original && !(edit.field === 'use' ? row.editable_use : row.editable_ask)) continue;
-      nextRules = setPermission(asModel(row), nextRules, edit.field, edit.checked).rules;
+      nextRules = applyThirdPartyMode(
+        asModel(row),
+        nextRules,
+        { editableUse: row.editable_use, editableAsk: row.editable_ask },
+        edit.mode,
+      ).rules;
     }
   }
   const rulesChanged = JSON.stringify(nextRules) !== JSON.stringify(actionRules ?? []);
@@ -219,15 +232,38 @@ export function ToolPermissionMatrix({
     });
   }, []);
 
+  const modeLabels = useMemo<Record<PermissionMode, string>>(
+    () => ({
+      allow: t('agents.perm.matrix.mode.allow'),
+      ask: t('agents.perm.matrix.mode.ask'),
+      block: t('agents.perm.matrix.mode.block'),
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [intl],
+  );
+
+  const patchBuiltinMode = useCallback(
+    (qualified: string, mode: PermissionMode) => {
+      if (mode === 'block') {
+        patch(qualified, { allowed: false });
+      } else if (mode === 'ask') {
+        patch(qualified, { allowed: true, approval: true });
+      } else {
+        patch(qualified, { allowed: true, approval: false });
+      }
+    },
+    [patch],
+  );
+
   const catLabel = (cat: string) => intl.formatMessage({ id: `agents.cap.toolCat.${cat}`, defaultMessage: cat });
 
-  const patchThird = (row: ThirdPartyPermissionRow, field: 'use' | 'ask', checked: boolean) => {
+  const patchThirdMode = (row: ThirdPartyPermissionRow, mode: PermissionMode) => {
     const base = thirdRowState(asModel(row), actionRules ?? []);
     setRuleEdits((prev) => {
-      const rest = prev.filter((edit) => 'server' in edit || edit.row.server !== row.server
-        || edit.row.tool !== row.tool || edit.field !== field);
-      return checked === (field === 'use' ? base.allowed : base.approval)
-        ? rest : [...rest, { row, field, checked }];
+      const rest = prev.filter(
+        (edit) => 'server' in edit || edit.row.server !== row.server || edit.row.tool !== row.tool,
+      );
+      return mode === base.decision ? rest : [...rest, { row, mode }];
     });
   };
   const thirdSummary = thirdChanges.reduce((counts, row) => {
@@ -291,10 +327,9 @@ export function ToolPermissionMatrix({
       </div>
 
       <div className="overflow-hidden rounded-lg border border-border">
-        <div className="grid grid-cols-[1fr_5.5rem_5.5rem] border-b border-border bg-muted/40 px-3 py-2 text-xs font-medium text-muted-foreground">
+        <div className="grid grid-cols-[1fr_auto] items-center gap-3 border-b border-border bg-muted/40 px-3 py-2 text-xs font-medium text-muted-foreground">
           <span>{t('agents.perm.matrix.col.tool')}</span>
-          <span className="text-center">{t('agents.perm.matrix.col.use')}</span>
-          <span className="text-center">{t('agents.perm.matrix.col.approval')}</span>
+          <span className="text-right">{t('agents.perm.matrix.col.policy')}</span>
         </div>
         {rows.length === 0 && (
           <p className="px-3 py-6 text-center text-xs text-muted-foreground">{t('agents.perm.matrix.empty')}</p>
@@ -313,7 +348,7 @@ export function ToolPermissionMatrix({
           };
           return (
             <div key={cat} className="border-b border-border last:border-b-0">
-              <div className="grid grid-cols-[1fr_5.5rem_5.5rem] items-center bg-muted/20 px-3 py-1.5">
+              <div className="grid grid-cols-[1fr_auto] items-center gap-3 bg-muted/20 px-3 py-1.5">
                 <button
                   type="button"
                   aria-expanded={open}
@@ -336,11 +371,11 @@ export function ToolPermissionMatrix({
                     || (cat === 'github' && lists.companyState?.github === false)) && (
                     <span className="text-muted-foreground">{t(third ? 'agents.perm.third.company_disabled' : 'agents.perm.third.company_unreadable')}</span>
                   )}
-                  <span className="font-normal text-muted-foreground">
+                  <span className="font-normal tabular-nums text-muted-foreground">
                     {t('agents.perm.matrix.group.count', { n: allowedCount, m: entries.length })}
                   </span>
                 </button>
-                <span className="flex justify-center">
+                <span className="flex justify-end">
                   {!readOnly && (
                     <Checkbox
                       checked={allOn}
@@ -351,63 +386,71 @@ export function ToolPermissionMatrix({
                     />
                   )}
                 </span>
-                <span />
               </div>
               {open &&
                 entries.map((tool, i) => {
                   const s = states[i];
                   const changed = changedKeys.has(tool.qualified);
-                  const useLocked = readOnly || (s.allowLocked && !s.allowed);
-                  const approvalOff = !s.allowed;
-                  const approvalDisabled = readOnly || approvalOff || (s.approvalLocked && s.approval);
+                  const mode: PermissionMode = !s.allowed ? 'block' : s.approval ? 'ask' : 'allow';
+                  const useLocked = s.allowLocked && !s.allowed;
+                  const approvalLocked = s.approvalLocked && s.approval;
+                  const showBashBoundary = tool.name === 'Bash' && s.allowed && !sandboxEnabled;
                   return (
                     <div
                       key={tool.qualified}
                       data-changed={changed || undefined}
                       className={cn(
-                        'grid grid-cols-[1fr_5.5rem_5.5rem] items-center border-t border-border/60 px-3 py-2',
+                        'border-t border-border/60 px-3 py-2',
                         changed && 'bg-primary/5',
                       )}
                     >
-                      <div className="min-w-0 pr-2">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate font-mono text-xs font-medium text-foreground">{tool.name}</span>
-                          {changed && (
-                            <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-xs">
-                              {t('agents.perm.matrix.changed')}
-                            </Badge>
-                          )}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1 pr-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate font-mono text-xs font-medium text-foreground">{tool.name}</span>
+                            {changed && (
+                              <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-xs">
+                                {t('agents.perm.matrix.changed')}
+                              </Badge>
+                            )}
+                          </div>
+                          <p className="truncate text-xs text-muted-foreground">{tool.description}</p>
                         </div>
-                        <p className="truncate text-xs text-muted-foreground">{tool.description}</p>
+                        <ThreeStateToggle
+                          value={mode}
+                          ariaLabel={t('agents.perm.matrix.aria.policy', { tool: tool.name })}
+                          labels={modeLabels}
+                          readOnly={readOnly}
+                          disabled={{
+                            allow: useLocked || approvalLocked,
+                            ask: useLocked,
+                            block: useLocked,
+                          }}
+                          titles={{
+                            allow: useLocked
+                              ? t('agents.perm.matrix.allowLocked')
+                              : approvalLocked
+                                ? t('agents.perm.matrix.approvalLocked')
+                                : undefined,
+                            ask: useLocked ? t('agents.perm.matrix.allowLocked') : undefined,
+                            block: useLocked ? t('agents.perm.matrix.allowLocked') : undefined,
+                          }}
+                          onChange={(nextMode) => patchBuiltinMode(tool.qualified, nextMode)}
+                        />
                       </div>
-                      <span
-                        className="flex justify-center"
-                        title={s.allowLocked && !s.allowed ? t('agents.perm.matrix.allowLocked') : undefined}
-                      >
-                        <Checkbox
-                          checked={s.allowed}
-                          disabled={useLocked}
-                          onCheckedChange={(v) => patch(tool.qualified, { allowed: Boolean(v) })}
-                          aria-label={t('agents.perm.matrix.aria.use', { tool: tool.name })}
-                        />
-                      </span>
-                      <span
-                        className="flex justify-center"
-                        title={
-                          approvalOff
-                            ? t('agents.perm.matrix.approvalDisabled')
-                            : s.approvalLocked && s.approval
-                              ? t('agents.perm.matrix.approvalLocked')
-                              : undefined
-                        }
-                      >
-                        <Checkbox
-                          checked={s.approval}
-                          disabled={approvalDisabled}
-                          onCheckedChange={(v) => patch(tool.qualified, { approval: Boolean(v) })}
-                          aria-label={t('agents.perm.matrix.aria.approval', { tool: tool.name })}
-                        />
-                      </span>
+                      {showBashBoundary && (
+                        <div
+                          role="note"
+                          data-testid="bash-boundary-warning"
+                          className="mt-2 flex items-start gap-2 rounded-md border border-status-ask-border bg-status-ask-bg px-2.5 py-2 text-xs text-status-ask-ink"
+                        >
+                          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                          <p className="min-w-0 leading-relaxed">
+                            <span className="font-semibold">{t('agents.perm.matrix.bashBoundary.title')}: </span>
+                            {t('agents.perm.matrix.bashBoundary.body')}
+                          </p>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -441,22 +484,58 @@ export function ToolPermissionMatrix({
                 <Button type="button" size="sm" variant="outline" disabled={!!companyReason || nextRules.some((r) => (r as ActionRule).tool === `mcp__${server}__*` && (r as ActionRule).verdict === 'block')} onClick={() => setRuleEdits((prev) => [...prev, { server }])}>{t('agents.perm.third.blockServer')}</Button>
               </div>
             </div>;
-            const base = thirdRowState(asModel(row), actionRules ?? []);
-            const state = thirdRowState(asModel(row), nextRules);
-            const useEditable = !companyReason && (state.allowed !== base.allowed
-              || (state.editableUse && row.editable_use));
-            const askEditable = !companyReason && state.allowed && (state.approval !== base.approval
-              || (state.editableAsk && row.editable_ask));
+            const model = asModel(row);
+            const baseRules = actionRules ?? [];
+            const base = thirdRowState(model, baseRules);
+            const state = thirdRowState(model, nextRules);
+            const flags = { editableUse: row.editable_use, editableAsk: row.editable_ask };
+            const canPick = (target: PermissionMode): boolean => {
+              if (readOnly || companyReason) return false;
+              if (target === base.decision) return true;
+              const probe = applyThirdPartyMode(model, baseRules, flags, target);
+              return !probe.locked && thirdRowState(model, probe.rules).decision === target;
+            };
+            const allowDisabled = !canPick('allow');
+            const askDisabled = !canPick('ask');
+            const blockDisabled = !canPick('block');
+            const anyLocked = allowDisabled || askDisabled || blockDisabled;
             const changed = base.decision !== state.decision;
             const reason = companyReason ?? (state.reason !== 'none' && state.reason !== 'default_ask' ? state.reason : row.reason);
-            return <div key={row.tool} data-changed={changed || undefined} className={cn('grid grid-cols-[1fr_5.5rem_5.5rem] items-center border-t border-border/60 px-3 py-2', changed && 'bg-primary/5')}>
-              <div className="min-w-0 pr-2">
-                <p className="break-all font-mono text-xs font-medium">{row.tool} {changed && <Badge variant="secondary">{t('agents.perm.matrix.changed')}</Badge>}</p>
+            const isDefaultAsk = !companyReason && (row.default_policy ?? 'ask_all') === 'ask_all';
+            const lockText = t(`agents.perm.third.${reason === 'none' || reason === 'default_ask' || reason === 'rule_tool_exact' ? 'locked' : reason}`);
+            return <div key={row.tool} data-changed={changed || undefined} className={cn('flex flex-wrap items-center justify-between gap-2 border-t border-border/60 px-3 py-2', changed && 'bg-primary/5')}>
+              <div className="min-w-0 flex-1 pr-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="break-all font-mono text-xs font-medium text-foreground">{row.tool}</span>
+                  {isDefaultAsk && (
+                    <span
+                      data-testid="third-party-default-ask-badge"
+                      className="rounded border border-status-ask-border bg-status-ask-bg px-1.5 py-0.5 text-xs font-medium text-status-ask-ink"
+                    >
+                      {t('agents.perm.third.defaultAskBadge')}
+                    </span>
+                  )}
+                  {changed && <Badge variant="secondary">{t('agents.perm.matrix.changed')}</Badge>}
+                </div>
                 <p className="text-xs text-muted-foreground">{row.description}</p>
-                {(!useEditable || (state.allowed && !askEditable)) && <p className="flex items-center gap-1 text-xs text-muted-foreground"><Lock className="size-3 shrink-0" />{t(`agents.perm.third.${reason === 'none' || reason === 'default_ask' || reason === 'rule_tool_exact' ? 'locked' : reason}`)}</p>}
+                {isDefaultAsk && row.upstream_read_only_claim && (
+                  <p className="text-xs text-status-ask-ink">{t('agents.perm.third.readOnlyStillAsks')}</p>
+                )}
+                {anyLocked && <p className="flex items-center gap-1 text-xs text-muted-foreground"><Lock className="size-3 shrink-0" />{lockText}</p>}
               </div>
-              <span className="flex justify-center"><Checkbox checked={state.allowed} disabled={!useEditable} aria-label={t('agents.perm.matrix.aria.use', { tool: `${server}.${row.tool}` })} onCheckedChange={(v) => patchThird(row, 'use', Boolean(v))} /></span>
-              <span className="flex justify-center"><Checkbox checked={state.approval} disabled={!askEditable} aria-label={t('agents.perm.matrix.aria.approval', { tool: `${server}.${row.tool}` })} onCheckedChange={(v) => patchThird(row, 'ask', Boolean(v))} /></span>
+              <ThreeStateToggle
+                value={state.decision}
+                ariaLabel={t('agents.perm.matrix.aria.policy', { tool: `${server}.${row.tool}` })}
+                labels={modeLabels}
+                readOnly={readOnly || Boolean(companyReason)}
+                disabled={{ allow: allowDisabled, ask: askDisabled, block: blockDisabled }}
+                titles={{
+                  allow: allowDisabled ? lockText : undefined,
+                  ask: askDisabled ? lockText : undefined,
+                  block: blockDisabled ? lockText : undefined,
+                }}
+                onChange={(nextMode) => patchThirdMode(row, nextMode)}
+              />
             </div>;
           })}
         </section>;

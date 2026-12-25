@@ -423,40 +423,46 @@
 }
 
 /* ==========================================================================
-   Base Typography, Focus Discipline & Utilities
+   Base Typography & Focus Discipline (Tailwind v4 @layer base)
+   --------------------------------------------------------------------------
+   Kept inside @layer base so Tailwind v4 @layer utilities (`outline-none`,
+   `focus-visible:outline-none`, `bg-*`, `text-*`, `tracking-*`) always take
+   precedence and never trigger double focus rings on MDS / Radix controls.
    ========================================================================== */
-html {
-  font-family: var(--font-sans);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  text-autospace: ideograph-alpha ideograph-numeric;
-}
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-autospace: ideograph-alpha ideograph-numeric;
+  }
 
-body {
-  background: var(--app-shell);
-  color: var(--ink);
-  font-size: var(--fs-body);
-  font-feature-settings: "tnum" 1;
-}
+  body {
+    background: var(--app-shell);
+    color: var(--ink);
+    font-size: var(--fs-body);
+    font-feature-settings: "tnum" 1;
+  }
 
-/* Desktop-pet overlay window: keep every ancestor transparent around the pet. */
-html:has(body.mascot-overlay-body),
-body.mascot-overlay-body,
-body.mascot-overlay-body #root {
-  background: transparent !important;
-}
+  /* Desktop-pet overlay window: keep every ancestor transparent around the pet. */
+  html:has(body.mascot-overlay-body),
+  body.mascot-overlay-body,
+  body.mascot-overlay-body #root {
+    background: transparent !important;
+  }
 
-h1, h2, h3 {
-  letter-spacing: -0.02em;
-}
+  h1, h2, h3 {
+    letter-spacing: -0.02em;
+  }
 
-:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
+  :focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
 
-::selection {
-  background: rgba(224, 165, 79, 0.35);
+  ::selection {
+    background: rgba(224, 165, 79, 0.35);
+  }
 }
 
 /* Global tabular numerals for cost, quota, token, digest & TTL columns */

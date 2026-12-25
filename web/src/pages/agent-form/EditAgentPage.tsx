@@ -1511,6 +1511,7 @@ function EditAgentPageContent() {
                   deniedTools={caps.denied_tools}
                   approvalRequiredTools={caps.approval_required_tools}
                   actionRules={caps.action_rules}
+                  sandboxEnabled={form.sandbox_enabled ?? false}
                   thirdPartyRefreshKey={thirdPartyRefreshKey}
                   isAdmin={isAdmin}
                   onApply={(next) => {
