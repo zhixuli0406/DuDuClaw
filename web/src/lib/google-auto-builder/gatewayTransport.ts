@@ -6,7 +6,8 @@
  * - `GET  /api/google/onboarding/inspect`
  * - `POST /api/google/onboarding/import-json` (`{ json_content, allow_installed }`)
  * - `POST /api/google/onboarding/update` (`OnboardingUpdatePatch`)
- * - `POST /api/google/onboarding/accounts/connect-start`
+ * - `POST /api/google/onboarding/connect-start` (Enterprise / Home OAuth)
+ * - `POST /api/google/onboarding/accounts/connect-start` (Personal multi-account OAuth)
  *
  * Security invariants:
  * - All responses returning client credential metadata are strictly masked
@@ -182,6 +183,7 @@ export class HttpRpcGatewayTransport implements GatewayTransport {
   private readonly apiRoot: string;
   private readonly bearerToken?: string;
   private readonly fetchImpl: typeof fetch;
+  private observedEdition?: 'personal' | 'enterprise';
 
   constructor(options: HttpRpcGatewayTransportOptions) {
     this.deploymentMode = options.deploymentMode;
@@ -253,6 +255,9 @@ export class HttpRpcGatewayTransport implements GatewayTransport {
 
   async inspectOnboardingState(): Promise<GatewayOnboardingInspection> {
     const inspected = await this.requestJson<Wp1OnboardingInspectWire>('GET', '/inspect');
+    if (inspected.edition === 'enterprise' || inspected.edition === 'personal') {
+      this.observedEdition = inspected.edition;
+    }
     const resolvedBase =
       inspected.redirect_uris?.base_url && !inspected.redirect_uris.public_url_error
         ? normalizeGatewayBaseUrl(inspected.redirect_uris.base_url)
@@ -343,6 +348,9 @@ export class HttpRpcGatewayTransport implements GatewayTransport {
 
   async checkOAuthConnectionStatus(expectedEmail?: string): Promise<GatewayConnectionStatus> {
     const inspected = await this.requestJson<Wp1OnboardingInspectWire>('GET', '/inspect');
+    if (inspected.edition === 'enterprise' || inspected.edition === 'personal') {
+      this.observedEdition = inspected.edition;
+    }
     const locked = isWp1RevokeLocked(inspected);
     const connectedAccounts = (inspected.connection_status?.connected_accounts ?? [])
       .filter((acc) => acc.status === 'connected')
@@ -373,15 +381,19 @@ export class HttpRpcGatewayTransport implements GatewayTransport {
     options: CreateConnectActionOptions,
   ): Promise<ConnectActionPayload> {
     const [homeRedirectUri] = buildRequiredRedirectUris(this.gatewayBaseUrl);
-    const started = await this.requestJson<Wp1ConnectStartWire>(
-      'POST',
-      '/accounts/connect-start',
-      {
-        acknowledge_google_data: true,
-        ...(options.loginHint ? { login_hint: options.loginHint } : {}),
-        make_default: options.accountPurpose === 'primary',
-      },
-    );
+    const useEnterpriseHomeRoute =
+      this.observedEdition === 'enterprise'
+      || (this.observedEdition === undefined && this.deploymentMode === 'remote_enterprise');
+    const started = useEnterpriseHomeRoute
+      ? await this.requestJson<Wp1ConnectStartWire>('POST', '/connect-start', {
+          acknowledge_google_data: true,
+          ...(options.loginHint ? { login_hint: options.loginHint } : {}),
+        })
+      : await this.requestJson<Wp1ConnectStartWire>('POST', '/accounts/connect-start', {
+          acknowledge_google_data: true,
+          ...(options.loginHint ? { login_hint: options.loginHint } : {}),
+          make_default: options.accountPurpose === 'primary',
+        });
     return {
       actionType: 'open_system_browser_oauth',
       authorizationUrl: started.authorization_url,

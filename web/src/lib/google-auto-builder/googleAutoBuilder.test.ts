@@ -1062,4 +1062,147 @@ describe('RM-247 WP3 Headed Google Auto-Builder & Zero-Exposure Adversarial Suit
     // Sanity check cleanup of temp file creation if unused
     await rm(tempDir.dirPath, { recursive: true, force: true });
   });
+
+  it('routes Enterprise REST createConnectAction to /connect-start without make_default and Personal to /accounts/connect-start', async () => {
+    const calls: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+    const fetchSpy = vi.fn<typeof fetch>(async (url, init) => {
+      const target = String(url);
+      const method = String(init?.method ?? 'GET');
+      const body =
+        method === 'POST' ? (JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>) : {};
+      calls.push({ url: target, method, body });
+
+      if (target.endsWith('/connect-start') && !target.endsWith('/accounts/connect-start')) {
+        return new Response(
+          JSON.stringify({
+            authorization_url:
+              'https://accounts.google.com/o/oauth2/v2/auth?state=ent-state&login_hint=admin%40corp.example.com',
+            auth_url:
+              'https://accounts.google.com/o/oauth2/v2/auth?state=ent-state&login_hint=admin%40corp.example.com',
+            state: 'ent-state',
+            redirect_uri: 'https://enterprise.example.com/gw/api/mcp/oauth/callback',
+            reusing_existing_app: true,
+            flow: 'home_oauth',
+            edition: 'enterprise',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (target.endsWith('/accounts/connect-start')) {
+        return new Response(
+          JSON.stringify({
+            authorization_url:
+              'https://accounts.google.com/o/oauth2/v2/auth?state=gpa_personal&login_hint=user%40gmail.com',
+            state: 'gpa_personal',
+            redirect_uri: 'http://127.0.0.1:18889/api/mcp/oauth/callback',
+            reusing_existing_app: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (target.endsWith('/inspect')) {
+        return new Response(
+          JSON.stringify({
+            edition: 'enterprise',
+            preflight: {
+              existing_app_usable: true,
+              existing_app_client_id: '123.apps.googleusercontent.com',
+              existing_app_secret_masked: '••••9999',
+              existing_app_redirect_uris_complete: true,
+              missing_required_redirect_uris: [],
+              missing_recommended_redirect_uris: [],
+              recommended_path: 'complete_connect',
+            },
+            client_status: {
+              configured: true,
+              has_secret: true,
+              client_id: '123.apps.googleusercontent.com',
+              client_secret_masked: '••••9999',
+            },
+            connection_status: {
+              connected: false,
+              home_needs_reconnect: false,
+              connected_accounts: [],
+              revoke_uncertain_locked: false,
+            },
+            redirect_uris: {
+              base_url: 'http://127.0.0.1:18889',
+              public_url_error: null,
+              all: [],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected URL: ${target}`);
+    });
+
+    // 1. Remote Enterprise REST transport calls POST /api/google/onboarding/connect-start without make_default.
+    const enterpriseTransport = new HttpRpcGatewayTransport({
+      deploymentMode: 'remote_enterprise',
+      gatewayBaseUrl: 'https://enterprise.example.com/gw/',
+      bearerToken: 'jwt-ent-token',
+      fetchImpl: fetchSpy,
+    });
+    const entAction = await enterpriseTransport.createConnectAction({
+      loginHint: 'admin@corp.example.com',
+      accountPurpose: 'primary',
+    });
+    expect(entAction.actionType).toBe('open_system_browser_oauth');
+    expect(entAction.authorizationUrl).toContain('state=ent-state');
+    expect(entAction.requiredRedirectUri).toBe(
+      'https://enterprise.example.com/gw/api/mcp/oauth/callback',
+    );
+    expect(calls[0]).toEqual({
+      url: 'https://enterprise.example.com/gw/api/google/onboarding/connect-start',
+      method: 'POST',
+      body: {
+        acknowledge_google_data: true,
+        login_hint: 'admin@corp.example.com',
+      },
+    });
+    expect('make_default' in calls[0].body).toBe(false);
+
+    // 2. Local transport that observes edition=enterprise via /inspect also uses /connect-start without make_default.
+    const localEnterpriseTransport = new HttpRpcGatewayTransport({
+      deploymentMode: 'local',
+      gatewayBaseUrl: 'http://127.0.0.1:18889',
+      fetchImpl: fetchSpy,
+    });
+    await localEnterpriseTransport.inspectOnboardingState();
+    await localEnterpriseTransport.createConnectAction({
+      accountPurpose: 'primary',
+    });
+    const localEntConnectCall = calls[calls.length - 1];
+    expect(localEntConnectCall).toEqual({
+      url: 'http://127.0.0.1:18889/api/google/onboarding/connect-start',
+      method: 'POST',
+      body: {
+        acknowledge_google_data: true,
+      },
+    });
+    expect('make_default' in localEntConnectCall.body).toBe(false);
+
+    // 3. Local Personal REST transport continues calling /accounts/connect-start with make_default.
+    const personalTransport = new HttpRpcGatewayTransport({
+      deploymentMode: 'local',
+      gatewayBaseUrl: 'http://127.0.0.1:18889',
+      fetchImpl: fetchSpy,
+    });
+    const personalAction = await personalTransport.createConnectAction({
+      loginHint: 'user@gmail.com',
+      accountPurpose: 'additional',
+    });
+    expect(personalAction.authorizationUrl).toContain('state=gpa_personal');
+    const personalCall = calls[calls.length - 1];
+    expect(personalCall).toEqual({
+      url: 'http://127.0.0.1:18889/api/google/onboarding/accounts/connect-start',
+      method: 'POST',
+      body: {
+        acknowledge_google_data: true,
+        login_hint: 'user@gmail.com',
+        make_default: false,
+      },
+    });
+  });
 });

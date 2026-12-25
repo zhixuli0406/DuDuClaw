@@ -207,6 +207,7 @@ export interface RecoveryBlocker {
 export interface RecoveryHints {
   two_strike_handoff_recommended: boolean;
   handoff_target_mode: OnboardingTrack | null;
+  auto_handoff_triggered_at?: string | null;
   active_blockers: RecoveryBlocker[];
 }
 
