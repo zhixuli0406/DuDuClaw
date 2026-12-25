@@ -379,10 +379,52 @@ EXPECTED_IPC_INPUT_TOKEN_SETS: tuple[frozenset[str], ...] = (
 
 STRAY_SNAKE_IDENT_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")
 
+# Exact full-cell match for all 4 IPC input cells per locale (blocks unquoted single-word,
+# camelCase, and CJK-adjacent extra fields in addition to backtick-set diagnostics).
+EXPECTED_IPC_INPUT_CELLS: dict[str, tuple[str, str, str, str]] = {
+    "en": (
+        "Empty JSON object `{}` or `null` (`HeadedBrowserProbeRequest`)",
+        "`initial_url`, `isolation_domain`, `headless`, `enforce_dir_mode_0700`, `preferred_browser_family` (closed `BrowserFamily` enum)",
+        "`session_id` (`HeadedBrowserCdpEndpointRequest`)",
+        '`session_id`, optional `cleanup_mode`, optional `reason` (`HeadedBrowserCleanupRequest`; TypeScript standard caller always sends `cleanup_mode = "secure_wipe_and_remove"`)',
+    ),
+    "zh-TW": (
+        "\u7a7a JSON \u7269\u4ef6 `{}` \u6216 `null`\uff08`HeadedBrowserProbeRequest`\uff09",
+        "`initial_url`\u3001`isolation_domain`\u3001`headless`\u3001`enforce_dir_mode_0700`\u3001`preferred_browser_family`\uff08\u5c01\u9589 `BrowserFamily` \u679a\u8209\uff09",
+        "`session_id`\uff08`HeadedBrowserCdpEndpointRequest`\uff09",
+        '`session_id`\u3001\u9078\u586b `cleanup_mode`\u3001\u9078\u586b `reason`\uff08`HeadedBrowserCleanupRequest`\uff1bTS \u6a19\u6e96\u547c\u53eb\u56fa\u5b9a\u50b3\u5165 `cleanup_mode = "secure_wipe_and_remove"`\uff09',
+    ),
+    "ja-JP": (
+        "\u7a7a\u306e JSON \u30aa\u30d6\u30b8\u30a7\u30af\u30c8 `{}` \u307e\u305f\u306f `null`\uff08`HeadedBrowserProbeRequest`\uff09",
+        "`initial_url`\u3001`isolation_domain`\u3001`headless`\u3001`enforce_dir_mode_0700`\u3001`preferred_browser_family`\uff08\u9589\u3058\u305f `BrowserFamily` \u5217\u6319\u578b\uff09",
+        "`session_id`\uff08`HeadedBrowserCdpEndpointRequest`\uff09",
+        '`session_id`\u3001\u4efb\u610f\u306e `cleanup_mode`\u3001\u4efb\u610f\u306e `reason`\uff08`HeadedBrowserCleanupRequest`\u3002TS \u6a19\u6e96\u547c\u3073\u51fa\u3057\u306f\u5e38\u306b `cleanup_mode = "secure_wipe_and_remove"` \u3092\u9001\u4fe1\uff09',
+    ),
+}
+
+# Bounded full-clause CDP traversal rejection patterns (both parentheses included).
 CDP_REJECTS_DOTDOT_RE: dict[str, re.Pattern[str]] = {
-    "en": re.compile(r"rejects `\.\.`"),
-    "zh-TW": re.compile(r"\u62d2\u6536 `\.\.`"),
-    "ja-JP": re.compile(r"`\.\.` \u3092\u62d2\u5426"),
+    "en": re.compile(r"\(rejects `\.\.` traversal\)"),
+    "zh-TW": re.compile(r"\uff08\u62d2\u6536 `\.\.` \u8def\u5f91\u904d\u6b77\uff09"),
+    "ja-JP": re.compile(r"\uff08`\.\.` \u3092\u62d2\u5426\uff09"),
+}
+
+# Section 3.1 L77 separation of uncertain-revoke lock refusal vs post-validation encrypted save.
+REVOKE_LOCK_SEPARATION_RE: dict[str, re.Pattern[str]] = {
+    "en": re.compile(
+        r"rejects imports without writing credentials while an uncertain-revoke safety lock is active,\s*"
+        r"and encrypts the secret at rest only after all checks pass\."
+    ),
+    "zh-TW": re.compile(
+        r"\u64a4\u92b7\u72c0\u614b\u672a\u78ba\u5b9a\u4e14\u5b89\u5168\u9396\u751f\u6548\u6642\uff0c"
+        r"\u9598\u9053\u62d2\u7d55\u532f\u5165\uff0c\u4e0d\u5beb\u5165\u6191\u8b49\uff1b"
+        r"\u901a\u904e\u6aa2\u67e5\u5f8c\u624d\u52a0\u5bc6\u4fdd\u5b58\u3002"
+    ),
+    "ja-JP": re.compile(
+        r"\u5931\u52b9\u72b6\u614b\u304c\u672a\u78ba\u5b9a\u3067\u30ed\u30c3\u30af\u4e2d\u306e\u5834\u5408\u306f\u3001"
+        r"\u53d6\u308a\u8fbc\u307f\u3092\u62d2\u5426\u3057\u3001\u8a8d\u8a3c\u60c5\u5831\u3092\u4fdd\u5b58\u3057\u307e\u305b\u3093\u3002"
+        r"\u691c\u8a3c\u306b\u5408\u683c\u3057\u305f\u5834\u5408\u306e\u307f\u6697\u53f7\u5316\u3057\u3066\u4fdd\u5b58\u3057\u307e\u3059\u3002"
+    ),
 }
 
 EXPECTED_RBAC_ROLE_LABELS: dict[str, tuple[str, str, str, str]] = {
@@ -408,16 +450,19 @@ EXPECTED_RBAC_ROLE_LABELS: dict[str, tuple[str, str, str, str]] = {
 
 ADMIN_WRITE_BLOCKED_RE: dict[str, re.Pattern[str]] = {
     "en": re.compile(
+        r";\s*`google\.personal_accounts\.list` returns an enterprise view,\s*"
         r"while write branches \(`connect_start`, `set_default`, `bind_agent`, `remove`\) "
-        r"are blocked by `!is_personal` \(`personal_edition_only`\)"
+        r"are blocked by `!is_personal` \(`personal_edition_only`\)$"
     ),
     "zh-TW": re.compile(
+        r"\uff1b`google\.personal_accounts\.list` \u56de\u50b3\u4f01\u696d\u6aa2\u8996\uff0c"
         r"\u800c\u5beb\u5165\u5206\u652f\uff08`connect_start`\u3001`set_default`\u3001`bind_agent`\u3001`remove`\uff09"
-        r"\u7531 `!is_personal` \u5c01\u9396\uff08`personal_edition_only`\uff09"
+        r"\u7531 `!is_personal` \u5c01\u9396\uff08`personal_edition_only`\uff09$"
     ),
     "ja-JP": re.compile(
+        r"\uff1b`google\.personal_accounts\.list` \u306f\u30a8\u30f3\u30bf\u30fc\u30d7\u30e9\u30a4\u30ba\u30d3\u30e5\u30fc\u3092\u8fd4\u3057\u3001"
         r"\u66f8\u304d\u8fbc\u307f\u5206\u5c90\uff08`connect_start`\u30fb`set_default`\u30fb`bind_agent`\u30fb`remove`\uff09"
-        r"\u306f `!is_personal`\uff08`personal_edition_only`\uff09\u3067\u62d2\u5426"
+        r"\u306f `!is_personal`\uff08`personal_edition_only`\uff09\u3067\u62d2\u5426$"
     ),
 }
 
@@ -1285,6 +1330,12 @@ def _validate_ipc_table(lang: str, table: list[list[str]], errors: list[str]) ->
             errors.append(
                 f"{lang}: IPC row {row_idx} ({cmd_name}) input cell contains unexpected unquoted field(s): {stray_idents}"
             )
+        # Full-cell exact match prevents unquoted single-word, camelCase, or CJK-adjacent extra inputs.
+        expected_full_cell = EXPECTED_IPC_INPUT_CELLS[lang][row_idx - 1]
+        if inp_cell != expected_full_cell:
+            errors.append(
+                f"{lang}: IPC row {row_idx} ({cmd_name}) input cell fullmatch failed: expected {expected_full_cell!r}, got {inp_cell!r}"
+            )
         if not MAIN_WINDOW_ONLY_ROW_RE[lang].search(table[row_idx][2]):
             errors.append(
                 f"{lang}: IPC row {row_idx} ({cmd_name}) must enforce main-window-only ACL excluding mascot"
@@ -1443,6 +1494,10 @@ def validate_section_invariants(
     sec31_text = "\n".join(sec31_lines)
     if not any(ZERO_EXPOSURE_PROHIBITION_RE[lang].search(line) for line in sec31_lines):
         errors.append(f"{lang}: section 3.1 missing full Zero-Exposure non-exposure bullet with complete secret list")
+    if not any(REVOKE_LOCK_SEPARATION_RE[lang].search(line) for line in sec31_lines):
+        errors.append(
+            f"{lang}: section 3.1 must clearly separate uncertain-revoke lock refusal from post-validation encrypted save"
+        )
     for tok in (
         "`google.client.import_json`",
         "`POST /api/google/onboarding/import-json`",

@@ -602,6 +602,101 @@ class TestGoogleAutoSetupDocsContract(unittest.TestCase):
         errors2 = mod.check_docs(doc_overrides=mutated_l107)
         self.assertTrue(any("LaunchHeadedBrowser --> Failed label" in e for e in errors2), errors2)
 
+    def test_37_ipc_launch_input_unquoted_single_word_camel_and_cjk_adjacent_rejected(self) -> None:
+        # P1-6: unquoted single word ', executable' and camelCase ', browserExecutable' must fail full-cell match.
+        mutated_word = dict(self.base_docs)
+        mutated_word["en"] = mutated_word["en"].replace(
+            "`preferred_browser_family` (closed `BrowserFamily` enum)",
+            "`preferred_browser_family` (closed `BrowserFamily` enum), executable",
+            1,
+        )
+        errors1 = mod.check_docs(doc_overrides=mutated_word)
+        self.assertTrue(any("IPC row 2 (google_headed_browser_launch) input cell fullmatch failed" in e for e in errors1), errors1)
+
+        mutated_camel = dict(self.base_docs)
+        mutated_camel["en"] = mutated_camel["en"].replace(
+            "`preferred_browser_family` (closed `BrowserFamily` enum)",
+            "`preferred_browser_family` (closed `BrowserFamily` enum), browserExecutable",
+            1,
+        )
+        errors2 = mod.check_docs(doc_overrides=mutated_camel)
+        self.assertTrue(any("IPC row 2 (google_headed_browser_launch) input cell fullmatch failed" in e for e in errors2), errors2)
+
+        # P1-6: CJK-adjacent unquoted field in zh-TW launch input cell must fail full-cell match.
+        mutated_cjk = dict(self.base_docs)
+        mutated_cjk["zh-TW"] = mutated_cjk["zh-TW"].replace(
+            "`preferred_browser_family`\uff08\u5c01\u9589 `BrowserFamily` \u679a\u8209\uff09",
+            "`preferred_browser_family`\uff08\u5c01\u9589 `BrowserFamily` \u679a\u8209\uff09\u3001\u53e6\u5141\u8a31browser_executable",
+            1,
+        )
+        errors3 = mod.check_docs(doc_overrides=mutated_cjk)
+        self.assertTrue(any("IPC row 2 (google_headed_browser_launch) input cell fullmatch failed" in e for e in errors3), errors3)
+
+    def test_38_cdp_endpoint_zh_and_ja_negated_rejection_rejected(self) -> None:
+        # P1-6: zh-TW flipping reject to do-not-reject must fail bounded clause check.
+        mutated_zh = dict(self.base_docs)
+        mutated_zh["zh-TW"] = mutated_zh["zh-TW"].replace(
+            "\uff08\u62d2\u6536 `..` \u8def\u5f91\u904d\u6b77\uff09",
+            "\uff08\u4e0d\u62d2\u6536 `..` \u8def\u5f91\u904d\u6b77\uff09",
+            1,
+        )
+        errors1 = mod.check_docs(doc_overrides=mutated_zh)
+        self.assertTrue(any("must explicitly reject '..' path traversal" in e for e in errors1), errors1)
+
+        # P1-6: ja-JP flipping reject to do-not-reject must fail bounded clause check.
+        mutated_ja = dict(self.base_docs)
+        mutated_ja["ja-JP"] = mutated_ja["ja-JP"].replace(
+            "\uff08`..` \u3092\u62d2\u5426\uff09",
+            "\uff08`..` \u3092\u62d2\u5426\u3057\u306a\u3044\uff09",
+            1,
+        )
+        errors2 = mod.check_docs(doc_overrides=mutated_ja)
+        self.assertTrue(any("must explicitly reject '..' path traversal" in e for e in errors2), errors2)
+
+    def test_39_rbac_ja_admin_write_negated_denial_rejected(self) -> None:
+        # P1-6: ja-JP Enterprise Admin trailing denial flipped to do-not-deny must fail end-anchored match.
+        mutated_ja = dict(self.base_docs)
+        mutated_ja["ja-JP"] = mutated_ja["ja-JP"].replace(
+            "`!is_personal`\uff08`personal_edition_only`\uff09\u3067\u62d2\u5426 |",
+            "`!is_personal`\uff08`personal_edition_only`\uff09\u3067\u62d2\u5426\u3057\u306a\u3044 |",
+            1,
+        )
+        errors = mod.check_docs(doc_overrides=mutated_ja)
+        self.assertTrue(any("must explicitly block personal write branches via !is_personal" in e for e in errors), errors)
+
+    def test_40_revoke_lock_refusal_and_encrypted_save_separation_locked(self) -> None:
+        # P2: regressing L77 back to combined reject-and-save wording must fail across all 3 locales.
+        mutated_zh = dict(self.base_docs)
+        mutated_zh["zh-TW"] = mutated_zh["zh-TW"].replace(
+            "\u64a4\u92b7\u72c0\u614b\u672a\u78ba\u5b9a\u4e14\u5b89\u5168\u9396\u751f\u6548\u6642\uff0c"
+            "\u9598\u9053\u62d2\u7d55\u532f\u5165\uff0c\u4e0d\u5beb\u5165\u6191\u8b49\uff1b"
+            "\u901a\u904e\u6aa2\u67e5\u5f8c\u624d\u52a0\u5bc6\u4fdd\u5b58\u3002",
+            "\u65bc\u64a4\u92b7\u4e0d\u78ba\u5b9a\u5b89\u5168\u9396\u751f\u6548\u6642\u62d2\u6536\u4e26\u52a0\u5bc6\u4fdd\u5b58\u3002",
+            1,
+        )
+        errors_zh = mod.check_docs(doc_overrides=mutated_zh)
+        self.assertTrue(any("separate uncertain-revoke lock refusal" in e for e in errors_zh), errors_zh)
+
+        mutated_ja = dict(self.base_docs)
+        mutated_ja["ja-JP"] = mutated_ja["ja-JP"].replace(
+            "\u5931\u52b9\u72b6\u614b\u304c\u672a\u78ba\u5b9a\u3067\u30ed\u30c3\u30af\u4e2d\u306e\u5834\u5408\u306f\u3001"
+            "\u53d6\u308a\u8fbc\u307f\u3092\u62d2\u5426\u3057\u3001\u8a8d\u8a3c\u60c5\u5831\u3092\u4fdd\u5b58\u3057\u307e\u305b\u3093\u3002"
+            "\u691c\u8a3c\u306b\u5408\u683c\u3057\u305f\u5834\u5408\u306e\u307f\u6697\u53f7\u5316\u3057\u3066\u4fdd\u5b58\u3057\u307e\u3059\u3002",
+            "\u5931\u52b9\u672a\u78ba\u5b9a\u30ed\u30c3\u30af\u4e2d\u306f\u62d2\u5426\u3057\u305f\u3046\u3048\u3067\u6697\u53f7\u5316\u4fdd\u5b58\u3057\u307e\u3059\u3002",
+            1,
+        )
+        errors_ja = mod.check_docs(doc_overrides=mutated_ja)
+        self.assertTrue(any("separate uncertain-revoke lock refusal" in e for e in errors_ja), errors_ja)
+
+        mutated_en = dict(self.base_docs)
+        mutated_en["en"] = mutated_en["en"].replace(
+            "rejects imports without writing credentials while an uncertain-revoke safety lock is active, and encrypts the secret at rest only after all checks pass.",
+            "blocks imports while an uncertain-revoke safety lock is active, and encrypts the secret at rest.",
+            1,
+        )
+        errors_en = mod.check_docs(doc_overrides=mutated_en)
+        self.assertTrue(any("separate uncertain-revoke lock refusal" in e for e in errors_en), errors_en)
+
 
 if __name__ == "__main__":
     unittest.main()
