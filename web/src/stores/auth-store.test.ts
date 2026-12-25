@@ -5,6 +5,7 @@ import {
   isRetryableAuthError,
   ApiError,
   resetLocalSessionProbe,
+  parseApiRefreshParts,
 } from './auth-store';
 
 const STORAGE_KEY_REFRESH = 'duduclaw-refresh-token';
@@ -454,4 +455,86 @@ it('retains users.me org headcount and clears missing or malformed values', () =
     useAuthStore.getState().setUser(user, [], { org_people_count });
     expect(useAuthStore.getState().orgPeopleCount).toBeNull();
   }
+});
+
+describe('RM-255 sliding refresh rotation and logout', () => {
+  const RT0 = `ddc_rt_11111111-1111-4111-8111-111111111111.0.${'a'.repeat(64)}`;
+  const RT1 = `ddc_rt_11111111-1111-4111-8111-111111111111.1.${'b'.repeat(64)}`;
+
+  it('parses opaque ddc_rt_ family and generation and rejects malformed inputs', () => {
+    expect(parseApiRefreshParts(RT0)).toEqual({
+      familyId: '11111111-1111-4111-8111-111111111111',
+      generation: 0,
+    });
+    expect(parseApiRefreshParts('eyJhbGciOiJIUzI1NiJ9.payload.sig')).toBeNull();
+    expect(parseApiRefreshParts('ddc_rt_missing_dots')).toBeNull();
+    expect(parseApiRefreshParts('ddc_rt_id.-1.mac')).toBeNull();
+    expect(parseApiRefreshParts(null)).toBeNull();
+  });
+
+  it('persists rotated refresh_token on refresh() and sends web/1.90 client hint', async () => {
+    sessionStorage.setItem(STORAGE_KEY_REFRESH, RT0);
+    useAuthStore.setState({
+      refreshToken: RT0,
+      jwt: 'jwt-0',
+      isAuthenticated: true,
+      user: ME_OK.user as never,
+    });
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes('/api/refresh')) {
+        return res(200, { access_token: 'jwt-1', refresh_token: RT1 });
+      }
+      return res(200, ME_OK);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await useAuthStore.getState().refresh();
+
+    expect(useAuthStore.getState().jwt).toBe('jwt-1');
+    expect(useAuthStore.getState().refreshToken).toBe(RT1);
+    expect(sessionStorage.getItem(STORAGE_KEY_REFRESH)).toBe(RT1);
+    const refreshCall = fetchMock.mock.calls.find((c) => String(c[0]).includes('/api/refresh'));
+    expect(refreshCall).toBeDefined();
+    const headers = (refreshCall?.[1] as RequestInit | undefined)?.headers as Record<string, string>;
+    expect(headers['X-DuDuClaw-Client']).toBe('web/1.90');
+  });
+
+  it('persists rotated refresh_token during loadFromStorage()', async () => {
+    sessionStorage.setItem(STORAGE_KEY_REFRESH, RT0);
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes('/api/refresh')) {
+        return res(200, { access_token: 'jwt-1', refresh_token: RT1 });
+      }
+      return res(200, ME_OK);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const ok = await useAuthStore.getState().loadFromStorage();
+
+    expect(ok).toBe(true);
+    expect(useAuthStore.getState().refreshToken).toBe(RT1);
+    expect(sessionStorage.getItem(STORAGE_KEY_REFRESH)).toBe(RT1);
+  });
+
+  it('calls POST /api/logout on non-cookie logout and clears storage', async () => {
+    sessionStorage.setItem(STORAGE_KEY_REFRESH, RT0);
+    useAuthStore.setState({
+      refreshToken: RT0,
+      jwt: 'jwt-0',
+      isAuthenticated: true,
+      user: ME_OK.user as never,
+    });
+    const fetchMock = vi.fn(async () => res(200, { revoked: true }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await useAuthStore.getState().logout();
+
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(sessionStorage.getItem(STORAGE_KEY_REFRESH)).toBeNull();
+    const logoutCall = fetchMock.mock.calls.find((c) => String(c[0]).includes('/api/logout'));
+    expect(logoutCall).toBeDefined();
+    const init = logoutCall?.[1] as RequestInit | undefined;
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual({ refresh_token: RT0 });
+  });
 });

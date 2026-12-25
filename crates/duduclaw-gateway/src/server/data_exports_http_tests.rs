@@ -94,8 +94,8 @@ skill_security_scan = true
         )
         .unwrap();
     let jwt_config = Arc::new(JwtConfig::new(b"export-browser-isolated-test-secret-32-bytes"));
-    let admin_token = jwt_config.issue_access_token(&admin, &[]).unwrap();
-    let second_token = jwt_config.issue_access_token(&second, &[]).unwrap();
+    let admin_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &admin, &[]);
+    let second_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &second, &[]);
 
     let tasks = Arc::new(crate::task_store::TaskStore::open(&home).unwrap());
     for (id, title, stamp) in [
@@ -277,7 +277,7 @@ async fn file_http_unbinding_revokes_header_and_query_tokens_immediately() {
     ).unwrap();
     let bindings: Vec<_> = fixture.state.user_db.get_user_agents(&employee.id).unwrap()
         .into_iter().map(|binding| (binding.agent_name, binding.access_level)).collect();
-    let token = fixture.state.jwt_config.issue_access_token(&employee, &bindings).unwrap();
+    let token = crate::auth_config::issue_test_access_token(&fixture.state.user_db, &fixture.state.jwt_config, &employee, &bindings);
     let router = Router::new()
         .route("/api/files", get(handle_files_list))
         .route("/api/files/download", get(handle_files_download))

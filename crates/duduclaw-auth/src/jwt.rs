@@ -152,13 +152,10 @@ impl JwtConfig {
         self.issue_access_token_in_session(user, agent_access, Some(&uuid::Uuid::new_v4().to_string()))
     }
 
-    /// Issue a new token pair for one login. A different login always gets
-    /// a different identity, even for the same person.
-    ///
-    /// Deprecated in RM-255 WP1: callers must migrate to stateful
-    /// `duduclaw_auth::api_refresh` single-transaction issuance; WP2 restricts
-    /// this helper to `#[cfg(test)]`.
-    #[deprecated(note = "RM-255: use api_refresh single-tx issuance; restricted to #[cfg(test)] in WP2")]
+    /// Issue a new token pair for one login. Restricted to unit tests in
+    /// `duduclaw-auth` (RM-255 P1-3); production code must use stateful
+    /// `duduclaw_auth::api_refresh` single-transaction issuance.
+    #[cfg(test)]
     pub fn issue_session_tokens(
         &self,
         user: &User,
@@ -242,15 +239,14 @@ impl JwtConfig {
             .map_err(|e| format!("JWT encode error: {e}"))
     }
 
-    /// Issue a refresh token (minimal claims).
-    ///
-    /// Deprecated in RM-255 WP1: callers must use stateful `api_refresh`; WP2
-    /// restricts this helper to `#[cfg(test)]`.
-    #[deprecated(note = "RM-255: use api_refresh single-tx issuance; restricted to #[cfg(test)] in WP2")]
+    /// Issue a refresh token (minimal claims). Restricted to unit tests in
+    /// `duduclaw-auth` (RM-255 P1-3).
+    #[cfg(test)]
     pub fn issue_refresh_token(&self, user_id: &str) -> Result<String, String> {
         self.issue_refresh_token_in_session(user_id, Some(&uuid::Uuid::new_v4().to_string()), 0)
     }
 
+    #[cfg(test)]
     fn issue_refresh_token_in_session(&self, user_id: &str, session: Option<&str>, credential_epoch: u64) -> Result<String, String> {
         let now = chrono::Utc::now().timestamp() as u64;
         let claims = Claims {

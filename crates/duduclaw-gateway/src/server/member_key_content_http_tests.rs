@@ -22,7 +22,7 @@ async fn member_key_http_content_scope_and_task_bindings_are_live() {
     let unchecked = db.member_key_create(&member.id, "unchecked", 1, member.credential_epoch, false, &[]).unwrap();
     let checked = db.member_key_create(&member.id, "checked", 1, member.credential_epoch, true, &[]).unwrap();
     let jwt_config = Arc::new(JwtConfig::new(b"member-content-http-secret-at-least-32-bytes"));
-    let browser = jwt_config.issue_access_token(&member, &[]).unwrap();
+    let browser = crate::auth_config::issue_test_access_token(&db, &jwt_config, &member, &[]);
     let handler = MethodHandler::new(home.clone()).await;
     handler.set_user_db(db.clone(), jwt_config.clone()).await;
     let store = handler.workflow_store().await.unwrap();

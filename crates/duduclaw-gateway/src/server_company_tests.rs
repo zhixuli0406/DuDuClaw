@@ -26,8 +26,8 @@ impl Fixture {
         let admin = user_db.create_user("admin@example.test", "Admin", "test-password", UserRole::Admin).unwrap();
         let employee = user_db.create_user("employee@example.test", "Employee", "test-password", UserRole::Employee).unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"company-api-test-secret-32-bytes!!!!"));
-        let token = jwt_config.issue_access_token(&admin, &[]).unwrap();
-        let employee_token = jwt_config.issue_access_token(&employee, &[]).unwrap();
+        let token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &admin, &[]);
+        let employee_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &employee, &[]);
         let (tx, _) = broadcast::channel(4);
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
@@ -70,7 +70,7 @@ fn unpolled_body() -> Body {
 #[tokio::test]
 async fn company_upload_authentication_and_live_admin_precede_body_poll() {
     let fixture = Fixture::new().await;
-    let refresh = fixture.state.jwt_config.issue_refresh_token(&fixture.admin.id).unwrap();
+    let refresh = crate::auth_config::issue_test_api_session(&fixture.state.user_db, &fixture.state.jwt_config, &fixture.admin, &[]).unwrap().refresh_token;
     for token in [None, Some("invalid-jwt"), Some(refresh.as_str())] {
         let mut request = fixture.request(token, "image/png", unpolled_body());
         // Neither cookies nor query credentials authorize uploads. Oversize

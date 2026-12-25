@@ -151,7 +151,41 @@ interface AuthStore {
 const STORAGE_KEY_REFRESH = 'duduclaw-refresh-token';
 const REMEMBER_MARKER = 'duduclaw-remembered';
 const COOKIE_SESSION = 'cookie';
+const API_REFRESH_CHANNEL_NAME = 'duduclaw-api-refresh';
 let pendingRemember: boolean | null = null;
+
+interface ApiRefreshParts {
+  familyId: string;
+  generation: number;
+}
+
+type ApiRefreshBroadcast =
+  | {
+      type: 'rotated';
+      familyId: string;
+      generation: number;
+      accessToken: string;
+      refreshToken: string;
+    }
+  | {
+      type: 'logout';
+      familyId: string;
+    };
+
+/** Parse the non-secret public family id and generation counter from a v1.90
+ *  opaque refresh token (`ddc_rt_<uuid>.<generation>.<64-hex-mac>`). */
+export function parseApiRefreshParts(token: string | null): ApiRefreshParts | null {
+  if (!token || !token.startsWith('ddc_rt_')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const familyId = parts[0].slice('ddc_rt_'.length);
+  if (!familyId) return null;
+  const generation = Number(parts[1]);
+  if (!Number.isInteger(generation) || generation < 0 || String(generation) !== parts[1]) {
+    return null;
+  }
+  return { familyId, generation };
+}
 
 // Serialize locally even when Web Locks are unavailable. Web Locks also protect
 // cross-tab rotation, including response-cookie updates before the next request.
@@ -167,6 +201,33 @@ function cookieOperation<T>(run: () => Promise<T>): Promise<T> {
   }).finally(() => { cookieOperationsPending--; });
   cookieQueue = result.catch(() => undefined);
   return result;
+}
+
+// Serialize non-cookie API refresh rotation across duplicated tabs sharing the
+// same cloned sessionStorage family, falling back to a local promise queue
+// when Web Locks are unavailable.
+let apiRefreshQueue: Promise<unknown> = Promise.resolve();
+function apiRefreshOperation<T>(familyId: string, run: () => Promise<T>): Promise<T> {
+  const lockName = `duduclaw-api-refresh:${familyId}`;
+  const result = apiRefreshQueue.then<T>(async () => {
+    if (typeof navigator !== 'undefined' && navigator.locks) {
+      return await navigator.locks.request(lockName, run);
+    }
+    return await run();
+  });
+  apiRefreshQueue = result.catch(() => undefined);
+  return result;
+}
+
+const apiRefreshChannel: BroadcastChannel | null =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(API_REFRESH_CHANNEL_NAME) : null;
+
+function broadcastApiRefresh(message: ApiRefreshBroadcast): void {
+  try {
+    apiRefreshChannel?.postMessage(message);
+  } catch {
+    /* Best-effort sibling-tab sync; server grace window remains the backstop. */
+  }
 }
 
 // Ordinary sessions retain the existing tab-scoped JWT. Remembered sessions
@@ -295,12 +356,16 @@ const RETRY_MAX_ATTEMPTS = 4;
 
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-export async function apiPost<T>(path: string, body: Record<string, unknown>): Promise<T> {
+export async function apiPost<T>(
+  path: string,
+  body: Record<string, unknown>,
+  extraHeaders?: Record<string, string>,
+): Promise<T> {
   const res = await fetch(dashboardEndpoint(path), {
     method: 'POST',
     credentials: 'same-origin',
     cache: 'no-store',
-    headers: { 'Content-Type': 'application/json', 'X-DuDuClaw-CSRF': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-DuDuClaw-CSRF': '1', ...extraHeaders },
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
@@ -546,11 +611,30 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   // R2 fix: disconnect WebSocket on logout (via client singleton, avoids circular dep)
   logout: async () => {
     if (signingOut && !get().isAuthenticated) return signingOut;
-    const remembered = (get().refreshToken ?? refreshTokenStorage.get()) === COOKIE_SESSION || cookieOperationsPending > 0;
-    pendingRemember = null;
-    if (remembered) void cookieOperation(() => apiPost('/api/session/logout', {})).catch(() => { /* Local logout remains immediate; retry on the next explicit sign-in. */ });
-    const attempt = get().authAttempt + 1;
+    const previousRefresh = get().refreshToken ?? refreshTokenStorage.get();
+    const remembered = previousRefresh === COOKIE_SESSION || cookieOperationsPending > 0;
     const previousJwt = get().jwt;
+    pendingRemember = null;
+    if (remembered) {
+      void cookieOperation(() => apiPost('/api/session/logout', {})).catch(() => {
+        /* Local logout remains immediate; retry on the next explicit sign-in. */
+      });
+    } else if (previousRefresh || previousJwt) {
+      const parsed = parseApiRefreshParts(previousRefresh);
+      if (parsed) broadcastApiRefresh({ type: 'logout', familyId: parsed.familyId });
+      if (typeof fetch === 'function') {
+        const headers: Record<string, string> = { 'X-DuDuClaw-Client': 'web/1.90' };
+        if (previousJwt) headers.Authorization = `Bearer ${previousJwt}`;
+        void apiPost(
+          '/api/logout',
+          previousRefresh ? { refresh_token: previousRefresh } : {},
+          headers,
+        ).catch(() => {
+          /* Best-effort server family revocation; local sign-out stays immediate. */
+        });
+      }
+    }
+    const attempt = get().authAttempt + 1;
     set({ authAttempt: attempt });
     stopRefreshTimer();
     client.disconnect();
@@ -591,19 +675,78 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     refreshPromise = (async () => {
       const refreshToken = get().refreshToken ?? refreshTokenStorage.get();
       const authAttempt = get().authAttempt;
-      // Remembered sessions share a local sentinel across accounts.
-      const stillCurrent = () => authAttempt === get().authAttempt
-        && refreshToken === (get().refreshToken ?? refreshTokenStorage.get());
+      const initialParts = parseApiRefreshParts(refreshToken);
+      // Remembered sessions share a local sentinel across accounts; rotating
+      // API families share a familyId across sibling tabs.
+      const stillCurrent = () => {
+        if (authAttempt !== get().authAttempt) return false;
+        const current = get().refreshToken ?? refreshTokenStorage.get();
+        if (current === refreshToken) return true;
+        if (!initialParts) return false;
+        return parseApiRefreshParts(current)?.familyId === initialParts.familyId;
+      };
       try {
         if (!refreshToken) {
           await get().logout();
           return;
         }
 
-        const data = refreshToken === COOKIE_SESSION
-          ? await cookieOperation(() => apiPost<SessionTokens>('/api/session/refresh', {}))
-          : await apiPost<SessionTokens>('/api/refresh', { refresh_token: refreshToken });
+        let activeRefresh = refreshToken;
+        let data: SessionTokens;
+        if (refreshToken === COOKIE_SESSION) {
+          data = await cookieOperation(() => apiPost<SessionTokens>('/api/session/refresh', {}));
+        } else {
+          const familyKey = initialParts?.familyId ?? 'legacy';
+          const outcome = await apiRefreshOperation(familyKey, async () => {
+            const latestRefresh = get().refreshToken ?? refreshTokenStorage.get();
+            const latestParts = parseApiRefreshParts(latestRefresh);
+            const currentJwt = get().jwt;
+            if (
+              initialParts
+              && latestParts
+              && latestParts.familyId === initialParts.familyId
+              && latestParts.generation > initialParts.generation
+              && latestRefresh
+              && currentJwt
+            ) {
+              // A sibling duplicated tab already rotated this family while we waited for the lock.
+              return {
+                adopted: true as const,
+                usedRefresh: latestRefresh,
+                tokens: { access_token: currentJwt, refresh_token: latestRefresh },
+              };
+            }
+            const tokenToUse = latestRefresh && latestRefresh !== COOKIE_SESSION
+              ? latestRefresh
+              : refreshToken;
+            const rotated = await apiPost<SessionTokens>(
+              '/api/refresh',
+              { refresh_token: tokenToUse },
+              { 'X-DuDuClaw-Client': 'web/1.90' },
+            );
+            return { adopted: false as const, usedRefresh: tokenToUse, tokens: rotated };
+          });
+          activeRefresh = outcome.usedRefresh;
+          data = outcome.tokens;
+        }
         if (!stillCurrent()) return;
+
+        const nextRefresh = refreshToken === COOKIE_SESSION
+          ? COOKIE_SESSION
+          : (data.refresh_token ?? activeRefresh);
+        if (refreshToken !== COOKIE_SESSION && nextRefresh !== activeRefresh) {
+          try { refreshTokenStorage.set(nextRefresh); } catch { /* ignore storage quota errors */ }
+          const nextParts = parseApiRefreshParts(nextRefresh);
+          if (nextParts) {
+            broadcastApiRefresh({
+              type: 'rotated',
+              familyId: nextParts.familyId,
+              generation: nextParts.generation,
+              accessToken: data.access_token,
+              refreshToken: nextRefresh,
+            });
+          }
+        }
 
         const me = await apiGet<AuthMe>(
           '/api/me',
@@ -625,6 +768,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         }
         set({
           jwt: data.access_token,
+          refreshToken: nextRefresh,
           ...grantState(me),
           user: me.user,
           bindings: me.bindings,
@@ -690,12 +834,64 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     // spike (429, tripped by opening many tabs) or a network blip doesn't wipe
     // the token and bounce a valid session to /login (#1). Only an explicit
     // 401/403 clears the token.
+    let activeRefresh = refreshToken;
     for (let attempt = 0; attempt < RETRY_MAX_ATTEMPTS; attempt++) {
       if (!restoring()) return get().isAuthenticated;
       try {
-        const data = refreshToken === COOKIE_SESSION
-          ? await cookieOperation(() => apiPost<SessionTokens>('/api/session/refresh', {}))
-          : await apiPost<SessionTokens>('/api/refresh', { refresh_token: refreshToken });
+        let data: SessionTokens;
+        if (activeRefresh === COOKIE_SESSION) {
+          data = await cookieOperation(() => apiPost<SessionTokens>('/api/session/refresh', {}));
+        } else {
+          const initialParts = parseApiRefreshParts(activeRefresh);
+          const familyKey = initialParts?.familyId ?? 'legacy';
+          const outcome = await apiRefreshOperation(familyKey, async () => {
+            const latestRefresh = get().refreshToken ?? refreshTokenStorage.get();
+            const latestParts = parseApiRefreshParts(latestRefresh);
+            const currentJwt = get().jwt;
+            if (
+              initialParts
+              && latestParts
+              && latestParts.familyId === initialParts.familyId
+              && latestParts.generation > initialParts.generation
+              && latestRefresh
+              && currentJwt
+            ) {
+              return {
+                usedRefresh: latestRefresh,
+                tokens: { access_token: currentJwt, refresh_token: latestRefresh },
+              };
+            }
+            const tokenToUse = latestRefresh && latestRefresh !== COOKIE_SESSION
+              ? latestRefresh
+              : activeRefresh;
+            const rotated = await apiPost<SessionTokens>(
+              '/api/refresh',
+              { refresh_token: tokenToUse },
+              { 'X-DuDuClaw-Client': 'web/1.90' },
+            );
+            return { usedRefresh: tokenToUse, tokens: rotated };
+          });
+          activeRefresh = outcome.usedRefresh;
+          data = outcome.tokens;
+        }
+
+        const nextRefresh = activeRefresh === COOKIE_SESSION
+          ? COOKIE_SESSION
+          : (data.refresh_token ?? activeRefresh);
+        if (activeRefresh !== COOKIE_SESSION && nextRefresh !== activeRefresh) {
+          activeRefresh = nextRefresh;
+          try { refreshTokenStorage.set(nextRefresh); } catch { /* ignore storage quota errors */ }
+          const nextParts = parseApiRefreshParts(nextRefresh);
+          if (nextParts) {
+            broadcastApiRefresh({
+              type: 'rotated',
+              familyId: nextParts.familyId,
+              generation: nextParts.generation,
+              accessToken: data.access_token,
+              refreshToken: nextRefresh,
+            });
+          }
+        }
 
         const me = await apiGet<AuthMe>(
           '/api/me',
@@ -714,7 +910,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           ...grantState(me),
           user: me.user,
           jwt: data.access_token,
-          refreshToken,
+          refreshToken: nextRefresh,
           isAuthenticated: true,
           initialized: true,
           pushRevocationPending: false,
@@ -802,6 +998,36 @@ answerPushOwnerQueries(() => {
   const { jwt, initialized } = useAuthStore.getState();
   return { owner: pushOwner(jwt), initialized };
 });
+
+if (apiRefreshChannel) {
+  apiRefreshChannel.onmessage = (event: MessageEvent<ApiRefreshBroadcast>) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== 'object') return;
+    const state = useAuthStore.getState();
+    const currentRefresh = state.refreshToken ?? refreshTokenStorage.get();
+    const currentParts = parseApiRefreshParts(currentRefresh);
+    if (!currentParts || currentParts.familyId !== msg.familyId) return;
+    if (msg.type === 'rotated') {
+      if (msg.generation > currentParts.generation && msg.refreshToken && msg.accessToken) {
+        try { refreshTokenStorage.set(msg.refreshToken); } catch { /* ignore storage quota errors */ }
+        useAuthStore.setState({ jwt: msg.accessToken, refreshToken: msg.refreshToken });
+      }
+    } else if (msg.type === 'logout') {
+      stopRefreshTimer();
+      client.disconnect();
+      refreshTokenStorage.clear();
+      useAuthStore.setState({
+        ...grantState(),
+        user: null,
+        jwt: null,
+        refreshToken: null,
+        isAuthenticated: false,
+        initialized: true,
+        bindings: [],
+      });
+    }
+  };
+}
 
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {

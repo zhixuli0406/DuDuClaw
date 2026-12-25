@@ -461,16 +461,42 @@ async fn complete_inner(state: &Arc<AppState>, addr: SocketAddr, headers: &Heade
         return response;
     }
     let policy_exempt = state.handler.resolve_edition_profile().await.is_personal();
-    let (access_token, refresh_token) = match state.user_db.mfa_issue_if_unenrolled(
-        &user.id, user.credential_epoch, policy_exempt,
-        |current, access| state.jwt_config.issue_session_tokens(current, access)) {
+    let now = chrono::Utc::now().timestamp();
+    let policy = crate::auth_config::load_from_home(&state.home_dir);
+    let label = crate::auth_config::user_agent_label(headers);
+    let ip_str = crate::auth_config::trusted_client_ip(addr, headers).to_string();
+    let tokens = match state.user_db.api_session_issue_if_unenrolled(
+        &user.id,
+        user.credential_epoch,
+        policy_exempt,
+        duduclaw_auth::api_refresh::ApiSessionMeta {
+            label: &label,
+            ip: Some(&ip_str),
+            now,
+        },
+        &policy,
+        |current, access, sid| {
+            crate::auth_config::issue_access_with_policy(
+                &state.jwt_config,
+                &policy,
+                current,
+                access,
+                sid,
+                now,
+                None,
+            )
+        },
+    ) {
         Ok(tokens) => tokens,
         Err(_) => return server_mfa::require_after_first_factor(state, &user, FirstFactor::GoogleOidc).await,
     };
     let _ = state.user_db.update_last_login(&user.id);
     let _ = state.user_db.log_action(Some(&user.id), "login", None,
         Some(r#"{"method":"google"}"#), Some(&addr.ip().to_string()));
-    Json(json!({"access_token":access_token,"refresh_token":refresh_token,"user":user})).into_response()
+    crate::auth_config::no_store_json(
+        StatusCode::OK,
+        crate::auth_config::session_payload(&tokens, &user),
+    )
 }
 
 #[cfg(test)]

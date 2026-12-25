@@ -93,7 +93,7 @@ impl Fixture {
         ctx.channel_settings.set("telegram", "global", "admin_users", r#"["42"]"#).await.unwrap();
         let admin = users.live_user_context(&user.id).unwrap().unwrap();
         let jwt = Arc::new(JwtConfig::new(b"all-entry-fixture-signing-secret"));
-        let token = jwt.issue_access_token(&user, &[]).unwrap();
+        let token = crate::auth_config::issue_test_access_token(&users, &jwt, &user, &[]);
         let handler = crate::handlers::MethodHandler::new(home.path().to_path_buf()).await;
         let store = Arc::new(TaskStore::open(home.path()).unwrap());
         handler.set_task_store(store.clone()).await;

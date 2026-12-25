@@ -61,24 +61,47 @@ function resetConnections(reason = 'gateway identity changed') {
   rpcPending.clear();
 }
 
+let refreshInFlight = null;
+
+async function withRefreshLock(run) {
+  if (typeof navigator !== 'undefined' && navigator.locks) {
+    return navigator.locks.request('duduclaw-chrome-refresh', run);
+  }
+  return run();
+}
+
 async function tryRefreshToken() {
   if (!REFRESH) return false;
-  try {
-    if (!(await isDuduClawGateway())) return false;
-    const res = await fetch(GW + '/api/refresh', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ refresh_token: REFRESH }),
-    });
-    if (!res.ok) return false;
-    const data = await res.json();
-    if (!data.access_token) return false;
-    TOKEN = data.access_token;
-    const patch = { accessToken: TOKEN };
-    if (data.refresh_token) { REFRESH = data.refresh_token; patch.refreshToken = REFRESH; }
-    await chrome.storage.local.set(patch);
-    return true;
-  } catch { return false; }
+  if (refreshInFlight) return refreshInFlight;
+  const expectedRefresh = REFRESH;
+  refreshInFlight = withRefreshLock(async () => {
+    try {
+      const latest = await chrome.storage.local.get(['gatewayUrl', 'accessToken', 'refreshToken']);
+      if (latest.refreshToken && latest.refreshToken !== expectedRefresh && latest.accessToken) {
+        TOKEN = latest.accessToken;
+        REFRESH = latest.refreshToken;
+        return true;
+      }
+      if (!(await isDuduClawGateway())) return false;
+      const res = await fetch(GW + '/api/refresh', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-duduclaw-client': 'chrome/1.90',
+        },
+        body: JSON.stringify({ refresh_token: REFRESH }),
+      });
+      if (!res.ok) return false;
+      const data = await res.json();
+      if (!data.access_token) return false;
+      TOKEN = data.access_token;
+      const patch = { accessToken: TOKEN };
+      if (data.refresh_token) { REFRESH = data.refresh_token; patch.refreshToken = REFRESH; }
+      await chrome.storage.local.set(patch);
+      return true;
+    } catch { return false; }
+  }).finally(() => { refreshInFlight = null; });
+  return refreshInFlight;
 }
 
 async function connectChat() {
@@ -284,11 +307,16 @@ chrome.storage.session.onChanged.addListener((ch) => { if (ch.pendingClip?.newVa
 
 chrome.storage.local.onChanged.addListener(async (ch) => {
   if (ch.accessToken || ch.gatewayUrl || ch.refreshToken) {
-    resetConnections('gateway credentials changed');
     const cfg = await chrome.storage.local.get(['gatewayUrl', 'accessToken', 'refreshToken']);
-    GW = cfg.gatewayUrl ? cfg.gatewayUrl.replace(/\/+$/, '') : null;
-    TOKEN = cfg.accessToken || null;
-    REFRESH = cfg.refreshToken || null;
+    const nextGw = cfg.gatewayUrl ? cfg.gatewayUrl.replace(/\/+$/, '') : null;
+    const nextToken = cfg.accessToken || null;
+    const nextRefresh = cfg.refreshToken || null;
+    // Skip resetting live sockets when this panel itself persisted the rotated tokens.
+    if (nextGw === GW && nextToken === TOKEN && nextRefresh === REFRESH) return;
+    resetConnections('gateway credentials changed');
+    GW = nextGw;
+    TOKEN = nextToken;
+    REFRESH = nextRefresh;
     $('banner').style.display = TOKEN && GW ? 'none' : 'block';
     if (TOKEN && GW) { connectChat(); loadApprovals(); }
   }

@@ -97,6 +97,48 @@ describe('<AccountTab> — WP-0 must-change-password recovery', () => {
     await waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(1));
     expect(screen.getByText('Set your password first')).toBeInTheDocument();
   });
+
+  it('applies replacement session tokens before forced reconnect on password change', async () => {
+    const order: string[] = [];
+    const replaceSpy = vi.fn(() => {
+      order.push('replace');
+      useAuthStore.setState({ jwt: 'jwt-replaced', refreshToken: 'ddc_rt_replaced' } as never);
+    });
+    const disconnectSpy = vi.fn(() => {
+      order.push('disconnect');
+    });
+    const connectSpy = vi.fn(async (getToken?: () => string | undefined) => {
+      order.push(`connect:${getToken ? getToken() : ''}`);
+      useConnectionStore.setState({ mustChangePassword: false } as never);
+    });
+    useAuthStore.setState({
+      isAuthenticated: true,
+      jwt: 'jwt-old',
+      refreshToken: 'ddc_rt_old',
+      replaceSessionTokens: replaceSpy,
+    } as never);
+    useConnectionStore.setState({
+      mustChangePassword: true,
+      connectWithAuth: connectSpy,
+      disconnect: disconnectSpy,
+    } as never);
+    vi.spyOn(api.users, 'changePassword').mockResolvedValue({
+      status: 'changed',
+      access_token: 'jwt-replaced',
+      refresh_token: 'ddc_rt_replaced',
+      session_id: 'fam-new',
+    });
+
+    const { container } = renderWithProviders(<AccountTab />);
+    await fillAndSubmit(container);
+
+    await waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(1));
+    expect(replaceSpy).toHaveBeenCalledWith(
+      { access_token: 'jwt-replaced', refresh_token: 'ddc_rt_replaced' },
+      'ddc_rt_old',
+    );
+    expect(order).toEqual(['replace', 'disconnect', 'connect:jwt-replaced']);
+  });
 });
 
 describe('<AccountTab> — email change', () => {

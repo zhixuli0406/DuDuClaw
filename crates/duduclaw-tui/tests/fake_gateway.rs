@@ -197,6 +197,12 @@ fn token(ttl: u64, refreshed: bool) -> String {
         )
     )
 }
+fn opaque_refresh_token(generation: usize) -> String {
+    format!(
+        "ddc_rt_22222222-2222-4222-8222-222222222222.{generation}.{}",
+        "d".repeat(64)
+    )
+}
 async fn local_session(State(f): State<Arc<Fixture>>, headers: HeaderMap) -> Json<Value> {
     assert_eq!(
         headers
@@ -205,7 +211,7 @@ async fn local_session(State(f): State<Arc<Fixture>>, headers: HeaderMap) -> Jso
         Some("1")
     );
     Json(
-        json!({"access_token":token(if f.short_token { 3 } else { 3600 },false),"refresh_token":token(7200,false),
+        json!({"access_token":token(if f.short_token { 3 } else { 3600 },false),"refresh_token":opaque_refresh_token(0),
         "user":{"id":"u1","email":"fixture@example.com","role":f.role(),"must_change_password":false}}),
     )
 }
@@ -213,16 +219,25 @@ async fn refresh(
     State(f): State<Arc<Fixture>>,
     Json(body): Json<Value>,
 ) -> axum::response::Response {
-    assert!(
-        body.get("refresh_token").and_then(Value::as_str).is_some(),
-        "refresh shape mismatch"
-    );
+    let presented = body
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .expect("refresh shape mismatch");
     assert_eq!(body.as_object().unwrap().len(), 1);
-    f.refreshes.fetch_add(1, Ordering::SeqCst);
+    let prev = f.refreshes.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(
+        presented,
+        opaque_refresh_token(prev),
+        "TUI must send the latest rotated opaque refresh token"
+    );
     if f.fail_refresh.load(Ordering::SeqCst) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"expired"}))).into_response();
     }
-    Json(json!({"access_token":token(3600,true)})).into_response()
+    Json(json!({
+        "access_token": token(3600, true),
+        "refresh_token": opaque_refresh_token(prev + 1),
+    }))
+    .into_response()
 }
 async fn upgrade(ws: WebSocketUpgrade, State(f): State<Arc<Fixture>>) -> axum::response::Response {
     if f.reject_upgrade.load(Ordering::SeqCst) {

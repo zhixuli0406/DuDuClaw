@@ -15,6 +15,7 @@ type GlobalSettings = {
   gatewayUrl?: string;
   email?: string;
   password?: string;
+  refreshToken?: string;
 };
 
 const NEW_GATEWAY = 'http://127.0.0.1:18889';
@@ -66,7 +67,18 @@ class Gateway {
   private accessToken: string | undefined;
   private refreshToken: string | undefined;
 
-  constructor(private settings: GlobalSettings) {}
+  constructor(private settings: GlobalSettings) {
+    this.refreshToken = settings.refreshToken || undefined;
+  }
+
+  private async persistRefreshToken(token: string | undefined): Promise<void> {
+    this.settings = { ...this.settings, refreshToken: token };
+    try {
+      await streamDeck.settings.setGlobalSettings(this.settings);
+    } catch {
+      /* Keep operating in-memory if Stream Deck settings persistence is temporarily unavailable. */
+    }
+  }
 
   private base(): string {
     if (!this.settings.gatewayUrl) {
@@ -80,7 +92,10 @@ class Gateway {
     if (!email || !password) throw new Error('未設定帳密（按鍵設定頁填 gateway/Email/密碼）');
     const res = await fetch(`${this.base()}/api/login`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        'x-duduclaw-client': 'streamdeck/1.90',
+      },
       body: JSON.stringify({ email, password }),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -91,6 +106,7 @@ class Gateway {
     if (!res.ok || !data.access_token) throw new Error(`登入失敗：${data.error ?? res.status}`);
     this.accessToken = data.access_token;
     this.refreshToken = data.refresh_token;
+    await this.persistRefreshToken(this.refreshToken);
   }
 
   private async refresh(): Promise<boolean> {
@@ -99,14 +115,26 @@ class Gateway {
       if (!(await isDuduClawGateway(this.base()))) return false;
       const res = await fetch(`${this.base()}/api/refresh`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          'x-duduclaw-client': 'streamdeck/1.90',
+        },
         body: JSON.stringify({ refresh_token: this.refreshToken }),
       });
-      if (!res.ok) return false;
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          this.refreshToken = undefined;
+          await this.persistRefreshToken(undefined);
+        }
+        return false;
+      }
       const data = (await res.json()) as { access_token?: string; refresh_token?: string };
       if (!data.access_token) return false;
       this.accessToken = data.access_token;
-      if (data.refresh_token) this.refreshToken = data.refresh_token;
+      if (data.refresh_token) {
+        this.refreshToken = data.refresh_token;
+        await this.persistRefreshToken(this.refreshToken);
+      }
       return true;
     } catch {
       return false;
@@ -119,7 +147,10 @@ class Gateway {
       if (!(await isDuduClawGateway(this.base()))) {
         throw new Error('拒絕傳送憑證：目標不是 DuDuClaw gateway');
       }
-      if (!this.accessToken) await this.login();
+      if (!this.accessToken) {
+        const refreshed = await this.refresh();
+        if (!refreshed) await this.login();
+      }
       const sock = new WebSocket(this.base().replace(/^http/, 'ws') + '/ws');
       this.ws = sock;
       // Replies are `{type:"res", id, ok, payload, error}` (see
@@ -169,6 +200,7 @@ class Gateway {
           this.ready = undefined;
           return this.connect();
         }
+        this.accessToken = undefined;
         throw e;
       }
     })();
@@ -194,9 +226,17 @@ class Gateway {
   }
 
   updateSettings(s: GlobalSettings): void {
+    const identityChanged =
+      s.gatewayUrl !== this.settings.gatewayUrl
+      || s.email !== this.settings.email
+      || s.password !== this.settings.password;
     this.settings = s;
+    if (!identityChanged) {
+      if (s.refreshToken) this.refreshToken = s.refreshToken;
+      return;
+    }
     this.accessToken = undefined;
-    this.refreshToken = undefined;
+    this.refreshToken = s.refreshToken || undefined;
     try {
       this.ws?.close();
     } catch {

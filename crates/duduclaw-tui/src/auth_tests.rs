@@ -228,6 +228,73 @@ async fn refresh_keeps_refresh_token_and_failure_requires_login() {
     assert_eq!(session.refresh_in(Duration::ZERO), Duration::ZERO);
     assert!(s.0.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn tui_login_accepts_opaque_ddc_rt_and_refresh_rotates_token() {
+    let rt0 = format!(
+        "ddc_rt_11111111-1111-4111-8111-111111111111.0.{}",
+        "a".repeat(64)
+    );
+    let rt1 = format!(
+        "ddc_rt_11111111-1111-4111-8111-111111111111.1.{}",
+        "b".repeat(64)
+    );
+    let rt2 = format!(
+        "ddc_rt_11111111-1111-4111-8111-111111111111.2.{}",
+        "c".repeat(64)
+    );
+    let opaque_pair = json!({
+        "access_token": token("u1"),
+        "refresh_token": rt0,
+        "user": {
+            "id": "u1",
+            "email": "test@example.com",
+            "role": "employee",
+            "must_change_password": false
+        }
+    });
+    let (c, s) = client(
+        "https://example.com",
+        vec![
+            password(opaque_pair),
+            Step {
+                path: "/api/refresh",
+                body: Some(json!({"refresh_token": rt0})),
+                status: 200,
+                response: json!({"access_token": token("u1"), "refresh_token": rt1}),
+            },
+            Step {
+                path: "/api/refresh",
+                body: Some(json!({"refresh_token": rt1})),
+                status: 200,
+                response: json!({"access_token": token("u1"), "refresh_token": rt2}),
+            },
+        ],
+    );
+    let mut session = c
+        .login(LoginMode::Personal, &mut prompt(false))
+        .await
+        .unwrap();
+    assert_eq!(session.refresh_token.as_str(), rt0);
+    c.refresh(&mut session).await.unwrap();
+    assert_eq!(session.refresh_token.as_str(), rt1);
+    c.refresh(&mut session).await.unwrap();
+    assert_eq!(session.refresh_token.as_str(), rt2);
+    assert!(s.0.lock().unwrap().is_empty());
+
+    // Malformed opaque tokens (bad segments, whitespace, oversized) are rejected.
+    for bad in [
+        "ddc_rt_missing_dots".to_string(),
+        "ddc_rt_id.notnum.abc".to_string(),
+        "ddc_rt_id.0.has space".to_string(),
+        format!("ddc_rt_id.0.{}", "x".repeat(200)),
+    ] {
+        assert!(matches!(
+            validate_opaque_refresh_token(&bad),
+            Err(Error::Protocol)
+        ));
+    }
+}
 #[tokio::test]
 async fn local_errors_do_not_fall_back() {
     for status in [302, 429, 500] {

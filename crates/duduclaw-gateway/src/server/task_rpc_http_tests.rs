@@ -46,8 +46,8 @@ async fn fixture() -> Fixture {
         .bind_agent(&viewer.id, "a1", duduclaw_auth::models::AccessLevel::Viewer)
         .unwrap();
     let jwt_config = Arc::new(JwtConfig::new(b"task-rpc-http-isolated-test-secret-32b"));
-    let admin_token = jwt_config.issue_access_token(&admin, &[]).unwrap();
-    let viewer_token = jwt_config.issue_access_token(&viewer, &[]).unwrap();
+    let admin_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &admin, &[]);
+    let viewer_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &viewer, &[]);
     handler
         .set_user_db(user_db.clone(), jwt_config.clone())
         .await;

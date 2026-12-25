@@ -55,9 +55,14 @@ fn account(state: &AppState, headers: &HeaderMap) -> Result<(UserContext,String)
     let session = state.jwt_config.verify_access_token(token)?.jti.ok_or("請重新登入。")?;
     Ok((context,session))
 }
-fn issue(jwt: &JwtConfig, user: &duduclaw_auth::User, access: &[(String,duduclaw_auth::AccessLevel)], codes: Vec<String>) -> Result<Value,String> {
-    let (access_token,refresh_token)=jwt.issue_session_tokens(user,access)?;
-    Ok(json!({"user":user,"access_token":access_token,"refresh_token":refresh_token,"recovery_codes":codes}))
+fn passkey_session_payload(
+    tokens: &duduclaw_auth::api_refresh::ApiSessionTokens,
+    user: &duduclaw_auth::User,
+    codes: Vec<String>,
+) -> Value {
+    let mut payload = crate::auth_config::session_payload(tokens, user);
+    payload["recovery_codes"] = json!(codes);
+    payload
 }
 
 pub(super) async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> axum::response::Response {
@@ -140,19 +145,48 @@ pub(super) async fn register_finish(State(state): State<Arc<AppState>>, ConnectI
         match account(&state,&headers) { Ok(a)=>Some(a),Err(_)=>return denied() }
     } else { None };
     let work=state.clone();
+    let label = crate::auth_config::user_agent_label(&headers);
+    let ip_str = crate::auth_config::trusted_client_ip(addr, &headers).to_string();
     let result=tokio::task::spawn_blocking(move || -> Result<Value,String> {
         let now=chrono::Utc::now().timestamp();
         let user=work.user_db.mfa_enrollment_user(&body.enrollment_token,now)?;
         let session=if let Some((ctx,session))=account {
-            if ctx.user_id!=user { return Err("帳號不符。".into()); }
+            if ctx.user_id!=user { return Err("account mismatch".into()); }
             Some(session)
         } else {
             // Begin already proved the channel-first password. Auth checks the
             // server-held ceremony and requires a public (session-less) proof.
             None
         };
-        work.user_db.mfa_passkey_register_finish(&body.ceremony_id,&body.enrollment_token,session.as_deref(),&origin,body.credential,now,personal,
-            |user,access,codes|issue(&work.jwt_config,user,access,codes))
+        let policy = crate::auth_config::load_from_home(&work.home_dir);
+        let (tokens, codes) = work.user_db.mfa_passkey_register_finish_api(
+            &body.ceremony_id,
+            &body.enrollment_token,
+            session.as_deref(),
+            &origin,
+            body.credential,
+            now,
+            personal,
+            duduclaw_auth::api_refresh::ApiSessionMeta {
+                label: &label,
+                ip: Some(&ip_str),
+                now,
+            },
+            &policy,
+            |u, access, sid| {
+                crate::auth_config::issue_access_with_policy(
+                    &work.jwt_config,
+                    &policy,
+                    u,
+                    access,
+                    sid,
+                    now,
+                    None,
+                )
+            },
+        )?;
+        let updated = work.user_db.get_user(&user)?.ok_or("account not found")?;
+        Ok(passkey_session_payload(&tokens, &updated, codes))
     }).await;
     match result {
         Ok(Ok(value))=>{
@@ -182,8 +216,39 @@ pub(super) async fn login_finish(State(state): State<Arc<AppState>>, ConnectInfo
     let Ok(origin)=checked_origin(&state.home_dir,&headers) else { return denied(); };
     let personal=state.handler.resolve_edition_profile().await.is_personal();
     if crate::mfa::enforced(&state.home_dir,personal).is_err() { return denied(); }
-    let result=tokio::task::spawn_blocking(move || state.user_db.mfa_passkey_login_finish(&body.ceremony_id,&body.challenge_id,&origin,body.credential,chrono::Utc::now().timestamp(),
-        |user,access,codes|issue(&state.jwt_config,user,access,codes))).await;
+    let label = crate::auth_config::user_agent_label(&headers);
+    let ip_str = crate::auth_config::trusted_client_ip(addr, &headers).to_string();
+    let result=tokio::task::spawn_blocking(move || -> Result<Value,String> {
+        let now = chrono::Utc::now().timestamp();
+        let policy = crate::auth_config::load_from_home(&state.home_dir);
+        let tokens = state.user_db.mfa_passkey_login_finish_api(
+            &body.ceremony_id,
+            &body.challenge_id,
+            &origin,
+            body.credential,
+            now,
+            duduclaw_auth::api_refresh::ApiSessionMeta {
+                label: &label,
+                ip: Some(&ip_str),
+                now,
+            },
+            &policy,
+            |user, access, sid| {
+                crate::auth_config::issue_access_with_policy(
+                    &state.jwt_config,
+                    &policy,
+                    user,
+                    access,
+                    sid,
+                    now,
+                    None,
+                )
+            },
+        )?;
+        let claims = state.jwt_config.verify_access_token(&tokens.access_token)?;
+        let user = state.user_db.get_user(&claims.sub)?.ok_or("account not found")?;
+        Ok(passkey_session_payload(&tokens, &user, Vec::new()))
+    }).await;
     match result { Ok(Ok(value))=>{ reset_login_rate_limit(addr.ip(),"mfa-passkey"); response(value) }, _=>denied() }
 }
 #[derive(serde::Deserialize)]
@@ -196,12 +261,40 @@ pub(super) async fn delete(State(state): State<Arc<AppState>>, ConnectInfo(addr)
     let personal=state.handler.resolve_edition_profile().await.is_personal();
     if crate::mfa::enforced(&state.home_dir,personal).is_err() { return denied(); }
     let work=state.clone();
+    let label = crate::auth_config::user_agent_label(&headers);
+    let ip_str = crate::auth_config::trusted_client_ip(addr, &headers).to_string();
     let result=tokio::task::spawn_blocking(move || -> Result<Value,String> {
         let now=chrono::Utc::now().timestamp();
         let token=crate::google_signin::routes::me::challenge(&work.home_dir,&work.user_db,&ctx.user_id,&session,ctx.credential_epoch,
             body.password.as_deref().unwrap_or(""),now,true)?;
-        work.user_db.mfa_passkey_delete(&ctx.user_id,&body.id,&token,&session,now,personal,
-            |user,access,codes|issue(&work.jwt_config,user,access,codes))
+        let policy = crate::auth_config::load_from_home(&work.home_dir);
+        let tokens = work.user_db.mfa_passkey_delete_api(
+            &ctx.user_id,
+            &body.id,
+            &token,
+            &session,
+            now,
+            personal,
+            duduclaw_auth::api_refresh::ApiSessionMeta {
+                label: &label,
+                ip: Some(&ip_str),
+                now,
+            },
+            &policy,
+            |user, access, sid| {
+                crate::auth_config::issue_access_with_policy(
+                    &work.jwt_config,
+                    &policy,
+                    user,
+                    access,
+                    sid,
+                    now,
+                    None,
+                )
+            },
+        )?;
+        let updated = work.user_db.get_user(&ctx.user_id)?.ok_or("account not found")?;
+        Ok(passkey_session_payload(&tokens, &updated, Vec::new()))
     }).await;
     match result {
         Ok(Ok(value))=>{

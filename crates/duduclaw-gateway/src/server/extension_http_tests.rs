@@ -30,7 +30,7 @@ async fn extension_http_real_jwt_live_role_password_and_suspension() {
     let user_db = Arc::new(UserDb::new(&home.join("users.db")).unwrap());
     let user = user_db.create_user("ext@example.invalid", "extension test", "isolated-extension-test-password", duduclaw_auth::UserRole::Admin).unwrap();
     let jwt_config = Arc::new(JwtConfig::new(b"extension-test-isolated-jwt-secret-32b"));
-    let token = jwt_config.issue_access_token(&user, &[]).unwrap();
+    let token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &user, &[]);
     let handler = MethodHandler::new(home.clone()).await;
     handler.set_user_db(user_db.clone(), jwt_config.clone()).await;
     let (tx, _) = broadcast::channel(16);

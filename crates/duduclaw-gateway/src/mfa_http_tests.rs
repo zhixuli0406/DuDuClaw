@@ -91,6 +91,7 @@ async fn login(state: &Arc<AppState>, n: u8) -> (StatusCode, Value) {
         handle_login(
             State(state.clone()),
             ConnectInfo(peer(n)),
+            axum::http::HeaderMap::new(),
             Json(LoginRequest {
                 email: state.user_db.list_users().unwrap().into_iter().find(|u| u.display_name == "MFA").unwrap().email,
                 password: "correct horse battery".into(),
@@ -256,8 +257,12 @@ async fn status_credentials_never_authenticate_the_dashboard() {
 
 #[tokio::test]
 async fn mfa_enrollment_capability_cannot_authenticate_ws_me_or_refresh() {
-    let (_dir, state, user) = fixture(false, true).await;
-    let old = state.jwt_config.issue_session_tokens(&user, &[]).unwrap();
+    let (_dir, state, user) = fixture(false, false).await;
+    let old = crate::auth_config::issue_test_api_session(&state.user_db, &state.jwt_config, &user, &[]).unwrap();
+    std::fs::write(state.home_dir.join("config.toml"), "[auth]\nmfa_enforced = true\n").unwrap();
+    let mut admin_conn = rusqlite::Connection::open(state.home_dir.join("users.db")).unwrap();
+    duduclaw_auth::mfa::record_enforcement(&mut admin_conn, true, chrono::Utc::now().timestamp_micros()).unwrap();
+    reload_policy(&state.home_dir);
     let (_, response) = login(&state, 184).await;
     assert_eq!(response.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["challenge_ref", "email_available", "email_unavailable_reason", "enrollment_token", "mfa_enrollment_required",
@@ -281,22 +286,23 @@ async fn mfa_enrollment_capability_cannot_authenticate_ws_me_or_refresh() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    assert!(authenticate_jwt(&state, &old.0).is_ok());
+    assert!(authenticate_jwt(&state, &old.access_token).is_ok());
     assert!(
         !socket_expired(
             &state,
-            &authenticate_jwt(&state, &old.0).unwrap(),
+            &authenticate_jwt(&state, &old.access_token).unwrap(),
             Some(chrono::Utc::now().timestamp() as u64 + 1800), false
         )
         .await
     );
-    assert!(socket_expired(&state, &authenticate_jwt(&state, &old.0).unwrap(), Some(1), false).await);
+    assert!(socket_expired(&state, &authenticate_jwt(&state, &old.access_token).unwrap(), Some(1), false).await);
     assert_eq!(
         handle_refresh(
             State(state.clone()),
             ConnectInfo(peer(184)),
+            axum::http::HeaderMap::new(),
             Json(RefreshRequest {
-                refresh_token: old.1
+                refresh_token: old.refresh_token
             })
         )
         .await
@@ -470,12 +476,12 @@ async fn mfa_old_access_refresh_revoked_but_epoch_zero_compatible() {
     let (_dir,state,user)=fixture(false,false).await;
     let (_,old)=login(&state,186).await;
     let refresh=old["refresh_token"].as_str().unwrap().to_string();
-    assert_eq!(state.jwt_config.verify_refresh_token(&refresh).unwrap().credential_epoch,0);
+    assert!(duduclaw_auth::api_refresh::is_api_refresh_token(&refresh));
     assert!(authenticate_jwt(&state,old["access_token"].as_str().unwrap()).is_ok());
-    assert_eq!(handle_refresh(State(state.clone()),ConnectInfo(peer(186)),Json(RefreshRequest{refresh_token:refresh.clone()})).await.into_response().status(),StatusCode::OK);
+    assert_eq!(handle_refresh(State(state.clone()),ConnectInfo(peer(186)),axum::http::HeaderMap::new(),Json(RefreshRequest{refresh_token:refresh.clone()})).await.into_response().status(),StatusCode::OK);
     enroll(&state,&user);
     assert!(authenticate_jwt(&state,old["access_token"].as_str().unwrap()).is_err());
-    assert_eq!(handle_refresh(State(state.clone()),ConnectInfo(peer(186)),Json(RefreshRequest{refresh_token:refresh})).await.into_response().status(),StatusCode::UNAUTHORIZED);
+    assert_eq!(handle_refresh(State(state.clone()),ConnectInfo(peer(186)),axum::http::HeaderMap::new(),Json(RefreshRequest{refresh_token:refresh})).await.into_response().status(),StatusCode::UNAUTHORIZED);
     state.user_db.mfa_operator_reset(&user.email).unwrap();
     assert!(session(&state,&user.id,1,None).is_err(),"a reset after factor verification cannot mint the new epoch");
 }
@@ -508,7 +514,7 @@ async fn mfa_stolen_jwt_cannot_begin_without_password_or_confirm_other_session()
 #[tokio::test]
 async fn mfa_heartbeat_retires_legacy_and_epoch_but_preserves_default_off() {
     let (_dir,state,user)=fixture(false,false).await;
-    let token=state.jwt_config.issue_access_token(&user,&[]).unwrap();
+    let token=crate::auth_config::issue_test_access_token(&state.user_db,&state.jwt_config,&user,&[]);
     let ctx=authenticate_jwt(&state,&token).unwrap();
     assert!(!socket_expired(&state,&ctx,Some(1),false).await);
     assert!(!socket_expired(&state,&UserContext::admin_fallback(),None,true).await);
@@ -520,7 +526,7 @@ async fn mfa_heartbeat_retires_legacy_and_epoch_but_preserves_default_off() {
     state.user_db.mfa_operator_reset(&user.email).unwrap();
     assert!(socket_expired(&state,&ctx,Some(u64::MAX),false).await);
     let fresh=state.user_db.get_user(&user.id).unwrap().unwrap();
-    let token=state.jwt_config.issue_access_token(&fresh,&[]).unwrap();
+    let token=crate::auth_config::issue_test_access_token(&state.user_db,&state.jwt_config,&fresh,&[]);
     let mut ctx=authenticate_jwt(&state,&token).unwrap();
     ctx.credential_epoch+=1;
     assert!(socket_expired(&state,&ctx,Some(u64::MAX),false).await);
@@ -532,7 +538,7 @@ async fn mfa_heartbeat_retires_legacy_and_epoch_but_preserves_default_off() {
 #[tokio::test]
 async fn mfa_degraded_is_visible_in_overview_and_system_status() {
     let (_dir,state,user)=fixture(false,false).await;
-    let ctx=authenticate_jwt(&state,&state.jwt_config.issue_access_token(&user,&[]).unwrap()).unwrap();
+    let ctx=authenticate_jwt(&state,&crate::auth_config::issue_test_access_token(&state.user_db,&state.jwt_config,&user,&[])).unwrap();
     let normal=state.handler.system_status_payload().await;
     assert!(normal.get("mfa_policy").is_none());
     std::fs::write(state.home_dir.join("config.toml"),"[auth").unwrap();
@@ -573,7 +579,7 @@ async fn mfa_channel_bind_refuses_enforced_self_but_accepts_other_admin() {
         let (_dir,state,user)=fixture(personal,true).await;
         let headers_for=|u:&duduclaw_auth::User| {
             let mut headers=axum::http::HeaderMap::new();
-            let token=state.jwt_config.issue_access_token(u,&[]).unwrap();
+            let token=crate::auth_config::issue_test_access_token(&state.user_db,&state.jwt_config,u,&[]);
             headers.insert("authorization",format!("Bearer {token}").parse().unwrap());
             headers
         };
@@ -597,7 +603,7 @@ async fn googlechat_channel_bind_and_unbind_are_admin_only_and_canonical() {
     let (_dir, state, admin) = fixture(false, false).await;
     let headers_for = |u: &duduclaw_auth::User| {
         let mut headers = axum::http::HeaderMap::new();
-        let token = state.jwt_config.issue_access_token(u, &[]).unwrap();
+        let token = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, u, &[]);
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
         headers
     };
@@ -662,7 +668,7 @@ async fn googlechat_channel_bind_and_unbind_are_admin_only_and_canonical() {
 async fn googlechat_bind_refuses_another_persons_google_identity_and_list_shows_it() {
     let (_dir, state, admin) = fixture(false, false).await;
     let mut headers = axum::http::HeaderMap::new();
-    let token = state.jwt_config.issue_access_token(&admin, &[]).unwrap();
+    let token = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &admin, &[]);
     headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
     let alice = state.user_db.create_user("alice@example.test", "Alice", "password-test", UserRole::Employee).unwrap();
     let bob = state.user_db.create_user("bob@example.test", "Bob", "password-test", UserRole::Employee).unwrap();
@@ -729,7 +735,7 @@ async fn googlechat_bind_refuses_another_persons_google_identity_and_list_shows_
 async fn channel_bind_refuses_an_inactive_target() {
     let (_dir, state, admin) = fixture(false, false).await;
     let mut headers = axum::http::HeaderMap::new();
-    let token = state.jwt_config.issue_access_token(&admin, &[]).unwrap();
+    let token = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &admin, &[]);
     headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
     for (n, status) in [duduclaw_auth::UserStatus::Suspended, duduclaw_auth::UserStatus::Offboarded].into_iter().enumerate() {
         let user = state.user_db.create_user(&format!("inactive{n}@example.test"), "X", "password-test", UserRole::Employee).unwrap();
@@ -755,7 +761,7 @@ async fn channel_bind_refuses_an_inactive_target() {
 async fn mfa_live_socket_read_failure_pauses_recovers_and_retires_queued_output() {
     use crate::handlers::live_context::{SocketRecovery, SocketValidity};
     let (_dir, state, user) = fixture(false, false).await;
-    let token = state.jwt_config.issue_access_token(&user, &[]).unwrap();
+    let token = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &user, &[]);
     let ctx = authenticate_jwt(&state, &token).unwrap();
     let check = |heartbeat| socket_validity(&state, &ctx, Some(u64::MAX), false, heartbeat);
     let mut recovery = SocketRecovery::default();
@@ -791,13 +797,15 @@ async fn mfa_rpc_enroll_confirm_and_disable_handover_preserves_only_calling_conn
     use crate::handlers::live_context::SocketValidity;
     use crate::power_local::RpcConnInfo;
     let (_dir, state, user) = fixture(false, false).await;
-    let (access, mut refresh) = state.jwt_config.issue_session_tokens(&user, &[]).unwrap();
+    let issued = crate::auth_config::issue_test_api_session(&state.user_db, &state.jwt_config, &user, &[]).unwrap();
+    let access = issued.access_token;
+    let mut refresh = issued.refresh_token;
     let claims = state.jwt_config.verify_access_token(&access).unwrap();
     let mut ctx = authenticate_jwt(&state, &access).unwrap();
     let mut expires = Some(claims.exp);
     let mut dashboard_session = Some((user.id.clone(), claims.jti.unwrap()));
     // A different login of the same user must never inherit the handover.
-    let other_access = state.jwt_config.issue_access_token(&user, &[]).unwrap();
+    let other_access = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &user, &[]);
     let other_ctx = authenticate_jwt(&state, &other_access).unwrap();
     let begin = crate::google_personal::DASHBOARD_SESSION.scope(
         dashboard_session.clone(), state.handler.handle("mfa.enroll_begin",
@@ -834,10 +842,10 @@ async fn mfa_rpc_enroll_confirm_and_disable_handover_preserves_only_calling_conn
         }
         assert_eq!(socket_validity(&state, &old_ctx, expires, false, true).await, SocketValidity::Revoked);
         assert_eq!(socket_validity(&state, &other_ctx, expires, false, true).await, SocketValidity::Revoked);
-        assert_eq!(handle_refresh(State(state.clone()), ConnectInfo(peer(n)),
+        assert_eq!(handle_refresh(State(state.clone()), ConnectInfo(peer(n)), axum::http::HeaderMap::new(),
             Json(RefreshRequest { refresh_token: refresh })).await.into_response().status(), StatusCode::UNAUTHORIZED);
         refresh = payload["refresh_token"].as_str().unwrap().to_owned();
-        assert_eq!(handle_refresh(State(state.clone()), ConnectInfo(peer(n)),
+        assert_eq!(handle_refresh(State(state.clone()), ConnectInfo(peer(n)), axum::http::HeaderMap::new(),
             Json(RefreshRequest { refresh_token: refresh.clone() })).await.into_response().status(), StatusCode::OK);
         assert_eq!(state.user_db.mfa_active(&user.id).unwrap(), expected_epoch == 1);
         if expected_epoch == 1 {
@@ -854,7 +862,7 @@ async fn mfa_rpc_handover_is_success_only_and_cannot_bypass_later_revocation() {
     let (_dir, state, user) = fixture(false, false).await;
     let codes = enroll(&state, &user);
     let user = state.user_db.get_user(&user.id).unwrap().unwrap();
-    let token = state.jwt_config.issue_access_token(&user, &[]).unwrap();
+    let token = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &user, &[]);
     let mut ctx = authenticate_jwt(&state, &token).unwrap();
     let mut session = None;
     let mut expires = Some(u64::MAX);
@@ -897,7 +905,7 @@ async fn mfa_disable_requires_fresh_password_without_consuming_factor_on_failure
     let (_dir, state, user) = fixture(false, false).await;
     let codes = enroll(&state, &user);
     let user = state.user_db.get_user(&user.id).unwrap().unwrap();
-    let token = state.jwt_config.issue_access_token(&user, &[]).unwrap();
+    let token = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &user, &[]);
     let ctx = authenticate_jwt(&state, &token).unwrap();
     for password in [json!(null), json!("incorrect")] {
         let response = state.handler.handle("mfa.disable",
@@ -917,7 +925,7 @@ async fn mfa_disable_password_attempts_share_enrollment_rate_limit() {
     let (_dir, state, user) = fixture(false, false).await;
     let codes = enroll(&state, &user);
     let user = state.user_db.get_user(&user.id).unwrap().unwrap();
-    let access = state.jwt_config.issue_access_token(&user, &[]).unwrap();
+    let access = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &user, &[]);
     let ctx = authenticate_jwt(&state, &access).unwrap();
     for _ in 0..5 {
         let response = state.handler.handle("mfa.disable", json!({"code":codes[0]}), &ctx).await;
@@ -937,7 +945,7 @@ async fn mfa_disable_password_attempts_share_enrollment_rate_limit() {
 #[tokio::test]
 async fn mfa_personal_self_service_requires_proof_and_admin_policy_disable() {
     let (_dir, state, user) = fixture(true, true).await;
-    let access = state.jwt_config.issue_access_token(&user, &[]).unwrap();
+    let access = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &user, &[]);
     let ctx = authenticate_jwt(&state, &access).unwrap();
     let session = Some((user.id.clone(), uuid::Uuid::new_v4().to_string()));
     let begin = crate::google_personal::DASHBOARD_SESSION.scope(session.clone(),
@@ -1089,7 +1097,7 @@ async fn mfa_fresh_admin_enrolls_with_host_proof_and_can_disable_enforcement() {
     let (_dir, state, user) = fixture_policy(false, None).await;
     assert!(enforced(&state.home_dir, false).unwrap());
     assert!(!legacy_token_allowed(&state).await);
-    let (status, challenge) = body(handle_login(State(state.clone()), ConnectInfo(peer(211)),
+    let (status, challenge) = body(handle_login(State(state.clone()), ConnectInfo(peer(211)), axum::http::HeaderMap::new(),
         Json(LoginRequest { email: user.email.clone(), password: "correct horse battery".into() }))
         .await.into_response()).await;
     assert_eq!(status, StatusCode::OK);
@@ -1190,7 +1198,7 @@ async fn mfa_personal_recovery_methods_keep_current_admin_authorization() {
     let target = state.user_db.create_user("target@test.invalid", "Target", "correct horse battery", UserRole::Employee).unwrap();
     enroll(&state, &target);
     let admin = state.user_db.get_user(&admin.id).unwrap().unwrap();
-    let ctx = authenticate_jwt(&state, &state.jwt_config.issue_access_token(&admin, &[]).unwrap()).unwrap();
+    let ctx = authenticate_jwt(&state, &crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &admin, &[])).unwrap();
     let response = state.handler.handle("system.update_config",
         json!({"auth.mfa_enforced":true,"expected_state":false}), &ctx).await;
     assert!(matches!(response, WsFrame::Response { ok: true, .. }));
@@ -1228,10 +1236,26 @@ async fn mfa_login_policy_race_routes_to_enrollment_with_stale_cache() {
         // The transaction must override the earlier gate, even before cache reload.
         assert!(!enforced(&state.home_dir, true).unwrap());
         let called = std::cell::Cell::new(false);
-        assert!(state.user_db.mfa_issue_if_unenrolled(&user.id, user.credential_epoch, true, |current, access| {
-            called.set(true);
-            state.jwt_config.issue_session_tokens(current, access)
-        }).is_err());
+        assert!(state.user_db.api_session_issue_if_unenrolled(
+            &user.id,
+            user.credential_epoch,
+            true,
+            duduclaw_auth::api_refresh::ApiSessionMeta { label: "Test", ip: None, now: chrono::Utc::now().timestamp() },
+            &duduclaw_auth::api_refresh::ApiRefreshPolicy::default(),
+            |current, access, sid| {
+                called.set(true);
+                let now = chrono::Utc::now().timestamp();
+                crate::auth_config::issue_access_with_policy(
+                    &state.jwt_config,
+                    &duduclaw_auth::api_refresh::ApiRefreshPolicy::default(),
+                    current,
+                    access,
+                    sid,
+                    now,
+                    None,
+                )
+            },
+        ).is_err());
         assert!(!called.get());
         let (status, payload) = body(require_after_first_factor(&state, &user, first).await).await;
         assert_eq!(status, StatusCode::OK);
@@ -1246,14 +1270,14 @@ async fn mfa_refresh_and_local_session_refuse_durable_policy_despite_stale_cache
     let (_dir, state, user) = fixture_policy(true, None).await;
     std::fs::write(state.home_dir.join("config.toml"), "[dashboard]\nlocal_auto_login=true\n").unwrap();
     crate::mfa::reload_policy(&state.home_dir);
-    let tokens = state.jwt_config.issue_session_tokens(&user, &[]).unwrap();
+    let tokens = crate::auth_config::issue_test_api_session(&state.user_db, &state.jwt_config, &user, &[]).unwrap();
     assert!(refresh_allowed(&state, &user.id).await);
     assert!(legacy_token_allowed(&state).await);
     let mut admin = rusqlite::Connection::open(state.home_dir.join("users.db")).unwrap();
     duduclaw_auth::mfa::record_enforcement(&mut admin, true, chrono::Utc::now().timestamp_micros()).unwrap();
     assert!(!enforced(&state.home_dir, true).unwrap());
-    let (status, payload) = body(handle_refresh(State(state.clone()), ConnectInfo(peer(230)),
-        Json(RefreshRequest { refresh_token: tokens.1 })).await.into_response()).await;
+    let (status, payload) = body(handle_refresh(State(state.clone()), ConnectInfo(peer(230)), axum::http::HeaderMap::new(),
+        Json(RefreshRequest { refresh_token: tokens.refresh_token })).await.into_response()).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(payload["error"], "請重新登入並完成雙因素驗證註冊。");
     assert!(payload.get("access_token").is_none());
@@ -1333,7 +1357,7 @@ async fn mfa_enforced_email_user_can_add_totp_without_another_proof() {
     let (_,code)=state.user_db.mfa_email_send(&token,true,now).unwrap();
     state.user_db.mfa_email_verify_and_issue(&token,&code,true,now,|_,_,_|Ok(())).unwrap();
     let user=state.user_db.get_user(&user.id).unwrap().unwrap();
-    let access=state.jwt_config.issue_access_token(&user,&[]).unwrap();
+    let access=crate::auth_config::issue_test_access_token(&state.user_db,&state.jwt_config,&user,&[]);
     let ctx=authenticate_jwt(&state,&access).unwrap();
     let session=state.jwt_config.verify_access_token(&access).unwrap().jti.unwrap();
     let response=crate::google_personal::DASHBOARD_SESSION.scope(Some((user.id,session)),
@@ -1378,7 +1402,7 @@ async fn member_key_http_and_prefix_separation() {
     let member = state.user_db.create_user("member@http.test", "Member", "test-password", UserRole::Employee).unwrap();
     let key = state.user_db.member_key_create(&member.id, "x", 1, member.credential_epoch, false, &[]).unwrap();
     let status = state.user_db.status_token_create(&member.id, "x").unwrap();
-    let jwt = state.jwt_config.issue_access_token(&member, &[]).unwrap();
+    let jwt = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &member, &[]);
     assert!(authenticate_jwt(&state, &key.secret).is_err());
     assert!(AuthManager::new(Some(key.secret.clone())).validate(&key.secret).is_err());
     for foreign in [status.secret.as_str(), jwt.as_str(), "ddc_prod_0123456789abcdef0123456789abcdef"] {
@@ -1453,7 +1477,7 @@ async fn channel_identity_list_proof_fields_and_admin_gate() {
     conn.execute("UPDATE channel_identities SET proof_user_id=?1 WHERE channel_user_id='wrong-owner'", [&admin.id]).unwrap();
     let headers = |user: &duduclaw_auth::User| {
         let mut headers = axum::http::HeaderMap::new();
-        let token = state.jwt_config.issue_access_token(user, &[]).unwrap();
+        let token = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, user, &[]);
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
         headers
     };
