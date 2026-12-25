@@ -445,12 +445,12 @@ async fn exercise(mut fixture: Fixture) {
     .expect("socket connection slots were not released");
 }
 
-async fn expect_limit_close_frame(socket: &mut Socket, expected_reason: &str) {
+async fn expect_close_frame(socket: &mut Socket, expected_code: u16, expected_reason: &str) {
     let closed = tokio::time::timeout(DEADLINE, async {
         loop {
             match socket.next().await {
                 Some(Ok(WireMessage::Close(Some(close)))) => {
-                    assert_eq!(u16::from(close.code), WEBCHAT_LIMIT_CLOSE_CODE);
+                    assert_eq!(u16::from(close.code), expected_code);
                     assert_eq!(close.reason.to_string(), expected_reason);
                     return true;
                 }
@@ -458,13 +458,19 @@ async fn expect_limit_close_frame(socket: &mut Socket, expected_reason: &str) {
                     let _ = socket.send(WireMessage::Pong(data)).await;
                 }
                 Some(Ok(WireMessage::Pong(_))) => {}
-                other => panic!("expected close frame 4029 ({expected_reason}), got {other:?}"),
+                other => panic!(
+                    "expected close frame {expected_code} ({expected_reason}), got {other:?}"
+                ),
             }
         }
     })
     .await
-    .expect("limit close frame timed out");
+    .expect("close frame timed out");
     assert!(closed);
+}
+
+async fn expect_limit_close_frame(socket: &mut Socket, expected_reason: &str) {
+    expect_close_frame(socket, WEBCHAT_LIMIT_CLOSE_CODE, expected_reason).await;
 }
 
 #[tokio::test]
@@ -485,15 +491,23 @@ async fn webchat_widget_ip_limit_and_reconnect_global_turn_cap() {
         sockets.push(socket);
     }
     assert_eq!(fixture.state.connections.lock().await.get("webchat:127.0.0.1"), Some(&3));
-    // The fourth widget socket is rejected before auth with structured error + close 4029.
+    // The fourth widget socket hits the pre-auth per-IP cap and receives a
+    // retryable 1013 close frame (never 4029 / webchat_user_limit_reached).
     let mut refused = tokio::time::timeout(DEADLINE, fixture.open())
         .await
         .expect("widget IP refusal timed out")
         .expect("widget IP refusal should emit structured error frame");
     let refused_err = frame(&mut refused).await;
     assert_eq!(refused_err["type"], "error");
-    assert_eq!(refused_err["code"], WEBCHAT_USER_LIMIT_CODE);
-    expect_limit_close_frame(&mut refused, WEBCHAT_USER_LIMIT_CODE).await;
+    assert_eq!(refused_err["code"], WEBCHAT_HANDSHAKE_BUSY_CODE);
+    assert_ne!(refused_err["code"], WEBCHAT_USER_LIMIT_CODE);
+    assert_ne!(WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE, WEBCHAT_LIMIT_CLOSE_CODE);
+    expect_close_frame(
+        &mut refused,
+        WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE,
+        WEBCHAT_HANDSHAKE_BUSY_CODE,
+    )
+    .await;
     for mut socket in sockets {
         let _ = socket.close(None).await;
     }
@@ -1620,6 +1634,7 @@ async fn member_key_chat_prefixes_cannot_fall_back_to_jwt_or_widget() {
 #[tokio::test]
 async fn webchat_default_and_configured_connection_limits_emit_structured_error_and_close_4029() {
     let _serial = SOCKET_TEST_LOCK.lock().await;
+    let _env = ClearWebChatLimitEnvGuard::acquire().await;
     let default_fixture = Fixture::start(true).await.unwrap();
     assert_eq!(
         default_fixture.state.connection_limits(),
@@ -1633,6 +1648,7 @@ async fn webchat_default_and_configured_connection_limits_emit_structured_error_
         DEFAULT_MAX_TOTAL_WEBCHAT_CONNECTIONS
     );
     drop(default_fixture);
+    drop(_env);
 
     // Custom configured limits via WebChatState::with_connection_limits (per-user = 2, global = 10).
     let custom_limits = WebChatConnectionLimits {
@@ -1679,6 +1695,97 @@ async fn webchat_default_and_configured_connection_limits_emit_structured_error_
         let _ = socket.close(None).await;
     }
     wait_connections_closed(&fixture).await;
+}
+
+#[tokio::test]
+async fn webchat_pre_auth_per_ip_handshake_cap_returns_retryable_1013_not_4029() {
+    let _serial = SOCKET_TEST_LOCK.lock().await;
+    let limits = WebChatConnectionLimits {
+        max_total_connections: 10,
+        max_connections_per_user: 2,
+    };
+    let fixture = Fixture::start_with_limits(true, Some(limits)).await.unwrap();
+
+    // Hold two unauthenticated handshakes on the shared peer IP (127.0.0.1),
+    // simulating concurrent reconnects behind a reverse proxy or tunnel.
+    let mut pending_1 = tokio::time::timeout(DEADLINE, fixture.open())
+        .await
+        .expect("first handshake open timed out")
+        .expect("first handshake open failed");
+    let mut pending_2 = tokio::time::timeout(DEADLINE, fixture.open())
+        .await
+        .expect("second handshake open timed out")
+        .expect("second handshake open failed");
+
+    tokio::time::timeout(DEADLINE, async {
+        while fixture.state.connections.lock().await.get("webchat:127.0.0.1") != Some(&2) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("two pre-auth per-IP slots were not reserved");
+
+    // A third concurrent unauthenticated handshake from the same IP must get
+    // retryable close code 1013 (Try Again Later), never 4029 or user limit.
+    let mut overflow = tokio::time::timeout(DEADLINE, fixture.open())
+        .await
+        .expect("overflow handshake open timed out")
+        .expect("overflow handshake should receive structured busy error");
+    let overflow_err = frame(&mut overflow).await;
+    assert_eq!(overflow_err["type"], "error");
+    assert_eq!(overflow_err["code"], WEBCHAT_HANDSHAKE_BUSY_CODE);
+    assert_ne!(overflow_err["code"], WEBCHAT_USER_LIMIT_CODE);
+    assert_ne!(overflow_err["code"], WEBCHAT_GLOBAL_LIMIT_CODE);
+
+    let closed = tokio::time::timeout(DEADLINE, async {
+        loop {
+            match overflow.next().await {
+                Some(Ok(WireMessage::Close(Some(close)))) => {
+                    let code = u16::from(close.code);
+                    assert_eq!(code, WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE);
+                    assert_ne!(code, WEBCHAT_LIMIT_CLOSE_CODE);
+                    assert_eq!(close.reason.to_string(), WEBCHAT_HANDSHAKE_BUSY_CODE);
+                    assert_ne!(close.reason.to_string(), WEBCHAT_USER_LIMIT_CODE);
+                    return true;
+                }
+                Some(Ok(WireMessage::Ping(data))) => {
+                    let _ = overflow.send(WireMessage::Pong(data)).await;
+                }
+                Some(Ok(WireMessage::Pong(_))) => {}
+                other => panic!("expected close frame 1013 (webchat_handshake_busy), got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("handshake busy close frame timed out");
+    assert!(closed);
+    drop(overflow);
+
+    // Once one pending handshake completes auth, it releases the IP slot and a
+    // retrying client from the same shared IP connects cleanly.
+    let alice = fixture.user("handshake-alice");
+    send(&mut pending_1, json!({"type":"auth", "token":alice})).await;
+    let alice_info = frame(&mut pending_1).await;
+    assert_eq!(alice_info["type"], "session_info");
+
+    let bob = fixture.user("handshake-bob");
+    let (mut bob_socket, bob_info) = fixture.connect(&bob).await;
+    assert_eq!(bob_info["type"], "session_info");
+
+    let _ = pending_1.close(None).await;
+    let _ = pending_2.close(None).await;
+    let _ = bob_socket.close(None).await;
+    drop(pending_1);
+    drop(pending_2);
+    drop(bob_socket);
+    wait_connections_closed(&fixture).await;
+    tokio::time::timeout(DEADLINE, async {
+        while fixture.state.available_global_connection_permits() != 10 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("global connection permits were not released");
 }
 
 #[path = "member_key_resume_tests.rs"]

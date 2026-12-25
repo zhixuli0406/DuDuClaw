@@ -242,6 +242,8 @@ export function sessionIdAfterHello(
 }
 
 export const WEBCHAT_LIMIT_CLOSE_CODE = 4029;
+export const WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE = 1013;
+export const WEBCHAT_HANDSHAKE_BUSY_CODE = 'webchat_handshake_busy';
 export type ChatConnectionLimitReason = 'global' | 'user';
 
 /** Classify a WebChat server error code as a non-retryable connection limit
@@ -640,6 +642,17 @@ function subscribeCurrentConversation() {
     session_id: state.resumedExplicitly ? state.sessionId : null, conv: state.convId }));
 }
 const MAX_RECONNECT_ATTEMPTS = 10;
+const RECONNECT_BASE_DELAY_MS = 1000;
+const RECONNECT_MAX_DELAY_MS = 30_000;
+
+/** Compute exponential reconnect backoff with equal jitter (`[0.5, 1.0]` of
+ *  the capped delay) so clients behind a shared IP do not stampede the
+ *  pre-auth handshake cap simultaneously after a gateway restart. */
+export function computeReconnectDelay(attempt: number, random: number = Math.random()): number {
+  const baseDelay = Math.min(RECONNECT_BASE_DELAY_MS * Math.pow(2, attempt), RECONNECT_MAX_DELAY_MS);
+  const unit = Number.isFinite(random) ? Math.min(1, Math.max(0, random)) : 0.5;
+  return Math.min(Math.max(1, Math.round(baseDelay * (0.5 + 0.5 * unit))), RECONNECT_MAX_DELAY_MS);
+}
 
 // When the reply stream pauses (no chunk for a beat), let the mouth fall back to
 // REST so DuDu isn't frozen mid-vowel. Reset on every chunk; cleared on done.
@@ -661,7 +674,7 @@ function scheduleReconnect(connectFn: () => void) {
   }
   useChatStore.setState({ connectionState: 'reconnecting' });
 
-  const delay = Math.min(1000 * Math.pow(2, reconnectAttempt), 30000);
+  const delay = computeReconnectDelay(reconnectAttempt);
   reconnectAttempt += 1;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
@@ -1163,6 +1176,11 @@ export const useChatStore = create<ChatStore>((set, get) => {
                 reconnectExhausted: true,
               });
               clearVisemeIdle();
+              break;
+            }
+            if (data.code === WEBCHAT_HANDSHAKE_BUSY_CODE) {
+              // Transient pre-auth handshake saturation: let Close(1013) trigger
+              // jittered auto-reconnect without halting retries or polluting chat.
               break;
             }
             if (chatAccessMessageKey(data.code, data.reason) && (data.code === 'no_assigned_agent' || get().resumedExplicitly)) {

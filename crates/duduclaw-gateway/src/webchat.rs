@@ -27,11 +27,14 @@ const MAX_SOCKET_NEW_SESSIONS: usize = 256;
 
 mod connection_limits;
 pub use connection_limits::WebChatConnectionLimits;
-pub(crate) use connection_limits::{WEBCHAT_GLOBAL_LIMIT_CODE, WEBCHAT_USER_LIMIT_CODE};
+pub(crate) use connection_limits::{
+    WEBCHAT_GLOBAL_LIMIT_CODE, WEBCHAT_HANDSHAKE_BUSY_CODE, WEBCHAT_USER_LIMIT_CODE,
+};
 #[cfg(test)]
 pub(crate) use connection_limits::{
     DEFAULT_MAX_CONNECTIONS_PER_USER, DEFAULT_MAX_TOTAL_WEBCHAT_CONNECTIONS,
-    WEBCHAT_LIMIT_CLOSE_CODE,
+    WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE, WEBCHAT_LIMIT_CLOSE_CODE,
+    test_env::ClearWebChatLimitEnvGuard,
 };
 
 /// Closed set of host-issued conversation card kinds.
@@ -598,7 +601,7 @@ pub struct WebChatState {
     approvals: Option<crate::approval::ApprovalBroker>,
     connection_limits: WebChatConnectionLimits,
     global_semaphore: Arc<tokio::sync::Semaphore>,
-    limit_warn_throttle: std::sync::Mutex<connection_limits::LimitWarnThrottle>,
+    limit_warn_throttles: std::sync::Mutex<connection_limits::LimitWarnThrottles>,
     connections: tokio::sync::Mutex<std::collections::HashMap<String, usize>>,
     /// C-ACL (P0-S1): per-user callable-set snapshot cache, keyed by
     /// authenticated user id. Populated lazily; an entry is reused only at
@@ -675,7 +678,7 @@ impl WebChatState {
                 connection_limits.max_total_connections,
             )),
             connection_limits,
-            limit_warn_throttle: std::sync::Mutex::new(connection_limits::LimitWarnThrottle::new(
+            limit_warn_throttles: std::sync::Mutex::new(connection_limits::LimitWarnThrottles::new(
                 connection_limits::LIMIT_WARN_INTERVAL,
             )),
             connections: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -700,9 +703,10 @@ impl WebChatState {
 
     async fn log_global_limit_if_allowed(&self) {
         let decision = self
-            .limit_warn_throttle
+            .limit_warn_throttles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .global
             .check_at(std::time::Instant::now());
         if !decision.emit {
             return;
@@ -718,6 +722,42 @@ impl WebChatState {
             suppressed = decision.suppressed,
             top_occupants = %top_occupants,
             "WebChat global connection limit reached"
+        );
+    }
+
+    fn log_pre_auth_limit_if_allowed(&self, rate_limit_id: &str) {
+        let decision = self
+            .limit_warn_throttles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pre_auth_ip
+            .check_at(std::time::Instant::now());
+        if !decision.emit {
+            return;
+        }
+        warn!(
+            occupant = %connection_limits::anonymize_occupant_key(rate_limit_id),
+            max_connections_per_user = self.connection_limits.max_connections_per_user,
+            suppressed = decision.suppressed,
+            "WebChat pre-auth per-IP handshake limit reached"
+        );
+    }
+
+    fn log_user_limit_if_allowed(&self, authenticated_key: &str) {
+        let decision = self
+            .limit_warn_throttles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .per_user
+            .check_at(std::time::Instant::now());
+        if !decision.emit {
+            return;
+        }
+        warn!(
+            occupant = %connection_limits::anonymize_occupant_key(authenticated_key),
+            max_connections_per_user = self.connection_limits.max_connections_per_user,
+            suppressed = decision.suppressed,
+            "WebChat per-user connection limit reached"
         );
     }
 
@@ -1094,21 +1134,17 @@ async fn handle_chat_socket(mut socket: WebSocket, state: Arc<WebChatState>, pee
     let session_suffix = truncate_bytes(&session_uuid, 8);
 
     if !state.acquire_connection(&rate_limit_id).await {
-        warn!(
-            occupant = %connection_limits::anonymize_occupant_key(&rate_limit_id),
-            max_connections_per_user = state.connection_limits.max_connections_per_user,
-            "WebChat per-user connection limit reached before auth"
-        );
+        state.log_pre_auth_limit_if_allowed(&rate_limit_id);
         let frame = connection_limits::limit_error_frame(
-            WEBCHAT_USER_LIMIT_CODE,
-            connection_limits::WEBCHAT_USER_LIMIT_MESSAGE,
+            WEBCHAT_HANDSHAKE_BUSY_CODE,
+            connection_limits::WEBCHAT_HANDSHAKE_BUSY_MESSAGE,
         );
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             if let Ok(json) = serde_json::to_string(&frame) {
                 let _ = socket.send(Message::Text(json.into())).await;
             }
             let _ = socket
-                .send(connection_limits::limit_close_frame(WEBCHAT_USER_LIMIT_CODE))
+                .send(connection_limits::handshake_busy_close_frame())
                 .await;
         })
         .await;
@@ -1183,11 +1219,7 @@ async fn handle_chat_socket(mut socket: WebSocket, state: Arc<WebChatState>, pee
         let authenticated_key = format!("webchat:user:{}", webchat_owner_tag(&auth_user));
         if !state.acquire_connection(&authenticated_key).await {
             state.release_connection(&rate_limit_id).await;
-            warn!(
-                occupant = %connection_limits::anonymize_occupant_key(&authenticated_key),
-                max_connections_per_user = state.connection_limits.max_connections_per_user,
-                "WebChat per-user connection limit reached"
-            );
+            state.log_user_limit_if_allowed(&authenticated_key);
             let frame = connection_limits::limit_error_frame(
                 WEBCHAT_USER_LIMIT_CODE,
                 connection_limits::WEBCHAT_USER_LIMIT_MESSAGE,

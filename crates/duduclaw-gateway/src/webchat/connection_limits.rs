@@ -26,17 +26,26 @@ pub(crate) const MIN_CONNECTIONS_PER_USER: usize = 1;
 /// Upper bound for per-user WebChat connections.
 pub(crate) const MAX_CONNECTIONS_PER_USER_CAP: usize = 50;
 
-/// Non-retryable WebSocket close code sent when a WebChat connection limit is reached.
+/// Non-retryable WebSocket close code sent when a global or post-auth
+/// per-user WebChat connection limit is reached.
 pub(crate) const WEBCHAT_LIMIT_CLOSE_CODE: u16 = 4029;
+/// Retryable WebSocket close code (RFC 6455 Try Again Later) sent when the
+/// pre-auth per-IP handshake cap is temporarily saturated (e.g. shared
+/// reverse-proxy, tunnel, or NAT peers reconnecting after a gateway restart).
+pub(crate) const WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE: u16 = 1013;
 /// Machine-readable error code when the global WebChat connection pool is full.
 pub(crate) const WEBCHAT_GLOBAL_LIMIT_CODE: &str = "webchat_global_limit_reached";
-/// Machine-readable error code when a user (or unauthenticated peer) hits their cap.
+/// Machine-readable error code when an authenticated user hits their cap.
 pub(crate) const WEBCHAT_USER_LIMIT_CODE: &str = "webchat_user_limit_reached";
+/// Machine-readable error code when pre-auth per-IP handshakes are saturated.
+pub(crate) const WEBCHAT_HANDSHAKE_BUSY_CODE: &str = "webchat_handshake_busy";
 
 pub(crate) const WEBCHAT_GLOBAL_LIMIT_MESSAGE: &str =
     "WebChat global connection limit reached. Please close unused tabs or retry later.";
 pub(crate) const WEBCHAT_USER_LIMIT_MESSAGE: &str =
     "WebChat per-user connection limit reached. Please close other tabs and retry.";
+pub(crate) const WEBCHAT_HANDSHAKE_BUSY_MESSAGE: &str =
+    "WebChat handshake temporarily busy. Retrying shortly.";
 
 /// Minimum interval between global connection-limit WARN log records.
 pub(crate) const LIMIT_WARN_INTERVAL: Duration = Duration::from_secs(30);
@@ -277,6 +286,26 @@ impl LimitWarnThrottle {
     }
 }
 
+/// Fixed-size set of independent warning throttles for WebChat connection
+/// limit refusals so a flood in one bucket cannot silence another and memory
+/// usage stays O(1).
+#[derive(Debug)]
+pub(crate) struct LimitWarnThrottles {
+    pub(crate) global: LimitWarnThrottle,
+    pub(crate) pre_auth_ip: LimitWarnThrottle,
+    pub(crate) per_user: LimitWarnThrottle,
+}
+
+impl LimitWarnThrottles {
+    pub(crate) fn new(interval: Duration) -> Self {
+        Self {
+            global: LimitWarnThrottle::new(interval),
+            pre_auth_ip: LimitWarnThrottle::new(interval),
+            per_user: LimitWarnThrottle::new(interval),
+        }
+    }
+}
+
 /// Build the structured WebChat JSON error frame for connection-limit refusals.
 pub(crate) fn limit_error_frame(code: &'static str, message: &'static str) -> ChatMessage {
     ChatMessage::error_coded(message, code)
@@ -288,6 +317,75 @@ pub(crate) fn limit_close_frame(reason: &'static str) -> Message {
         code: WEBCHAT_LIMIT_CLOSE_CODE,
         reason: Utf8Bytes::from_static(reason),
     }))
+}
+
+/// Build the retryable WebSocket close frame (`1013` Try Again Later) for
+/// pre-auth per-IP handshake saturation.
+pub(crate) fn handshake_busy_close_frame() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE,
+        reason: Utf8Bytes::from_static(WEBCHAT_HANDSHAKE_BUSY_CODE),
+    }))
+}
+
+#[cfg(test)]
+pub(crate) mod test_env {
+    use super::{ENV_MAX_CONNECTIONS_PER_USER, ENV_MAX_TOTAL_CONNECTIONS};
+
+    static WEBCHAT_LIMIT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Test-only RAII guard that temporarily clears `DUDUCLAW_WEBCHAT_*`
+    /// environment overrides and restores them on drop.
+    pub(crate) struct ClearWebChatLimitEnvGuard {
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+        saved_total: Option<String>,
+        saved_per_user: Option<String>,
+    }
+
+    impl ClearWebChatLimitEnvGuard {
+        #[allow(unsafe_code)]
+        fn from_lock(lock: tokio::sync::MutexGuard<'static, ()>) -> Self {
+            let saved_total = std::env::var(ENV_MAX_TOTAL_CONNECTIONS).ok();
+            let saved_per_user = std::env::var(ENV_MAX_CONNECTIONS_PER_USER).ok();
+            // SAFETY: serialized by WEBCHAT_LIMIT_ENV_LOCK; only touches
+            // WebChat limit test env vars and restores previous values on drop.
+            unsafe {
+                std::env::remove_var(ENV_MAX_TOTAL_CONNECTIONS);
+                std::env::remove_var(ENV_MAX_CONNECTIONS_PER_USER);
+            }
+            Self {
+                _lock: lock,
+                saved_total,
+                saved_per_user,
+            }
+        }
+
+        pub(crate) fn acquire_blocking() -> Self {
+            Self::from_lock(WEBCHAT_LIMIT_ENV_LOCK.blocking_lock())
+        }
+
+        pub(crate) async fn acquire() -> Self {
+            Self::from_lock(WEBCHAT_LIMIT_ENV_LOCK.lock().await)
+        }
+    }
+
+    impl Drop for ClearWebChatLimitEnvGuard {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: Drop::drop runs before struct fields are dropped, so
+            // `_lock` is still held while restoring previous env values.
+            unsafe {
+                match &self.saved_total {
+                    Some(val) => std::env::set_var(ENV_MAX_TOTAL_CONNECTIONS, val),
+                    None => std::env::remove_var(ENV_MAX_TOTAL_CONNECTIONS),
+                }
+                match &self.saved_per_user {
+                    Some(val) => std::env::set_var(ENV_MAX_CONNECTIONS_PER_USER, val),
+                    None => std::env::remove_var(ENV_MAX_CONNECTIONS_PER_USER),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -378,6 +476,7 @@ mod tests {
 
     #[test]
     fn load_from_home_reads_config_toml_when_present() {
+        let _env = test_env::ClearWebChatLimitEnvGuard::acquire_blocking();
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("config.toml"),
@@ -385,15 +484,9 @@ mod tests {
         )
         .expect("write config.toml");
 
-        let parsed = WebChatConnectionLimits::parse_from_toml_and_env(
-            std::fs::read_to_string(dir.path().join("config.toml"))
-                .ok()
-                .as_deref(),
-            None,
-            None,
-        );
+        let loaded = WebChatConnectionLimits::load_from_home(dir.path());
         assert_eq!(
-            parsed,
+            loaded,
             WebChatConnectionLimits {
                 max_total_connections: 180,
                 max_connections_per_user: 7,
@@ -473,6 +566,66 @@ mod tests {
     }
 
     #[test]
+    fn throttle_set_isolates_global_pre_auth_and_per_user_windows() {
+        let mut throttles = LimitWarnThrottles::new(Duration::from_secs(30));
+        let t0 = Instant::now();
+
+        assert_eq!(
+            throttles.pre_auth_ip.check_at(t0),
+            ThrottleDecision {
+                emit: true,
+                suppressed: 0,
+            }
+        );
+        for expected in 1..=10 {
+            assert_eq!(
+                throttles.pre_auth_ip.check_at(t0 + Duration::from_secs(5)),
+                ThrottleDecision {
+                    emit: false,
+                    suppressed: expected,
+                }
+            );
+        }
+
+        // Pre-auth IP bursts must never silence global or post-auth per-user warnings.
+        assert_eq!(
+            throttles.global.check_at(t0 + Duration::from_secs(5)),
+            ThrottleDecision {
+                emit: true,
+                suppressed: 0,
+            }
+        );
+        assert_eq!(
+            throttles.per_user.check_at(t0 + Duration::from_secs(5)),
+            ThrottleDecision {
+                emit: true,
+                suppressed: 0,
+            }
+        );
+        assert_eq!(
+            throttles.per_user.check_at(t0 + Duration::from_secs(10)),
+            ThrottleDecision {
+                emit: false,
+                suppressed: 1,
+            }
+        );
+        assert_eq!(
+            throttles.pre_auth_ip.check_at(t0 + Duration::from_secs(30)),
+            ThrottleDecision {
+                emit: true,
+                suppressed: 10,
+            }
+        );
+        assert_eq!(
+            throttles.per_user.check_at(t0 + Duration::from_secs(35)),
+            ThrottleDecision {
+                emit: true,
+                suppressed: 1,
+            }
+        );
+    }
+
+    #[test]
     fn limit_wire_frames_carry_structured_code_and_close_4029() {
         let global_json = serde_json::to_value(limit_error_frame(
             WEBCHAT_GLOBAL_LIMIT_CODE,
@@ -497,6 +650,24 @@ mod tests {
                 assert_eq!(frame.reason, WEBCHAT_GLOBAL_LIMIT_CODE);
             }
             other => panic!("expected close frame 4029, got {other:?}"),
+        }
+
+        let busy_json = serde_json::to_value(limit_error_frame(
+            WEBCHAT_HANDSHAKE_BUSY_CODE,
+            WEBCHAT_HANDSHAKE_BUSY_MESSAGE,
+        ))
+        .expect("serialize handshake busy error frame");
+        assert_eq!(busy_json["type"], "error");
+        assert_eq!(busy_json["code"], WEBCHAT_HANDSHAKE_BUSY_CODE);
+        assert_ne!(busy_json["code"], WEBCHAT_USER_LIMIT_CODE);
+
+        match handshake_busy_close_frame() {
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE);
+                assert_ne!(frame.code, WEBCHAT_LIMIT_CLOSE_CODE);
+                assert_eq!(frame.reason, WEBCHAT_HANDSHAKE_BUSY_CODE);
+            }
+            other => panic!("expected close frame 1013, got {other:?}"),
         }
     }
 }

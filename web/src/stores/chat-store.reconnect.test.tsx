@@ -6,7 +6,10 @@ import { WebChatPage } from '@/pages/WebChatPage';
 import { api, type ChatSessionHistory } from '@/lib/api';
 import { toast } from '@/lib/toast';
 import {
+  WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE,
+  WEBCHAT_HANDSHAKE_BUSY_CODE,
   WEBCHAT_LIMIT_CLOSE_CODE,
+  computeReconnectDelay,
   connectionLimitReasonFromClose,
   connectionLimitReasonFromCode,
   useChatStore,
@@ -697,4 +700,73 @@ it('RM-252 classifies bare close code 4029 without a prior error frame and pause
   expect(useChatStore.getState().connectionLimitReason).toBe('global');
   vi.advanceTimersByTime(120_000);
   expect(Socket.instances).toHaveLength(countBefore);
+});
+
+it('RM-252 keeps automatic jittered reconnect active on close 1013 webchat_handshake_busy', () => {
+  expect(connectionLimitReasonFromCode(WEBCHAT_HANDSHAKE_BUSY_CODE)).toBeNull();
+  expect(
+    connectionLimitReasonFromClose({
+      code: WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE,
+      reason: WEBCHAT_HANDSHAKE_BUSY_CODE,
+    }),
+  ).toBeNull();
+
+  vi.spyOn(Math, 'random').mockReturnValue(0);
+  const countBefore = Socket.instances.length;
+
+  current().receive({
+    type: 'error',
+    code: WEBCHAT_HANDSHAKE_BUSY_CODE,
+    message: 'WebChat handshake temporarily busy. Retrying shortly.',
+  });
+  current().close(WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE, WEBCHAT_HANDSHAKE_BUSY_CODE);
+
+  expect(useChatStore.getState().connectionLimitReason).toBeNull();
+  expect(useChatStore.getState().reconnectExhausted).toBe(false);
+  expect(useChatStore.getState().connectionState).toBe('reconnecting');
+  expect(useChatStore.getState().messages).toEqual([]);
+
+  // Attempt 0 with random=0 schedules at 500ms (half of 1000ms base delay).
+  vi.advanceTimersByTime(499);
+  expect(Socket.instances).toHaveLength(countBefore);
+  vi.advanceTimersByTime(1);
+  expect(Socket.instances).toHaveLength(countBefore + 1);
+
+  current().open();
+  hello(current(), 'webchat:after-busy');
+  expect(useChatStore.getState().connectionState).toBe('connected');
+  expect(useChatStore.getState().connectionLimitReason).toBeNull();
+  expect(useChatStore.getState().reconnectExhausted).toBe(false);
+});
+
+it('RM-252 applies bounded equal jitter to reconnect backoff delays', () => {
+  expect(computeReconnectDelay(0, 0)).toBe(500);
+  expect(computeReconnectDelay(0, 0.5)).toBe(750);
+  expect(computeReconnectDelay(0, 1)).toBe(1000);
+  expect(computeReconnectDelay(1, 0)).toBe(1000);
+  expect(computeReconnectDelay(1, 1)).toBe(2000);
+  expect(computeReconnectDelay(5, 0)).toBe(15_000);
+  expect(computeReconnectDelay(5, 0.5)).toBe(22_500);
+  expect(computeReconnectDelay(5, 1)).toBe(30_000);
+  expect(computeReconnectDelay(9, 1)).toBe(30_000);
+
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const baseDelay = Math.min(1000 * Math.pow(2, attempt), 30_000);
+    for (const sample of [0, 0.25, 0.5, 0.75, 1]) {
+      const delay = computeReconnectDelay(attempt, sample);
+      expect(delay).toBeGreaterThanOrEqual(Math.round(baseDelay * 0.5));
+      expect(delay).toBeLessThanOrEqual(baseDelay);
+      expect(delay).toBeLessThanOrEqual(30_000);
+    }
+  }
+
+  vi.spyOn(Math, 'random').mockReturnValue(0.5);
+  const countBefore = Socket.instances.length;
+  current().close(WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE, WEBCHAT_HANDSHAKE_BUSY_CODE);
+  expect(useChatStore.getState().connectionLimitReason).toBeNull();
+  expect(useChatStore.getState().reconnectExhausted).toBe(false);
+  vi.advanceTimersByTime(749);
+  expect(Socket.instances).toHaveLength(countBefore);
+  vi.advanceTimersByTime(1);
+  expect(Socket.instances).toHaveLength(countBefore + 1);
 });
