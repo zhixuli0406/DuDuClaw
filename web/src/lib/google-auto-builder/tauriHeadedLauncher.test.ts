@@ -341,12 +341,29 @@ describe('TauriHeadedBrowserLauncher — IPC contract & fail-closed degradation'
     expect(probeRes.reason).toBe('unsupported_platform');
   });
 
-  it('redacts GOCSPX, Bearer, Authorization, Cookie, refresh_token, and password in IPC errors', async () => {
+  it('redacts GOCSPX, Bearer, Authorization, Proxy-Authorization, multi-part Cookie, Set-Cookie, refresh_token, and password in IPC errors', async () => {
     const secretFixture = ['GOCSPX', 'leak', 'canary', '9999'].join('-');
     const refreshFixture = ['1//', 'test', 'refresh', '000000000000'].join('');
-    const rawMsg = `Command google_headed_browser_launch not found; ${secretFixture} Bearer tok_demo_0000 Authorization: Basic abc Cookie: sid=xyz refresh_token=${refreshFixture} password=pw99`;
+    const rawMsg = [
+      `Command google_headed_browser_launch not found; ${secretFixture} Bearer tok_demo_0000`,
+      'Authorization: Basic user_pass_demo_0000',
+      'Proxy-Authorization: Basic proxy_demo_0000',
+      'Cookie: SID=abc_demo_1; HSID=def_demo_2',
+      'Set-Cookie: session_id=xyz_demo_3; HttpOnly',
+      `refresh_token=${refreshFixture} password=pw99`,
+    ].join('\n');
     const redacted = redactLauncherText(rawMsg);
-    for (const secret of [secretFixture, 'tok_demo_0000', 'Basic abc', 'sid=xyz', refreshFixture, 'pw99']) {
+    for (const secret of [
+      secretFixture,
+      'tok_demo_0000',
+      'user_pass_demo_0000',
+      'proxy_demo_0000',
+      'abc_demo_1',
+      'def_demo_2',
+      'xyz_demo_3',
+      refreshFixture,
+      'pw99',
+    ]) {
       expect(redacted).not.toContain(secret);
     }
 
@@ -361,9 +378,15 @@ describe('TauriHeadedBrowserLauncher — IPC contract & fail-closed degradation'
     if (!outcome.ok) {
       expect(outcome.reason).toBe('command_not_registered');
       expect(outcome.message).not.toContain(secretFixture);
-      expect(outcome.message).not.toContain('tok_demo_0000');
+      expect(outcome.message).not.toContain('user_pass_demo_0000');
+      expect(outcome.message).not.toContain('def_demo_2');
       expect(outcome.message).not.toContain('pw99');
     }
+
+    // Session IDs containing `..` are rejected fail-closed before IPC.
+    const badSess = await launcher.queryCdpEndpoint('bad..session');
+    expect(badSess.ok).toBe(false);
+    if (!badSess.ok) expect(badSess.reason).toBe('ipc_error');
   });
 
   it('bridges cleanly to CdpBrowserDriver, cleans up on close(), and cleans up on cdp_connect_failed', async () => {

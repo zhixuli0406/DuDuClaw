@@ -90,10 +90,10 @@ const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const FORBIDDEN_SENSITIVE_KEY_RE =
   /^(client_?secret|secret|password|passwd|cookie|set_cookie|authorization|auth_header|refresh_?token|access_?token|id_?token|session_?token|private_?key|raw_?json|credentials_?json)$/i;
 const SENSITIVE_VALUE_RE =
-  /(GOCSPX-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._~+/-]+=*|\b1\/\/[A-Za-z0-9_-]{16,}|(?:client_secret|refresh_token|access_token|session_token|password|cookie)\s*[:=]\s*[^\s&"',;]+)/i;
+  /(GOCSPX-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._~+/-]+=*|\b1\/\/[A-Za-z0-9_-]{16,}|(?:(?:proxy-)?authorization|set-cookie)\s*:\s*[^\r\n"']+|(?:client_secret|refresh_token|access_token|session_token|password|cookie)\s*[:=]\s*[^\s&"',;]+)/i;
 
 const BEARER_TOKEN_RE = /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi;
-const HEADER_SECRET_RE = /((?:authorization|cookie)\s*:\s*)([^\r\n;,"']+)/gi;
+const HEADER_SECRET_RE = /((?:(?:proxy-)?authorization|set-cookie|cookie)\s*:\s*)([^\r\n"']+)/gi;
 const KV_SECRET_RE =
   /((?:refresh_token|access_token|session_token|password|cookie)\s*=\s*)([^\s&"',;]+)/gi;
 const GOOGLE_REFRESH_TOKEN_RE = /\b1\/\/[A-Za-z0-9_-]{16,}\b/g;
@@ -316,6 +316,10 @@ export function containsSensitiveWireData(
     }
   }
   return false;
+}
+
+function isSafeSessionId(sessionId: string): boolean {
+  return SAFE_SESSION_ID_RE.test(sessionId) && !sessionId.includes('..');
 }
 
 function isValidUnprivilegedPort(port: unknown): port is number {
@@ -765,7 +769,7 @@ export class TauriHeadedBrowserLauncher {
         !wire
         || typeof wire !== 'object'
         || typeof wire.session_id !== 'string'
-        || !SAFE_SESSION_ID_RE.test(wire.session_id)
+        || !isSafeSessionId(wire.session_id)
       ) {
         return buildDegraded('ipc_error', 'Native launcher returned an invalid session identifier.');
       }
@@ -831,7 +835,7 @@ export class TauriHeadedBrowserLauncher {
    * loopback host, and absence of sensitive fields.
    */
   async queryCdpEndpoint(sessionId: string): Promise<TauriCdpEndpointResult> {
-    if (!SAFE_SESSION_ID_RE.test(sessionId)) {
+    if (!isSafeSessionId(sessionId)) {
       return {
         ok: false,
         fallbackMode: 'external_stepper',
@@ -922,7 +926,7 @@ export class TauriHeadedBrowserLauncher {
   ): Promise<TauriHeadedCleanupResult> {
     this.activeSessions.delete(sessionId);
 
-    if (!SAFE_SESSION_ID_RE.test(sessionId)) {
+    if (!isSafeSessionId(sessionId)) {
       return {
         cleaned: false,
         processTerminated: false,

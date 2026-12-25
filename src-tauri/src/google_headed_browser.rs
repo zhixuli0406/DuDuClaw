@@ -24,12 +24,12 @@
 
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tauri::ipc::{InvokeBody, Request as IpcRequest};
 use tauri::{State, WebviewWindow};
 use url::Url;
 
@@ -82,11 +83,21 @@ const ALLOWED_LAUNCH_HOSTS: &[&str] = &[
     "accounts.google.com",
 ];
 
+const ALLOWED_ACCOUNTS_PATH_PREFIXES: &[&str] = &[
+    "/o/oauth2/",
+    "/ServiceLogin",
+    "/v3/signin/",
+    "/signin/",
+    "/AccountChooser",
+];
+
 const SENSITIVE_SUBSTRINGS_LOWER: &[&str] = &[
     "gocspx-",
     "bearer ",
     "authorization:",
+    "proxy-authorization:",
     "cookie:",
+    "set-cookie:",
     "client_secret=",
     "\"client_secret\"",
     "refresh_token=",
@@ -102,6 +113,11 @@ const SENSITIVE_SUBSTRINGS_LOWER: &[&str] = &[
 ];
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Wire request structure for `google_headed_browser_probe` (rejects any unknown keys).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HeadedBrowserProbeRequest {}
 
 /// Wire response for `google_headed_browser_probe`.
 /// Field names match WP4/WP5 `TauriHeadedProbeWireResponse` exactly (never exposes local paths).
@@ -380,7 +396,7 @@ impl HeadedBrowserManager {
         &self,
         request: HeadedBrowserLaunchRequest,
     ) -> Result<HeadedBrowserLaunchResponse, String> {
-        validate_launch_request(&request)?;
+        let validated_url = validate_launch_request(&request)?;
 
         let browsers = self.launcher.discover_browsers();
         if browsers.is_empty() {
@@ -417,7 +433,7 @@ impl HeadedBrowserManager {
 
         let spec = BrowserSpawnSpec {
             browser: selected_browser.clone(),
-            initial_url: request.initial_url.clone(),
+            initial_url: validated_url.as_str().to_string(),
             cdp_port,
             profile_dir,
             download_dir: download_dir.clone(),
@@ -550,10 +566,12 @@ impl HeadedBrowserManager {
 
     /// Terminate and securely wipe every active session (called on app quit & `Drop`).
     pub fn cleanup_all(&self, reason: &str) {
-        let sessions: Vec<ActiveSession> = match self.sessions.lock() {
-            Ok(mut guard) => guard.drain().map(|(_, s)| s).collect(),
-            Err(_) => return,
-        };
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sessions: Vec<ActiveSession> = guard.drain().map(|(_, s)| s).collect();
+        drop(guard);
         for mut session in sessions {
             let _ = session.process.terminate();
             let _ = secure_wipe_and_remove_dir(&session.root_temp_dir, &session.download_dir);
@@ -598,65 +616,96 @@ fn ensure_main_window(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+/// Strictly deserialize a JSON IPC payload into a `#[serde(deny_unknown_fields)]`
+/// request type so unknown/arbitrary keys are rejected fail-closed at runtime.
+pub fn parse_strict_json_value<T: serde::de::DeserializeOwned>(
+    value: &serde_json::Value,
+) -> Result<T, String> {
+    serde_json::from_value::<T>(value.clone())
+        .map_err(|e| redact_sensitive_text(&format!("invalid_ipc_payload: {e}")))
+}
+
+/// Strictly validate an empty probe payload (`null` or `{}` only; any key fails closed).
+pub fn parse_strict_probe_value(value: &serde_json::Value) -> Result<HeadedBrowserProbeRequest, String> {
+    if value.is_null() {
+        return Ok(HeadedBrowserProbeRequest {});
+    }
+    parse_strict_json_value::<HeadedBrowserProbeRequest>(value)
+}
+
+fn parse_strict_invoke_json<T: serde::de::DeserializeOwned>(
+    raw_request: &IpcRequest<'_>,
+) -> Result<T, String> {
+    match raw_request.body() {
+        InvokeBody::Json(value) => parse_strict_json_value::<T>(value),
+        InvokeBody::Raw(_) => {
+            Err("invalid_ipc_payload: raw binary payloads are not supported".to_string())
+        }
+    }
+}
+
 /// Probe locally installed Chromium/Chrome browsers for guided Google OAuth setup.
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command]
 pub fn google_headed_browser_probe(
     window: WebviewWindow,
     state: State<'_, Arc<HeadedBrowserManager>>,
+    raw_request: IpcRequest<'_>,
 ) -> Result<HeadedBrowserProbeResponse, String> {
     ensure_main_window(&window)?;
+    match raw_request.body() {
+        InvokeBody::Json(value) => {
+            let _ = parse_strict_probe_value(value)?;
+        }
+        InvokeBody::Raw(_) => {
+            return Err("invalid_ipc_payload: raw binary payloads are not supported".to_string());
+        }
+    }
     Ok(state.probe())
 }
 
 /// Launch a headed Chromium/Chrome session in an isolated `0700` temp directory
-/// bound to a loopback-only CDP port. Accepts only an optional closed
-/// `BrowserFamily` enum (never a filesystem path).
-#[tauri::command(rename_all = "snake_case")]
+/// bound to a loopback-only CDP port. Deserializes `HeadedBrowserLaunchRequest`
+/// with `#[serde(deny_unknown_fields)]` at runtime (zero arbitrary path fields).
+#[tauri::command]
 pub async fn google_headed_browser_launch(
     window: WebviewWindow,
     state: State<'_, Arc<HeadedBrowserManager>>,
-    initial_url: String,
-    isolation_domain: String,
-    headless: bool,
-    enforce_dir_mode_0700: bool,
-    preferred_browser_family: Option<BrowserFamily>,
+    raw_request: IpcRequest<'_>,
 ) -> Result<HeadedBrowserLaunchResponse, String> {
     ensure_main_window(&window)?;
+    let request: HeadedBrowserLaunchRequest = parse_strict_invoke_json(&raw_request)?;
     let manager = Arc::clone(state.inner());
-    let request = HeadedBrowserLaunchRequest {
-        initial_url,
-        isolation_domain,
-        headless,
-        enforce_dir_mode_0700,
-        preferred_browser_family,
-    };
     tauri::async_runtime::spawn_blocking(move || manager.launch_sync(request))
         .await
         .map_err(|e| redact_sensitive_text(&format!("launch_task_failed: {e}")))?
 }
 
 /// Query the active loopback CDP endpoint and running state for a tracked session.
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command]
 pub fn google_headed_browser_cdp_endpoint(
     window: WebviewWindow,
     state: State<'_, Arc<HeadedBrowserManager>>,
-    session_id: String,
+    raw_request: IpcRequest<'_>,
 ) -> Result<HeadedBrowserCdpEndpointResponse, String> {
     ensure_main_window(&window)?;
-    state.query_cdp_endpoint(&session_id)
+    let request: HeadedBrowserCdpEndpointRequest = parse_strict_invoke_json(&raw_request)?;
+    state.query_cdp_endpoint(&request.session_id)
 }
 
 /// Terminate the headed browser process and securely wipe its isolated temp dir.
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command]
 pub fn google_headed_browser_cleanup(
     window: WebviewWindow,
     state: State<'_, Arc<HeadedBrowserManager>>,
-    session_id: String,
-    cleanup_mode: Option<String>,
-    reason: Option<String>,
+    raw_request: IpcRequest<'_>,
 ) -> Result<HeadedBrowserCleanupResponse, String> {
     ensure_main_window(&window)?;
-    state.cleanup_session(&session_id, cleanup_mode.as_deref(), reason.as_deref())
+    let request: HeadedBrowserCleanupRequest = parse_strict_invoke_json(&raw_request)?;
+    state.cleanup_session(
+        &request.session_id,
+        request.cleanup_mode.as_deref(),
+        request.reason.as_deref(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -719,12 +768,30 @@ pub fn build_gcp_console_url(
 
 /// Strictly validate an outbound Google Cloud / OAuth URL (fail-closed).
 pub fn validate_allowed_google_url(raw_url: &str) -> Result<Url, String> {
-    if raw_url.is_empty() || contains_control_chars(raw_url) || has_traversal_tokens(raw_url) {
-        return Err("invalid_initial_url: empty, control chars, or path traversal rejected".to_string());
+    if raw_url.is_empty()
+        || raw_url != raw_url.trim()
+        || contains_control_chars(raw_url)
+        || has_traversal_tokens(raw_url)
+    {
+        return Err(
+            "invalid_initial_url: empty, surrounding whitespace, control chars, or path traversal rejected"
+                .to_string(),
+        );
     }
     if contains_sensitive_material(raw_url) {
         return Err("zero_exposure_violation: sensitive material rejected in URL".to_string());
     }
+    // Reject any `@` inside the authority section (including empty userinfo `https://@host/...`).
+    if let Some(after_scheme) = raw_url.strip_prefix("https://") {
+        let authority = after_scheme
+            .split(&['/', '?', '#'][..])
+            .next()
+            .unwrap_or("");
+        if authority.contains('@') {
+            return Err("invalid_initial_url: userinfo delimiter '@' is forbidden in authority".to_string());
+        }
+    }
+
     let parsed = Url::parse(raw_url)
         .map_err(|_| "invalid_initial_url: malformed URL".to_string())?;
 
@@ -762,6 +829,14 @@ pub fn validate_allowed_google_url(raw_url: &str) -> Result<Url, String> {
             if key == "project" && !is_valid_gcp_project_id(&value) {
                 return Err("invalid_initial_url: invalid GCP project query parameter".to_string());
             }
+        }
+    } else if host == "accounts.google.com" {
+        let path = parsed.path();
+        let allowed_path = ALLOWED_ACCOUNTS_PATH_PREFIXES
+            .iter()
+            .any(|prefix| path == *prefix || path.starts_with(prefix));
+        if !allowed_path {
+            return Err("invalid_initial_url: unapproved Google Accounts path".to_string());
         }
     }
 
@@ -807,8 +882,9 @@ pub fn validate_loopback_cdp_ws_url(raw_url: &str, expected_port: u16) -> Result
     Ok(parsed)
 }
 
-/// Validate all fields of `HeadedBrowserLaunchRequest` before touching disk or OS processes.
-pub fn validate_launch_request(request: &HeadedBrowserLaunchRequest) -> Result<(), String> {
+/// Validate all fields of `HeadedBrowserLaunchRequest` and return the normalized
+/// Google `Url` to be passed to the browser process.
+pub fn validate_launch_request(request: &HeadedBrowserLaunchRequest) -> Result<Url, String> {
     if request.isolation_domain != ISOLATION_DOMAIN {
         return Err("isolation_violation: invalid isolation domain".to_string());
     }
@@ -823,7 +899,7 @@ pub fn validate_launch_request(request: &HeadedBrowserLaunchRequest) -> Result<(
     if !ALLOWED_LAUNCH_HOSTS.contains(&host.as_str()) {
         return Err("invalid_initial_url: launch host restricted to Google Cloud Console or Accounts".to_string());
     }
-    Ok(())
+    Ok(parsed)
 }
 
 /// Validate a session ID strictly against `^[A-Za-z0-9._-]{1,128}$`.
@@ -867,15 +943,34 @@ pub fn contains_sensitive_material(value: &str) -> bool {
     value.contains("1//")
 }
 
-/// Redact `GOCSPX-*`, `Bearer`, `Authorization:`, `Cookie:`, `1//*`, and
-/// key-value secrets before surfacing errors or logs.
+/// Redact `GOCSPX-*`, `Bearer`, `Authorization:`, `Proxy-Authorization:`,
+/// `Cookie:`, `Set-Cookie:`, `1//*`, JSON secret fields, and key-value secrets
+/// before surfacing errors or logs.
 pub fn redact_sensitive_text(input: &str) -> String {
     let mut out = redact_prefixed_token(input, "GOCSPX-");
     out = redact_prefixed_token(&out, "1//");
+    for header in [
+        "proxy-authorization:",
+        "authorization:",
+        "set-cookie:",
+        "cookie:",
+    ] {
+        out = redact_header_value(&out, header);
+    }
+    for json_key in [
+        "client_secret",
+        "refresh_token",
+        "access_token",
+        "session_token",
+        "password",
+        "cookie",
+        "set_cookie",
+        "authorization",
+    ] {
+        out = redact_json_string_field(&out, json_key);
+    }
     out = redact_key_value(&out, "Bearer ");
     for key in [
-        "authorization:",
-        "cookie:",
         "client_secret=",
         "refresh_token=",
         "access_token=",
@@ -907,20 +1002,108 @@ fn redact_prefixed_token(input: &str, prefix: &str) -> String {
     result
 }
 
+/// Redact standard HTTP headers (`Authorization: Basic ...`, `Cookie: a=1; b=2`,
+/// `Set-Cookie: ...`, `Proxy-Authorization: ...`) skipping horizontal whitespace
+/// after `:` and masking through end-of-line or enclosing quote boundary.
+fn redact_header_value(input: &str, header_colon: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    let needle = header_colon.to_ascii_lowercase();
+    while let Some(pos) = rest.to_ascii_lowercase().find(&needle) {
+        let key_end = pos + header_colon.len();
+        result.push_str(&rest[..key_end]);
+        let after_colon = &rest[key_end..];
+        let ws_len = after_colon
+            .char_indices()
+            .find(|(_, c)| !matches!(c, ' ' | '\t'))
+            .map(|(idx, _)| idx)
+            .unwrap_or(after_colon.len());
+        result.push_str(&after_colon[..ws_len]);
+        result.push_str("[REDACTED_SECRET]");
+        let value_part = &after_colon[ws_len..];
+        let val_len = value_part
+            .char_indices()
+            .find(|(_, c)| matches!(c, '\r' | '\n' | '"' | '\''))
+            .map(|(idx, _)| idx)
+            .unwrap_or(value_part.len());
+        rest = &value_part[val_len..];
+    }
+    result.push_str(rest);
+    result
+}
+
+/// Redact JSON string fields (`"client_secret": "..."`) regardless of secret prefix.
+fn redact_json_string_field(input: &str, field_name: &str) -> String {
+    let quoted_key = format!("\"{}\"", field_name.to_ascii_lowercase());
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.to_ascii_lowercase().find(&quoted_key) {
+        let after_key = &rest[pos + quoted_key.len()..];
+        let mut cursor = 0usize;
+        let bytes = after_key.as_bytes();
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t' | b'\r' | b'\n') {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b':' {
+            result.push_str(&rest[..pos + quoted_key.len()]);
+            rest = after_key;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t' | b'\r' | b'\n') {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'"' {
+            result.push_str(&rest[..pos + quoted_key.len() + cursor]);
+            rest = &after_key[cursor..];
+            continue;
+        }
+        // Include opening quote of the value, then redact up to the unescaped closing quote.
+        let val_start = cursor + 1;
+        result.push_str(&rest[..pos + quoted_key.len() + val_start]);
+        result.push_str("[REDACTED_SECRET]");
+        let val_slice = &after_key[val_start..];
+        let mut escaped = false;
+        let mut val_end = val_slice.len();
+        for (idx, ch) in val_slice.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                val_end = idx;
+                break;
+            }
+        }
+        rest = &val_slice[val_end..];
+    }
+    result.push_str(rest);
+    result
+}
+
 fn redact_key_value(input: &str, key_eq: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut rest = input;
     let key_lower = key_eq.to_ascii_lowercase();
     while let Some(pos) = rest.to_ascii_lowercase().find(&key_lower) {
         result.push_str(&rest[..pos + key_eq.len()]);
+        let after_eq = &rest[pos + key_eq.len()..];
+        let ws_len = after_eq
+            .char_indices()
+            .find(|(_, c)| !matches!(c, ' ' | '\t'))
+            .map(|(idx, _)| idx)
+            .unwrap_or(after_eq.len());
+        result.push_str(&after_eq[..ws_len]);
         result.push_str("[REDACTED_SECRET]");
-        let after = &rest[pos + key_eq.len()..];
-        let val_len = after
+        let value_part = &after_eq[ws_len..];
+        let val_len = value_part
             .char_indices()
             .find(|(_, c)| c.is_ascii_whitespace() || matches!(c, '&' | '"' | '\'' | ';' | ','))
             .map(|(idx, _)| idx)
-            .unwrap_or(after.len());
-        rest = &after[val_len..];
+            .unwrap_or(value_part.len());
+        rest = &value_part[val_len..];
     }
     result.push_str(rest);
     result
@@ -1172,7 +1355,8 @@ fn query_loopback_json_version(port: u16) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Create isolated `0700` session root, `profile`, and `downloads` directories.
+/// Create isolated `0700` session root, `profile`, and `downloads` directories
+/// atomically (using `DirBuilderExt::mode(0o700)` on Unix to avoid umask windows).
 pub fn create_isolated_session_dirs(
     temp_base: &Path,
     session_id: &str,
@@ -1182,17 +1366,12 @@ pub fn create_isolated_session_dirs(
     let profile = root.join("profile");
     let downloads = root.join("downloads");
 
-    fs::create_dir(&root).map_err(|e| format!("create_isolated_root_failed: {e}"))?;
-    set_dir_mode_0700(&root)?;
+    create_dir_0700_atomic(&root).map_err(|e| format!("create_isolated_root_failed: {e}"))?;
 
     for sub in [&profile, &downloads] {
-        fs::create_dir(sub).map_err(|e| {
+        if let Err(e) = create_dir_0700_atomic(sub) {
             let _ = fs::remove_dir_all(&root);
-            format!("create_isolated_subdir_failed: {e}")
-        })?;
-        if let Err(err) = set_dir_mode_0700(sub) {
-            let _ = fs::remove_dir_all(&root);
-            return Err(err);
+            return Err(format!("create_isolated_subdir_failed: {e}"));
         }
     }
 
@@ -1208,15 +1387,16 @@ pub fn create_isolated_session_dirs(
     Ok((root, profile, downloads))
 }
 
-fn set_dir_mode_0700(path: &Path) -> Result<(), String> {
+fn create_dir_0700_atomic(path: &Path) -> std::io::Result<()> {
+    let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("set_dir_mode_0700_failed: {e}"))?;
+        builder.mode(0o700);
     }
-    #[cfg(not(unix))]
+    builder.create(path)?;
+    #[cfg(unix)]
     {
-        let _ = path;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -1267,18 +1447,23 @@ fn wipe_tree_no_follow(dir: &Path) -> u32 {
     wiped
 }
 
+// Verified against libc-0.2.191 & macOS SDK fcntl.h:
+// - macOS:        O_NOFOLLOW = 0x0100
+// - Linux x86_64: O_NOFOLLOW = 0x20000 (0400000 octal)
+// - Linux aarch64:O_NOFOLLOW = 0x8000  (0100000 octal; 0x10000 is O_DIRECT!)
+// - Linux x86:    O_NOFOLLOW = 0x20000 (0400000 octal)
 #[cfg(target_os = "macos")]
-const UNIX_O_NOFOLLOW: Option<i32> = Some(0x0100);
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const UNIX_O_NOFOLLOW: Option<i32> = Some(0x20000);
+pub(crate) const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+pub(crate) const UNIX_O_NOFOLLOW: i32 = 0x20000;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const UNIX_O_NOFOLLOW: Option<i32> = Some(0x10000);
+pub(crate) const UNIX_O_NOFOLLOW: i32 = 0x8000;
 #[cfg(all(
     unix,
     not(target_os = "macos"),
-    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))
+    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86")))
 ))]
-const UNIX_O_NOFOLLOW: Option<i32> = None;
+compile_error!("Unsupported Unix architecture: define verified UNIX_O_NOFOLLOW constant for this target");
 
 fn secure_overwrite_and_unlink(path: &Path) -> bool {
     let Ok(lstat) = fs::symlink_metadata(path) else {
@@ -1289,12 +1474,13 @@ fn secure_overwrite_and_unlink(path: &Path) -> bool {
     }
 
     let size = lstat.len() as usize;
+    let mut overwrite_ok = size == 0;
     if size > 0 {
         let mut opts = OpenOptions::new();
         opts.write(true);
         #[cfg(unix)]
-        if let Some(flag) = UNIX_O_NOFOLLOW {
-            opts.custom_flags(flag);
+        {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
         }
 
         if let Ok(mut file) = opts.open(path) {
@@ -1316,34 +1502,47 @@ fn secure_overwrite_and_unlink(path: &Path) -> bool {
                 let mut buf = vec![0u8; size.min(WIPE_CHUNK_SIZE)];
                 // Pass 1: pseudo-random overwrite
                 fill_overwrite_bytes(&mut buf);
+                let mut pass1_ok = true;
                 let mut remaining = size;
                 while remaining > 0 {
                     let n = remaining.min(buf.len());
                     if file.write_all(&buf[..n]).is_err() {
+                        pass1_ok = false;
                         break;
                     }
                     remaining -= n;
                 }
-                let _ = file.sync_all();
+                if pass1_ok {
+                    pass1_ok = file.sync_all().is_ok();
+                }
 
                 // Pass 2: zero overwrite
-                buf.fill(0);
-                if file.seek(SeekFrom::Start(0)).is_ok() {
-                    let mut remaining = size;
-                    while remaining > 0 {
-                        let n = remaining.min(buf.len());
-                        if file.write_all(&buf[..n]).is_err() {
-                            break;
+                let mut pass2_ok = false;
+                if pass1_ok {
+                    buf.fill(0);
+                    if file.seek(SeekFrom::Start(0)).is_ok() {
+                        pass2_ok = true;
+                        let mut remaining = size;
+                        while remaining > 0 {
+                            let n = remaining.min(buf.len());
+                            if file.write_all(&buf[..n]).is_err() {
+                                pass2_ok = false;
+                                break;
+                            }
+                            remaining -= n;
                         }
-                        remaining -= n;
+                        if pass2_ok {
+                            pass2_ok = file.sync_all().is_ok();
+                        }
                     }
-                    let _ = file.sync_all();
                 }
+                overwrite_ok = pass1_ok && pass2_ok;
             }
         }
     }
 
-    fs::remove_file(path).is_ok()
+    let unlinked = fs::remove_file(path).is_ok();
+    overwrite_ok && unlinked
 }
 
 fn fill_overwrite_bytes(buf: &mut [u8]) {
@@ -1400,6 +1599,7 @@ mod tests {
         ws_override: Option<String>,
         running_flag: Arc<AtomicBool>,
         terminated_flag: Arc<AtomicBool>,
+        last_spawn_url: Arc<Mutex<Option<String>>>,
     }
 
     impl FakeLauncher {
@@ -1412,6 +1612,7 @@ mod tests {
                 ws_override: None,
                 running_flag: Arc::new(AtomicBool::new(true)),
                 terminated_flag: Arc::new(AtomicBool::new(false)),
+                last_spawn_url: Arc::new(Mutex::new(None)),
             }
         }
     }
@@ -1424,6 +1625,7 @@ mod tests {
         fn spawn_browser(&self, spec: &BrowserSpawnSpec) -> Result<SpawnedBrowserHandle, String> {
             self.running_flag.store(true, Ordering::SeqCst);
             self.terminated_flag.store(false, Ordering::SeqCst);
+            *self.last_spawn_url.lock().unwrap() = Some(spec.initial_url.clone());
             let ws_url = self.ws_override.clone().unwrap_or_else(|| {
                 format!("ws://127.0.0.1:{}/devtools/browser/test-guid", spec.cdp_port)
             });
@@ -1659,6 +1861,7 @@ mod tests {
             ws_override: Some("ws://evil.example:9222/devtools/browser/pwn".to_string()),
             running_flag: Arc::new(AtomicBool::new(true)),
             terminated_flag: Arc::new(AtomicBool::new(false)),
+            last_spawn_url: Arc::new(Mutex::new(None)),
         });
         let evil_terminated = Arc::clone(&evil_launcher.terminated_flag);
         let evil_mgr = HeadedBrowserManager::with_launcher(evil_launcher, base.clone());
@@ -1679,19 +1882,100 @@ mod tests {
     }
 
     #[test]
+    fn unix_o_nofollow_constant_matches_target_abi() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(UNIX_O_NOFOLLOW, 0x0100);
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        assert_eq!(UNIX_O_NOFOLLOW, 0x20000);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            assert_eq!(UNIX_O_NOFOLLOW, 0x8000);
+            assert_ne!(UNIX_O_NOFOLLOW, 0x10000); // 0x10000 is O_DIRECT on arm64 Linux
+        }
+    }
+
+    #[test]
+    fn launch_sync_passes_normalized_url_and_rejects_whitespace_or_empty_userinfo() {
+        // Surrounding whitespace and empty userinfo `@` are rejected fail-closed.
+        assert!(validate_allowed_google_url(" https://console.cloud.google.com/projectcreate?hl=en").is_err());
+        assert!(validate_allowed_google_url("https://console.cloud.google.com/projectcreate?hl=en ").is_err());
+        assert!(validate_allowed_google_url("https://@console.cloud.google.com/projectcreate?hl=en").is_err());
+        assert!(validate_allowed_google_url("https://accounts.google.com/unapproved/path").is_err());
+
+        let base = make_test_base_dir("normurl");
+        let launcher = Arc::new(FakeLauncher::with_chrome());
+        let last_spawn_url = Arc::clone(&launcher.last_spawn_url);
+        let mgr = HeadedBrowserManager::with_launcher(launcher, base.clone());
+
+        let launched = mgr
+            .launch_sync(HeadedBrowserLaunchRequest {
+                initial_url: "https://CONSOLE.CLOUD.GOOGLE.COM/projectcreate?hl=en".to_string(),
+                isolation_domain: ISOLATION_DOMAIN.to_string(),
+                headless: false,
+                enforce_dir_mode_0700: true,
+                preferred_browser_family: None,
+            })
+            .expect("launch with uppercase host normalizes cleanly");
+
+        assert_eq!(
+            last_spawn_url.lock().unwrap().as_deref(),
+            Some("https://console.cloud.google.com/projectcreate?hl=en")
+        );
+        let _ = mgr.cleanup_session(&launched.session_id, Some(CLEANUP_MODE_SECURE_WIPE), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn zero_exposure_redaction_and_wp4_serde_contract_roundtrip() {
         let canary = ["GOCSPX", "wp5", "canary", "7777"].join("-");
         let refresh_canary = ["1//", "test", "refresh", "000000000000"].join("");
+        let basic_canary = ["Basic ", "dXNlcjpwYXNz", "0000"].join("");
         let raw_err = format!(
-            "failed client_secret=topsecret123 debug={canary} Bearer tok_demo_0000 Cookie:sid=secret99 refresh_token={refresh_canary}"
+            "failed client_secret=topsecret123 debug={canary} Bearer tok_demo_0000\nAuthorization: {basic_canary}\nProxy-Authorization: Basic proxy_demo_0000\nCookie: SID=abc_demo_1; HSID=def_demo_2\nSet-Cookie: session_id=xyz_demo_3; HttpOnly\n{{\"client_secret\": \"plain-json-secret-99\", \"refresh_token\": \"{refresh_canary}\"}}"
         );
         let redacted = redact_sensitive_text(&raw_err);
-        assert!(!redacted.contains(&canary));
-        assert!(!redacted.contains("topsecret123"));
-        assert!(!redacted.contains("tok_demo_0000"));
-        assert!(!redacted.contains("secret99"));
-        assert!(!redacted.contains(&refresh_canary));
+        for leaked in [
+            canary.as_str(),
+            "topsecret123",
+            "tok_demo_0000",
+            "dXNlcjpwYXNz",
+            "proxy_demo_0000",
+            "abc_demo_1",
+            "def_demo_2",
+            "xyz_demo_3",
+            "plain-json-secret-99",
+            refresh_canary.as_str(),
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "expected secret to be redacted: {leaked} in {redacted}"
+            );
+        }
         assert!(redacted.contains("[REDACTED_SECRET]"));
+
+        // Verify runtime IPC strict JSON deserializer enforces #[serde(deny_unknown_fields)] on all 4 commands.
+        assert!(parse_strict_probe_value(&serde_json::json!(null)).is_ok());
+        assert!(parse_strict_probe_value(&serde_json::json!({})).is_ok());
+        assert!(parse_strict_probe_value(&serde_json::json!({"unexpected": true})).is_err());
+
+        assert!(parse_strict_json_value::<HeadedBrowserCdpEndpointRequest>(
+            &serde_json::json!({"session_id": "ghb-1", "extra": "denied"})
+        )
+        .is_err());
+        assert!(parse_strict_json_value::<HeadedBrowserCleanupRequest>(
+            &serde_json::json!({"session_id": "ghb-1", "password": "denied"})
+        )
+        .is_err());
+        assert!(parse_strict_json_value::<HeadedBrowserLaunchRequest>(
+            &serde_json::json!({
+                "initial_url": "https://console.cloud.google.com/projectcreate?hl=en",
+                "isolation_domain": "user-headed-oauth-builder",
+                "headless": false,
+                "enforce_dir_mode_0700": true,
+                "preferred_browser_executable": "/bin/sh"
+            })
+        )
+        .is_err());
 
         // Verify exact snake_case JSON wire contract matching WP4/WP5 `tauriHeadedLauncher.ts`.
         let launch_json = r#"{
