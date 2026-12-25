@@ -342,34 +342,14 @@ impl MethodHandler {
         {
             return Ok(());
         }
-        let mut agents = named_employees(params);
         let store = self.cron_store().await?;
         if method == "cron.cancel_queued" {
-            let run_id = params
-                .get("run_id")
-                .or_else(|| params.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !run_id.is_empty() {
-                let queued = store
-                    .get_queued_run(run_id)
-                    .await
-                    .map_err(|_| WsFrame::error_response("", visibility::OWNERSHIP_UNAVAILABLE))?;
-                if let Some(queued) = queued {
-                    if let Some(task) = store
-                        .get(&queued.task_id)
-                        .await
-                        .map_err(|_| WsFrame::error_response("", visibility::OWNERSHIP_UNAVAILABLE))?
-                    {
-                        agents.insert(task.agent_id);
-                    }
-                }
-            }
-            if agents.iter().any(|agent| ctx.owner_only_denied(agent)) {
-                return Err(WsFrame::error_response("", PERSONAL_DEFAULT_DENIED));
-            }
-            return Ok(());
+            return p1g_admin_cron_cancel_queued_check(&store, params, ctx, |agent| {
+                ctx.owner_only_denied(agent)
+            })
+            .await;
         }
+        let mut agents = named_employees(params);
         let id = params.get("id").and_then(Value::as_str).unwrap_or("");
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let row = if id.is_empty() {
@@ -392,6 +372,51 @@ impl MethodHandler {
         }
         Ok(())
     }
+}
+
+/// P1g check for `cron.cancel_queued`: trims `run_id`/`id` identically to
+/// `handle_cron_cancel_queued` and fails closed when a non-empty `run_id`
+/// cannot be resolved to a known task or belongs to another person's Personal
+/// employee.
+pub(super) async fn p1g_admin_cron_cancel_queued_check(
+    store: &crate::cron_store::CronStore,
+    params: &Value,
+    ctx: &UserContext,
+    owner_denied: impl Fn(&str) -> bool,
+) -> Result<(), WsFrame> {
+    let mut agents = named_employees(params);
+    let run_id = params
+        .get("run_id")
+        .or_else(|| params.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !run_id.is_empty() {
+        let queued = store
+            .get_queued_run(run_id)
+            .await
+            .map_err(|_| WsFrame::error_response("", visibility::OWNERSHIP_UNAVAILABLE))?;
+        let Some(queued) = queued else {
+            return Err(WsFrame::error_response("", PERSONAL_DEFAULT_DENIED));
+        };
+        match store
+            .get(&queued.task_id)
+            .await
+            .map_err(|_| WsFrame::error_response("", visibility::OWNERSHIP_UNAVAILABLE))?
+        {
+            Some(task) => {
+                agents.insert(task.agent_id);
+            }
+            None if queued.owner_user_id.as_deref() != Some(ctx.user_id.as_str()) => {
+                return Err(WsFrame::error_response("", PERSONAL_DEFAULT_DENIED));
+            }
+            None => {}
+        }
+    }
+    if agents.iter().any(|agent| owner_denied(agent)) {
+        return Err(WsFrame::error_response("", PERSONAL_DEFAULT_DENIED));
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

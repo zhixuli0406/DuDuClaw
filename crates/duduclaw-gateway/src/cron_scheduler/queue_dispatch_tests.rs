@@ -456,7 +456,7 @@ async fn cron_config_drives_dynamic_concurrency_gate_limit() {
     assert_eq!(scheduler.concurrency_gate.limit(), 6);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn concurrent_lock_acquisition_serializes_startup_recovery_once() {
     let home = crate::fs_safe::private_test_home().unwrap();
     write_active_agent(home.path(), "worker");
@@ -498,15 +498,16 @@ async fn concurrent_lock_acquisition_serializes_startup_recovery_once() {
         Arc::clone(&lock_held),
     ));
 
-    // Hold a short SQLite write transaction on cron_tasks.db so Task A stays
-    // inside `recover_on_startup` when Task B arrives concurrently.
+    // Hold a SQLite write transaction on cron_tasks.db via an explicit channel
+    // handshake so Task A stays inside `recover_on_startup` while Task B arrives.
     let db_path = home.path().join("cron_tasks.db");
     let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let blocker = std::thread::spawn(move || {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
         let _ = locked_tx.send(());
-        std::thread::sleep(std::time::Duration::from_millis(160));
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
         conn.execute_batch("COMMIT;").unwrap();
     });
     locked_rx.await.unwrap();
@@ -515,22 +516,34 @@ async fn concurrent_lock_acquisition_serializes_startup_recovery_once() {
     let now_ts = slot_ts + 10;
 
     let sched_a = Arc::clone(&scheduler);
-    let task_a = tokio::spawn(async move { sched_a.ensure_lock_held_and_recover(now_ts).await });
+    let mut task_a = tokio::spawn(async move { sched_a.ensure_lock_held_and_recover(now_ts).await });
 
-    // Give Task A time to acquire `recovery_state` and block on SQLite write lock.
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-
-    let started_b = std::time::Instant::now();
-    let ok_b = scheduler.ensure_lock_held_and_recover(now_ts).await;
-    let elapsed_b = started_b.elapsed();
-    assert!(ok_b);
+    // Confirm Task A has entered `recover_on_startup` and is blocked on SQLite.
     assert!(
-        elapsed_b >= std::time::Duration::from_millis(80),
-        "second caller returned before recovery finished: {elapsed_b:?}"
+        tokio::time::timeout(std::time::Duration::from_millis(40), &mut task_a)
+            .await
+            .is_err(),
+        "first caller should block while SQLite write lock is held"
     );
 
-    // Immediately upon Task B returning, orphan settlement must already be visible
-    // and executed exactly once.
+    let sched_b = Arc::clone(&scheduler);
+    let mut task_b = tokio::spawn(async move { sched_b.ensure_lock_held_and_recover(now_ts).await });
+
+    // While recovery is still blocked on SQLite, Task B MUST wait on `recovery_state`.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut task_b)
+            .await
+            .is_err(),
+        "second caller bypassed in-flight startup recovery"
+    );
+
+    // Release SQLite write lock so Task A finishes recovery and unblocks Task B.
+    let _ = release_tx.send(());
+    assert!(task_b.await.unwrap());
+    assert!(task_a.await.unwrap());
+    blocker.join().unwrap();
+
+    // Orphan settlement must be visible immediately and executed exactly once.
     let orphan_after = store.get_queued_run(&orphan_row.id).await.unwrap().unwrap();
     assert_eq!(orphan_after.status, QueueRunStatus::Failed);
     assert_eq!(
@@ -539,9 +552,6 @@ async fn concurrent_lock_acquisition_serializes_startup_recovery_once() {
     );
     let task_after = store.get("t-orphan-race").await.unwrap().unwrap();
     assert_eq!(task_after.failure_count, 1);
-
-    assert!(task_a.await.unwrap());
-    blocker.join().unwrap();
 
     // Losing the gateway lock resets `recovery_state` so a subsequent lock
     // acquisition runs recovery again.
