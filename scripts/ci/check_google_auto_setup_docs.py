@@ -169,6 +169,26 @@ OAUTH_COMPLETED_LABEL_RE: dict[str, re.Pattern[str]] = {
     "ja-JP": re.compile(r'^"\u5b9f OAuth \u8a8d\u53ef\u306e\u691c\u8a3c\u5b8c\u4e86"$'),
 }
 
+LAUNCH_DEGRADE_LABEL_RE: dict[str, re.Pattern[str]] = {
+    "en": re.compile(r'^"Auto-degrade when fallback handler is wired and autoDegraded = true"$'),
+    "zh-TW": re.compile(
+        r'^"\u5df2\u63a5\u901a\u964d\u7d1a\u8655\u7406\u4e14\u6536\u5230\u660e\u78ba\u81ea\u52d5\u964d\u7d1a\u4e8b\u4ef6\uff08autoDegraded = true\uff09"$'
+    ),
+    "ja-JP": re.compile(
+        r'^"\u964d\u683c\u30cf\u30f3\u30c9\u30e9\u63a5\u7d9a\u6e08\u307f\u304b\u3064\u660e\u793a\u7684\u81ea\u52d5\u964d\u683c\u30a4\u30d9\u30f3\u30c8\uff08autoDegraded = true\uff09\u53d7\u4fe1\u6642"$'
+    ),
+}
+
+LAUNCH_FAILED_LABEL_RE: dict[str, re.Pattern[str]] = {
+    "en": re.compile(r'^"Unconverted launch error \(no fallback callback or general launch Error\)"$'),
+    "zh-TW": re.compile(
+        r'^"\u672a\u8f49\u63db\u4e4b\u555f\u52d5\u932f\u8aa4\uff08\u672a\u63a5\u964d\u7d1a\u56de\u547c\u6216\u62cb\u51fa\u4e00\u822c\u555f\u52d5\u932f\u8aa4\uff09"$'
+    ),
+    "ja-JP": re.compile(
+        r'^"\u672a\u5909\u63db\u306e\u8d77\u52d5\u30a8\u30e9\u30fc\uff08\u964d\u683c\u30b3\u30fc\u30eb\u30d0\u30c3\u30af\u672a\u63a5\u7d9a\u307e\u305f\u306f\u4e00\u822c\u8d77\u52d5\u30a8\u30e9\u30fc\uff09"$'
+    ),
+}
+
 RELEASE_STATUS_RULES: dict[str, dict[str, object]] = {
     "en": {
         "l3_pattern": re.compile(
@@ -326,6 +346,80 @@ NO_ARBITRARY_EXEC_RE: dict[str, re.Pattern[str]] = {
 BROWSER_FAMILY_CLAUSE_RE = re.compile(
     r"`BrowserFamily`[^\n(\uff08]*[\(\uff08]([^)\uff09\n]+)[\)\uff09]"
 )
+
+# Full-consumption exact list pattern for the 5 lowercase backticked BrowserFamily members.
+BROWSER_FAMILY_EXACT_LIST_RE = re.compile(
+    r"^`chrome`(?:,\s*|\u3001)`chromium`(?:,\s*|\u3001)`edge`(?:,\s*|\u3001)`brave`(?:,\s*|\u3001)`arc`$"
+)
+
+# Exact closed sets of backtick-quoted tokens permitted in each IPC input cell (rows 1..4).
+EXPECTED_IPC_INPUT_TOKEN_SETS: tuple[frozenset[str], ...] = (
+    frozenset({"{}", "null", "HeadedBrowserProbeRequest"}),
+    frozenset(
+        {
+            "initial_url",
+            "isolation_domain",
+            "headless",
+            "enforce_dir_mode_0700",
+            "preferred_browser_family",
+            "BrowserFamily",
+        }
+    ),
+    frozenset({"session_id", "HeadedBrowserCdpEndpointRequest"}),
+    frozenset(
+        {
+            "session_id",
+            "cleanup_mode",
+            "reason",
+            "HeadedBrowserCleanupRequest",
+            'cleanup_mode = "secure_wipe_and_remove"',
+        }
+    ),
+)
+
+STRAY_SNAKE_IDENT_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")
+
+CDP_REJECTS_DOTDOT_RE: dict[str, re.Pattern[str]] = {
+    "en": re.compile(r"rejects `\.\.`"),
+    "zh-TW": re.compile(r"\u62d2\u6536 `\.\.`"),
+    "ja-JP": re.compile(r"`\.\.` \u3092\u62d2\u5426"),
+}
+
+EXPECTED_RBAC_ROLE_LABELS: dict[str, tuple[str, str, str, str]] = {
+    "en": (
+        "**Personal Edition (Owner)**",
+        "**Enterprise Edition (Admin)**",
+        "**Enterprise Edition (Member / Manager)**",
+        "**Unauthenticated (`user === null`)**",
+    ),
+    "zh-TW": (
+        "**\u500b\u4eba\u7248\uff08\u64c1\u6709\u8005\uff09**",
+        "**\u4f01\u696d\u7248\uff08\u7ba1\u7406\u54e1\uff09**",
+        "**\u4f01\u696d\u7248\uff08\u4e00\u822c\u6210\u54e1\uff0f\u4e3b\u7ba1\uff09**",
+        "**\u672a\u767b\u5165\u72c0\u614b\uff08`user === null`\uff09**",
+    ),
+    "ja-JP": (
+        "**\u500b\u4eba\u7248\uff08\u30aa\u30fc\u30ca\u30fc\uff09**",
+        "**\u30a8\u30f3\u30bf\u30fc\u30d7\u30e9\u30a4\u30ba\u7248\uff08\u7ba1\u7406\u8005\uff09**",
+        "**\u30a8\u30f3\u30bf\u30fc\u30d7\u30e9\u30a4\u30ba\u7248\uff08\u4e00\u822c\u30e1\u30f3\u30d0\u30fc\uff0f\u30de\u30cd\u30fc\u30b8\u30e3\u30fc\uff09**",
+        "**\u672a\u30ed\u30b0\u30a4\u30f3\uff08`user === null`\uff09**",
+    ),
+}
+
+ADMIN_WRITE_BLOCKED_RE: dict[str, re.Pattern[str]] = {
+    "en": re.compile(
+        r"while write branches \(`connect_start`, `set_default`, `bind_agent`, `remove`\) "
+        r"are blocked by `!is_personal` \(`personal_edition_only`\)"
+    ),
+    "zh-TW": re.compile(
+        r"\u800c\u5beb\u5165\u5206\u652f\uff08`connect_start`\u3001`set_default`\u3001`bind_agent`\u3001`remove`\uff09"
+        r"\u7531 `!is_personal` \u5c01\u9396\uff08`personal_edition_only`\uff09"
+    ),
+    "ja-JP": re.compile(
+        r"\u66f8\u304d\u8fbc\u307f\u5206\u5c90\uff08`connect_start`\u30fb`set_default`\u30fb`bind_agent`\u30fb`remove`\uff09"
+        r"\u306f `!is_personal`\uff08`personal_edition_only`\uff09\u3067\u62d2\u5426"
+    ),
+}
 
 # Per-locale main-window-only + mascot-excluded check for every IPC table row.
 MAIN_WINDOW_ONLY_ROW_RE: dict[str, re.Pattern[str]] = {
@@ -1172,27 +1266,38 @@ def _validate_ipc_table(lang: str, table: list[list[str]], errors: list[str]) ->
         )
         return
 
-    # Enforce main-window-only ACL (mascot excluded) on all 4 IPC rows.
+    # Enforce closed input field sets and main-window-only ACL (mascot excluded) on all 4 IPC rows.
     for row_idx in range(1, 5):
+        cmd_name = seen_cmds[row_idx - 1]
+        inp_cell = table[row_idx][1]
+        found_tokens = set(re.findall(r"`([^`]+)`", inp_cell))
+        expected_tokens = EXPECTED_IPC_INPUT_TOKEN_SETS[row_idx - 1]
+        if found_tokens != expected_tokens:
+            extra_toks = sorted(found_tokens - expected_tokens)
+            missing_toks = sorted(expected_tokens - found_tokens)
+            errors.append(
+                f"{lang}: IPC row {row_idx} ({cmd_name}) input field set mismatch: missing={missing_toks}, extra={extra_toks}"
+            )
+        # Reject any stray unquoted snake_case field (e.g. unquoted browser_executable) in input cell.
+        unquoted_input = mask_inline_code(inp_cell)
+        stray_idents = STRAY_SNAKE_IDENT_RE.findall(unquoted_input)
+        if stray_idents:
+            errors.append(
+                f"{lang}: IPC row {row_idx} ({cmd_name}) input cell contains unexpected unquoted field(s): {stray_idents}"
+            )
         if not MAIN_WINDOW_ONLY_ROW_RE[lang].search(table[row_idx][2]):
             errors.append(
-                f"{lang}: IPC row {row_idx} ({seen_cmds[row_idx - 1]}) must enforce main-window-only ACL excluding mascot"
+                f"{lang}: IPC row {row_idx} ({cmd_name}) must enforce main-window-only ACL excluding mascot"
             )
 
     # Row 1: google_headed_browser_probe
-    _, inp1, gate1 = table[1]
-    for tok in ("{}", "`null`", "`HeadedBrowserProbeRequest`"):
-        if tok not in inp1:
-            errors.append(f"{lang}: IPC row 1 (probe) input cell missing {tok!r}")
+    _, _, gate1 = table[1]
     for tok in ('`window.label() == "main"`', "`mascot`", "`tauri::ipc::Request`", "`deny_unknown_fields`", "`supported`", "`browser_family`", "`platform`", "`reason`"):
         if tok not in gate1:
             errors.append(f"{lang}: IPC row 1 (probe) security gate missing {tok!r}")
 
     # Row 2: google_headed_browser_launch
-    _, inp2, gate2 = table[2]
-    for tok in ("`initial_url`", "`isolation_domain`", "`headless`", "`enforce_dir_mode_0700`", "`preferred_browser_family`", "`BrowserFamily`"):
-        if tok not in inp2:
-            errors.append(f"{lang}: IPC row 2 (launch) input cell missing {tok!r}")
+    _, _, gate2 = table[2]
     for tok in (
         "`main`",
         "`mascot`",
@@ -1210,23 +1315,20 @@ def _validate_ipc_table(lang: str, table: list[list[str]], errors: list[str]) ->
         errors.append(f"{lang}: IPC row 2 (launch) contains inverted security predicate")
 
     # Row 3: google_headed_browser_cdp_endpoint
-    _, inp3, gate3 = table[3]
-    for tok in ("`session_id`", "`HeadedBrowserCdpEndpointRequest`"):
-        if tok not in inp3:
-            errors.append(f"{lang}: IPC row 3 (cdp_endpoint) input cell missing {tok!r}")
+    _, _, gate3 = table[3]
     for tok in ("`main`", "`mascot`", "`deny_unknown_fields`", "`..`", "`ws://127.0.0.1:<port>/devtools/...`"):
         if tok not in gate3:
             errors.append(f"{lang}: IPC row 3 (cdp_endpoint) security gate missing {tok!r}")
+    if not CDP_REJECTS_DOTDOT_RE[lang].search(gate3):
+        errors.append(f"{lang}: IPC row 3 (cdp_endpoint) must explicitly reject '..' path traversal")
 
     # Row 4: google_headed_browser_cleanup
-    _, inp4, gate4 = table[4]
-    for tok in ("`session_id`", "`cleanup_mode`", "`reason`", "`HeadedBrowserCleanupRequest`", '`cleanup_mode = "secure_wipe_and_remove"`'):
-        if tok not in inp4:
-            errors.append(f"{lang}: IPC row 4 (cleanup) input cell missing {tok!r}")
+    _, _, gate4 = table[4]
     for tok in (
         "`main`",
         "`mascot`",
         "`deny_unknown_fields`",
+        "`null`",
         "`Some`",
         '`cleanup_mode == "secure_wipe_and_remove"`',
         "`downloads/`",
@@ -1243,10 +1345,18 @@ def _validate_ipc_table(lang: str, table: list[list[str]], errors: list[str]) ->
 
 
 def _validate_rbac_table(lang: str, table: list[list[str]], errors: list[str]) -> None:
-    """Validate each of the 4 role rows in section 4.1 RBAC matrix."""
+    """Validate each of the 4 role rows in section 4.1 RBAC matrix (role label + position double lock)."""
     bad_rows = validate_table_row_widths(lang, "4.1", table, 5, errors)
     if bad_rows:
         return
+
+    expected_labels = EXPECTED_RBAC_ROLE_LABELS[lang]
+    for idx, expected_label in enumerate(expected_labels, 1):
+        actual_label = table[idx][0]
+        if actual_label != expected_label:
+            errors.append(
+                f"{lang}: section 4.1 row {idx} role label mismatch: expected {expected_label!r}, got {actual_label!r}"
+            )
 
     # Row 1: Personal Owner
     r1_all = " ".join(table[1])
@@ -1258,6 +1368,10 @@ def _validate_rbac_table(lang: str, table: list[list[str]], errors: list[str]) -
     r2_all = " ".join(table[2])
     if not ADMIN_INSTALLED_REJECTED_RE[lang].search(table[2][1]):
         errors.append(f"{lang}: section 4.1 row 2 (Enterprise Admin) must explicitly reject installed JSON fail-closed")
+    if not ADMIN_WRITE_BLOCKED_RE[lang].search(table[2][4]):
+        errors.append(
+            f"{lang}: section 4.1 row 2 (Enterprise Admin) guard must explicitly block personal write branches via !is_personal"
+        )
     for tok in (
         "`web`",
         "`installed`",
@@ -1266,9 +1380,6 @@ def _validate_rbac_table(lang: str, table: list[list[str]], errors: list[str]) -
         "`/manage/channels?channel=googlechat&projectId=...`",
         "`https://console.cloud.google.com`",
         '`user.role === "admin"`',
-        "`connect_start`",
-        "`!is_personal`",
-        "`personal_edition_only`",
     ):
         if tok not in r2_all:
             errors.append(f"{lang}: section 4.1 row 2 (Enterprise Admin) missing {tok!r}")
@@ -1335,7 +1446,8 @@ def validate_section_invariants(
     for tok in (
         "`google.client.import_json`",
         "`POST /api/google/onboarding/import-json`",
-        "`clientSecret`",
+        "`payload.clientSecret`",
+        "`json_content`",
         "`client_id`",
         "`client_secret_masked`",
         "`secretLast4`",
@@ -1357,10 +1469,10 @@ def validate_section_invariants(
     if fam_match is None:
         errors.append(f"{lang}: section 3.2 missing explicit BrowserFamily enum list")
     else:
-        found_fams = tuple(re.findall(r"`([a-z0-9_-]+)`", fam_match.group(1)))
-        if found_fams != EXPECTED_BROWSER_FAMILIES:
+        raw_fam_list = fam_match.group(1).strip()
+        if not BROWSER_FAMILY_EXACT_LIST_RE.fullmatch(raw_fam_list):
             errors.append(
-                f"{lang}: section 3.2 BrowserFamily members must be exactly {list(EXPECTED_BROWSER_FAMILIES)}, got {list(found_fams)}"
+                f"{lang}: section 3.2 BrowserFamily members must be exactly {list(EXPECTED_BROWSER_FAMILIES)} with no extra text, got {raw_fam_list!r}"
             )
 
     for tok in (
@@ -1375,6 +1487,7 @@ def validate_section_invariants(
         "0x0100",
         "0x20000",
         "browserLaunched",
+        "driver.close()",
         "downloads/",
         "profile/",
         "remove_dir_all",
@@ -1413,6 +1526,16 @@ def validate_section_invariants(
                 if not OAUTH_COMPLETED_LABEL_RE[lang].fullmatch(label):
                     errors.append(
                         f"{lang}: stateDiagram-v2 AwaitOAuthAuth --> Completed label must require live OAuth verification, got {label!r}"
+                    )
+            elif (src, dst) == ("LaunchHeadedBrowser", "StepCardsFallback"):
+                if not LAUNCH_DEGRADE_LABEL_RE[lang].fullmatch(label):
+                    errors.append(
+                        f"{lang}: stateDiagram-v2 LaunchHeadedBrowser --> StepCardsFallback label must scope to wired autoDegraded=true, got {label!r}"
+                    )
+            elif (src, dst) == ("LaunchHeadedBrowser", "Failed"):
+                if not LAUNCH_FAILED_LABEL_RE[lang].fullmatch(label):
+                    errors.append(
+                        f"{lang}: stateDiagram-v2 LaunchHeadedBrowser --> Failed label must cover unconverted launch errors, got {label!r}"
                     )
 
     sec41_text = "\n".join(line for _, line in sections.get("4.1", []))

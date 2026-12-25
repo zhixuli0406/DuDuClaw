@@ -500,6 +500,108 @@ class TestGoogleAutoSetupDocsContract(unittest.TestCase):
         errors2 = mod.check_docs(doc_overrides=mutated2)
         self.assertTrue(any("must explicitly reject installed JSON fail-closed" in e for e in errors2), errors2)
 
+    def test_32_ipc_launch_input_extra_field_and_cdp_allows_dotdot_rejected(self) -> None:
+        # P1-6: smuggling `browser_executable` (backticked or unquoted) into launch input cell must fail.
+        mutated_quoted = dict(self.base_docs)
+        mutated_quoted["en"] = mutated_quoted["en"].replace(
+            "`preferred_browser_family` (closed `BrowserFamily` enum)",
+            "`preferred_browser_family` (closed `BrowserFamily` enum), `browser_executable`",
+            1,
+        )
+        errors1 = mod.check_docs(doc_overrides=mutated_quoted)
+        self.assertTrue(any("IPC row 2 (google_headed_browser_launch) input field set mismatch" in e for e in errors1), errors1)
+
+        mutated_unquoted = dict(self.base_docs)
+        mutated_unquoted["en"] = mutated_unquoted["en"].replace(
+            "`preferred_browser_family` (closed `BrowserFamily` enum)",
+            "`preferred_browser_family` (closed `BrowserFamily` enum), browser_executable",
+            1,
+        )
+        errors2 = mod.check_docs(doc_overrides=mutated_unquoted)
+        self.assertTrue(any("unexpected unquoted field(s): ['browser_executable']" in e for e in errors2), errors2)
+
+        # P1-6: flipping cdp_endpoint 'rejects `..`' to 'allows `..`' must fail.
+        mutated_cdp = dict(self.base_docs)
+        mutated_cdp["en"] = mutated_cdp["en"].replace("rejects `..` traversal", "allows `..` traversal", 1)
+        errors3 = mod.check_docs(doc_overrides=mutated_cdp)
+        self.assertTrue(any("must explicitly reject '..' path traversal" in e for e in errors3), errors3)
+
+    def test_33_rbac_swapped_role_labels_and_admin_write_allowed_rejected(self) -> None:
+        # P1-6: swapping column-0 role labels between Enterprise Admin and Member/Manager must fail.
+        mutated_swap = dict(self.base_docs)
+        mutated_swap["en"] = (
+            mutated_swap["en"]
+            .replace("| **Enterprise Edition (Admin)** |", "| __TEMP_ADMIN__ |", 1)
+            .replace("| **Enterprise Edition (Member / Manager)** |", "| **Enterprise Edition (Admin)** |", 1)
+            .replace("| __TEMP_ADMIN__ |", "| **Enterprise Edition (Member / Manager)** |", 1)
+        )
+        errors1 = mod.check_docs(doc_overrides=mutated_swap)
+        self.assertTrue(any("section 4.1 row 2 role label mismatch" in e for e in errors1), errors1)
+        self.assertTrue(any("section 4.1 row 3 role label mismatch" in e for e in errors1), errors1)
+
+        # P1-6: flipping 'are blocked by `!is_personal`' to 'are allowed by `!is_personal`' must fail.
+        mutated_allow = dict(self.base_docs)
+        mutated_allow["en"] = mutated_allow["en"].replace(
+            "are blocked by `!is_personal`",
+            "are allowed by `!is_personal`",
+            1,
+        )
+        errors2 = mod.check_docs(doc_overrides=mutated_allow)
+        self.assertTrue(any("must explicitly block personal write branches via !is_personal" in e for e in errors2), errors2)
+
+    def test_34_browser_family_unquoted_and_capitalized_extra_member_rejected(self) -> None:
+        # P1-6: appending unquoted Safari or capitalized `Safari` must fail full-consumption check.
+        mutated_unquoted = dict(self.base_docs)
+        mutated_unquoted["en"] = mutated_unquoted["en"].replace(
+            "(`chrome`, `chromium`, `edge`, `brave`, `arc`)",
+            "(`chrome`, `chromium`, `edge`, `brave`, `arc`, Safari)",
+            1,
+        )
+        errors1 = mod.check_docs(doc_overrides=mutated_unquoted)
+        self.assertTrue(any("BrowserFamily members must be exactly" in e for e in errors1), errors1)
+
+        mutated_cap = dict(self.base_docs)
+        mutated_cap["en"] = mutated_cap["en"].replace(
+            "(`chrome`, `chromium`, `edge`, `brave`, `arc`)",
+            "(`chrome`, `chromium`, `edge`, `brave`, `arc`, `Safari`)",
+            1,
+        )
+        errors2 = mod.check_docs(doc_overrides=mutated_cap)
+        self.assertTrue(any("BrowserFamily members must be exactly" in e for e in errors2), errors2)
+
+    def test_35_state_diagram_duplicate_edge_rejected(self) -> None:
+        # P1-7 / P1-6: duplicate transition must fail.
+        mutated = dict(self.base_docs)
+        mutated["en"] = mutated["en"].replace(
+            '    Completed --> SecureCleanup: "Close browser if launched (no-op on reuse)"',
+            '    Completed --> SecureCleanup: "Close browser if launched (no-op on reuse)"\n'
+            '    Completed --> SecureCleanup: "Duplicate cleanup transition"',
+            1,
+        )
+        errors = mod.check_docs(doc_overrides=mutated)
+        self.assertTrue(any("stateDiagram-v2 contains duplicate transitions" in e for e in errors), errors)
+
+    def test_36_state_diagram_launch_degrade_and_failed_labels_locked(self) -> None:
+        # P2-D: L106 reverting to unconditional auto-degrade must fail.
+        mutated_l106 = dict(self.base_docs)
+        mutated_l106["en"] = mutated_l106["en"].replace(
+            '    LaunchHeadedBrowser --> StepCardsFallback: "Auto-degrade when fallback handler is wired and autoDegraded = true"',
+            '    LaunchHeadedBrowser --> StepCardsFallback: "Auto-degrade on missing browser or denied launch"',
+            1,
+        )
+        errors1 = mod.check_docs(doc_overrides=mutated_l106)
+        self.assertTrue(any("LaunchHeadedBrowser --> StepCardsFallback label" in e for e in errors1), errors1)
+
+        # P2-D: L107 dropping unconverted launch error wording must fail.
+        mutated_l107 = dict(self.base_docs)
+        mutated_l107["en"] = mutated_l107["en"].replace(
+            '    LaunchHeadedBrowser --> Failed: "Unconverted launch error (no fallback callback or general launch Error)"',
+            '    LaunchHeadedBrowser --> Failed: "Unexpected launch error"',
+            1,
+        )
+        errors2 = mod.check_docs(doc_overrides=mutated_l107)
+        self.assertTrue(any("LaunchHeadedBrowser --> Failed label" in e for e in errors2), errors2)
+
 
 if __name__ == "__main__":
     unittest.main()

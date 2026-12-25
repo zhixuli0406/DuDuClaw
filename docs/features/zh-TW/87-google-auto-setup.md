@@ -29,7 +29,7 @@ Google 帳號自動建置（`RM-247`）讓使用者與企業管理員更輕鬆�
 - **入口模式一 — `reuse_existing`（`preflight_reuse_check`）**：啟動瀏覽器前，精靈先確認客戶閘道是否已保存可用的 OAuth 用戶端。若設定已存在，使用者可直接沿用既有應用程式進行 OAuth 授權或新增其他個人帳號，無須重複建立 Google Cloud 專案。
 - **入口模式二 — `desktop_auto`（桌面版有頭瀏覽器自動建置）**：在 DuDuClaw 桌面應用將 `autoBuilderRuntime` 注入 `GoogleSetupWizard` 後，系統於專屬隔離網域 `user-headed-oauth-builder` 啟動本機有頭 Chromium 家族瀏覽器，與 AI 員工的 `computer_use_sessions`、Docker 沙箱及 LLM 視覺迴圈完全實體隔離。惟於目前實作分支中，`GoogleIntegrationPage` 開啟 `GoogleSetupWizard` 尚未注入 `autoBuilderRuntime`（預設仍走既有 `google-onboarding-bridge.ts` 探測，探測不可用時顯示預覽），正式入口串接待後續收斂。自動化流程會在建置前動態鎖定 GCP 專案 ID、一次啟用 8 項核心 Google Workspace API（`gmail.googleapis.com`、`calendar-json.googleapis.com`、`sheets.googleapis.com`、`drive.googleapis.com`、`docs.googleapis.com`、`slides.googleapis.com`、`forms.googleapis.com`、`tasks.googleapis.com`，另可選配 `chat.googleapis.com` 與 `meet.googleapis.com`），並在建立 OAuth 用戶端頁面強制帶入 `hl=en` 維持穩定選取器，勾選 AI-powered agent 選項並寫入三條回呼 URI（`/api/mcp/oauth/callback`、`/api/me/google/callback`、`/api/login/google/callback`）。
 - **三個純人工介入節點**：自動建置只會在 `google_signin`（帳號登入、2FA 驗證與必要計費或組織確認）、`oauth_consent`（Google Auth Platform 政策與受眾確認）與 `oauth_authorization`（最終即時 OAuth 授權；與憑證匯入解耦，避免把「已匯入憑證」誤報為「已連線」）暫停，交由本人操作確認。
-- **入口模式三 — `external_stepper`（外部分步卡片與 JSON 拖放區）**：在自架網頁伺服器、無桌面環境，或有頭自動建置降級至分步卡片（`degraded_to_step_cards`）或失敗後由使用者手動切換時，精靈改以分步卡片提供預填參數的 Google Cloud Console 連結，並透過 `client_secret_*.json` 拖放區（含選用貼上 JSON 輸入框）匯入。手動匯入 `web` JSON 時，Home 回呼（`/api/mcp/oauth/callback`）為必填、成員回呼（`/api/me/google/callback`）限企業版必填、登入回呼（`/api/login/google/callback`）限企業版且設定 `public_url` 時必填，其餘建議預先登錄；手動匯入 `installed` JSON 則僅限個人版、未設定非迴路 `public_url`、於本機迴路執行、啟用 `allow_installed` 且具備迴路回呼 URI 時才放行。
+- **入口模式三 — `external_stepper`（外部分步卡片與 JSON 拖放區）**：在自架網頁伺服器、無桌面環境，或有頭自動建置降級至分步卡片（`degraded_to_step_cards`）或失敗後由使用者手動切換時，精靈改以分步卡片提供預填參數的 Google Cloud Console 連結，並透過 `client_secret_*.json` 拖放區（含選用貼上 JSON 輸入框）匯入。手動匯入 `web` JSON 時，Home 回呼（`/api/mcp/oauth/callback`）為必填、成員回呼（`/api/me/google/callback`）限企業版必填、登入回呼（`/api/login/google/callback`）限企業版且設定 `public_url` 時必填，其餘建議預先登錄；手動匯入 `installed` JSON 則僅限個人版、`public_url` 未設定或留白且無設定錯誤、於本機迴路執行、啟用 `allow_installed` 且具備迴路回呼 URI 時才放行。
 - **次要非 OAuth 企業替代方案**：除上述三種 OAuth `entryMode` 外，若企業政策禁止互動式 OAuth 用戶端，管理員仍可於次要選項改選 Service Account 全網域委派或 Apps Script 橋接。
 
 ### 2.2 端到端架構與控制流程
@@ -74,7 +74,7 @@ flowchart TB
 `RM-247` 嚴格區分三層信任邊界——(a) 原廠伺服器與 LLM 對話、(b) 客戶自有受信任閘道，以及 (c) 回應摘要、狀態檔與診斷日誌：
 
 - **原廠伺服器、LLM 對話、日誌與狀態檔嚴格不曝露**：明文 OAuth `client_secret`（含 `GOCSPX-...`）、Refresh／Access Token（`1//...`）、`Authorization`（含 `Basic` 與 `Bearer`）、`Proxy-Authorization`、`Cookie` 與 `Set-Cookie` 標頭絕不送往原廠伺服器、絕不回傳至前端日誌、絕不寫入 LLM 對話紀錄、絕不寫入磁碟上的 `google-onboarding-state.json`（`0600`），也絕不透過提示詞要求使用者手動貼上金鑰。
-- **客戶自有受信任閘道匯入與介面可見邊界**：執行匯入（`google.client.import_json`／`POST /api/google/onboarding/import-json`）時，客戶自有受信任閘道（透過本機迴路 HTTP 或客戶自架 HTTPS 連線）確實會接收含 `clientSecret` 或原始 `client_secret_*.json` 的請求，並強制套用 64 KiB 上限、鎖定官方 Google HTTPS `auth_uri` 與 `token_uri`、明示拒絕 Service Account JSON 並引導改走委派流程、以 `Zeroizing<String>` 包覆記憶體中的 `client_secret`，於撤銷不確定安全鎖生效時拒收，並加密保存於本機儲存區。匯入回應附上 `Cache-Control: no-store`，回傳完整公開 `client_id`（Dropzone 介面亦可見）與遮蔽後的 `client_secret_masked`／`secretLast4`；僅在使用者主動展開 `GoogleClientJsonDropzone` 的選用貼上 JSON 輸入框時，欄位才會顯示使用者自行貼入的原始文字。
+- **客戶自有受信任閘道匯入與介面可見邊界**：執行匯入（`google.client.import_json`／`POST /api/google/onboarding/import-json`）時，TypeScript 前端讀取 `payload.clientSecret` 序列化為 JSON 內的 `client_secret`，再以 `json_content` 送至客戶自有受信任閘道（透過本機迴路 HTTP 或客戶自架 HTTPS 連線）；閘道強制套用 64 KiB 上限、鎖定官方 Google HTTPS `auth_uri` 與 `token_uri`、明示拒絕 Service Account JSON 並引導改走委派流程、以 `Zeroizing<String>` 包覆記憶體中的 `client_secret`，於撤銷不確定安全鎖生效時拒收並加密保存。閘道回應附上 `Cache-Control: no-store`，回傳完整公開 `client_id`（Dropzone 介面亦可見）與 `client_secret_masked`，再由前端自 `client_secret_masked` 萃取 `secretLast4`；僅在使用者主動展開 `GoogleClientJsonDropzone` 的選用貼上 JSON 輸入框時，欄位才會顯示使用者自行貼入的原始文字。
 - **編譯期禁止截圖與原始文字擷取**：有頭瀏覽器 `BrowserDriver` 介面在型別層將 `screenshot`、`captureScreenshot`、`capturePageSnapshot`、`getOuterHtml` 與 `readDomText` 宣告為 `never`，防止任何視覺或純文字擷取路徑意外側錄一次性 OAuth 機密。
 - **雙端遮蔽與傳輸閘門**：TypeScript（`containsSensitiveWireData` 與 `redactLauncherText`）及 Rust（`redact_sensitive_text`）雙端皆採 Fail-Closed 拒收敏感傳輸鍵，並在錯誤訊息與診斷輸出前同步遮蔽 `GOCSPX-`、`Bearer`、`Authorization: Basic`、`Proxy-Authorization:`、多組 `Cookie:`、`Set-Cookie:`、`1//` 權杖與 JSON 機密字串。
 
@@ -87,13 +87,13 @@ flowchart TB
 | `google_headed_browser_probe` | 空 JSON 物件 `{}` 或 `null`（`HeadedBrowserProbeRequest`） | 限 `main` 視窗 ACL（`window.label() == "main"`，排除 `mascot`）；以 `tauri::ipc::Request` 強制執行期 `deny_unknown_fields`；唯讀探測回傳 `supported`、`browser_family`、`platform` 與 `reason`，絕不洩漏本機執行檔路徑 |
 | `google_headed_browser_launch` | `initial_url`、`isolation_domain`、`headless`、`enforce_dir_mode_0700`、`preferred_browser_family`（封閉 `BrowserFamily` 枚舉） | 限 `main` 視窗 ACL（排除 `mascot`）；執行期 `deny_unknown_fields`；強制 `isolation_domain == "user-headed-oauth-builder"` 與 `headless == false`；正規化 HTTPS 網址白名單（僅限 `console.cloud.google.com` 或核准的 `accounts.google.com` 路徑，拒收非標準埠、userinfo `@` 與前後空白）；單一同時上限 `MAX_CONCURRENT_SESSIONS = 1`（`session_limit_reached`）；CDP 僅限 `127.0.0.1` 非特權埠（`>= 1024`，無 query／fragment） |
 | `google_headed_browser_cdp_endpoint` | `session_id`（`HeadedBrowserCdpEndpointRequest`） | 限 `main` 視窗 ACL（排除 `mascot`）；執行期 `deny_unknown_fields`；精確比對 `session_id`（拒收 `..` 路徑遍歷）；驗證現行端點為合法本機迴路 `ws://127.0.0.1:<port>/devtools/...`（無 query、fragment 或內嵌憑證） |
-| `google_headed_browser_cleanup` | `session_id`、選填 `cleanup_mode`、選填 `reason`（`HeadedBrowserCleanupRequest`；TS 標準呼叫固定傳入 `cleanup_mode = "secure_wipe_and_remove"`） | 限 `main` 視窗 ACL（排除 `mascot`）；執行期 `deny_unknown_fields`；Rust 端於收到 `Some` 非空值時強制驗證 `cleanup_mode == "secure_wipe_and_remove"`；終止瀏覽器子程序；針對 `downloads/` 下非空一般檔案以 Unix `O_NOFOLLOW` 與 `dev`/`ino` 檢核執行兩輪覆寫＋`sync_all`（空檔直接刪除），其餘隔離根目錄與 `profile/` 以 `remove_dir_all` 移除；並掛鉤 `RunEvent::ExitRequested` 與 `Drop` |
+| `google_headed_browser_cleanup` | `session_id`、選填 `cleanup_mode`、選填 `reason`（`HeadedBrowserCleanupRequest`；TS 標準呼叫固定傳入 `cleanup_mode = "secure_wipe_and_remove"`） | 限 `main` 視窗 ACL（排除 `mascot`）；執行期 `deny_unknown_fields`；Rust 端於收到非 `null` 值（`Some`，即使空字串亦會進入比對並遭拒絕）時強制驗證 `cleanup_mode == "secure_wipe_and_remove"`；終止瀏覽器子程序；針對 `downloads/` 下非空一般檔案以 Unix `O_NOFOLLOW` 與 `dev`/`ino` 檢核執行兩輪覆寫＋`sync_all`（空檔直接刪除），其餘隔離根目錄與 `profile/` 以 `remove_dir_all` 移除；並掛鉤 `RunEvent::ExitRequested` 與 `Drop` |
 
 其他啟動器縱深防禦與清理範圍邊界：
 
 - **最小權限視窗邊界**：`src-tauri/capabilities/google-headed-browser.json` 將四支指令權限嚴格限定於 `"windows": ["main"]`（排除 `"mascot"`），搭配 Rust 端 `window.label() != "main"` 雙層 Fail-Closed 檢核。
 - **執行期嚴格反序列化**：四支指令均直接檢驗 `tauri::ipc::Request`，拒絕 `InvokeBody::Raw` 二進位酬載，並透過 `#[serde(deny_unknown_fields)]` 擋下任何未知鍵、路徑鍵或機密鍵。
-- **精確平台 `O_NOFOLLOW`、`downloads/` 覆寫範圍與誠實記帳**：Unix 防符號連結常數嚴格對齊平台 ABI——macOS 為 `0x0100`、Linux `x86_64`/`x86` 為 `0x20000`、Linux `aarch64` 為 `0x8000`（非 arm64 Linux 屬 `O_DIRECT` 的 `0x10000`），其餘未明列 Unix 架構以 `compile_error!` 在編譯期 Fail-Closed 阻斷。隔離目錄以原子 `0700` 權限建立（`DirBuilderExt::mode(0o700)`）避免 umask 空窗。清理僅於實際啟動過瀏覽器（`browserLaunched`）時執行且清理錯誤不覆寫主結果；兩輪覆寫與 `sync_all` 僅針對 `downloads/` 下的非空一般檔案（0 位元組空檔直接刪除並計入 `files_wiped`），其餘隔離目錄（含瀏覽器 `profile/`）以 `remove_dir_all` 移除。因此 `files_wiped` 代表下載區成功覆寫／刪除的檔案數，不可單獨視為整個隔離根目錄皆完成兩輪覆寫之保證。
+- **精確平台 `O_NOFOLLOW`、`downloads/` 覆寫範圍與誠實記帳**：Unix 防符號連結常數嚴格對齊平台 ABI——macOS 為 `0x0100`、Linux `x86_64`/`x86` 為 `0x20000`、Linux `aarch64` 為 `0x8000`（非 arm64 Linux 屬 `O_DIRECT` 的 `0x10000`），其餘未明列 Unix 架構以 `compile_error!` 在編譯期 Fail-Closed 阻斷。隔離目錄以原子 `0700` 權限建立（`DirBuilderExt::mode(0o700)`）避免 umask 空窗。狀態機 `finally` 區塊僅於實際啟動過瀏覽器（`browserLaunched`）時呼叫 `driver.close()` 且不覆寫主結果；至於原生啟動失敗（已建暫存目錄後 CDP 埠或程序啟動失敗）、CDP 連線失敗時主動呼叫 `cleanup`，以及 `RunEvent::ExitRequested`／`Drop` 回收均另行處理。兩輪覆寫與 `sync_all` 僅針對 `downloads/` 下的非空一般檔案（0 位元組空檔直接刪除並計入 `files_wiped`），其餘隔離目錄（含瀏覽器 `profile/`）以 `remove_dir_all` 移除。因此 `files_wiped` 代表下載區成功覆寫／刪除的檔案數，不可單獨視為整個隔離根目錄皆完成兩輪覆寫之保證。
 
 ### 3.3 自動建置與分步卡片狀態生命週期
 
@@ -103,21 +103,21 @@ stateDiagram-v2
     PreflightReuse --> AwaitOAuthAuth: "沿用既有設定（未啟動瀏覽器）"
     PreflightReuse --> LaunchHeadedBrowser: "以封閉 BrowserFamily 展開新建流程"
     LaunchHeadedBrowser --> AwaitGoogleSignin: "本機迴路 CDP 與 0700 目錄就緒"
-    LaunchHeadedBrowser --> StepCardsFallback: "未安裝瀏覽器或啟動遭拒時自動降級"
-    LaunchHeadedBrowser --> Failed: "未預期之啟動失敗"
+    LaunchHeadedBrowser --> StepCardsFallback: "已接通降級處理且收到明確自動降級事件（autoDegraded = true）"
+    LaunchHeadedBrowser --> Failed: "未轉換之啟動錯誤（未接降級回呼或拋出一般啟動錯誤）"
     AwaitGoogleSignin --> ProjectAndApis: "本人完成登入與 2FA"
-    AwaitGoogleSignin --> StepCardsFallback: "登入逾時時自動降級"
+    AwaitGoogleSignin --> StepCardsFallback: "登入逾時後自動降級"
     AwaitGoogleSignin --> SecureCleanup: "使用者取消"
     ProjectAndApis --> AwaitOAuthConsent: "鎖定專案 ID 並啟用 API"
     ProjectAndApis --> StepCardsFallback: "專案配額不足或介面變動時自動降級"
     ProjectAndApis --> Failed: "未預期之專案或 API 失敗"
     AwaitOAuthConsent --> ZeroExposureCapture: "本人確認 OAuth 同意畫面"
-    AwaitOAuthConsent --> StepCardsFallback: "同意逾時時自動降級"
+    AwaitOAuthConsent --> StepCardsFallback: "同意逾時後自動降級"
     AwaitOAuthConsent --> SecureCleanup: "使用者取消"
     ZeroExposureCapture --> AwaitOAuthAuth: "匯入客戶閘道（回傳遮蔽摘要）並清除下載檔"
     ZeroExposureCapture --> Failed: "發生 DOWNLOAD_TIMEOUT 等 ZeroExposureError"
     AwaitOAuthAuth --> Completed: "即時 OAuth 授權驗證通過"
-    AwaitOAuthAuth --> StepCardsFallback: "授權逾時時自動降級"
+    AwaitOAuthAuth --> StepCardsFallback: "授權逾時後自動降級"
     AwaitOAuthAuth --> SecureCleanup: "使用者取消"
     Failed --> StepCardsFallback: "使用者手動切換至分步卡片"
     Failed --> SecureCleanup: "若曾啟動瀏覽器則執行清理"
@@ -126,7 +126,7 @@ stateDiagram-v2
     SecureCleanup --> [*]: "依清理結果確認（process_terminated、temp_dir_removed、files_wiped）"
 ```
 
-`ZeroExposureCapture` 絕不會直接跳轉到 `Completed`：憑證匯入與即時 OAuth 授權維持嚴格解耦，使 `credentials_stored_awaiting_oauth` 絕不會被誤報為 `connected`。僅當符合明確 `autoDegraded == true` 條件（例如人工節點逾時或配額限制）才自動切至 `StepCardsFallback`，一般 `ZeroExposureError`（如 `DOWNLOAD_TIMEOUT`）會進入 `Failed` 並提供手動切換分步卡片選項；清理僅於 `browserLaunched` 為真時執行且不覆寫主結果。
+`ZeroExposureCapture` 絕不會直接跳轉到 `Completed`：憑證匯入與即時 OAuth 授權維持嚴格解耦，使 `credentials_stored_awaiting_oauth` 絕不會被誤報為 `connected`。僅當符合明確 `autoDegraded == true` 條件（例如人工節點逾時或配額限制）才自動切至 `StepCardsFallback`，一般 `ZeroExposureError`（如 `DOWNLOAD_TIMEOUT`）或未轉換之啟動錯誤會進入 `Failed` 並提供手動切換分步卡片選項；狀態機 `finally` 僅於 `browserLaunched` 為真時呼叫 `driver.close()` 且不覆寫主結果，原生啟動失敗、CDP 連線失敗主動呼叫 `cleanup` 與退出／`Drop` 回收則另行處理。
 
 ## 4. 個人版與企業版角色權限分工與專案歸屬
 
@@ -136,7 +136,7 @@ stateDiagram-v2
 
 | 版本／角色 | 允許的建置與授權操作 | 主要介面入口與路由 | 憑證與移交資訊可見範圍 | Fail-Closed 防護規則 |
 |---|---|---|---|---|
-| **個人版（擁有者）** | 自助執行桌面有頭自動建置、外部分步卡片、JSON 拖放區（支援 `web` JSON；`installed` JSON 僅限未設非迴路 `public_url`、本機迴路、啟用 `allow_installed` 與迴路回呼時才放行）及多帳號管理（`google.personal_accounts.*`） | 建置精靈與個人帳號切換介面 | 可見完整公開 `client_id` 與遮蔽後 `secretLast4`／`client_secret_masked`；回應與日誌絕不出現明文 `client_secret`（選用貼上框僅顯示使用者自行貼入文字） | 當 `edition !== "enterprise"` 時 `GoogleEnterpriseHandoffCard` 直接回傳 `null`；未知 RPC 一律拒絕 |
+| **個人版（擁有者）** | 自助執行桌面有頭自動建置、外部分步卡片、JSON 拖放區（支援 `web` JSON；`installed` JSON 僅限 `public_url` 未設定或留白且無設定錯誤、本機迴路、啟用 `allow_installed` 與迴路回呼時才放行）及多帳號管理（`google.personal_accounts.*`） | 建置精靈與個人帳號切換介面 | 可見完整公開 `client_id` 與遮蔽後 `secretLast4`／`client_secret_masked`；回應與日誌絕不出現明文 `client_secret`（選用貼上框僅顯示使用者自行貼入文字） | 當 `edition !== "enterprise"` 時 `GoogleEnterpriseHandoffCard` 直接回傳 `null`；未知 RPC 一律拒絕 |
 | **企業版（管理員）** | 統一建置或匯入公司共用 `web` OAuth 用戶端（Fail-Closed 拒收 `installed` JSON）、鎖定共用 GCP 專案 ID、透過 `google.personal_accounts.list`（`GET /api/google/onboarding/accounts`）查詢企業檢視、複製成員授權連結並移交至 Google Chat 設定（`/manage/channels?channel=googlechat&projectId=...`） | 管理員建置精靈、企業移交卡片、`/manage/channels` | 可見公開 `client_id`、遮蔽後 `secretLast4`、鎖定專案 ID 與限定於 `https://console.cloud.google.com` 的導向連結；絕不回傳明文機密 | 須具備已登入的 `user.role === "admin"`；`google.personal_accounts.list` 回傳企業檢視，而寫入分支（`connect_start`、`set_default`、`bind_agent`、`remove`）由 `!is_personal` 封鎖（`personal_edition_only`） |
 | **企業版（一般成員／主管）** | 透過公司已就緒的共用 OAuth 用戶端授權自己的 Google 帳號，並逐項確認用途範圍 | 唯讀企業移交卡片、`/me/connections` 與 `/me/google/authorize` 票證確認流程 | 僅見唯讀授權說明與個人連線狀態；**絕不**揭露管理員 GCP 憑證、管理員專屬連結或 JSON 匯入控制項 | `isAdmin = user.role === "admin" && isAdminProp !== false`；外部傳入 `isAdmin={true}` 絕不可把 `employee` 或 `manager` 提權為管理員 |
 | **未登入狀態（`user === null`）** | 無 | 僅顯示登入畫面 | 不顯示任何企業就緒狀態、專案 ID 或 `/me/connections` 移交卡片 | `if (edition !== "enterprise" \|\| !user) return null`（未登入嚴格零資訊外洩） |
