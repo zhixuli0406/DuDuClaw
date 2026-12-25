@@ -233,3 +233,51 @@ it('explains that Drive reading also covers Google Chat DM attachments', async (
   expect(await screen.findByText('Also used to read files you attach in Google Chat direct messages.')).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Enable employee Drive tools' })).toBeDisabled();
 });
+
+it('routes Google OAuth through Tauri open_external_url on desktop instead of window.open', async () => {
+  const invoke = vi.fn().mockResolvedValue(undefined);
+  (window as unknown as { __TAURI__?: unknown }).__TAURI__ = { core: { invoke } };
+  const openSpy = vi.spyOn(window, 'open');
+  vi.spyOn(api.personalGoogle, 'start').mockResolvedValue({
+    authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=tauri',
+    state: 'tauri',
+    completion: 'redirect',
+    redirect_uri: 'http://127.0.0.1:18889/api/me/google/callback',
+    expires_in: 600,
+  });
+  try {
+    const user = userEvent.setup();
+    renderWithProviders(<MyConnectionsPage />);
+    await user.click(await screen.findByRole('checkbox', { name: /understand how my Google data is accessed/i }));
+    await user.click(screen.getByRole('button', { name: 'Reconnect' }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('open_external_url', {
+        url: 'https://accounts.google.com/o/oauth2/v2/auth?state=tauri',
+      }),
+    );
+    expect(openSpy).not.toHaveBeenCalled();
+  } finally {
+    delete (window as unknown as { __TAURI__?: unknown }).__TAURI__;
+  }
+});
+
+it('surfaces a popup-blocked fallback link when window.open returns null in Web mode', async () => {
+  vi.spyOn(window, 'open').mockReturnValue(null);
+  vi.spyOn(api.personalGoogle, 'start').mockResolvedValue({
+    authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=blocked',
+    state: 'blocked',
+    completion: 'redirect',
+    redirect_uri: 'http://127.0.0.1:18889/api/me/google/callback',
+    expires_in: 600,
+  });
+  const user = userEvent.setup();
+  renderWithProviders(<MyConnectionsPage />);
+  await user.click(await screen.findByRole('checkbox', { name: /understand how my Google data is accessed/i }));
+  await user.click(screen.getByRole('button', { name: 'Reconnect' }));
+  const fallback = await screen.findByTestId('my-connections-popup-fallback');
+  expect(fallback).toHaveTextContent(/blocked the new window/i);
+  expect(screen.getByRole('link', { name: /Open Google sign-in page/i })).toHaveAttribute(
+    'href',
+    'https://accounts.google.com/o/oauth2/v2/auth?state=blocked',
+  );
+});

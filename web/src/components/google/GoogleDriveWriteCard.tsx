@@ -6,6 +6,7 @@ import { ConfirmDialog, RiskConfirmDialog } from '@/components/settings/controls
 import { GoogleDataDisclosure } from '@/components/GoogleDataDisclosure';
 import { api, type DriveWriteAction, type DriveWriteApproval, type DriveWriteForm, type DriveWriteStatus, type GoogleIdentityTestStep } from '@/lib/api';
 import { formatDateTime, useCompanyTimeZone } from '@/lib/company-time';
+import { isTauriDesktop, openExternalUrl } from '@/lib/external-link';
 import { isSettingsConflict, settingsRefusal } from '@/lib/settings-refusal';
 import { useAgentsStore } from '@/stores/agents-store';
 
@@ -88,7 +89,8 @@ export function GoogleDriveWriteCard({ integrationEnabled }: { integrationEnable
   };
   const connect = () => {
     if (!dataAck || !writeAck || busy) return;
-    const popup = window.open('about:blank', '_blank');
+    const desktop = isTauriDesktop();
+    const popup = desktop ? null : window.open('about:blank', '_blank');
     if (popup) popup.opener = null;
     void run(async () => {
       try {
@@ -96,7 +98,9 @@ export function GoogleDriveWriteCard({ integrationEnabled }: { integrationEnable
         const url = new URL(started.authorization_url);
         if (url.origin !== 'https://accounts.google.com' || url.username || url.password) throw new Error(t('invalidConsent'));
         setPaste(started.completion === 'paste'); setDataAck(false); setWriteAck(false);
-        if (popup) popup.location.replace(url.href); else window.location.assign(url.href);
+        if (desktop) await openExternalUrl(url.href, { allowedOrigins: ['https://accounts.google.com'] });
+        else if (popup) popup.location.replace(url.href);
+        else window.location.assign(url.href);
       } catch (err) { popup?.close(); throw err; }
     });
   };
