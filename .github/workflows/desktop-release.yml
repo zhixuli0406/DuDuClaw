@@ -19,6 +19,14 @@ on:
         description: Desktop release tag (desktop-vX.Y.Z)
         required: true
         type: string
+      publish_only:
+        description: Resume publication from a completed desktop build run
+        type: boolean
+        default: false
+      source_run_id:
+        description: Source desktop-release run ID for publish-only recovery
+        type: string
+        default: ""
 
 concurrency:
   group: desktop-release-${{ github.event.inputs.tag || github.ref_name }}
@@ -34,6 +42,7 @@ jobs:
 
   build-source:
     needs: delivery-gate
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only == true) }}
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.select.outputs.commit }}
@@ -47,6 +56,7 @@ jobs:
 
   release-draft:
     needs: build-source
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only == true) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -59,30 +69,63 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
           RELEASE_COMMIT: ${{ needs.build-source.outputs.commit }}
+          VERIFY_RELEASE_TAG: &verify_desktop_release_tag |
+            fail() { printf '::error::%s\n' "$1" >&2; exit 1; }
+            repo="repos/$GITHUB_REPOSITORY"
+            ref="refs/tags/$RELEASE_TAG"
+            ref_json=$(gh api "$repo/git/ref/tags/$RELEASE_TAG") || fail "GET /git/ref/tags/$RELEASE_TAG failed"
+            object=$(jq -ce --arg ref "$ref" 'select(.ref == $ref) | .object' <<<"$ref_json") ||
+              fail "GET /git/ref/tags/$RELEASE_TAG returned an invalid ref"
+            for ((depth = 0; depth < 16; depth++)); do
+              sha=$(jq -er '.sha | select(type == "string" and length == 40 and test("^[a-f0-9]{40}$"))' <<<"$object") ||
+                fail "Invalid Git object SHA for $ref"
+              case "$(jq -r '.type' <<<"$object")" in
+                commit)
+                  [[ "$sha" == "$RELEASE_COMMIT" ]] || fail "$ref does not resolve to the signed release commit"
+                  exit 0
+                  ;;
+                tag)
+                  tag_json=$(gh api "$repo/git/tags/$sha") || fail "GET /git/tags/$sha failed"
+                  object=$(jq -ce --arg sha "$sha" 'select(.sha == $sha) | .object' <<<"$tag_json") ||
+                    fail "GET /git/tags/$sha returned an invalid tag object"
+                  ;;
+                *) fail "Unexpected Git object type for $ref" ;;
+              esac
+            done
+            fail "Too many annotated tags for $ref"
         run: |
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
           marker="Desktop release candidate $RELEASE_COMMIT (workflow run $GITHUB_RUN_ID)."
-          matches=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
-            jq -c --arg tag "$RELEASE_TAG" 'add // [] | map(select(.tag_name == $tag))')
+          releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100") || {
+            echo '::error::GET /releases failed' >&2
+            exit 1
+          }
+          matches=$(jq -c --arg tag "$RELEASE_TAG" 'add // [] | map(select(.tag_name == $tag))' <<<"$releases")
+          # Resolve the existing tag independently of GitHub's release target metadata.
+          bash -euo pipefail -c "$VERIFY_RELEASE_TAG"
           case "$(jq 'length' <<<"$matches")" in
             0)
               draft=$(gh api "repos/$GITHUB_REPOSITORY/releases" --method POST \
-                -f tag_name="$RELEASE_TAG" -f target_commitish="$RELEASE_COMMIT" \
-                -f name="DuDuClaw Desktop $RELEASE_TAG" -f body="$marker" -F draft=true)
+                -f tag_name="$RELEASE_TAG" \
+                -f name="DuDuClaw Desktop $RELEASE_TAG" -f body="$marker" -F draft=true) || {
+                echo '::error::POST /releases failed' >&2
+                exit 1
+              }
               ;;
             1) draft=$(jq -c '.[0]' <<<"$matches") ;;
             *) exit 1 ;;
           esac
-          id=$(jq -er --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" --arg marker "$marker" '
-            select(.draft == true and .tag_name == $tag and .target_commitish == $commit and .body == $marker) | .id
+          id=$(jq -er --arg tag "$RELEASE_TAG" --arg marker "$marker" '
+            select(.draft == true and .tag_name == $tag and .body == $marker) | .id
           ' <<<"$draft")
           [[ "$id" =~ ^[0-9]+$ ]]
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
   build:
     needs: [delivery-gate, build-source, release-draft]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only == true) }}
     permissions:
       contents: write
     strategy:
@@ -349,16 +392,92 @@ jobs:
           overwrite: true
 
   publish:
-    needs: [build, build-source, release-draft]
+    needs: [delivery-gate, build, build-source, release-draft]
+    if: >-
+      ${{ !cancelled() && needs.delivery-gate.result == 'success' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.publish_only == true) ||
+           (needs.build.result == 'success' && needs.build-source.result == 'success' &&
+            needs.release-draft.result == 'success')) }}
     runs-on: ubuntu-22.04
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
-          ref: ${{ needs.build-source.outputs.commit }}
+          ref: ${{ needs.delivery-gate.outputs.commit }}
           persist-credentials: false
+      - name: Verify the source desktop build and recover its receipt
+        id: recovery
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_only == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_REF: ${{ github.ref }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_COMMIT: ${{ needs.delivery-gate.outputs.commit }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$WORKFLOW_REF" == refs/heads/main && "$REF_PROTECTED" == true ]]
+          [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ && "$SOURCE_RUN_ID" != "$GITHUB_RUN_ID" ]]
+          [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          endpoint="$repo/actions/runs/$SOURCE_RUN_ID"
+          workflow_id=$(gh api "$repo/actions/workflows/desktop-release.yml" |
+            jq -er 'select(.path == ".github/workflows/desktop-release.yml") | .id | numbers')
+          source=$(gh api "$endpoint")
+          jq -e --arg run "$SOURCE_RUN_ID" --arg workflow "$workflow_id" --arg repo "$GITHUB_REPOSITORY" \
+            --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" '
+              (.id | tostring) == $run and (.workflow_id | tostring) == $workflow and
+              .path == ".github/workflows/desktop-release.yml" and
+              .repository.full_name == $repo and .head_repository.full_name == $repo and
+              .status == "completed" and
+              ((.event == "workflow_dispatch" and .head_branch == "main") or
+               (.event == "push" and .head_branch == $tag and .head_sha == $commit))
+            ' <<<"$source" >/dev/null
+          source_sha=$(jq -er '.head_sha | strings' <<<"$source")
+          attempt=$(jq -er '.run_attempt | numbers' <<<"$source")
+          [[ "$source_sha" =~ ^[a-f0-9]{40}$ && "$attempt" =~ ^[1-9][0-9]*$ ]]
+          gh api "$repo/compare/$source_sha...$GITHUB_SHA" |
+            jq -e --arg sha "$source_sha" '
+              (.status == "ahead" or .status == "identical") and .merge_base_commit.sha == $sha
+            ' >/dev/null
+          gh api --paginate --slurp "$endpoint/attempts/$attempt/jobs?per_page=100" |
+            jq -e '
+              [.[].jobs[]] as $jobs |
+              ["delivery-gate / validate", "build-source", "release-draft",
+               "build (macos-latest, aarch64-apple-darwin)", "build (macos-latest, x86_64-apple-darwin)",
+               "build (windows-latest, x86_64-pc-windows-msvc)", "build (ubuntu-22.04, x86_64-unknown-linux-gnu)"]
+              as $required |
+              ([$jobs[] | select(.name | startswith("build ("))] | length == 4) and
+              all($required[]; . as $name |
+                [$jobs[] | select(.name == $name)] |
+                length == 1 and .[0].status == "completed" and .[0].conclusion == "success")
+            ' >/dev/null
+          # The run API omits dispatch inputs. The draft marker and receipt bind the executed tag to this run.
+          marker="Desktop release candidate $RELEASE_COMMIT (workflow run $SOURCE_RUN_ID)."
+          id=$(gh api --paginate --slurp "$repo/releases?per_page=100" |
+            jq -er --arg tag "$RELEASE_TAG" --arg marker "$marker" '
+              [ .[][] | select(.tag_name == $tag) ] | select(length == 1) | .[0] |
+              select(.draft == true and .body == $marker) | .id | numbers
+            ')
+          [[ "$id" =~ ^[1-9][0-9]*$ ]]
+          gh api --paginate --slurp "$endpoint/artifacts?per_page=100&name=windows-desktop-receipt" |
+            jq -e --arg run "$SOURCE_RUN_ID" --arg sha "$source_sha" '
+              [ .[].artifacts[] | select(.name == "windows-desktop-receipt") ] |
+              length == 1 and .[0].expired == false and
+              (.[0].workflow_run.id | tostring) == $run and .[0].workflow_run.head_sha == $sha
+            ' >/dev/null
+          gh run download "$SOURCE_RUN_ID" -R "$GITHUB_REPOSITORY" -n windows-desktop-receipt -D verified-windows
+          jq -e --arg id "$id" --arg tag "$RELEASE_TAG" '.release_id == $id and .tag == $tag' \
+            verified-windows/windows-desktop-receipt.json >/dev/null
+          printf 'release_id=%s\nrun_id=%s\n' "$id" "$SOURCE_RUN_ID" >> "$GITHUB_OUTPUT"
+
       - name: Read verified Windows desktop receipt
+        if: "!(github.event_name == 'workflow_dispatch' && inputs.publish_only == true)"
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: windows-desktop-receipt
@@ -372,28 +491,37 @@ jobs:
           fi
           command -v unsquashfs
           command -v dpkg-deb
-          if ! command -v minisign >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq minisign
-          fi
-          command -v minisign
+          minisign_dir=$(mktemp -d "$RUNNER_TEMP/minisign.XXXXXX")
+          archive="$minisign_dir/minisign-0.12-linux.tar.gz"
+          curl --fail --silent --show-error --location \
+            https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' 9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73 "$archive" |
+            sha256sum --check --strict
+          tar -xzf "$archive" -C "$minisign_dir" minisign-linux/x86_64/minisign
+          install -m 0755 "$minisign_dir/minisign-linux/x86_64/minisign" "$minisign_dir/minisign"
+          "$minisign_dir/minisign" -v
+          printf '%s\n' "$minisign_dir" >> "$GITHUB_PATH"
 
       - name: Verify the draft Linux installers and publish the desktop release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-          RELEASE_COMMIT: ${{ needs.build-source.outputs.commit }}
-          RELEASE_ID: ${{ needs.release-draft.outputs.id }}
+          RELEASE_COMMIT: ${{ needs.delivery-gate.outputs.commit }}
+          RELEASE_ID: ${{ steps.recovery.outputs.release_id || needs.release-draft.outputs.id }}
+          DRAFT_RUN_ID: ${{ steps.recovery.outputs.run_id || github.run_id }}
+          VERIFY_RELEASE_TAG: *verify_desktop_release_tag
         run: |
           set -euo pipefail
           [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
           [[ "$RELEASE_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]]
-          marker="Desktop release candidate $RELEASE_COMMIT (workflow run $GITHUB_RUN_ID)."
+          [[ "$DRAFT_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          marker="Desktop release candidate $RELEASE_COMMIT (workflow run $DRAFT_RUN_ID)."
           endpoint="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
           verify_draft() {
-            gh api "$endpoint" | jq -e --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" --arg marker "$marker" '
-              .draft and .tag_name == $tag and .target_commitish == $commit and .body == $marker
+            gh api "$endpoint" | jq -e --arg tag "$RELEASE_TAG" --arg marker "$marker" '
+              .draft == true and .tag_name == $tag and .body == $marker
             ' > /dev/null
           }
           inventory() {
@@ -450,14 +578,7 @@ jobs:
           python3 -I -B scripts/verify-linux-desktop-notices.py --deb "$tmp/desktop.deb" --appimage "$tmp/desktop.AppImage"
           [[ "$(inventory)" == "$before" ]]
           verify_draft
-          # The release delivery gate already validated the signed tag. Recheck
-          # that the current tag still resolves to the checkout before publishing.
-          refs=$(git ls-remote origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")
-          resolved=$(awk -v ref="refs/tags/$RELEASE_TAG" '
-            $2 == ref { tag=$1 } $2 == ref "^{}" { peeled=$1 }
-            END { print (peeled ? peeled : tag) }
-          ' <<<"$refs")
-          [[ "$resolved" == "$RELEASE_COMMIT" ]]
+          bash -euo pipefail -c "$VERIFY_RELEASE_TAG"
           gh api "$endpoint" --method PATCH -F draft=false -f make_latest=false |
             jq -e --arg tag "$RELEASE_TAG" '.draft == false and .tag_name == $tag' >/dev/null
 
@@ -467,41 +588,268 @@ jobs:
   # latest.json and the updater check would 404 forever. After all platform
   # builds land, republish the merged latest.json under the fixed tag.
   updater-manifest:
-    needs: [publish, build-source]
+    needs: publish
+    # Run after publish succeeds even when publish_only skipped upstream build
+    # jobs; implicit success() skips a job if any transitive ancestor skipped.
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    # Serialize shared desktop-updater and repository Latest pointer mutations
+    # across concurrent releases without dropping queued newer releases.
+    concurrency:
+      group: desktop-updater-shared-pointers
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Republish latest.json under the desktop-updater tag
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          gh release download "$RELEASE_TAG" --repo "${{ github.repository }}" \
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^desktop-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          new_version="${RELEASE_TAG#desktop-v}"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --pattern latest.json --output latest.json
-          if ! gh release view desktop-updater --repo "${{ github.repository }}" >/dev/null 2>&1; then
+          jq -se --arg tag "$RELEASE_TAG" --arg prefix "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/" '
+            length == 1 and (.[0] |
+              type == "object" and
+              (.version | type == "string" and test("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")) and
+              ("desktop-v" + .version) == $tag and
+              (.platforms | type == "object" and length > 0) and
+              all(.platforms[];
+                (.url | type == "string" and startswith($prefix) and (length > ($prefix | length)) and (.[($prefix | length):] | test("[/?#\\s]") | not)) and
+                (.signature | type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0))))
+          ' latest.json >/dev/null
+
+          # Parse the real HTTP status line via gh api --include (fail closed on
+          # transport failures or non-200/non-404 responses).
+          gh_api_get() {
+            local endpoint="$1" body_out="$2" raw_out err_out rc=0 status="" line trimmed header_started=0 in_headers=1
+            raw_out=$(mktemp)
+            err_out=$(mktemp)
+            : > "$body_out"
+            if gh api --include "$endpoint" >"$raw_out" 2>"$err_out"; then
+              rc=0
+            else
+              rc=$?
+            fi
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              trimmed="${line%$'\r'}"
+              if [[ "$in_headers" -eq 1 ]]; then
+                if [[ "$header_started" -eq 0 ]]; then
+                  if [[ "$trimmed" =~ ^HTTP/[0-9]+(\.[0-9]+)?[[:space:]]+([0-9]{3})([[:space:]]|$) ]]; then
+                    status="${BASH_REMATCH[2]}"
+                    header_started=1
+                    continue
+                  else
+                    status=""
+                    break
+                  fi
+                fi
+                if [[ -z "$trimmed" ]]; then
+                  in_headers=0
+                  continue
+                fi
+              else
+                if [[ ! -s "$body_out" && "$status" =~ ^[13][0-9]{2}$ && "$trimmed" =~ ^HTTP/[0-9]+(\.[0-9]+)?[[:space:]]+([0-9]{3})([[:space:]]|$) ]]; then
+                  status="${BASH_REMATCH[2]}"
+                  in_headers=1
+                  continue
+                fi
+                printf '%s\n' "$line" >> "$body_out"
+              fi
+            done < "$raw_out"
+            if [[ -z "$status" ]] || [[ "$rc" -eq 0 && "$status" != "200" ]] || [[ "$rc" -ne 0 && "$status" == "200" ]]; then
+              cat "$err_out" >&2
+              rm -f "$raw_out" "$err_out"
+              return 1
+            fi
+            rm -f "$raw_out" "$err_out"
+            HTTP_STATUS="$status"
+            return 0
+          }
+
+          updater_body=$(mktemp)
+          trap 'rm -f "$updater_body" current-latest.json' EXIT
+          gh_api_get "repos/$GITHUB_REPOSITORY/releases/tags/desktop-updater" "$updater_body"
+
+          if [[ "$HTTP_STATUS" == "404" ]]; then
             # prerelease so it never becomes the repo's "latest" release (the
             # install scripts resolve core binaries through /releases/latest).
-            gh release create desktop-updater --repo "${{ github.repository }}" \
+            gh release create desktop-updater --repo "$GITHUB_REPOSITORY" \
               --prerelease --title "Desktop updater manifest" \
               --notes "Moving pointer for the desktop auto-updater. latest.json here always describes the newest desktop release; installers live on the desktop-v* releases."
+          elif [[ "$HTTP_STATUS" == "200" ]]; then
+            current_asset_id=$(jq -ser '
+              if length == 1 and (.[0] | type == "object" and .tag_name == "desktop-updater" and (.assets | type == "array")) then
+                [.[0].assets[] | select(type == "object" and .name == "latest.json")] |
+                if length == 1 and (.[0].state == "uploaded") then
+                  (.[0].id | numbers | tostring)
+                else
+                  error("desktop-updater release must contain exactly one uploaded latest.json asset")
+                end
+              else
+                error("invalid desktop-updater release response")
+              end
+            ' "$updater_body")
+            [[ "$current_asset_id" =~ ^[0-9]+$ ]]
+            gh api -H 'Accept: application/octet-stream' \
+              "repos/$GITHUB_REPOSITORY/releases/assets/$current_asset_id" > current-latest.json
+            current_version=$(jq -ser '
+              if length == 1 and (.[0] | type == "object" and (.version | type == "string" and test("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))) then
+                .[0].version
+              else
+                error("invalid current desktop-updater latest.json")
+              end
+            ' current-latest.json)
+            decision=$(jq -rn --arg new "$new_version" --arg cur "$current_version" '
+              if ($new | split(".") | map(tonumber)) < ($cur | split(".") | map(tonumber)) then
+                "preserve"
+              else
+                "upload"
+              end
+            ')
+            if [[ "$decision" == "preserve" ]]; then
+              echo "Preserving newer desktop-updater manifest v$current_version over delayed v$new_version."
+              exit 0
+            elif [[ "$decision" != "upload" ]]; then
+              echo "Unexpected desktop-updater version comparison decision: $decision" >&2
+              exit 1
+            fi
+          else
+            echo "Unexpected HTTP status $HTTP_STATUS querying desktop-updater release." >&2
+            exit 1
           fi
-          gh release upload desktop-updater latest.json --repo "${{ github.repository }}" --clobber
+
+          gh release upload desktop-updater latest.json --repo "$GITHUB_REPOSITORY" --clobber
 
       # A desktop-v* release publishes minutes AFTER its paired CLI v* release,
       # so it steals the repo's "Latest" marker — /releases/latest then returns
       # an installer-only release and every deployed gateway's update check
       # mis-parses the tag (2026-07-29 field report: "vdesktop-v1.46.2" shown
       # as latest and wrongly reported up-to-date). Hand "Latest" back to the
-      # CLI release; if it doesn't exist yet, just unmark this one.
+      # highest published CLI release only if this desktop release holds Latest.
       - name: Restore the CLI release as the repo's "Latest"
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          CLI_TAG="${RELEASE_TAG#desktop-}"
-          if gh release view "$CLI_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release edit "$CLI_TAG" --repo "${{ github.repository }}" --latest
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^desktop-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+
+          gh_api_get() {
+            local endpoint="$1" body_out="$2" raw_out err_out rc=0 status="" line trimmed header_started=0 in_headers=1
+            raw_out=$(mktemp)
+            err_out=$(mktemp)
+            : > "$body_out"
+            if gh api --include "$endpoint" >"$raw_out" 2>"$err_out"; then
+              rc=0
+            else
+              rc=$?
+            fi
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              trimmed="${line%$'\r'}"
+              if [[ "$in_headers" -eq 1 ]]; then
+                if [[ "$header_started" -eq 0 ]]; then
+                  if [[ "$trimmed" =~ ^HTTP/[0-9]+(\.[0-9]+)?[[:space:]]+([0-9]{3})([[:space:]]|$) ]]; then
+                    status="${BASH_REMATCH[2]}"
+                    header_started=1
+                    continue
+                  else
+                    status=""
+                    break
+                  fi
+                fi
+                if [[ -z "$trimmed" ]]; then
+                  in_headers=0
+                  continue
+                fi
+              else
+                if [[ ! -s "$body_out" && "$status" =~ ^[13][0-9]{2}$ && "$trimmed" =~ ^HTTP/[0-9]+(\.[0-9]+)?[[:space:]]+([0-9]{3})([[:space:]]|$) ]]; then
+                  status="${BASH_REMATCH[2]}"
+                  in_headers=1
+                  continue
+                fi
+                printf '%s\n' "$line" >> "$body_out"
+              fi
+            done < "$raw_out"
+            if [[ -z "$status" ]] || [[ "$rc" -eq 0 && "$status" != "200" ]] || [[ "$rc" -ne 0 && "$status" == "200" ]]; then
+              cat "$err_out" >&2
+              rm -f "$raw_out" "$err_out"
+              return 1
+            fi
+            rm -f "$raw_out" "$err_out"
+            HTTP_STATUS="$status"
+            return 0
+          }
+
+          read_latest_tag() {
+            local body_file="$1"
+            gh_api_get "repos/$GITHUB_REPOSITORY/releases/latest" "$body_file"
+            if [[ "$HTTP_STATUS" == "404" ]]; then
+              CURRENT_LATEST_TAG=""
+              return 0
+            elif [[ "$HTTP_STATUS" == "200" ]]; then
+              CURRENT_LATEST_TAG=$(jq -ser '
+                if length == 1 and (.[0] | type == "object" and (.tag_name | type == "string" and length > 0)) then
+                  .[0].tag_name
+                else
+                  error("invalid /releases/latest response")
+                end
+              ' "$body_file")
+              return 0
+            else
+              echo "Unexpected HTTP status $HTTP_STATUS querying /releases/latest." >&2
+              return 1
+            fi
+          }
+
+          latest_body=$(mktemp)
+          trap 'rm -f "$latest_body"' EXIT
+          read_latest_tag "$latest_body"
+          if [[ -z "$CURRENT_LATEST_TAG" ]]; then
+            echo "No repository Latest release is set; leaving Latest unchanged."
+            exit 0
+          fi
+          if [[ "$CURRENT_LATEST_TAG" != "$RELEASE_TAG" ]]; then
+            echo "Repository Latest is $CURRENT_LATEST_TAG (not $RELEASE_TAG); preserving current Latest."
+            exit 0
+          fi
+
+          releases_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          target_cli_tag=$(jq -ser '
+            if length == 1 and (.[0] | type == "array") and all(.[0][]; type == "array") then
+              [
+                .[0][][] |
+                if (type == "object" and (.tag_name | type == "string") and (.draft | type == "boolean") and (.prerelease | type == "boolean")) then
+                  .
+                else
+                  error("invalid release entry in /releases response")
+                end |
+                select(.draft == false and .prerelease == false and
+                       (.tag_name | test("^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))) |
+                {tag: .tag_name, ver: (.tag_name | ltrimstr("v") | split(".") | map(tonumber))}
+              ] |
+              if length == 0 then "" else (max_by(.ver).tag) end
+            else
+              error("invalid /releases response")
+            end
+          ' <<<"$releases_json")
+
+          # Re-read /releases/latest immediately before editing to avoid
+          # overwriting a concurrent CLI release that claimed Latest.
+          read_latest_tag "$latest_body"
+          if [[ "$CURRENT_LATEST_TAG" != "$RELEASE_TAG" ]]; then
+            echo "Repository Latest changed to ${CURRENT_LATEST_TAG:-<none>} during lookup; preserving current Latest."
+            exit 0
+          fi
+
+          if [[ -n "$target_cli_tag" ]]; then
+            gh release edit "$target_cli_tag" --repo "$GITHUB_REPOSITORY" --latest
           else
-            gh release edit "$RELEASE_TAG" --repo "${{ github.repository }}" --latest=false
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --latest=false
           fi

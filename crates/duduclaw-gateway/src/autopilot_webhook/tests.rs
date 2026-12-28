@@ -142,16 +142,22 @@ fn infrastructure_is_never_approved() {
         "168.63.129.16",
         "100.100.100.200",
         "192.0.2.1",
+        "192.31.196.1",
+        "192.52.193.1",
+        "192.88.99.1",
+        "192.175.48.1",
         "198.18.1.1",
         "224.0.0.1",
         "::",
         "::1",
         "fe80::1",
         "ff02::1",
+        "fd00:ec2::1",
         "fd00:ec2::254",
         "2001:db8::1",
         "64:ff9b::1",
         "::ffff:10.20.30.40",
+        "::ffff:168.63.129.16",
     ] {
         let address = ip.parse().unwrap();
         assert!(
@@ -169,6 +175,24 @@ fn infrastructure_is_never_approved() {
             }
             .approved()
             .is_none()
+        );
+        // Every non-public address refused by the shared classifier must also stay refused here.
+        assert!(!duduclaw_core::net_addr::is_public_ip(&address), "{ip}");
+    }
+}
+
+#[test]
+fn endpoint_preflights_private_ca_der_hex_fail_closed() {
+    for bad_ca in ["", "not-valid-hex", "deadbeef"] {
+        let mut r = policy();
+        r.network = Network::Private {
+            address: IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40)),
+            leaf_sha256: digest(b"synthetic"),
+            ca_der_hex: Some(bad_ca.into()),
+        };
+        assert!(
+            r.endpoint().is_none(),
+            "invalid ca_der_hex {bad_ca:?} must fail endpoint preflight"
         );
     }
 }

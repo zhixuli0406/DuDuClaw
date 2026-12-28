@@ -1031,6 +1031,24 @@ mod imp {
             Ok(true)
         }
 
+        #[cfg(test)]
+        pub(crate) fn create_protected_file_new(&self, name: &str, contents: &[u8]) -> io::Result<()> {
+            use duduclaw_core::windows_sqlite_security::{descriptor, token_information};
+            let user = token_information(windows_sys::Win32::Security::TokenUser)?;
+            let security = descriptor(&user, false)?;
+            let mut file = self.relative_secure(
+                name,
+                FILE_GENERIC_WRITE,
+                FILE_CREATE,
+                FILE_NON_DIRECTORY_FILE,
+                Some(&security.descriptor),
+            )?;
+            real_file(&file, false, true)?;
+            file.write_all(contents)?;
+            file.sync_all()?;
+            Ok(())
+        }
+
         fn target_permissions(&self, name: &str) -> io::Result<Option<std::fs::Permissions>> {
             let file = match self.relative(name, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_NON_DIRECTORY_FILE) {
                 Ok(file) => file,

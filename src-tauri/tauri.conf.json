@@ -43,7 +43,7 @@
     ],
     "category": "Productivity",
     "shortDescription": "Your self-hosted AI employee",
-    "longDescription": "DuDuClaw — a multi-runtime AI agent platform that runs on your own machine. Your data never leaves.",
+    "longDescription": "DuDuClaw — a self-hosted multi-runtime AI agent platform that runs locally on your own machine, with configurable outbound integrations and optional background update checks.",
     "externalBin": ["binaries/duduclaw"],
     "macOS": {
       "minimumSystemVersion": "11.0",

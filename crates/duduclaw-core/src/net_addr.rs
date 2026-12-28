@@ -10,19 +10,22 @@
 //! An address is public unless it falls in one of these blocks:
 //!
 //! IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10` (shared/CGNAT),
-//! `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`,
-//! `192.0.2.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`,
-//! `203.0.113.0/24`, `224.0.0.0/4` (multicast), `240.0.0.0/4` (reserved,
-//! including `255.255.255.255`).
+//! `127.0.0.0/8`, `168.63.129.16/32` (Azure WireServer), `169.254.0.0/16`,
+//! `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.31.196.0/24`,
+//! `192.52.193.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `192.175.48.0/24`,
+//! `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`,
+//! `224.0.0.0/4` (multicast), `240.0.0.0/4` (reserved, including
+//! `255.255.255.255`).
 //!
 //! IPv6: only global unicast (`2000::/3`) is public, so everything else is
 //! refused — notably `::` and `::1`, `::/96` (IPv4-compatible, deprecated),
-//! `100::/64` (discard), `64:ff9b:1::/48` (local-use NAT64), `fc00::/7`,
-//! `fe80::/10`, `fec0::/10`, `ff00::/8` — and inside `2000::/3` these are
-//! refused too: the IANA special-purpose ranges `2001::/23` (except its
-//! explicitly globally reachable allocations), `2001:db8::/32`, `2002::/16`
-//! (6to4, reachability not guaranteed), and `3fff::/20` (documentation).
-//! `5f00::/16` (SRv6 SIDs) is already outside global unicast.
+//! `100::/64` (discard), `64:ff9b:1::/48` (local-use NAT64), `fc00::/7`
+//! (including `fd00:ec2::/32` AWS IPv6 IMDS), `fe80::/10`, `fec0::/10`,
+//! `ff00::/8` — and inside `2000::/3` these are refused too: the IANA
+//! special-purpose ranges `2001::/23` (except its explicitly globally
+//! reachable allocations), `2001:db8::/32`, `2002::/16` (6to4, reachability
+//! not guaranteed), and `3fff::/20` (documentation). `5f00::/16` (SRv6 SIDs)
+//! is already outside global unicast.
 //!
 //! Registry: <https://www.iana.org/assignments/iana-ipv6-special-registry>
 //! (reviewed 2026-11-05). Keep the narrow exceptions in sync with this registry.
@@ -43,16 +46,23 @@ pub fn is_public_ip(ip: &IpAddr) -> bool {
 
 /// IPv4 half of [`is_public_ip`].
 pub fn is_public_ipv4(ip: &Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
+    let [a, b, c, d] = ip.octets();
     !(a == 0
         || a == 10
         || (a == 100 && (64..=127).contains(&b))
         || a == 127
+        // Azure WireServer host metadata endpoint.
+        || (a == 168 && b == 63 && c == 129 && d == 16)
         || (a == 169 && b == 254)
         || (a == 172 && (16..=31).contains(&b))
         || (a == 192 && b == 0 && c == 0)
         || (a == 192 && b == 0 && c == 2)
+        // IANA special-purpose IPv4 allocations (AS112-v4, AMT, 6to4 relay, direct delegation AS112).
+        || (a == 192 && b == 31 && c == 196)
+        || (a == 192 && b == 52 && c == 193)
+        || (a == 192 && b == 88 && c == 99)
         || (a == 192 && b == 168)
+        || (a == 192 && b == 175 && c == 48)
         || (a == 198 && (b == 18 || b == 19))
         || (a == 198 && b == 51 && c == 100)
         || (a == 203 && b == 0 && c == 113)
@@ -64,6 +74,11 @@ pub fn is_public_ipv4(ip: &Ipv4Addr) -> bool {
 pub fn is_public_ipv6(ip: &Ipv6Addr) -> bool {
     let s = ip.segments();
     let low_v4 = || Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+
+    // fd00:ec2::/32 — AWS IPv6 Instance Metadata Service (IMDS).
+    if s[0] == 0xfd00 && s[1] == 0x0ec2 {
+        return false;
+    }
 
     // ::ffff:0:0/96 — IPv4-mapped: the embedded address decides.
     if s[..5] == [0, 0, 0, 0, 0] && s[5] == 0xffff {
@@ -124,11 +139,16 @@ mod tests {
         ("10.0.0.0", "10.255.255.255", Some("9.255.255.255"), Some("11.0.0.0")),
         ("100.64.0.0", "100.127.255.255", Some("100.63.255.255"), Some("100.128.0.0")),
         ("127.0.0.0", "127.255.255.255", Some("126.255.255.255"), Some("128.0.0.0")),
+        ("168.63.129.16", "168.63.129.16", Some("168.63.129.15"), Some("168.63.129.17")),
         ("169.254.0.0", "169.254.255.255", Some("169.253.255.255"), Some("169.255.0.0")),
         ("172.16.0.0", "172.31.255.255", Some("172.15.255.255"), Some("172.32.0.0")),
         ("192.0.0.0", "192.0.0.255", Some("191.255.255.255"), Some("192.0.1.0")),
         ("192.0.2.0", "192.0.2.255", Some("192.0.1.255"), Some("192.0.3.0")),
+        ("192.31.196.0", "192.31.196.255", Some("192.31.195.255"), Some("192.31.197.0")),
+        ("192.52.193.0", "192.52.193.255", Some("192.52.192.255"), Some("192.52.194.0")),
+        ("192.88.99.0", "192.88.99.255", Some("192.88.98.255"), Some("192.88.100.0")),
         ("192.168.0.0", "192.168.255.255", Some("192.167.255.255"), Some("192.169.0.0")),
+        ("192.175.48.0", "192.175.48.255", Some("192.175.47.255"), Some("192.175.49.0")),
         ("198.18.0.0", "198.19.255.255", Some("198.17.255.255"), Some("198.20.0.0")),
         ("198.51.100.0", "198.51.100.255", Some("198.51.99.255"), Some("198.51.101.0")),
         ("203.0.113.0", "203.0.113.255", Some("203.0.112.255"), Some("203.0.114.0")),
@@ -153,6 +173,7 @@ mod tests {
         // ff00::/8 included.
         ("4000::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", Some("3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), None),
         ("fc00::", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", None, None),
+        ("fd00:ec2::", "fd00:ec2:ffff:ffff:ffff:ffff:ffff:ffff", None, None),
         ("fe80::", "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", None, None),
         ("fec0::", "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", None, None),
         ("ff00::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", None, None),
@@ -211,8 +232,8 @@ mod tests {
     #[test]
     fn embedded_ipv4_forms_follow_the_embedded_address() {
         for (prefix, refused, allowed) in [
-            ("::ffff:", ["0.0.0.0", "127.0.0.1", "169.254.169.254", "10.0.0.1", "100.64.0.1", "255.255.255.255"], "1.1.1.1"),
-            ("64:ff9b::", ["0.0.0.0", "127.0.0.1", "169.254.169.254", "10.0.0.1", "100.64.0.1", "255.255.255.255"], "1.1.1.1"),
+            ("::ffff:", ["0.0.0.0", "127.0.0.1", "168.63.129.16", "169.254.169.254", "10.0.0.1", "100.64.0.1", "192.88.99.1", "255.255.255.255"], "1.1.1.1"),
+            ("64:ff9b::", ["0.0.0.0", "127.0.0.1", "168.63.129.16", "169.254.169.254", "10.0.0.1", "100.64.0.1", "192.88.99.1", "255.255.255.255"], "1.1.1.1"),
         ] {
             for r in refused {
                 assert!(!public(&format!("{prefix}{r}")), "{prefix}{r}");

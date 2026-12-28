@@ -2,7 +2,16 @@
 mod store;
 mod transport;
 
-use std::{fs::{File, OpenOptions}, future::Future, io::Read, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fs::{File, OpenOptions},
+    future::Future,
+    io::Read,
+    net::IpAddr,
+    path::Path,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::{
     Extension, Json,
@@ -26,6 +35,36 @@ use crate::handlers::member_notifications_rpc::{PushScope, admit_push};
 const UNAVAILABLE: &str = "web push unavailable";
 const VAPID_FILE: &str = "vapid.pem";
 const LOGIN_LIMIT: i64 = 7 * 86400;
+const UNAUTH_RATE_WINDOW: Duration = Duration::from_secs(60);
+const UNAUTH_RATE_MAX: u32 = 30;
+const UNAUTH_RATE_MAX_PEERS: usize = 10_000;
+
+static UNAUTH_RATE_LIMITER: LazyLock<Mutex<HashMap<IpAddr, (Instant, u32)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn check_unauth_rate_limit(ip: IpAddr) -> bool {
+    let Ok(mut peers) = UNAUTH_RATE_LIMITER.lock() else {
+        return false;
+    };
+    let ip = super::login_throttle_ip(ip.to_canonical());
+    let now = Instant::now();
+    if peers.len() >= UNAUTH_RATE_MAX_PEERS && !peers.contains_key(&ip) {
+        peers.retain(|_, (start, _)| now.duration_since(*start) < UNAUTH_RATE_WINDOW);
+        if peers.len() >= UNAUTH_RATE_MAX_PEERS {
+            return false;
+        }
+    }
+    let (start, count) = peers.entry(ip).or_insert((now, 0));
+    if now.duration_since(*start) >= UNAUTH_RATE_WINDOW {
+        *start = now;
+        *count = 0;
+    }
+    if *count >= UNAUTH_RATE_MAX {
+        return false;
+    }
+    *count += 1;
+    true
+}
 
 struct Config {
     base: url::Url,
@@ -63,8 +102,18 @@ impl Config {
         {
             use std::os::unix::fs::MetadataExt;
             let meta = file.metadata().map_err(|_| UNAVAILABLE)?;
-            if meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o777 != 0o600 {
+            if meta.uid() != nix::unistd::geteuid().as_raw()
+                || meta.mode() & 0o7777 != 0o600
+                || dir.metadata().map_err(|_| UNAVAILABLE)?.mode() & 0o7777 != 0o700
+            {
                 return Err(UNAVAILABLE);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use duduclaw_core::identity_token::reject_macos_acl;
+                reject_macos_acl(&std::fs::File::from(dir.duplicate_fd().map_err(|_| UNAVAILABLE)?))
+                    .map_err(|_| UNAVAILABLE)?;
+                reject_macos_acl(&file).map_err(|_| UNAVAILABLE)?;
             }
         }
         #[cfg(windows)]
@@ -72,8 +121,10 @@ impl Config {
             use duduclaw_core::windows_sqlite_security::*;
             let user = token_information(windows_sys::Win32::Security::TokenUser).map_err(|_| UNAVAILABLE)?;
             validate_entry(&file, false).map_err(|_| UNAVAILABLE)?;
-            validate_security(&file, &user, false).map_err(|_| UNAVAILABLE)?;
+            validate_security(&file, &user, true).map_err(|_| UNAVAILABLE)?;
         }
+        #[cfg(not(any(unix, windows)))]
+        return Err(UNAVAILABLE);
         let mut bytes = zeroize::Zeroizing::new(Vec::new());
         file.take(4097).read_to_end(&mut bytes).map_err(|_| UNAVAILABLE)?;
         if bytes.len() > 4096 {
@@ -223,15 +274,20 @@ async fn update(
     if !exact_origin(headers, &base) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let reader = UserDb::open_read_only(&state.home_dir.join("users.db"))
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let tenant = reader.isolation_tenant_id().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if let Request::Revoke { id, proof, scope } | Request::Verify { id, proof, scope } = &request {
+        // Rate-limit unauthenticated proof endpoints before opening users.db,
+        // web-push.db, vapid.pem, or acquiring config.toml.lock.
+        if !check_unauth_rate_limit(peer.ip()) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
         // Logout and pushsubscriptionchange may run with no usable access JWT.
         if !valid_id(id) || scope != base.path() {
             return Err(StatusCode::BAD_REQUEST);
         }
         let proof = CleanupProof::parse(proof).ok_or(StatusCode::BAD_REQUEST)?;
+        let reader = UserDb::open_read_only(&state.home_dir.join("users.db"))
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let tenant = reader.isolation_tenant_id().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let conn = store::open(&state.home_dir).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if matches!(&request, Request::Revoke { .. }) {
             let confirmed = store::revoke(&conn, &tenant, base.as_str(), id, &proof)
@@ -240,9 +296,18 @@ async fn update(
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             return Ok(json!({ "confirmed": confirmed, "session_retired": session_retired }));
         }
+        // Reject unknown or mismatched proofs before parsing vapid.pem or locking config.toml.lock.
+        let Some(stored_public_key) = store::delivery_device_vapid_key(&conn, &tenant, base.as_str(), id, &proof)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        else {
+            return Ok(json!({ "active": false }));
+        };
         let config = Config::load(&state.home_dir).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if config.base != base {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if stored_public_key != config.public_key {
+            return Ok(json!({ "active": false }));
         }
         let _config_guard = config.lock_current(&state.home_dir).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let device = store::delivery_device(&conn, &tenant, base.as_str(), &config.public_key, id, &proof)
@@ -257,6 +322,10 @@ async fn update(
         } else { false };
         return Ok(json!({ "active": active }));
     }
+
+    let reader = UserDb::open_read_only(&state.home_dir.join("users.db"))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let tenant = reader.isolation_tenant_id().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
     let denied = StatusCode::UNAUTHORIZED;
     let token = extract_bearer_token(headers).ok_or(denied)?;

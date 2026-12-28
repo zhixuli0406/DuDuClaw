@@ -74,5 +74,41 @@ class PypiReadbackTests(unittest.TestCase):
             root = Path(directory)
             for name in (WHEEL, SDIST):
                 (root / name).write_bytes(BODY)
-            with patch("sys.argv", ["verify", VERSION, directory, "after"]),                  patch.object(VERIFY, "registry_metadata", return_value=self.metadata(self.row())),                  patch.object(VERIFY.time, "sleep"), patch("sys.stderr", new=io.StringIO()):
+            with (patch("sys.argv", ["verify", VERSION, directory, "after"]),
+                  patch.object(VERIFY, "wait_for_distributions", return_value={WHEEL: URL}),
+                  patch("sys.stderr", new=io.StringIO())):
                 self.assertEqual(VERIFY.main(), 1)
+
+    def test_after_waits_for_propagation_and_stops_at_300_seconds(self):
+        expected = {WHEEL: (len(BODY), SHA)}
+        for ready_at in (280, None):
+            with self.subTest(ready_at=ready_at):
+                now = 0
+
+                def advance(seconds):
+                    nonlocal now
+                    self.assertEqual(seconds, 10)
+                    now += seconds
+
+                def registry(version, timeout):
+                    self.assertEqual(version, VERSION)
+                    self.assertLessEqual(timeout, min(15, 300 - now))
+                    return self.metadata(self.row()) if now == ready_at else None
+
+                with (patch.object(VERIFY.time, "monotonic", side_effect=lambda: now),
+                      patch.object(VERIFY.time, "sleep", side_effect=advance),
+                      patch.object(VERIFY, "registry_metadata", side_effect=registry)):
+                    result = VERIFY.wait_for_distributions(VERSION, expected)
+                self.assertEqual(now, ready_at if ready_at is not None else 300)
+                self.assertEqual(result, {WHEEL: URL} if ready_at is not None else {})
+
+    def test_after_does_not_retry_a_wrong_hash_or_size(self):
+        for changes in ({"digests": {"sha256": "0" * 64}}, {"size": len(BODY) + 1}):
+            with (self.subTest(changes=changes),
+                  patch.object(VERIFY, "registry_metadata",
+                               return_value=self.metadata(self.row(**changes))) as lookup,
+                  patch.object(VERIFY.time, "sleep") as sleep,
+                  self.assertRaisesRegex(ValueError, "differs")):
+                VERIFY.wait_for_distributions(VERSION, {WHEEL: (len(BODY), SHA)})
+            lookup.assert_called_once()
+            sleep.assert_not_called()

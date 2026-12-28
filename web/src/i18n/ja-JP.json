@@ -14351,6 +14351,8 @@
   "accounts.probe.source.fallback": "内蔵の代替一覧",
   "accounts.group.description": "AI アカウントをサービス別に表示します。従量課金アカウントは予算で管理し、サブスクリプションは使用量のみを記録します。",
   "accounts.vendorBudget.addUnlimitedPending": "空欄は無制限です。API キーアカウントの予算を空にすると上限はありません。",
+  "webchat.limitGlobalReached": "Web チャットの同時接続数が上限に達したため、自動再接続を一時停止しました。不要なタブを閉じるか、しばらくしてから「再接続」をクリックしてください。",
+  "webchat.limitUserReached": "Web チャットのタブ数が上限に達したため、自動再接続を一時停止しました。他のチャットタブを閉じてから「再接続」をクリックしてください。",
   "google.onboarding.env.desktop": "デスクトップアプリ",
   "google.onboarding.env.webServer": "Web／セルフホストサーバー",
   "google.onboarding.promise.title": "あなた専用の Google アプリ — 認証情報はお使いの環境にのみ保存されます",

@@ -481,3 +481,339 @@ async fn skills_install_not_implied_by_skills() {
         assert!(!department_grant_allows(&view, target, GrantGroup::SkillsInstall, GrantAction::Create));
     }
 }
+
+#[derive(Clone)]
+struct WarnCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for WarnCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn capture_warn_events<F, T>(fut: F) -> (T, String, Vec<serde_json::Value>)
+where
+    F: std::future::Future<Output = T>,
+{
+    use tracing::instrument::WithSubscriber;
+    let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = WarnCapture(buf.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    let result = fut.with_subscriber(subscriber).await;
+    let raw = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let events = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect();
+    (result, raw, events)
+}
+
+fn add_unique_user(f: &Fixture, email: &str, display_name: &str, role: UserRole) -> UserContext {
+    let user = f
+        .db
+        .create_user(email, display_name, "isolated-test-password", role)
+        .unwrap();
+    let mut ctx = f.db.live_user_context(&user.id).unwrap().unwrap();
+    ctx.origin = ContextOrigin::DashboardSession;
+    ctx
+}
+
+#[tokio::test]
+async fn non_managers_without_grants_and_non_session_callers_do_not_warn() {
+    let f = fixture().await;
+    let admin = add_unique_user(&f, "quiet-admin@example.invalid", "Quiet Admin", UserRole::Admin);
+    let bootstrap_admin = add_unique_user(
+        &f,
+        "bootstrap-admin@example.invalid",
+        "Bootstrap Admin",
+        UserRole::Admin,
+    );
+    let employee = add_unique_user(
+        &f,
+        "quiet-employee@example.invalid",
+        "Quiet Employee",
+        UserRole::Employee,
+    );
+    let suspended_employee = add_unique_user(
+        &f,
+        "suspended-employee@example.invalid",
+        "Suspended Employee",
+        UserRole::Employee,
+    );
+    let conn = rusqlite::Connection::open(f.home.join("users.db")).unwrap();
+    conn.execute(
+        "UPDATE users SET must_change_password=1 WHERE id=?1",
+        [&bootstrap_admin.user_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE users SET status='suspended' WHERE id=?1",
+        [&suspended_employee.user_id],
+    )
+    .unwrap();
+
+    for ctx in [&admin, &bootstrap_admin, &employee, &suspended_employee, &f.mgr_b] {
+        let (view, raw, events) = capture_warn_events(DeptGrantView::load(&f.h, ctx)).await;
+        assert!(view.is_empty());
+        assert!(events.is_empty(), "unexpected warn for {}: {raw}", ctx.user_id);
+    }
+
+    for origin in [ContextOrigin::AdminToken, ContextOrigin::MemberKey, ContextOrigin::Other] {
+        let mut ctx = f.mgr_a.clone();
+        ctx.origin = origin;
+        let (view, raw, events) = capture_warn_events(DeptGrantView::load(&f.h, &ctx)).await;
+        assert!(view.is_empty());
+        assert!(events.is_empty(), "unexpected warn for {origin:?}: {raw}");
+    }
+
+    let mut key_ctx = f.mgr_a.clone();
+    key_ctx.member_key_id = Some("mk-1".into());
+    let (view, raw, events) = capture_warn_events(DeptGrantView::load(&f.h, &key_ctx)).await;
+    assert!(view.is_empty());
+    assert!(events.is_empty(), "unexpected warn for member_key_id: {raw}");
+
+    let mut sys_ctx = f.mgr_a.clone();
+    sys_ctx.user_id = "system".into();
+    let (view, raw, events) = capture_warn_events(DeptGrantView::load(&f.h, &sys_ctx)).await;
+    assert!(view.is_empty());
+    assert!(events.is_empty(), "unexpected warn for system user: {raw}");
+
+    f.h.set_edition_override(Some(EditionProfile::Personal)).await;
+    let (view, raw, events) = capture_warn_events(DeptGrantView::load(&f.h, &f.mgr_a)).await;
+    assert!(view.is_empty());
+    assert!(events.is_empty(), "unexpected warn for personal edition: {raw}");
+}
+
+#[tokio::test]
+async fn ineligible_managers_deny_and_warn_with_precise_reasons_and_no_pii() {
+    let f = fixture().await;
+    let suspended_email = "suspended-secret@corp.invalid";
+    let suspended_name = "Suspended Alice";
+    let suspended_mgr = add_unique_user(&f, suspended_email, suspended_name, UserRole::Manager);
+    f.db.set_dept_grants(&f.admin.user_id, &suspended_mgr.user_id, "sales", &GrantGroup::ALL, true)
+        .unwrap();
+
+    let pw_email = "pw-secret@corp.invalid";
+    let pw_name = "Password Bob";
+    let pw_mgr = add_unique_user(&f, pw_email, pw_name, UserRole::Manager);
+    f.db.set_dept_grants(
+        &f.admin.user_id,
+        &pw_mgr.user_id,
+        "sales",
+        &[GrantGroup::Schedules, GrantGroup::Skills],
+        true,
+    )
+    .unwrap();
+
+    let epoch_email = "epoch-secret@corp.invalid";
+    let epoch_name = "Epoch Carol";
+    let epoch_mgr = add_unique_user(&f, epoch_email, epoch_name, UserRole::Manager);
+    f.db.set_dept_grants(
+        &f.admin.user_id,
+        &epoch_mgr.user_id,
+        "sales",
+        &[GrantGroup::Cost],
+        true,
+    )
+    .unwrap();
+
+    let conn = rusqlite::Connection::open(f.home.join("users.db")).unwrap();
+    // Status update fires the cleanup trigger, leaving grant_count = 0 while
+    // role remains Manager; denial must still warn as account_inactive.
+    conn.execute(
+        "UPDATE users SET status='suspended' WHERE id=?1",
+        [&suspended_mgr.user_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE users SET must_change_password=1 WHERE id=?1",
+        [&pw_mgr.user_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=?1",
+        [&epoch_mgr.user_id],
+    )
+    .unwrap();
+
+    let cases = [
+        (&suspended_mgr, suspended_email, suspended_name, "account_inactive", 0u64),
+        (&pw_mgr, pw_email, pw_name, "must_change_password", 2u64),
+        (&epoch_mgr, epoch_email, epoch_name, "credential_epoch_mismatch", 1u64),
+    ];
+    for (ctx, email, display_name, expected_reason, expected_grants) in cases {
+        let (view, raw, events) = capture_warn_events(DeptGrantView::load(&f.h, ctx)).await;
+        assert!(view.is_empty());
+        assert!(!allows_create(&view, "a1"));
+        assert_eq!(events.len(), 1, "{expected_reason}: {raw}");
+        let fields = &events[0]["fields"];
+        assert_eq!(fields["message"], "department grant view denied");
+        assert_eq!(fields["reason"], expected_reason);
+        assert_eq!(fields["grant_count"], expected_grants);
+        assert_eq!(fields["suppressed"], 0);
+        assert_eq!(fields["user_ref"], deidentified_user_ref(&ctx.user_id));
+        assert!(!raw.contains(email), "email must not appear in warn log");
+        assert!(!raw.contains(display_name), "display name must not appear in warn log");
+        assert!(!raw.contains(&ctx.user_id), "full user id must not appear in warn log");
+    }
+
+    // Immediate repeat for the same (user_id, reason) stays denied but is throttled.
+    let (view, raw, events) = capture_warn_events(DeptGrantView::load(&f.h, &pw_mgr)).await;
+    assert!(view.is_empty());
+    assert!(events.is_empty(), "second warn within window must be suppressed: {raw}");
+}
+
+#[tokio::test]
+async fn non_manager_with_residual_grants_denies_and_warns() {
+    let f = fixture().await;
+    let emp_email = "demoted-secret@corp.invalid";
+    let emp_name = "Demoted Dave";
+    let emp = add_unique_user(&f, emp_email, emp_name, UserRole::Employee);
+
+    let admin_email = "residual-admin@corp.invalid";
+    let admin_name = "Residual Eve";
+    let admin = add_unique_user(&f, admin_email, admin_name, UserRole::Admin);
+
+    let conn = rusqlite::Connection::open(f.home.join("users.db")).unwrap();
+    conn.execute(
+        "INSERT INTO department_manager_grants(user_id, department, grp, granted_by, granted_at) \
+         VALUES (?1, 'sales', 'schedules', 'admin', '2026-12-26T00:00:00Z')",
+        [&emp.user_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO department_manager_grants(user_id, department, grp, granted_by, granted_at) \
+         VALUES (?1, 'sales', 'skills', 'admin', '2026-12-26T00:00:00Z')",
+        [&emp.user_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO department_manager_grants(user_id, department, grp, granted_by, granted_at) \
+         VALUES (?1, 'sales', 'cost', 'admin', '2026-12-26T00:00:00Z')",
+        [&admin.user_id],
+    )
+    .unwrap();
+
+    for (ctx, email, display_name, expected_grants) in [
+        (&emp, emp_email, emp_name, 2u64),
+        (&admin, admin_email, admin_name, 1u64),
+    ] {
+        let (view, raw, events) = capture_warn_events(DeptGrantView::load(&f.h, ctx)).await;
+        assert!(view.is_empty());
+        assert!(!allows_create(&view, "a1"));
+        assert_eq!(events.len(), 1, "residual grants must warn: {raw}");
+        let fields = &events[0]["fields"];
+        assert_eq!(fields["message"], "department grant view denied");
+        assert_eq!(fields["reason"], "non_manager_with_residual_grants");
+        assert_eq!(fields["grant_count"], expected_grants);
+        assert_eq!(fields["suppressed"], 0);
+        assert_eq!(fields["user_ref"], deidentified_user_ref(&ctx.user_id));
+        assert!(!raw.contains(email), "email must not appear in warn log");
+        assert!(!raw.contains(display_name), "display name must not appear in warn log");
+        assert!(!raw.contains(&ctx.user_id), "full user id must not appear in warn log");
+    }
+}
+
+#[test]
+fn warn_throttle_enforces_window_suppression_counts_and_bounded_capacity() {
+    let window = Duration::from_secs(300);
+    let mut throttle = WarnThrottle::new(window, 2);
+    let t0 = Instant::now();
+
+    assert_eq!(throttle.record("user-1", "account_inactive", t0), Some(0));
+    assert_eq!(
+        throttle.record("user-1", "account_inactive", t0 + Duration::from_secs(60)),
+        None
+    );
+    assert_eq!(
+        throttle.record("user-1", "account_inactive", t0 + Duration::from_secs(120)),
+        None
+    );
+    assert_eq!(
+        throttle.record("user-1", "account_inactive", t0 + Duration::from_secs(299)),
+        None
+    );
+    // Distinct reason for the same user has an independent bucket.
+    assert_eq!(
+        throttle.record("user-1", "must_change_password", t0 + Duration::from_secs(10)),
+        Some(0)
+    );
+    assert_eq!(throttle.len(), 2);
+
+    // At window expiry, the suppressed count is reported and reset.
+    assert_eq!(
+        throttle.record("user-1", "account_inactive", t0 + Duration::from_secs(300)),
+        Some(3)
+    );
+    assert_eq!(
+        throttle.record("user-1", "account_inactive", t0 + Duration::from_secs(360)),
+        None
+    );
+    assert_eq!(
+        throttle.record("user-1", "account_inactive", t0 + Duration::from_secs(600)),
+        Some(1)
+    );
+
+    // Bounded capacity: inserting when full sweeps expired entries first, or
+    // evicts the oldest active entry so size never exceeds max_entries.
+    let mut bounded = WarnThrottle::new(window, 2);
+    assert_eq!(bounded.record("u1", "account_inactive", t0), Some(0));
+    assert_eq!(
+        bounded.record("u2", "account_inactive", t0 + Duration::from_secs(10)),
+        Some(0)
+    );
+    assert_eq!(bounded.len(), 2);
+
+    // Both u1 and u2 are still active; inserting u3 evicts oldest (u1).
+    assert_eq!(
+        bounded.record("u3", "account_inactive", t0 + Duration::from_secs(20)),
+        Some(0)
+    );
+    assert_eq!(bounded.len(), 2);
+    assert_eq!(
+        bounded.record("u2", "account_inactive", t0 + Duration::from_secs(30)),
+        None
+    );
+    assert_eq!(
+        bounded.record("u3", "account_inactive", t0 + Duration::from_secs(30)),
+        None
+    );
+
+    // After u2 and u3 expire, inserting u4 sweeps both expired entries.
+    assert_eq!(
+        bounded.record("u4", "account_inactive", t0 + Duration::from_secs(320)),
+        Some(0)
+    );
+    assert_eq!(bounded.len(), 1);
+
+    // Zero capacity never panics and does not store entries.
+    let mut disabled = WarnThrottle::new(window, 0);
+    assert_eq!(disabled.record("u1", "account_inactive", t0), Some(0));
+    assert_eq!(disabled.len(), 0);
+}
+
+#[test]
+fn deidentified_user_ref_is_utf8_safe_and_strips_controls() {
+    assert_eq!(
+        deidentified_user_ref("550e8400-e29b-41d4-a716-446655440000"),
+        "550e8400"
+    );
+    assert_eq!(deidentified_user_ref("mgrA"), "mgrA");
+    assert_eq!(deidentified_user_ref(""), "<empty>");
+    assert_eq!(deidentified_user_ref("\n\r\t\u{202E}"), "<empty>");
+    assert_eq!(deidentified_user_ref("ab\ncd\r\tefghij"), "abcdefgh");
+    // Multi-byte UTF-8 input is truncated by codepoint count without panicking.
+    let multibyte = "\u{6e2c}\u{8a66}".repeat(6);
+    let shortened = deidentified_user_ref(&multibyte);
+    assert_eq!(shortened.chars().count(), USER_REF_MAX_CHARS);
+}

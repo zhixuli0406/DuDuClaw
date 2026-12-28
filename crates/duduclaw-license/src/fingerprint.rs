@@ -18,8 +18,8 @@
 //!
 //! macOS 26 (Darwin 27) made that the normal case rather than the edge case.
 //! Measured on a Mac mini running Darwin 27, 2026-09-29: `/sbin/ifconfig`
-//! (Apple-signed) reports real addresses (`en0 = d0:11:e5:db:58:67`,
-//! `anpi0 = 42:79:95:f6:e2:b7`), but an ordinary non-entitled process — this
+//! (Apple-signed) reports real addresses (for example `en0 = 00:00:5e:00:53:01`,
+//! `anpi0 = 00:00:5e:00:53:02`), but an ordinary non-entitled process — this
 //! binary, and `node`, and a raw ctypes `getifaddrs` probe alike — is handed
 //! `02:00:00:00:00:00` for *every* interface. There is nothing left to select,
 //! so the fingerprint had no hardware component at all.
@@ -861,7 +861,7 @@ mod tests {
             platform: IdentityPlatform::Macos,
             candidates: build_identity_candidates(
                 uuid.then(|| hardware_identity_from(|| Some(IOREG_SAMPLE.into())).unwrap()),
-                Some("D0:11:E5:DB:58:67".into()),
+                Some("00:00:5E:00:53:01".into()),
                 Some("02:00:00:00:00:00".into()),
             ),
             hardware_bound: true,
@@ -1046,7 +1046,7 @@ mod tests {
                 // A later hardware NIC must not invalidate the historical instance binding.
                 let upgraded = Identity {
                     platform,
-                    candidates: build_identity_candidates(None, Some("D0:11:E5:DB:58:67".into()), Some(mac.into())),
+                    candidates: build_identity_candidates(None, Some("00:00:5E:00:53:01".into()), Some(mac.into())),
                     hardware_bound: true,
                 };
                 let upgraded = build_fingerprint_candidates(hostname, &upgraded);
@@ -1071,7 +1071,7 @@ mod tests {
     fn real_mac_paid_bindings_validate_without_uuid_on_linux_and_windows() {
         for (hostname, platform) in [("linux-host", IdentityPlatform::Linux),
             ("WINDOWS-PC", IdentityPlatform::Windows)] {
-            for mac in ["D0:11:E5:DB:58:67", "00:11:22:33:44:55"] {
+            for mac in ["00:00:5E:00:53:01", "00:11:22:33:44:55"] {
                 let identity = Identity {
                     platform,
                     candidates: build_identity_candidates(None, Some(mac.into()), Some(mac.into())),
@@ -1135,7 +1135,7 @@ mod tests {
     fn without_uuid_mac_hostname_semantics_are_unchanged() {
         let identity = sample_identity(false);
         let candidates = build_fingerprint_candidates("host", &identity);
-        assert_eq!(candidates[0].fingerprint, compute_fingerprint("host::D0:11:E5:DB:58:67"));
+        assert_eq!(candidates[0].fingerprint, compute_fingerprint("host::00:00:5E:00:53:01"));
         assert_ne!(candidates[0], build_fingerprint_candidates("renamed", &identity)[0]);
         assert_eq!(candidates.len(), identity.candidates.len());
     }
@@ -1210,8 +1210,8 @@ mod tests {
 
     #[test]
     fn select_primary_mac_skips_all_zero() {
-        let picked = select_primary_mac([[0, 0, 0, 0, 0, 0], [0xd0, 0x11, 0xe5, 0xdb, 0x58, 0x67]]);
-        assert_eq!(picked, Some([0xd0, 0x11, 0xe5, 0xdb, 0x58, 0x67]));
+        let picked = select_primary_mac([[0, 0, 0, 0, 0, 0], [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]]);
+        assert_eq!(picked, Some([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]));
     }
 
     #[test]
@@ -1220,9 +1220,9 @@ mod tests {
             PLACEHOLDER_MAC,
             PLACEHOLDER_MAC,
             PLACEHOLDER_MAC,
-            [0xd0, 0x11, 0xe5, 0xdb, 0x58, 0x67],
+            [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01],
         ]);
-        assert_eq!(picked, Some([0xd0, 0x11, 0xe5, 0xdb, 0x58, 0x67]));
+        assert_eq!(picked, Some([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]));
     }
 
     #[test]
@@ -1243,7 +1243,7 @@ mod tests {
             assert_eq!(select_primary_mac([local]), unicast.then_some(local));
             assert_eq!(identity_strength(&format_mac(&local), IdentityPlatform::Linux),
                 if unicast { FingerprintStrength::Instance } else { FingerprintStrength::Weak });
-            let global = [0xd0, 0x11, 0xe5, 0xdb, 0x58, 0x67];
+            let global = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01];
             assert_eq!(select_primary_mac([local, global]), Some(global));
         }
     }
@@ -1260,7 +1260,7 @@ mod tests {
     fn select_primary_mac_takes_first_usable() {
         let picked = select_primary_mac([
             [0xa8, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
-            [0xd0, 0x11, 0xe5, 0xdb, 0x58, 0x67],
+            [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01],
         ]);
         assert_eq!(picked, Some([0xa8, 0xbb, 0xcc, 0xdd, 0xee, 0xff]));
     }
@@ -1285,8 +1285,8 @@ mod tests {
         // The byte-identical guarantee for Linux/Windows hosts: a selected MAC
         // must render exactly as the legacy probe's string did (uppercase,
         // zero-padded), so their fingerprints collapse to one candidate.
-        let bytes = [0xd0, 0x11, 0xe5, 0xdb, 0x58, 0x67];
-        assert_eq!(format_mac(&bytes), "D0:11:E5:DB:58:67");
+        let bytes = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01];
+        assert_eq!(format_mac(&bytes), "00:00:5E:00:53:01");
         assert_eq!(
             format_mac(&bytes),
             mac_address::MacAddress::new(bytes).to_string()
@@ -1400,7 +1400,7 @@ mod tests {
     fn uuid_identity_can_never_collide_with_a_mac_string() {
         let uuid_identity = hardware_identity_from(|| Some(IOREG_SAMPLE.to_string())).unwrap();
         assert!(uuid_identity.starts_with(UUID_IDENTITY_PREFIX));
-        assert_ne!(uuid_identity, format_mac(&[0xd0, 0x11, 0xe5, 0xdb, 0x58, 0x67]));
+        assert_ne!(uuid_identity, format_mac(&[0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]));
         assert_ne!(uuid_identity, LEGACY_ABSENT_MAC);
     }
 
@@ -1431,13 +1431,13 @@ mod tests {
         // so a v1.66.0 fingerprint stays candidate[0] byte-for-byte.
         let candidates = build_identity_candidates(
             None,
-            Some("D0:11:E5:DB:58:67".into()),
-            Some("D0:11:E5:DB:58:67".into()),
+            Some("00:00:5E:00:53:01".into()),
+            Some("00:00:5E:00:53:01".into()),
         );
         assert_eq!(
             candidates,
             vec![
-                "D0:11:E5:DB:58:67".to_string(),
+                "00:00:5E:00:53:01".to_string(),
                 "00:00:00:00:00:00".to_string(),
             ]
         );
@@ -1449,13 +1449,13 @@ mod tests {
         // new code selects a real address; the placeholder remains diagnostic only.
         let candidates = build_identity_candidates(
             None,
-            Some("D0:11:E5:DB:58:67".into()),
+            Some("00:00:5E:00:53:01".into()),
             Some("02:00:00:00:00:00".into()),
         );
         assert_eq!(
             candidates,
             vec![
-                "D0:11:E5:DB:58:67".to_string(),
+                "00:00:5E:00:53:01".to_string(),
                 "02:00:00:00:00:00".to_string(),
                 "00:00:00:00:00:00".to_string(),
             ]
@@ -1471,8 +1471,8 @@ mod tests {
             build_identity_candidates(None, None, Some("00:00:00:00:00:00".into())),
             build_identity_candidates(
                 Some("ioplatformuuid:E9E128F2-D6CD-56BD-ACF6-BD2542EE2175".into()),
-                Some("D0:11:E5:DB:58:67".into()),
-                Some("D0:11:E5:DB:58:67".into()),
+                Some("00:00:5E:00:53:01".into()),
+                Some("00:00:5E:00:53:01".into()),
             ),
             identity().candidates.clone(),
         ] {

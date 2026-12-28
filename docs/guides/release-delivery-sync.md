@@ -306,6 +306,19 @@ For versions with both images, the command checks both versioned GHCR indexes fo
 For the guarded PyPI release, CI compares any existing wheel or source archive with the CI build before upload, then downloads both files from PyPI and checks their hashes before reporting success.
 For guarded npm releases, CI checks the exact tarball integrity for each existing platform package or reads it back after upload before publishing the wrapper. CI also reads back the wrapper before reporting publication success.
 
+If npm publication stalls after the verified GitHub release is public, dispatch
+the core workflow from protected `main` with the existing signed tag:
+
+```bash
+gh workflow run release.yml --ref main -f tag=vNEXT -f npm_only=true
+```
+
+The recovery runs the delivery gate and consumes the published signed archives.
+It uses the workflow revision's npm publication script and the tag's package
+manifests. The npm job gives platform packages a shared 15-minute readback
+window, then verifies the wrapper in its own window. PyPI and release assets
+are left alone by npm recovery.
+
 For minor/major, deploy reviewed website builds through each site's existing deployment procedure
 and verify live pages, headers, assets and browser behavior. Keep private manuals
 in the private delivery channel. A build passing does not prove deployment.

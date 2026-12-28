@@ -30,9 +30,9 @@ def local_distributions(version, directory):
     return result
 
 
-def registry_metadata(version):
+def registry_metadata(version, timeout=15):
     try:
-        with urlopen(f"https://pypi.org/pypi/{PROJECT}/{version}/json", timeout=15) as response:
+        with urlopen(f"https://pypi.org/pypi/{PROJECT}/{version}/json", timeout=timeout) as response:
             return json.load(response)
     except HTTPError as error:
         if error.code == 404:
@@ -79,6 +79,19 @@ def verify_download(url, size, expected_sha):
             raise ValueError("published PyPI bytes differ from the checked build")
 
 
+def wait_for_distributions(version, expected):
+    deadline = time.monotonic() + 300
+    matches = {}
+    while (now := time.monotonic()) < deadline:
+        matches = matching_files(version, expected, registry_metadata(version, min(15, deadline - now)))
+        if matches.keys() == expected.keys():
+            break
+        delay = min(now + 10, deadline) - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+    return matches
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
@@ -89,12 +102,10 @@ def main():
         parser.error("expected numeric release version")
     try:
         expected = local_distributions(args.version, args.dist)
-        for attempt in range(6 if args.phase == "after" else 1):
+        if args.phase == "after":
+            matches = wait_for_distributions(args.version, expected)
+        else:
             matches = matching_files(args.version, expected, registry_metadata(args.version))
-            if args.phase == "before" or matches.keys() == expected.keys():
-                break
-            if attempt < 5:
-                time.sleep(5)
         missing = sorted(expected.keys() - matches.keys())
         if args.phase == "after" and missing:
             raise ValueError(f"PyPI is missing checked distributions: {', '.join(missing)}")

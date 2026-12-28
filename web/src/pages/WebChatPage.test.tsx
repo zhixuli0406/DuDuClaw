@@ -35,6 +35,7 @@ beforeEach(() => {
     sessionsRevision: 0,
     connectionState: 'connected' as never,
     reconnectExhausted: false,
+    connectionLimitReason: null,
     agentName: 'DuDuClaw',
     agentIcon: '',
     resolvedAgent: undefined,

@@ -564,6 +564,7 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p 'test_*distributor*.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_delivery.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_workflow_guards.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_verify_pypi_release.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_npm_pack_permissions.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_managed_webhook_release.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_release_signing.py' -v
@@ -586,11 +587,14 @@ jobs:
         with:
           tool: cargo-audit@0.22.2
       - name: Run cargo audit
+        # Owner-approved temporary exception for RUSTSEC-2026-0724: atspi 0.30.0 pins zbus 5.x.
+        # Linux local D-Bus DoS (AV:L/PR:L; no macOS exposure). Re-check and expiry: 2027-01-11.
         run: |
           cargo audit \
             --ignore RUSTSEC-2023-0071 \
             --ignore RUSTSEC-2024-0436 \
-            --ignore RUSTSEC-2025-0057
+            --ignore RUSTSEC-2025-0057 \
+            --ignore RUSTSEC-2026-0724
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af  # v4.1.0
         with:
           node-version: 22
@@ -602,7 +606,10 @@ jobs:
       - name: Verify security backport provenance
         run: python3 scripts/verify_security_vendor.py
       - name: Audit desktop dependency lock
-        run: cargo audit --file src-tauri/Cargo.lock
+        # Owner-approved temporary exception for RUSTSEC-2026-0724: zbus 5.x is pinned by
+        # tauri-plugin-opener and tauri-plugin-single-instance.
+        # Linux local D-Bus DoS (AV:L/PR:L; no macOS exposure). Re-check and expiry: 2027-01-11.
+        run: cargo audit --file src-tauri/Cargo.lock --ignore RUSTSEC-2026-0724
       - name: Install GLib development files
         run: sudo apt-get update && sudo apt-get install -y libglib2.0-dev
       - name: Exercise optimized GLib string iterators

@@ -8,7 +8,7 @@ version = "1.89.0"
 description = "Open-source AI Agent platform unifying Claude / Codex / Gemini CLIs. Multi-LLM routing, 249 MCP tools, 11 messaging channels."
 requires-python = ">=3.9"
 license = {text = "Apache-2.0"}
-authors = [{ name = "Louis Li", email = "zhixuli0406@gmail.com" }]
+authors = [{ name = "Dudu Technology Ltd.", email = "info@dudustudio.monster" }]
 readme = "python/README.md"
 keywords = ["ai", "agent", "claude", "openai", "gemini", "multi-llm", "mcp", "model-context-protocol", "rag", "rust", "duduclaw"]
 classifiers = [

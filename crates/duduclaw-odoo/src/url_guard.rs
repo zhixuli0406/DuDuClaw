@@ -15,7 +15,7 @@
 //!   link-local, unspecified/multicast and cloud-metadata addresses and names
 //!   stay refused.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// Why a URL was refused, as text an operator can act on.
 const MSG_PRIVATE: &str = "這個 Odoo 網址指向內網位址，預設不允許。請管理員在本頁開啟「允許連到內網的 Odoo」後再試";
@@ -26,7 +26,9 @@ fn is_always_denied_name(lower: &str) -> bool {
     lower == "localhost"
         || lower.ends_with(".localhost")
         || lower == "metadata.google.internal"
+        || lower == "metadata.azure.com"
         || lower == "metadata.azure.internal"
+        || lower == "instance-data.ec2.internal"
 }
 
 /// Addresses refused in every mode: loopback, unspecified, multicast,
@@ -43,7 +45,7 @@ fn is_always_denied_ip(ip: IpAddr) -> bool {
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || v6 == "fd00:ec2::254".parse::<Ipv6Addr>().unwrap_or(Ipv6Addr::UNSPECIFIED)
+                || matches!(v6.segments(), [0xfd00, 0x0ec2, ..]) // AWS IPv6 IMDS fd00:ec2::/32
         }
     }
 }
@@ -55,6 +57,7 @@ fn is_always_denied_v4(v4: Ipv4Addr) -> bool {
         || v4.is_broadcast()
         || v4.is_link_local()
         || v4 == Ipv4Addr::new(100, 100, 100, 200) // Alibaba Cloud metadata
+        || v4 == Ipv4Addr::new(168, 63, 129, 16) // Azure WireServer
 }
 
 /// Validate an Odoo URL. `Err` carries a sentence an operator can act on.
@@ -344,8 +347,16 @@ mod tests {
             "http://169.254.169.254/latest",
             "https://metadata.google.internal/",
             "https://metadata.google.internal./",
+            "https://metadata.azure.com/",
             "https://metadata.azure.internal/",
+            "https://instance-data.ec2.internal/",
+            "https://instance-data.ec2.internal./",
+            "https://168.63.129.16/",
+            "http://168.63.129.16/machine",
+            "https://[::ffff:168.63.129.16]/",
+            "https://[fd00:ec2::1]/",
             "https://[fd00:ec2::254]/",
+            "https://[fd00:ec2:ffff::1]/",
             "https://100.100.100.200/",
             "https://127.0.0.1/",
             "https://[::1]/",
@@ -369,8 +380,19 @@ mod tests {
         assert!(check_resolved_addrs(&[a("10.0.0.5:443")], false).is_err());
         assert!(check_resolved_addrs(&[a("10.0.0.5:443")], true).is_ok());
         assert!(check_resolved_addrs(&[a("8.8.8.8:443"), a("192.168.1.2:443")], true).is_ok());
-        for bad in ["127.0.0.1:443", "169.254.169.254:80", "[::1]:443", "[fe80::1]:443", "0.0.0.0:1"] {
+        for bad in [
+            "127.0.0.1:443",
+            "168.63.129.16:80",
+            "[::ffff:168.63.129.16]:80",
+            "169.254.169.254:80",
+            "[::1]:443",
+            "[fe80::1]:443",
+            "[fd00:ec2::1]:80",
+            "[fd00:ec2::254]:80",
+            "0.0.0.0:1",
+        ] {
             assert!(check_resolved_addrs(&[a(bad)], true).is_err(), "{bad}");
+            assert!(check_resolved_addrs(&[a(bad)], false).is_err(), "{bad}");
         }
     }
 
