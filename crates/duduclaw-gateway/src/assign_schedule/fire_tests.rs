@@ -112,6 +112,8 @@ async fn a_due_snapshot_cannot_create_after_pause_or_remove() {
     let o = org(dir.path());
     let store = TaskStore::open(dir.path()).unwrap();
     let other = TaskStore::open(dir.path()).unwrap();
+    let cron_cfg = crate::cron_config::CronConfig::from_home(dir.path());
+    let interactive_gate = crate::interactive_activity::gate_for_home(dir.path());
     for action in [
         super::super::ManageAction::Pause,
         super::super::ManageAction::Remove,
@@ -136,7 +138,8 @@ async fn a_due_snapshot_cannot_create_after_pause_or_remove() {
             )
             .await
             .unwrap();
-            fire_one(dir.path(), &store, &reg, &row, at(MONDAY)).await;
+            fire_one(dir.path(), &store, &reg, &row, at(MONDAY), &cron_cfg, &interactive_gate)
+                .await;
             assert!(
                 store
                     .get_task(&task_id_for_slot(&row.id, MONDAY))
@@ -521,7 +524,12 @@ async fn old_task_and_goal_schedules_pause_after_restricted_preset_and_cannot_re
         let row = create(h, &store, &creator, req, now()).await.unwrap();
         preset::install_system_operator_preset(h, false).unwrap();
         crate::model_tier::save::bindings::fixture_bind(h, "sales-rep", &h.join("agents/sales-rep"), "system-operator", "test", "test").unwrap();
-        assert!(matches!(fire_one(h, &store, &reg, &row, at(MONDAY)).await, Fired::Paused));
+        let cron_cfg = crate::cron_config::CronConfig::from_home(h);
+        let interactive_gate = crate::interactive_activity::gate_for_home(h);
+        assert!(matches!(
+            fire_one(h, &store, &reg, &row, at(MONDAY), &cron_cfg, &interactive_gate).await,
+            Fired::Paused
+        ));
         let saved = store.get_assign_schedule(&row.id).await.unwrap().unwrap();
         assert_eq!(saved.status, "paused");
         assert_eq!(saved.pause_reason.as_deref(), Some("access_lost"));
