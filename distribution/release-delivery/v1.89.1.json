@@ -1,0 +1,44 @@
+{
+  "delta_sha256": "0f1e67b9ca626104cd937bd655cd9906dfa22fc81efa8df018d4b9db2905fdc3",
+  "expires_at": "2027-01-11T18:49:09.123513+00:00",
+  "issued_at": "2026-12-28T18:49:09.123513+00:00",
+  "items": {
+    "company_site": {
+      "artifact_sha256": "e6bc34e99a025273e69459867475752c3d1cc2a7a88927c78bd18baa38ea11b6",
+      "evidence_sha256": "0e3b7a687183e2ee36959b4bd5a64a584c5e0e0bf63c4ff18280f7e72dc22d04",
+      "reason_sha256": "fc9f3c04ef5b4e48f5bcda226533042afe9e24325a5843d410eab9c15a136122",
+      "status": "unchanged"
+    },
+    "it_manual": {
+      "artifact_sha256": "fac1764eb2b4067d8d2e405ad4ec627a2aa70d457e4019b540e5641a49d68445",
+      "evidence_sha256": "0e3b7a687183e2ee36959b4bd5a64a584c5e0e0bf63c4ff18280f7e72dc22d04",
+      "reason_sha256": "fc9f3c04ef5b4e48f5bcda226533042afe9e24325a5843d410eab9c15a136122",
+      "status": "unchanged"
+    },
+    "os_site": {
+      "artifact_sha256": "9f6263298307130a0c69db94870c64ca3201c8e9797fada82bea38a06697f162",
+      "evidence_sha256": "0e3b7a687183e2ee36959b4bd5a64a584c5e0e0bf63c4ff18280f7e72dc22d04",
+      "reason_sha256": "fc9f3c04ef5b4e48f5bcda226533042afe9e24325a5843d410eab9c15a136122",
+      "status": "unchanged"
+    },
+    "product_site": {
+      "artifact_sha256": "ff0c460015e0a4be279e3cfeef1d54a3b8d3cd63f866659c4998690652488c1f",
+      "evidence_sha256": "0e3b7a687183e2ee36959b4bd5a64a584c5e0e0bf63c4ff18280f7e72dc22d04",
+      "reason_sha256": "fc9f3c04ef5b4e48f5bcda226533042afe9e24325a5843d410eab9c15a136122",
+      "status": "unchanged"
+    },
+    "user_manual": {
+      "artifact_sha256": "c558e4d65027cb25179266c85417e6a07b4b245f1cfbdada0cae7b790a6dad1f",
+      "evidence_sha256": "0e3b7a687183e2ee36959b4bd5a64a584c5e0e0bf63c4ff18280f7e72dc22d04",
+      "reason_sha256": "fc9f3c04ef5b4e48f5bcda226533042afe9e24325a5843d410eab9c15a136122",
+      "status": "unchanged"
+    }
+  },
+  "lane": "hotfix",
+  "previous_tag": "v1.89.0",
+  "private_review_sha256": "7011ef451888998eecced9ff1619838af87c5c1c5242b261fc418f0e68f25d1e",
+  "review_kind": "automatic-hotfix-retention",
+  "schema": 2,
+  "source_commit": "14bec3d708d144b8c1e8529de9ae70ec5cdafaa5",
+  "version": "1.89.1"
+}

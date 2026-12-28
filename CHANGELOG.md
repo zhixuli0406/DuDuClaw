@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.89.1] - 2026-12-28
+
 ### Fixed
 
 - **WebChat connection limits (RM-252, #518)**: Make connection limits configurable. Stop automatic reconnects on close code `4029` and retry `1013` with bounded reconnect jitter.
