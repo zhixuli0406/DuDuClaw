@@ -2,12 +2,24 @@
 
 ## [Unreleased]
 
+## [1.89.1] - 2026-12-28
+
+### Fixed
+
+- **WebChat connection limits (RM-252, #518)**: Make connection limits configurable. Stop automatic reconnects on close code `4029` and retry `1013` with bounded reconnect jitter.
+- **Google Chat formatting (RM-253, #516)**: Send `MARKUP_SYNTAX_CHAT` explicitly in Google Chat REST `spaces.messages.create` and `spaces.messages.patch` payloads that contain text.
+- **Department grant logging (RM-254, #517)**: Suppress routine `dept_grants` warnings for non-managers and emit throttled, de-identified alerts for anomalies.
+- **Desktop release recovery (#519)**: Run `updater-manifest` in `publish_only` mode and prevent the updater manifest from pointing to an older version (F-04).
+
+### Changed
+
+- **CI security audit (#520)**: Temporarily exempt `RUSTSEC-2026-0724` from the CI audit, with a recheck scheduled for 2027-01-11.
+
 ### Security
 
-- Revalidate and pin DNS for every web fetch and remote skill import redirect.
-- Recheck department automation permissions against the latest rule editor.
-- Limit unauthenticated Web Push requests and enforce private file permissions.
-- Enforce Odoo company scope, block additional cloud metadata destinations, and validate webhook CA certificates at registration.
+- **Wave 2 compliance (#512)**: Update license and dependency notices and preserve the desktop auto-update opt-out when switching gateways.
+- **Second-Time Rule (#513)**: Add deterministic CI checks for security invariants.
+- **Security audit remediation (#514)**: Revalidate and pin DNS for every web fetch and remote skill import redirect. Recheck department automation permissions against the latest rule editor. Limit unauthenticated Web Push requests and enforce private file permissions. Enforce Odoo company scope, block additional cloud metadata destinations, and validate webhook CA certificates at registration.
 
 ## [1.89.0] - 2026-12-24 - Spend-limit automation and safer messaging and approvals
 
