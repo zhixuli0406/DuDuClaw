@@ -685,7 +685,6 @@ duduclaw-gateway/handlers/self_create_admin_rpc.rs::self_create_admin_get#1|mode
 duduclaw-gateway/handlers/setup_token_rpc.rs::handle_accounts_setup_token_start#1|process|Process launch/wait candidate; retained for sink review|c614b86e6768a950|publication:write=1,transport:status=1
 duduclaw-gateway/handlers/setup_token_rpc.rs::handle_accounts_setup_token_status#1|process|Process launch/wait candidate; retained for sink review|4b5fb1f40e74a157|transport:status=1
 duduclaw-gateway/handlers/skills_custom.rs::handle_skills_custom_submit#1|model-transport|Model/HTTP transport candidate; retained for sink review|6199dbb0652d06d4|transport:request=1
-duduclaw-gateway/handlers/skills_rpc.rs::fetch_remote_text#1|model-transport|Model/HTTP transport candidate; retained for sink review|7c830fe252317447|transport:send=1,transport:status=2
 duduclaw-gateway/handlers/task_json.rs::fetch_telegram_bot_username#1|model-transport|Model/HTTP transport candidate; retained for sink review|761dc6ce3eab6628|transport:send=1
 duduclaw-gateway/handlers/templates_create.rs::create_template_with_skills_inner#1|model-transport|Final staged model configuration checked inside avatar publication transaction|5675bdb6126629d5|publication:create=1,publication:write=6
 duduclaw-gateway/handlers/templates_create.rs::publish_self_create_template#1|model-transport|Model/owner configuration publication or authorization|749fefff681c0725|publication:create=1,publication:write=5
@@ -976,7 +975,7 @@ duduclaw-gateway/updater/macos_bundle.rs::run_version_check#1|process|Process la
 duduclaw-gateway/updater/macos_bundle.rs::signature_info#1|process|Process launch/wait candidate; retained for sink review|712d8d794eb1d7db|transport:output=1
 duduclaw-gateway/updater/macos_bundle.rs::verify#1|process|Process launch/wait candidate; retained for sink review|6dcce1baf893b5a5|transport:output=1
 duduclaw-gateway/vendor_budget.rs::gate_runtime#1|model-transport|Credential-aware vendor budget gate for primary dispatch and failover hops|82ffc1858a2b8f4d|transport:status=1
-duduclaw-gateway/web_fetch.rs::fetch_live#1|model-transport|Model/HTTP transport candidate; retained for sink review|00ef72b10b8c82c7|transport:send=1,transport:status=1
+duduclaw-gateway/web_fetch.rs::fetch_live#1|model-transport|Per-hop SSRF-validated, DNS-pinned HTTP fetch (no auto-redirects) shared with remote text vetting|83e16f2dca29be0c|transport:send=1,transport:status=1
 duduclaw-gateway/web_push/mod.rs::process_job#1|model-transport|Web Push delivery after current source, recipient, device and configuration authorization and durable claim|9dbf4cf91ef44189|transport:complete=1,transport:send=1
 duduclaw-gateway/web_push/store.rs::activate#1|model-transport|Publishes proof-bound subscription endpoint and keys to authorize provider delivery|a6614c171568e268|transport:execute=1
 duduclaw-gateway/web_push/store.rs::reserve#1|model-transport|Mints the device cleanup capability used for scoped revocation proof and verification|4b246844321fdb50|transport:execute=2
@@ -1123,7 +1122,7 @@ duduclaw-migration/native_stop.rs::terminate_uid#1|process|Raw OS process/syscal
 duduclaw-migration/root_materialization.rs::installed_allocation#1|process|Process launch/wait candidate; retained for sink review|56faf806c69c9ce9|publication:write_all=1,transport:spawn=1
 duduclaw-migration/root_pipeline.rs::platform_call#1|process|Process launch/wait candidate; retained for sink review|0b38612897d8cdbb|publication:write_all=1,transport:spawn=1
 duduclaw-odoo/connector.rs::compatible_fields#1|process|Process launch/wait candidate; retained for sink review|218a87aa6978d96e|transport:status=1
-duduclaw-odoo/connector.rs::raw_execute_kw#1|model-transport|Requires a live connector I/O check and uses the exact authorized protocol|9908e84bf8035539|transport:execute=1
+duduclaw-odoo/connector.rs::raw_execute_kw#1|model-transport|Requires a live connector I/O check and uses the exact authorized protocol|7bcc93fe21ff0272|transport:execute=1
 duduclaw-odoo/livechat/rpc.rs::post_reply#1|model-transport|Model/HTTP transport candidate; retained for sink review|98b8c90cc18bf029|transport:post=2
 duduclaw-odoo/permissions.rs::account_access#1|model-transport|Keeps denied and unknown model access closed through timeout and provider failure|4d62c6ea9a29133d|transport:status=1
 duduclaw-odoo/rpc.rs::jsonrpc_call_classified#1|model-transport|Model/HTTP transport candidate; retained for sink review|73afb31358da66f0|transport:post=1,transport:send=1,transport:status=4
