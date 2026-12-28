@@ -62,6 +62,7 @@ pub(crate) struct SessionBinding {
     pub user_id: String,
     pub session_id: String,
     pub epoch: u64,
+    pub issued_at: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Purpose { Login, Link(SessionBinding), Reauth(SessionBinding) }

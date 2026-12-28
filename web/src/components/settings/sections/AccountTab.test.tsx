@@ -98,46 +98,46 @@ describe('<AccountTab> — WP-0 must-change-password recovery', () => {
     expect(screen.getByText('Set your password first')).toBeInTheDocument();
   });
 
-  it('applies replacement session tokens before forced reconnect on password change', async () => {
-    const order: string[] = [];
-    const replaceSpy = vi.fn(() => {
-      order.push('replace');
-      useAuthStore.setState({ jwt: 'jwt-replaced', refreshToken: 'ddc_rt_replaced' } as never);
+  it('reconnects with password-change tokens after the same family refreshes during the RPC', async () => {
+    const family = '11111111-1111-4111-8111-111111111111';
+    const original = `ddc_rt_${family}.0.${'a'.repeat(64)}`;
+    const rotated = `ddc_rt_${family}.1.${'b'.repeat(64)}`;
+    const replacement = `ddc_rt_22222222-2222-4222-8222-222222222222.0.${'c'.repeat(64)}`;
+    let resolveChange!: (result: Awaited<ReturnType<typeof api.users.changePassword>>) => void;
+    const response = new Promise<Awaited<ReturnType<typeof api.users.changePassword>>>((resolve) => {
+      resolveChange = resolve;
     });
-    const disconnectSpy = vi.fn(() => {
-      order.push('disconnect');
-    });
+    vi.spyOn(api.users, 'changePassword').mockReturnValue(response);
+
+    const disconnectSpy = vi.fn();
     const connectSpy = vi.fn(async (getToken?: () => string | undefined) => {
-      order.push(`connect:${getToken ? getToken() : ''}`);
-      useConnectionStore.setState({ mustChangePassword: false } as never);
+      expect(getToken?.()).toBe('jwt-replaced');
+      useConnectionStore.setState({ mustChangePassword: false });
     });
-    useAuthStore.setState({
-      isAuthenticated: true,
-      jwt: 'jwt-old',
-      refreshToken: 'ddc_rt_old',
-      replaceSessionTokens: replaceSpy,
-    } as never);
+    useAuthStore.setState({ isAuthenticated: true, jwt: 'jwt-old', refreshToken: original });
     useConnectionStore.setState({
       mustChangePassword: true,
       connectWithAuth: connectSpy,
       disconnect: disconnectSpy,
-    } as never);
-    vi.spyOn(api.users, 'changePassword').mockResolvedValue({
-      status: 'changed',
-      access_token: 'jwt-replaced',
-      refresh_token: 'ddc_rt_replaced',
-      session_id: 'fam-new',
     });
 
     const { container } = renderWithProviders(<AccountTab />);
     await fillAndSubmit(container);
+    expect(api.users.changePassword).toHaveBeenCalledTimes(1);
+
+    useAuthStore.setState({ jwt: 'jwt-rotated', refreshToken: rotated });
+    sessionStorage.setItem('duduclaw-refresh-token', rotated);
+    resolveChange({
+      status: 'changed',
+      access_token: 'jwt-replaced',
+      refresh_token: replacement,
+      session_id: '22222222-2222-4222-8222-222222222222',
+    });
 
     await waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(1));
-    expect(replaceSpy).toHaveBeenCalledWith(
-      { access_token: 'jwt-replaced', refresh_token: 'ddc_rt_replaced' },
-      'ddc_rt_old',
-    );
-    expect(order).toEqual(['replace', 'disconnect', 'connect:jwt-replaced']);
+    expect(disconnectSpy).toHaveBeenCalledTimes(1);
+    expect(useAuthStore.getState().refreshToken).toBe(replacement);
+    expect(sessionStorage.getItem('duduclaw-refresh-token')).toBe(replacement);
   });
 });
 

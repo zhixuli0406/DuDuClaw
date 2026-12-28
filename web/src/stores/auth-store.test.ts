@@ -461,6 +461,128 @@ describe('RM-255 sliding refresh rotation and logout', () => {
   const RT0 = `ddc_rt_11111111-1111-4111-8111-111111111111.0.${'a'.repeat(64)}`;
   const RT1 = `ddc_rt_11111111-1111-4111-8111-111111111111.1.${'b'.repeat(64)}`;
 
+  const RT2 = RT1.replace('.1.', '.2.');
+  const sharedKey = 'duduclaw-api-refresh-result:11111111-1111-4111-8111-111111111111';
+
+  function publishFromSibling(refresh: string, access: string, expiresAt = Date.now() + 30_000) {
+    localStorage.setItem(sharedKey, JSON.stringify({
+      generation: parseApiRefreshParts(refresh)?.generation,
+      expiresAt,
+      tokens: { refresh, access },
+    }));
+  }
+
+  it('adopts a sibling rotation under the lock before any broadcast arrives', async () => {
+    sessionStorage.setItem(STORAGE_KEY_REFRESH, RT0);
+    useAuthStore.setState({ refreshToken: RT0, jwt: 'jwt-0', isAuthenticated: true });
+    const request = vi.fn(async (_name: string, callback: () => Promise<unknown>) => {
+      publishFromSibling(RT1, 'jwt-1');
+      return callback();
+    });
+    vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { locks: { request } }));
+    try {
+      const fetchMock = vi.fn(async (_url: string) => res(200, ME_OK));
+      vi.stubGlobal('fetch', fetchMock);
+      await useAuthStore.getState().refresh();
+      expect(request).toHaveBeenCalledWith('duduclaw-api-refresh:11111111-1111-4111-8111-111111111111', expect.any(Function));
+      expect(fetchMock.mock.calls).toHaveLength(1);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/api/me');
+      expect(useAuthStore.getState().jwt).toBe('jwt-1');
+      expect(sessionStorage.getItem(STORAGE_KEY_REFRESH)).toBe(RT1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('cannot roll back a newer tab rotation while /api/me is in flight', async () => {
+    sessionStorage.setItem(STORAGE_KEY_REFRESH, RT0);
+    useAuthStore.setState({ refreshToken: RT0, jwt: 'jwt-0', isAuthenticated: true });
+    let finishMe!: (response: Response) => void;
+    const waiting = new Promise<Response>((resolve) => { finishMe = resolve; });
+    const fetchMock = vi.fn(async (url: string) =>
+      url.includes('/api/refresh') ? res(200, { access_token: 'jwt-1', refresh_token: RT1 }) : waiting);
+    vi.stubGlobal('fetch', fetchMock);
+    const refreshing = useAuthStore.getState().refresh();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    publishFromSibling(RT2, 'jwt-2');
+    sessionStorage.setItem(STORAGE_KEY_REFRESH, RT2);
+    useAuthStore.setState({ refreshToken: RT2, jwt: 'jwt-2' });
+    finishMe(res(200, ME_OK));
+    await refreshing;
+    expect(useAuthStore.getState().jwt).toBe('jwt-2');
+    expect(useAuthStore.getState().refreshToken).toBe(RT2);
+    expect(sessionStorage.getItem(STORAGE_KEY_REFRESH)).toBe(RT2);
+  });
+
+  it('restores using the latest sibling generation when the earlier /api/me finishes late', async () => {
+    sessionStorage.setItem(STORAGE_KEY_REFRESH, RT0);
+    let finishMe!: (response: Response) => void;
+    const waiting = new Promise<Response>((resolve) => { finishMe = resolve; });
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/api/refresh')) return res(200, { access_token: 'jwt-1', refresh_token: RT1 });
+      const headers = new Headers(init?.headers);
+      return headers.get('Authorization') === 'Bearer jwt-1' ? waiting : res(200, ME_OK);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const restoring = useAuthStore.getState().loadFromStorage();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    publishFromSibling(RT2, 'jwt-2');
+    finishMe(res(200, ME_OK));
+    expect(await restoring).toBe(true);
+    expect(useAuthStore.getState().jwt).toBe('jwt-2');
+    expect(useAuthStore.getState().refreshToken).toBe(RT2);
+    expect(sessionStorage.getItem(STORAGE_KEY_REFRESH)).toBe(RT2);
+    expect(fetchMock.mock.calls.filter(([url]) => url.includes('/api/refresh'))).toHaveLength(1);
+  });
+
+  it('does not replay or revoke a sibling family when its faster rotation handoff has expired', async () => {
+    sessionStorage.setItem(STORAGE_KEY_REFRESH, RT0);
+    useAuthStore.setState({ refreshToken: RT0, jwt: 'jwt-0', isAuthenticated: true });
+    publishFromSibling(RT1, 'jwt-1', Date.now() - 1);
+    const fetchMock = vi.fn(async () => res(200, ME_OK));
+    vi.stubGlobal('fetch', fetchMock);
+    await useAuthStore.getState().refresh();
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(fetchMock.mock.calls).toHaveLength(0);
+  });
+
+  it('accepts password-change tokens after same-family rotation and rejects a departed account', () => {
+    const replacement = { access_token: 'replacement-jwt', refresh_token: RT0.replace('11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333333') };
+    useAuthStore.setState({ refreshToken: RT1, jwt: 'jwt-1', isAuthenticated: true });
+    sessionStorage.setItem(STORAGE_KEY_REFRESH, RT1);
+    const authAttempt = useAuthStore.getState().authAttempt;
+    expect(useAuthStore.getState().replaceSessionTokens(replacement, RT0, authAttempt)).toBe(true);
+    expect(useAuthStore.getState().jwt).toBe(replacement.access_token);
+    expect(sessionStorage.getItem(STORAGE_KEY_REFRESH)).toBe(replacement.refresh_token);
+    expect(useAuthStore.getState().replaceSessionTokens(
+      { access_token: 'late-access', refresh_token: RT2 }, RT0, authAttempt,
+    )).toBe(false);
+    expect(useAuthStore.getState().jwt).toBe(replacement.access_token);
+  });
+
+  it('renews a five-minute access token one minute before expiry', async () => {
+    vi.useFakeTimers();
+    try {
+      const exp = Math.floor(Date.now() / 1000) + 300;
+      const access = `header.${btoa(JSON.stringify({ exp }))}.signature`;
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url.includes('/api/refresh')) return res(200, { access_token: 'renewed', refresh_token: RT2 });
+        return res(200, ME_OK);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      useAuthStore.setState({ refreshToken: RT0, jwt: 'jwt-0', isAuthenticated: true });
+      expect(useAuthStore.getState().replaceSessionTokens({ access_token: access, refresh_token: RT1 }, RT0)).toBe(true);
+      await vi.advanceTimersByTimeAsync(238_000);
+      expect(fetchMock).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(fetchMock.mock.calls.some(([url]) => url.includes('/api/refresh'))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('parses opaque ddc_rt_ family and generation and rejects malformed inputs', () => {
     expect(parseApiRefreshParts(RT0)).toEqual({
       familyId: '11111111-1111-4111-8111-111111111111',

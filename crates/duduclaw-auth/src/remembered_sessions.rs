@@ -242,10 +242,11 @@ pub fn session_valid_for_token(
         if i64::try_from(iat).map_or(true, |ts| ts >= cutover_at) {
             return Ok(false);
         }
-        if let Some(role_changed_at) = crate::api_refresh::read_role_changed_at(conn, user)? {
-            if i64::try_from(iat).map_or(true, |ts| ts <= role_changed_at) {
-                return Ok(false);
-            }
+    }
+    if let Some(role_changed_at) = crate::api_refresh::read_role_changed_at(conn, user)? {
+        // Session-only derivatives cannot prove they were issued after the role change.
+        if issued_at.and_then(|iat| i64::try_from(iat).ok()).is_none_or(|iat| iat <= role_changed_at) {
+            return Ok(false);
         }
     }
     let sunset_at = cutover_at.saturating_add(crate::api_refresh::LEGACY_SUNSET_SECS);
@@ -429,6 +430,7 @@ impl UserDb {
         let conn=self.conn();
         if !authentic(&self.remember_key,family,generation,&mac) { return Err(DENIED.into()); }
         conn.execute("UPDATE remembered_families SET revoked=1 WHERE id=?1",[family]).map_err(|e|e.to_string())?;
+        self.api_refresh_cache.evict_family(family);
         Ok(())
     }
 }

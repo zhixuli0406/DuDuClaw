@@ -27,6 +27,17 @@ type Result<T> = std::result::Result<T, String>;
 
 const DENIED: &str = "authentication expired; please sign in again";
 
+/// Authentication snapshot for a self-service credential change.
+#[derive(Clone, Copy)]
+pub struct PasswordChangeProof<'a> {
+    pub expected_epoch: u64,
+    pub expected_session_id: Option<&'a str>,
+    pub expected_iat: Option<u64>,
+    pub access_expires_at: Option<u64>,
+    /// True only after verifying the current password for this user and epoch.
+    pub current_password_verified: bool,
+}
+
 /// Prefix for all stateful API refresh tokens.
 pub const API_REFRESH_PREFIX: &str = "ddc_rt_";
 /// Upper bound on valid `ddc_rt_` token string length.
@@ -721,6 +732,28 @@ pub(crate) fn migrate(_db: &UserDb, conn: &Connection) -> Result<()> {
                  ON CONFLICT(key) DO UPDATE SET value = value + 1;
          END;
 
+         CREATE TRIGGER IF NOT EXISTS api_refresh_remembered_revocation
+         AFTER UPDATE OF revoked ON remembered_families
+         WHEN OLD.revoked = 0 AND NEW.revoked != 0
+         BEGIN
+             UPDATE api_refresh_families
+                SET state = 'revoked',
+                    revoked_at = COALESCE(revoked_at, unixepoch()),
+                    revoked_reason = COALESCE(revoked_reason, 'remembered_revoked')
+              WHERE id = NEW.id AND user_id = NEW.user_id AND state = 'exchanged';
+         END;
+
+         UPDATE api_refresh_families
+            SET state = 'revoked',
+                revoked_at = COALESCE(revoked_at, unixepoch()),
+                revoked_reason = COALESCE(revoked_reason, 'remembered_revoked')
+          WHERE state = 'exchanged'
+            AND EXISTS (
+                SELECT 1 FROM remembered_families r
+                 WHERE r.id = api_refresh_families.id
+                   AND r.user_id = api_refresh_families.user_id AND r.revoked != 0
+            );
+
          INSERT OR IGNORE INTO auth_meta(key, value) VALUES('api_refresh_schema_version', 1);
          INSERT OR IGNORE INTO auth_meta(key, value)
              VALUES('api_refresh_cutover_at', CAST(strftime('%s','now') AS INTEGER));",
@@ -1030,21 +1063,45 @@ impl UserDb {
     /// replacement API session at the new epoch in ONE `BEGIN IMMEDIATE`
     /// transaction (RM-255 P1-N2).
     ///
-    /// Pass `owner_authenticated = true` ONLY when the caller verified the
-    /// account holder's current password (`users.change_password`). For routes
-    /// authenticated solely by a Bearer access token (`POST /api/change-password`),
-    /// pass `false` so `credential_changes.owner_authenticated` remains `0`
-    /// (P2-I5 fail-closed boundary).
-    #[allow(clippy::too_many_arguments)]
     pub fn change_own_password_and_issue_api_session(
         &self,
         user_id: &str,
         new_password: &str,
-        owner_authenticated: bool,
+        proof: PasswordChangeProof<'_>,
         meta: ApiSessionMeta<'_>,
         policy: &ApiRefreshPolicy,
         issue_access: impl FnOnce(&User, &[(String, AccessLevel)], &str) -> Result<(String, i64)>,
     ) -> Result<ApiSessionTokens> {
+        // A signed access JWT supplies an iat even for legacy sessions without a jti.
+        if proof.expected_iat.is_none() {
+            return Err(DENIED.into());
+        }
+        self.change_password_with_proof(user_id, new_password, proof, meta.now, |tx, updated| {
+            let bindings: Vec<(String, AccessLevel)> =
+                crate::org::direct_bindings(tx, user_id)?.into_iter().collect();
+            issue_family_in_tx(tx, &self.api_refresh_key, updated, &bindings, meta, policy, issue_access)
+        })
+    }
+
+    /// Self-service password change for handlers without a JWT issuer.
+    pub fn change_own_password_without_issuer(
+        &self,
+        user_id: &str,
+        new_password: &str,
+        proof: PasswordChangeProof<'_>,
+        now: i64,
+    ) -> Result<()> {
+        self.change_password_with_proof(user_id, new_password, proof, now, |_, _| Ok(()))
+    }
+
+    fn change_password_with_proof<T>(
+        &self,
+        user_id: &str,
+        new_password: &str,
+        proof: PasswordChangeProof<'_>,
+        now: i64,
+        finish: impl FnOnce(&Connection, &User) -> Result<T>,
+    ) -> Result<T> {
         let _authority = self.google_authority_write()?;
         // Hash outside the SQLite write lock: Argon2 is intentionally slow.
         let password_hash = crate::db::hash_password(new_password)?;
@@ -1054,7 +1111,16 @@ impl UserDb {
             .map_err(|e| format!("update error: {e}"))?;
         let before = crate::user_row::load_user(&tx, user_id)?
             .ok_or_else(|| "user not found".to_string())?;
-        if before.status != UserStatus::Active {
+        let wall_now: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        let now = now.max(wall_now);
+        if before.status != UserStatus::Active
+            || before.credential_epoch != proof.expected_epoch
+            || proof.access_expires_at.is_some_and(|exp| exp <= now as u64)
+            || !crate::remembered_sessions::session_valid_for_token(
+                &tx, proof.expected_session_id, user_id, proof.expected_iat, now,
+            )?
+        {
             return Err(DENIED.into());
         }
         let since = crate::credential_changes::high_water(&tx)?;
@@ -1068,7 +1134,7 @@ impl UserDb {
                 other => format!("update error: {other}"),
             },
         )?;
-        if owner_authenticated {
+        if proof.current_password_verified {
             crate::credential_changes::stamp_owner(&tx, since, user_id)?;
         }
         // Reload inside the SAME transaction: unconditional `mfa_password_epoch`
@@ -1078,20 +1144,10 @@ impl UserDb {
         if updated.status != UserStatus::Active || updated.must_change_password {
             return Err(DENIED.into());
         }
-        let bindings: Vec<(String, AccessLevel)> =
-            crate::org::direct_bindings(&tx, user_id)?.into_iter().collect();
-        let tokens = issue_family_in_tx(
-            &tx,
-            &self.api_refresh_key,
-            &updated,
-            &bindings,
-            meta,
-            policy,
-            issue_access,
-        )?;
+        let result = finish(&tx, &updated)?;
         tx.commit().map_err(|e| format!("update error: {e}"))?;
         self.api_refresh_cache.evict_user(user_id);
-        Ok(tokens)
+        Ok(result)
     }
 
     /// Rotate an active `ddc_rt_` API refresh token with sliding idle expiry,
@@ -1204,12 +1260,18 @@ impl UserDb {
             return Err(ApiRefreshError::Unauthorized);
         };
 
-        if state != "active" || ctx.now >= idle_expires_at || ctx.now >= absolute_expires_at {
+        let policy_abs = created_at.checked_add(policy.refresh_max_secs())
+            .ok_or(ApiRefreshError::Unauthorized)?;
+        let effective_abs = absolute_expires_at.min(policy_abs);
+        if state != "active" || ctx.now >= idle_expires_at || ctx.now >= effective_abs {
             return Err(ApiRefreshError::Unauthorized);
         }
 
         let user = crate::mfa::issuance_user(&tx, &user_id, credential_epoch, false)
-            .map_err(|_| ApiRefreshError::Unauthorized)?;
+            .map_err(|error| {
+                if error == crate::mfa::DENIED { ApiRefreshError::Unauthorized }
+                else { ApiRefreshError::Storage(error) }
+            })?;
         if user.must_change_password {
             return Err(ApiRefreshError::Unauthorized);
         }
@@ -1217,13 +1279,6 @@ impl UserDb {
         // Step 3: Three-state generation and fingerprint decision.
         // Case 1: Normal rotation of the active generation.
         if generation == current_gen && constant_time_str_eq(&presented_hash, &current_token_hash) {
-            let policy_abs = created_at
-                .checked_add(policy.refresh_max_secs())
-                .ok_or(ApiRefreshError::Unauthorized)?;
-            let effective_abs = absolute_expires_at.min(policy_abs);
-            if ctx.now >= effective_abs {
-                return Err(ApiRefreshError::Unauthorized);
-            }
             let next_gen = current_gen
                 .checked_add(1)
                 .ok_or(ApiRefreshError::Unauthorized)?;
@@ -1314,7 +1369,7 @@ impl UserDb {
             && prev_token_hash
                 .as_deref()
                 .is_some_and(|h| constant_time_str_eq(h, &presented_hash));
-        let within_grace = grace_until > 0 && ctx.now <= grace_until;
+        let within_grace = policy.refresh_grace_secs() > 0 && grace_until > 0 && ctx.now <= grace_until;
         let fp_match = rotated_by_fp
             .as_deref()
             .is_some_and(|fp| constant_time_str_eq(fp, &request_fp));
@@ -1344,8 +1399,12 @@ impl UserDb {
                 };
 
             tx.execute(
-                "UPDATE api_refresh_families SET grace_hits = grace_hits + 1 WHERE id = ?1",
-                [family_id],
+                "UPDATE api_refresh_families
+                    SET grace_hits = grace_hits + 1,
+                        absolute_expires_at = MIN(absolute_expires_at, ?2),
+                        idle_expires_at = MIN(idle_expires_at, ?2)
+                  WHERE id = ?1",
+                params![family_id, effective_abs],
             )
             .map_err(|e| ApiRefreshError::Storage(e.to_string()))?;
             let detail = serde_json::json!({
@@ -1373,8 +1432,8 @@ impl UserDb {
                 refresh_token: current_token,
                 session_id: family_id.to_owned(),
                 generation: current_gen,
-                idle_expires_at,
-                absolute_expires_at,
+                idle_expires_at: idle_expires_at.min(effective_abs),
+                absolute_expires_at: effective_abs,
             }));
         }
 
@@ -1499,21 +1558,24 @@ impl UserDb {
         }
 
         let user = crate::mfa::issuance_user(&tx, user_id, credential_epoch, false)
-            .map_err(|_| ApiRefreshError::Unauthorized)?;
+            .map_err(|error| {
+                if error == crate::mfa::DENIED { ApiRefreshError::Unauthorized }
+                else { ApiRefreshError::Storage(error) }
+            })?;
         if user.must_change_password {
             return Err(ApiRefreshError::Unauthorized);
         }
 
-        let existing_upgrade: Option<(String, String)> = tx
+        let existing_upgrade: Option<(String, String, i64)> = tx
             .query_row(
-                "SELECT user_id, family_id FROM api_refresh_legacy_upgrades WHERE legacy_jti = ?1",
+                "SELECT user_id, family_id, upgraded_at FROM api_refresh_legacy_upgrades WHERE legacy_jti = ?1",
                 [jti],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| ApiRefreshError::Storage(e.to_string()))?;
 
-        if let Some((upg_user_id, family_id)) = existing_upgrade {
+        if let Some((upg_user_id, family_id, upgraded_at)) = existing_upgrade {
             if upg_user_id != user_id {
                 return Err(ApiRefreshError::Unauthorized);
             }
@@ -1554,10 +1616,11 @@ impl UserDb {
             else {
                 return Err(ApiRefreshError::Unauthorized);
             };
-            if state != "active" || ctx.now >= idle_expires_at || ctx.now >= absolute_expires_at {
+            let effective_abs = absolute_expires_at.min(upgraded_at.saturating_add(policy.refresh_max_secs()));
+            if state != "active" || ctx.now >= idle_expires_at || ctx.now >= effective_abs {
                 return Err(ApiRefreshError::Unauthorized);
             }
-            let within_grace = grace_until > 0 && ctx.now <= grace_until;
+            let within_grace = policy.refresh_grace_secs() > 0 && grace_until > 0 && ctx.now <= grace_until;
             let fp_match = rotated_by_fp
                 .as_deref()
                 .is_some_and(|fp| constant_time_str_eq(fp, &request_fp));
@@ -1588,8 +1651,12 @@ impl UserDb {
                     };
 
                 tx.execute(
-                    "UPDATE api_refresh_families SET grace_hits = grace_hits + 1 WHERE id = ?1",
-                    [&family_id],
+                    "UPDATE api_refresh_families
+                        SET grace_hits = grace_hits + 1,
+                            absolute_expires_at = MIN(absolute_expires_at, ?2),
+                            idle_expires_at = MIN(idle_expires_at, ?2)
+                      WHERE id = ?1",
+                    params![family_id, effective_abs],
                 )
                 .map_err(|e| ApiRefreshError::Storage(e.to_string()))?;
                 let detail = serde_json::json!({
@@ -1617,8 +1684,8 @@ impl UserDb {
                     refresh_token: current_token,
                     session_id: family_id,
                     generation: 1,
-                    idle_expires_at,
-                    absolute_expires_at,
+                    idle_expires_at: idle_expires_at.min(effective_abs),
+                    absolute_expires_at: effective_abs,
                 }));
             }
 
@@ -1673,7 +1740,7 @@ impl UserDb {
         let family_id = jti.to_owned();
         let next_token = sign_token(&self.api_refresh_key, &family_id, 1);
         let next_hash = sha256_hex(&next_token);
-        let absolute_expires_at = legacy_exp_i64;
+        let absolute_expires_at = legacy_exp_i64.min(ctx.now.saturating_add(policy.refresh_max_secs()));
         let idle_expires_at = ctx
             .now
             .checked_add(policy.refresh_idle_secs())
@@ -2109,19 +2176,19 @@ impl UserDb {
 
     /// Logout by presenting a `ddc_rt_` refresh token (HMAC verified in memory
     /// before touching the database so forged tokens cannot revoke a victim).
-    pub fn api_refresh_logout_by_token(&self, raw_token: &str, now: i64) -> Result<bool> {
+    pub fn api_refresh_logout_by_token(&self, raw_token: &str, now: i64) -> std::result::Result<bool, ApiRefreshError> {
         if now < 0 {
-            return Err(DENIED.into());
+            return Err(ApiRefreshError::Unauthorized);
         }
-        let (family_id, generation, mac) = parse_token_parts(raw_token)?;
+        let (family_id, generation, mac) = parse_token_parts(raw_token).map_err(|_| ApiRefreshError::Unauthorized)?;
         if !verify_token_mac(&self.api_refresh_key, family_id, generation, &mac) {
-            return Err(DENIED.into());
+            return Err(ApiRefreshError::Unauthorized);
         }
-        let _authority = self.google_authority_write()?;
+        let _authority = self.google_authority_write().map_err(ApiRefreshError::Storage)?;
         let mut conn = self.conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ApiRefreshError::Storage(e.to_string()))?;
         let owner: Option<String> = tx
             .query_row(
                 "SELECT user_id FROM api_refresh_families WHERE id = ?1",
@@ -2129,7 +2196,7 @@ impl UserDb {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ApiRefreshError::Storage(e.to_string()))?;
         let changed = tx
             .execute(
                 "UPDATE api_refresh_families
@@ -2139,11 +2206,19 @@ impl UserDb {
                   WHERE id = ?1 AND state != 'revoked'",
                 params![family_id, now],
             )
-            .map_err(|e| e.to_string())?;
-        if changed > 0 && let Some(user_id) = owner {
-            audit(&tx, &user_id, "api_session.logout", family_id, None, None)?;
+            .map_err(|e| ApiRefreshError::Storage(e.to_string()))?;
+        if let Some(user_id) = owner {
+            tx.execute(
+                "UPDATE remembered_families SET revoked = 1
+                  WHERE id = ?1 AND user_id = ?2 AND revoked = 0",
+                params![family_id, user_id],
+            ).map_err(|e| ApiRefreshError::Storage(e.to_string()))?;
+            if changed > 0 {
+                audit(&tx, &user_id, "api_session.logout", family_id, None, None)
+                    .map_err(ApiRefreshError::Storage)?;
+            }
         }
-        tx.commit().map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| ApiRefreshError::Storage(e.to_string()))?;
         self.api_refresh_cache.evict_family(family_id);
         Ok(changed > 0)
     }

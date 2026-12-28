@@ -395,15 +395,17 @@ pub struct ViewTicket {
     pub access_expires: Option<u64>,
     /// Verified dashboard JWT session, carried into derivative viewer credentials.
     pub dashboard_session: Option<String>,
+    pub dashboard_issued_at: Option<u64>,
 }
 
 impl ViewTicket {
     pub(crate) fn credential_valid(&self, home: &std::path::Path) -> bool {
         if !self.credential_unexpired() { return false; }
-        let Some(session) = self.dashboard_session.as_deref() else { return true; };
+        if self.access_expires.is_none() { return self.ctx.user_id == "system"; }
+        let Some(iat) = self.dashboard_issued_at else { return false; };
         let Ok(conn) = rusqlite::Connection::open_with_flags(home.join("users.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return false; };
-        duduclaw_auth::remembered_sessions::session_valid(&conn, Some(session), &self.ctx.user_id,
-            chrono::Utc::now().timestamp()).unwrap_or(false)
+        duduclaw_auth::remembered_sessions::session_valid_for_token(&conn, self.dashboard_session.as_deref(), &self.ctx.user_id,
+            Some(iat), chrono::Utc::now().timestamp()).unwrap_or(false)
     }
     pub(crate) fn credential_unexpired(&self) -> bool {
         self.access_expires.is_none_or(|exp| (chrono::Utc::now().timestamp().max(0) as u64) < exp)
@@ -522,6 +524,7 @@ mod tests {
             expires: now + TICKET_TTL,
             access_expires: None,
             dashboard_session: None,
+            dashboard_issued_at: None,
         };
         let token = book.issue(t.clone(), now);
         assert!(book.consume(&token, now).is_some());

@@ -35,6 +35,7 @@ impl Wp2Fixture {
             .create_user(email, "WP2 User", password, role)
             .unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"rm255-wp2-gateway-test-secret-32-bytes"));
+        std::fs::write(home.join("config.toml"), "[auth]\nmfa_enforced = false\n").unwrap();
         let handler = MethodHandler::new(home.clone()).await;
         handler
             .set_user_db(user_db.clone(), jwt_config.clone())
@@ -364,6 +365,7 @@ async fn logout_and_sessions_revoke_enforce_owner_isolation_and_multi_gate_revoc
         expires: std::time::Instant::now() + std::time::Duration::from_secs(30),
         access_expires: Some(u64::MAX),
         dashboard_session: Some(sid2.into()),
+        dashboard_issued_at: Some(claims2.iat),
     };
     assert!(!ticket2.credential_valid(&f.state.home_dir));
 
@@ -396,6 +398,44 @@ async fn logout_and_sessions_revoke_enforce_owner_isolation_and_multi_gate_revoc
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn api_refresh_and_logout_return_retryable_errors_when_revocation_storage_fails() {
+    let f = Wp2Fixture::new("storage@example.test", "storage-fixture-1", UserRole::Admin).await;
+    let session = crate::auth_config::issue_test_api_session(
+        &f.state.user_db, &f.state.jwt_config, &f.user, &[],
+    ).unwrap();
+    let db = rusqlite::Connection::open(f.state.home_dir.join("users.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fixture_fail_family_write BEFORE UPDATE ON api_refresh_families
+         BEGIN SELECT RAISE(ABORT, 'fixture storage failure'); END;",
+    ).unwrap();
+
+    let response = handle_refresh(
+        State(f.state.clone()), ConnectInfo(peer(241)), client_headers("Fixture", Some("web/1.90")),
+        Json(RefreshRequest { refresh_token: session.refresh_token.clone() }),
+    ).await.into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let response = handle_logout(
+        State(f.state.clone()), HeaderMap::new(),
+        Some(Json(LogoutRequest { refresh_token: Some(session.refresh_token) })),
+    ).await.into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let response = handle_logout(
+        State(f.state.clone()), bearer_headers(&session.access_token, "Fixture"), None,
+    ).await.into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(authenticate_jwt(&f.state, &session.access_token).is_ok());
+
+    db.execute_batch("DROP TRIGGER fixture_fail_family_write;").unwrap();
+    let response = handle_logout(
+        State(f.state.clone()), bearer_headers(&session.access_token, "Fixture"), None,
+    ).await.into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(authenticate_jwt(&f.state, &session.access_token).is_err());
 }
 
 #[tokio::test]
@@ -445,17 +485,26 @@ async fn forced_password_change_admin_local_hands_over_session_and_invalidates_o
     assert!(ctx_a.must_change_password);
     assert!(is_session_handover("users.change_password"));
 
-    let call = call_with_handover(
-        &state,
-        "users.change_password",
-        json!({
-            "current_password": initial_pw,
-            "new_password": "new-strong-admin-password-123"
-        }),
-        &ctx_a,
-        RpcConnInfo::internal(),
-    )
-    .await;
+    let claims = jwt_config.verify_access_token(&device_a.access_token).unwrap();
+    let call = crate::google_personal::DASHBOARD_IAT.scope(
+        Some(claims.iat),
+        crate::mfa::ACCESS_EXPIRY.scope(
+            Some(claims.exp),
+            crate::google_personal::DASHBOARD_SESSION.scope(
+                Some((ctx_a.user_id.clone(), device_a.session_id.clone())),
+                call_with_handover(
+                    &state,
+                    "users.change_password",
+                    json!({
+                        "current_password": initial_pw,
+                        "new_password": "new-strong-admin-password-123"
+                    }),
+                    &ctx_a,
+                    RpcConnInfo::internal(),
+                ),
+            ),
+        ),
+    ).await;
     let crate::protocol::WsFrame::Response {
         ok: true,
         payload: Some(payload),

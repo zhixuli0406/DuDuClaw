@@ -114,20 +114,22 @@ export function AccountTab() {
     }
     setSaving(true);
     setSubmitError(null);
-    const previousRefreshToken = useAuthStore.getState().refreshToken;
+    const { refreshToken: previousRefreshToken, authAttempt } = useAuthStore.getState();
     try {
       const result = await api.users.changePassword(emailPasswordRequired ? current : '', next);
       // RM-255 (P1-N2): apply atomic replacement tokens before reconnecting so
       // both ordinary password rotations and forced bootstrap recovery keep the
       // caller's session alive while other devices are immediately invalidated.
       if (result?.access_token) {
-        useAuthStore.getState().replaceSessionTokens(
+        const replaced = useAuthStore.getState().replaceSessionTokens(
           {
             access_token: result.access_token,
             refresh_token: result.refresh_token,
           },
           previousRefreshToken,
+          authAttempt,
         );
+        if (!replaced) return;
       }
       toast.success(intl.formatMessage({ id: 'settings.account.changed' }));
       setCurrent('');

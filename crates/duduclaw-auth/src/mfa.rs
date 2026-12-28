@@ -16,7 +16,7 @@ pub fn credential_epoch_matches(presented: u64, current: u64) -> bool {
 }
 
 pub const TTL: i64 = 300;
-const DENIED: &str = "雙因素驗證失敗或已過期，請重新登入。";
+pub(crate) const DENIED: &str = "\u{96d9}\u{56e0}\u{7d20}\u{9a57}\u{8b49}\u{5931}\u{6557}\u{6216}\u{5df2}\u{904e}\u{671f}\u{ff0c}\u{8acb}\u{91cd}\u{65b0}\u{767b}\u{5165}\u{3002}";
 type Result<T> = std::result::Result<T, String>;
 
 pub trait MfaCipher {
@@ -394,6 +394,11 @@ fn challenge_user(tx: &Connection, token: &str, purpose: &str, now: i64) -> Resu
 }
 
 impl UserDb {
+    /// Read the durable MFA policy without exposing the connection pool.
+    pub fn mfa_policy_enforced(&self) -> Result<bool> {
+        read_enforcement(&self.conn())
+    }
+
     /// Serialize legacy token issuance with enrollment and policy changes.
     /// `epoch` comes from first-factor verification; the issuer must not re-enter UserDb.
     pub fn mfa_issue_if_unenrolled<T>(

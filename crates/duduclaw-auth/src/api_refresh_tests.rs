@@ -476,6 +476,41 @@ fn grace_window_allows_two_same_fp_retries_preserves_access_exp_and_revokes_on_t
 }
 
 #[test]
+fn previous_generation_obeys_tightened_absolute_and_disabled_grace() {
+    let (_dir, db, user) = setup();
+    let jwt = test_jwt();
+    let policy = ApiRefreshPolicy::default();
+    let original = db.api_session_issue_if_unenrolled(
+        &user.id, 0, false, ApiSessionMeta { label: "Browser", ip: None, now: BASE_NOW },
+        &policy, issue_at(&jwt, BASE_NOW),
+    ).unwrap();
+    let rotate_at = BASE_NOW + 86400 - 1;
+    let context = ApiRefreshContext {
+        user_agent: Some("Browser"), ip: None, now: rotate_at, legacy_client_hint: false,
+    };
+    db.api_refresh_rotate(&original.refresh_token, context, &policy, rotate_issuer(&jwt, rotate_at))
+        .unwrap();
+
+    let shortened = ApiRefreshPolicy { refresh_max_days: 1, ..policy.clone() };
+    let replay = ApiRefreshContext { now: rotate_at + 1, ..context };
+    assert_eq!(db.api_refresh_rotate(
+        &original.refresh_token, replay, &shortened, rotate_issuer(&jwt, replay.now),
+    ).unwrap_err(), ApiRefreshError::Unauthorized);
+
+    let grace = db.api_refresh_rotate(
+        &original.refresh_token, context, &shortened, rotate_issuer(&jwt, context.now),
+    ).unwrap().into_tokens();
+    assert_eq!(grace.absolute_expires_at, BASE_NOW + 86400);
+    assert_eq!(grace.idle_expires_at, grace.absolute_expires_at);
+    assert!(!db.remember_session_valid(Some(&original.session_id), &user.id, replay.now).unwrap());
+
+    let disabled = ApiRefreshPolicy { refresh_grace_secs: 0, ..policy };
+    assert!(matches!(db.api_refresh_rotate(
+        &original.refresh_token, context, &disabled, rotate_issuer(&jwt, context.now),
+    ), Err(ApiRefreshError::ReuseDetected { .. })));
+}
+
+#[test]
 fn grace_window_fp_mismatch_and_past_window_replay_revoke_immediately() {
     let jwt = test_jwt();
     let policy = ApiRefreshPolicy::default();
@@ -869,12 +904,19 @@ fn change_own_password_and_issue_api_session_atomic_handover_and_owner_stamp() {
         .execute("UPDATE users SET must_change_password = 1 WHERE id = ?1", [&user.id])
         .unwrap();
 
+    let proof = PasswordChangeProof {
+        expected_epoch: user.credential_epoch,
+        expected_session_id: Some(&other_device.session_id),
+        expected_iat: Some(BASE_NOW as u64),
+        access_expires_at: Some((BASE_NOW + 60) as u64),
+        current_password_verified: true,
+    };
     // Failed issuer rolls back password change, epoch bump, and old session revocations.
     assert!(db
         .change_own_password_and_issue_api_session(
             &user.id,
             "new-strong-password-1",
-            true,
+            proof,
             ApiSessionMeta { label: "Self", ip: Some("198.51.100.1"), now: BASE_NOW + 10 },
             &policy,
             |_, _, _| Err("injected issuer failure".into()),
@@ -896,7 +938,7 @@ fn change_own_password_and_issue_api_session_atomic_handover_and_owner_stamp() {
         .change_own_password_and_issue_api_session(
             &user.id,
             "new-strong-password-1",
-            true,
+            proof,
             ApiSessionMeta { label: "Self", ip: Some("198.51.100.1"), now: BASE_NOW + 20 },
             &policy,
             issue_at(&jwt, BASE_NOW + 20),
@@ -947,7 +989,12 @@ fn change_own_password_and_issue_api_session_atomic_handover_and_owner_stamp() {
         .change_own_password_and_issue_api_session(
             &user.id,
             "new-strong-password-2",
-            false,
+            PasswordChangeProof {
+                expected_epoch: updated.credential_epoch,
+                expected_session_id: Some(&replacement.session_id),
+                current_password_verified: false,
+                ..proof
+            },
             ApiSessionMeta { label: "RestRoute", ip: None, now: BASE_NOW + 30 },
             &policy,
             issue_at(&jwt, BASE_NOW + 30),
@@ -958,6 +1005,44 @@ fn change_own_password_and_issue_api_session_atomic_handover_and_owner_stamp() {
     assert_eq!(changes2.len(), 1);
     assert!(!changes2[0].by_owner());
     assert!(!changes2[0].owner_authenticated);
+}
+
+#[test]
+fn password_handover_rechecks_revocation_and_epoch_after_authentication() {
+    for revoke_session in [true, false] {
+        let (_dir, db, user) = setup();
+        let jwt = test_jwt();
+        let policy = ApiRefreshPolicy::default();
+        let meta = ApiSessionMeta { label: "Dashboard", ip: None, now: BASE_NOW };
+        let original = db.api_session_issue_if_unenrolled(
+            &user.id, user.credential_epoch, false, meta, &policy, issue_at(&jwt, BASE_NOW),
+        ).unwrap();
+        let proof = PasswordChangeProof {
+            expected_epoch: user.credential_epoch,
+            expected_session_id: Some(&original.session_id),
+            expected_iat: Some(BASE_NOW as u64),
+            access_expires_at: Some((BASE_NOW + 60) as u64),
+            current_password_verified: true,
+        };
+        assert!(db.remember_session_valid(proof.expected_session_id, &user.id, BASE_NOW).unwrap());
+        let current_password = if revoke_session {
+            db.api_refresh_revoke(&user.id, Some(&original.session_id), BASE_NOW).unwrap();
+            "password-123"
+        } else {
+            db.apply_user_update(&user.id, &UserUpdate {
+                password: Some("admin-reset-password"),
+                ..UserUpdate::default()
+            }).unwrap();
+            "admin-reset-password"
+        };
+        let result = db.change_own_password_and_issue_api_session(
+            &user.id, "stale-change-password", proof, meta, &policy,
+            |_, _, _| panic!("invalidated session reached replacement issuance"),
+        );
+        assert!(result.is_err());
+        assert!(db.verify_password(&user.email, current_password).is_ok());
+        assert!(db.verify_password(&user.email, "stale-change-password").is_err());
+    }
 }
 
 #[test]
@@ -1287,6 +1372,11 @@ fn remember_exchange_marks_exchanged_blocks_api_refresh_and_keeps_access_valid()
 
     // Revoking the remembered session immediately invalidates the session.
     db.remember_logout(&rem_secret).unwrap();
+    let state: String = db.conn().query_row(
+        "SELECT state FROM api_refresh_families WHERE id = ?1",
+        [&login.session_id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(state, "revoked");
     assert!(!db
         .remember_session_valid(Some(&login.session_id), &user.id, BASE_NOW + 20)
         .unwrap());
@@ -1680,7 +1770,8 @@ fn api_refresh_key_is_independent_0600_and_fails_closed_when_missing_or_corrupt(
 
 #[test]
 fn epoch_zero_user_without_family_demotion_and_suspension_block_legacy_upgrade() {
-    let (_dir, db, user) = setup();
+    let (_dir, db, _) = setup();
+    let user = db.create_user("demoted@example.test", "Admin", "initial-password", UserRole::Admin).unwrap();
     let jwt = test_jwt();
     let policy = ApiRefreshPolicy::default();
     let now = chrono::Utc::now().timestamp();
@@ -1742,6 +1833,23 @@ fn epoch_zero_user_without_family_demotion_and_suspension_block_legacy_upgrade()
     assert!(!db
         .remember_session_valid_for_token(None, &user.id, Some(legacy_iat), now)
         .unwrap());
+
+    let fence = read_role_changed_at(&db.conn(), &user.id).unwrap().unwrap();
+    db.conn().execute(
+        "UPDATE auth_meta SET value = ?1 WHERE key = 'api_refresh_cutover_at'",
+        [fence + 10],
+    ).unwrap();
+    assert!(db.remember_session_valid_for_token(None, &user.id, Some((fence + 1) as u64), fence).unwrap());
+    assert!(!db.remember_session_valid_for_token(None, &user.id, Some(fence as u64), fence).unwrap());
+    assert!(!db.remember_session_valid(Some(&legacy_jti), &user.id, fence).unwrap());
+    assert_eq!(
+        db.api_refresh_upgrade_legacy(
+            Some(&legacy_jti), &user.id, 0, fence as u64, legacy_exp,
+            ApiRefreshContext { user_agent: None, ip: None, now: fence, legacy_client_hint: false },
+            &policy, rotate_issuer(&jwt, fence),
+        ).unwrap_err(),
+        ApiRefreshError::Unauthorized,
+    );
 
     // Suspension on an epoch = 0 user without any family unconditionally bumps epoch and blocks upgrade.
     let suspended = db

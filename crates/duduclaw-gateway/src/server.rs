@@ -4913,13 +4913,11 @@ async fn handle_refresh(
     };
     let personal = state.handler.resolve_edition_profile().await.is_personal();
 
+    if let Err(error) = crate::mfa::enforced(&state.home_dir, personal) {
+        return auth_storage_unavailable(&error);
+    }
+
     if duduclaw_auth::api_refresh::is_api_refresh_token(&body.refresh_token) {
-        if crate::mfa::enforced(&state.home_dir, personal).is_err() {
-            return crate::auth_config::no_store_json(
-                axum::http::StatusCode::UNAUTHORIZED,
-                serde_json::json!({"error": "invalid or expired refresh token"}),
-            );
-        }
         let outcome = state.user_db.api_refresh_rotate(
             &body.refresh_token,
             refresh_ctx,
@@ -4939,16 +4937,6 @@ async fn handle_refresh(
         return match outcome {
             Ok(refreshed) => {
                 let tokens = refreshed.into_tokens();
-                if let Ok(claims) = state.jwt_config.verify_access_token(&tokens.access_token) {
-                    if !server_mfa::refresh_allowed(&state, &claims.sub).await {
-                        let _ = state.user_db.api_refresh_revoke(
-                            &claims.sub,
-                            Some(&tokens.session_id),
-                            now,
-                        );
-                        return mfa_refresh_required_response();
-                    }
-                }
                 crate::auth_config::no_store_json(
                     axum::http::StatusCode::OK,
                     crate::auth_config::refresh_payload(&tokens),
@@ -4961,11 +4949,12 @@ async fn handle_refresh(
                     serde_json::json!({"error": "invalid or expired refresh token"}),
                 )
             }
+            Err(duduclaw_auth::api_refresh::ApiRefreshError::Storage(error)) => auth_storage_unavailable(&error),
             Err(_) => {
-                let mfa_required = duduclaw_auth::mfa::read_enforcement(&state.user_db.conn())
-                    .unwrap_or(false);
-                if mfa_required {
-                    return mfa_refresh_required_response();
+                match state.user_db.mfa_policy_enforced() {
+                    Ok(true) => return mfa_refresh_required_response(),
+                    Err(error) => return auth_storage_unavailable(&error),
+                    Ok(false) => {}
                 }
                 crate::auth_config::no_store_json(
                     axum::http::StatusCode::UNAUTHORIZED,
@@ -4985,10 +4974,6 @@ async fn handle_refresh(
             );
         }
     };
-
-    if !server_mfa::refresh_allowed(&state, &claims.sub).await {
-        return mfa_refresh_required_response();
-    }
 
     match state.user_db.api_refresh_upgrade_legacy(
         claims.jti.as_deref(),
@@ -5021,12 +5006,16 @@ async fn handle_refresh(
                 serde_json::json!({"error": "invalid or expired refresh token"}),
             )
         }
+        Err(duduclaw_auth::api_refresh::ApiRefreshError::Storage(error)) => auth_storage_unavailable(&error),
         Err(_) => {
-            let mfa_required = !server_mfa::refresh_allowed(&state, &claims.sub).await
-                || duduclaw_auth::mfa::read_enforcement(&state.user_db.conn()).unwrap_or(false)
-                    && !state.user_db.mfa_active(&claims.sub).unwrap_or(false);
-            if mfa_required {
-                return mfa_refresh_required_response();
+            let mfa_required = state.user_db.mfa_policy_enforced().and_then(|enforced| {
+                if enforced { state.user_db.mfa_active(&claims.sub).map(|active| !active) }
+                else { Ok(false) }
+            });
+            match mfa_required {
+                Ok(true) => return mfa_refresh_required_response(),
+                Err(error) => return auth_storage_unavailable(&error),
+                Ok(false) => {}
             }
             crate::auth_config::no_store_json(
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -5054,17 +5043,24 @@ async fn handle_logout(
     if let Some(Json(req)) = body {
         if let Some(raw_refresh) = req.refresh_token.as_deref() {
             if duduclaw_auth::api_refresh::is_api_refresh_token(raw_refresh) {
-                let _ = state.user_db.api_refresh_logout_by_token(raw_refresh, now);
+                match state.user_db.api_refresh_logout_by_token(raw_refresh, now) {
+                    Err(duduclaw_auth::api_refresh::ApiRefreshError::Storage(error)) => return auth_storage_unavailable(&error),
+                    Err(_) => return crate::auth_config::no_store_json(
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        serde_json::json!({"error": "invalid refresh token"}),
+                    ),
+                    Ok(_) => {}
+                }
             }
         }
     }
     if let Some(token) = extract_bearer_token(&headers) {
-        if authenticate_jwt(&state, token).is_ok() {
-            if let Ok(claims) = state.jwt_config.verify_access_token(token) {
-                if let Some(jti) = claims.jti.as_deref() {
-                    let _ = state
-                        .user_db
-                        .api_refresh_logout_by_session(&claims.sub, jti, now);
+        // A signed access JWT can revoke only its own family, even if that
+        // family is already revoked. Avoid a separate database liveness read.
+        if let Ok(claims) = state.jwt_config.verify_access_token(token) {
+            if let Some(jti) = claims.jti.as_deref() {
+                if let Err(error) = state.user_db.api_refresh_logout_by_session(&claims.sub, jti, now) {
+                    return auth_storage_unavailable(&error);
                 }
             }
         }
@@ -5072,6 +5068,14 @@ async fn handle_logout(
     crate::auth_config::no_store_json(
         axum::http::StatusCode::OK,
         serde_json::json!({"ok": true}),
+    )
+}
+
+fn auth_storage_unavailable(error: &str) -> axum::response::Response {
+    warn!("session storage unavailable: {error}");
+    crate::auth_config::no_store_json(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({"error": "session storage temporarily unavailable"}),
     )
 }
 
@@ -5295,7 +5299,7 @@ async fn handle_change_password(
     }
 
     // P2-I5: invalidate standing-send grants before changing password, and
-    // pass `owner_authenticated = false` because this Bearer-only route does
+    // leave the owner-authenticated stamp unset because this Bearer-only route does
     // not verify `current_password`.
     if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
         &state.home_dir,
@@ -5316,7 +5320,13 @@ async fn handle_change_password(
     match state.user_db.change_own_password_and_issue_api_session(
         &claims.sub,
         &body.new_password,
-        false,
+        duduclaw_auth::api_refresh::PasswordChangeProof {
+            expected_epoch: claims.credential_epoch,
+            expected_session_id: claims.jti.as_deref(),
+            expected_iat: Some(claims.iat),
+            access_expires_at: Some(claims.exp),
+            current_password_verified: false,
+        },
         duduclaw_auth::api_refresh::ApiSessionMeta {
             label: &label,
             ip: None,
@@ -17749,8 +17759,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                 let _ = sink.send(Message::Close(None)).await;
                 break;
             }
-            if let Some((user, session)) = dashboard_session.as_ref() {
-                if !state.user_db.remember_session_valid_for_token(Some(session), user, dashboard_session_iat, chrono::Utc::now().timestamp()).unwrap_or(false) {
+            if dashboard_session_iat.is_some() {
+                let session = dashboard_session.as_ref().map(|(_, session)| session.as_str());
+                if !state.user_db.remember_session_valid_for_token(session, &user_ctx.user_id, dashboard_session_iat, chrono::Utc::now().timestamp()).unwrap_or(false) {
                     let _ = sink.send(Message::Close(None)).await;
                     break;
                 }
@@ -17840,11 +17851,12 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                     // local MFA operations do not call external services. A
                                     // spawned response would let a heartbeat retire this
                                     // connection after commit but before it could rebind.
-                                    let result = crate::mfa::ACCESS_EXPIRY.scope(access_expires,
-                                        crate::google_personal::DASHBOARD_SESSION.scope(
-                                            dashboard_session.clone(),
-                                            server_mfa::call_with_handover(&state, &method, params, &user_ctx, conn_info),
-                                        )).await;
+                                    let result = crate::google_personal::DASHBOARD_IAT.scope(dashboard_session_iat,
+                                        crate::mfa::ACCESS_EXPIRY.scope(access_expires,
+                                            crate::google_personal::DASHBOARD_SESSION.scope(
+                                                dashboard_session.clone(),
+                                                server_mfa::call_with_handover(&state, &method, params, &user_ctx, conn_info),
+                                            ))).await;
                                     if let Some(handover) = result.handover {
                                         dashboard_session_iat = Some(handover.issued_at());
                                         handover.apply(&mut user_ctx, &mut dashboard_session, &mut access_expires);
@@ -17914,10 +17926,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                 let task_tx = rpc_tx.clone();
                                 let task_session = dashboard_session.clone();
                                 tokio::spawn(async move {
-                                    let call = crate::mfa::ACCESS_EXPIRY.scope(access_expires, crate::google_personal::DASHBOARD_SESSION.scope(
-                                        task_session,
-                                        task_state.handler.handle_conn(&method, params, &task_ctx, conn_info),
-                                    ));
+                                    let call = crate::google_personal::DASHBOARD_IAT.scope(dashboard_session_iat,
+                                        crate::mfa::ACCESS_EXPIRY.scope(access_expires, crate::google_personal::DASHBOARD_SESSION.scope(
+                                            task_session,
+                                            task_state.handler.handle_conn(&method, params, &task_ctx, conn_info),
+                                        )));
                                     let (mut response, receipt) = if method == crate::handlers::receipt_audit_rpc::GET {
                                         crate::handlers::receipt_audit_rpc::queue_receipt(call).await
                                     } else {

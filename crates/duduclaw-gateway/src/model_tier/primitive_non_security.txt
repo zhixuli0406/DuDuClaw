@@ -60,11 +60,11 @@ duduclaw-auth/chat_link.rs::confirm#1|non-security|SQLite execute; database muta
 duduclaw-auth/api_refresh.rs::api_refresh_admin_revoke_all#1|non-security|SQLite execute; database mutation only|7aff5a31918792da|transport:execute=3
 duduclaw-auth/api_refresh.rs::api_refresh_exchange_remembered#1|non-security|SQLite execute; database mutation only|d65c41081101bda5|transport:execute=1
 duduclaw-auth/api_refresh.rs::api_refresh_logout_by_session#1|non-security|SQLite execute; database mutation only|c528ee77b5018c50|transport:execute=2
-duduclaw-auth/api_refresh.rs::api_refresh_logout_by_token#1|non-security|SQLite execute; database mutation only|32666962a70328d2|transport:execute=1
+duduclaw-auth/api_refresh.rs::api_refresh_logout_by_token#1|non-security|SQLite execute; database mutation only|6ee440257e27f2df|transport:execute=2
 duduclaw-auth/api_refresh.rs::api_refresh_prune_expired#1|non-security|SQLite execute; database mutation only|d6ad2c50aadf2996|transport:execute=2
 duduclaw-auth/api_refresh.rs::api_refresh_revoke#1|non-security|SQLite execute; database mutation only|1e761d105d76ec89|transport:execute=5
-duduclaw-auth/api_refresh.rs::api_refresh_rotate#1|non-security|SQLite execute; database mutation only|63982dde1cb1e1ae|transport:execute=3
-duduclaw-auth/api_refresh.rs::api_refresh_upgrade_legacy#1|non-security|SQLite execute; database mutation only|b2e1d07efd26e652|transport:execute=4
+duduclaw-auth/api_refresh.rs::api_refresh_rotate#1|non-security|SQLite execute; database mutation only|47d344c868c8ce3c|transport:execute=3
+duduclaw-auth/api_refresh.rs::api_refresh_upgrade_legacy#1|non-security|SQLite execute; database mutation only|d804da9f0cf9da3c|transport:execute=4
 duduclaw-auth/api_refresh.rs::audit#1|non-security|SQLite execute; database mutation only|32ab281669b7ade6|transport:execute=1
 duduclaw-auth/api_refresh.rs::enforce_user_caps_before_insert#1|non-security|SQLite execute; database mutation only|b233db9a26de1d3f|transport:execute=1
 duduclaw-auth/api_refresh.rs::issue_family_in_tx#1|non-security|SQLite execute; database mutation only|330f157aceec84fa|transport:execute=1
@@ -230,7 +230,7 @@ duduclaw-auth/remembered_sessions.rs::audit#1|non-security|SQLite execute; datab
 duduclaw-auth/remembered_sessions.rs::create_family_in_tx_body#1|non-security|SQLite execute; database mutation only|cef04da2b9056619|transport:execute=4
 duduclaw-auth/remembered_sessions.rs::load_key#1|non-security|State/file publication; no model or process terminal|9865aa8be1a198ab|publication:create_new=1,publication:remove_file=1,publication:write=1,publication:write_all=1
 duduclaw-auth/remembered_sessions.rs::remember_create#1|non-security|SQLite execute; database mutation only|920c9721fc195784|transport:execute=1
-duduclaw-auth/remembered_sessions.rs::remember_logout#1|non-security|SQLite execute; database mutation only|8b88c37e8b3c7de1|transport:execute=1
+duduclaw-auth/remembered_sessions.rs::remember_logout#1|non-security|SQLite execute; database mutation only|64c5f166366e72cc|transport:execute=1
 duduclaw-auth/remembered_sessions.rs::remember_revoke#1|non-security|SQLite execute; database mutation only|49b27f75374ebfaa|transport:execute=2
 duduclaw-auth/remembered_sessions.rs::remember_rotate#1|non-security|SQLite execute; database mutation only|1c8c2d96206154f6|transport:execute=4
 duduclaw-auth/remembered_sessions/policy.rs::remember_admin_policy#1|non-security|SQLite execute; database mutation only|edb675463d7bc72c|transport:execute=1

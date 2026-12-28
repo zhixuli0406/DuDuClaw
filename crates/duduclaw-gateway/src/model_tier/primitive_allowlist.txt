@@ -661,7 +661,7 @@ duduclaw-gateway/handlers/experts_rpc.rs::spawn_confirmed_pack_cli_reporting#1|p
 duduclaw-gateway/handlers/fork_migrate_rpc.rs::run_migrate_cli#1|process|Process launch/wait candidate; retained for sink review|7ec681d68a1602d1|transport:output=1
 duduclaw-gateway/handlers/google_drive_write_rpc.rs::lookup#1|model-transport|Model/HTTP transport candidate; retained for sink review|3f8c795b159de559|transport:send=1
 duduclaw-gateway/handlers/google_identity_rpc.rs::handle_google_delegation_get#1|process|Process launch/wait candidate; retained for sink review|a67ad5cb0f3b3a6f|transport:status=1
-duduclaw-gateway/handlers/google_signin_me_rpc.rs::handle_google_signin_me_rpc#1|model-transport|Model/HTTP transport candidate; retained for sink review|4520f19dc68c56a0|transport:complete=1
+duduclaw-gateway/handlers/google_signin_me_rpc.rs::handle_google_signin_me_rpc#1|model-transport|Model/HTTP transport candidate; retained for sink review|7afce347ef01f4cc|transport:complete=1
 duduclaw-gateway/handlers/isolation_connectors_rpc.rs::route_employees#1|process|Process launch/wait candidate; retained for sink review|8ba0f6eecfcccf3a|transport:status=2
 duduclaw-gateway/handlers/isolation_shared_restore.rs::shared_restore#1|model-transport|Model/HTTP transport candidate; retained for sink review|5f83985bb2f7fdde|transport:request=1
 duduclaw-gateway/handlers/migration_authority_accounts.rs::reload_and_verify#1|process|Process launch/wait candidate; retained for sink review|7b3086b680e3d09c|transport:status=1
@@ -891,7 +891,7 @@ duduclaw-gateway/runtime_install.rs::start_install#1|process|Process launch/wait
 duduclaw-gateway/runtime_models.rs::pty_capture_model_menu#1|process|Process launch/wait candidate; retained for sink review|adad4711375a2f8c|publication:write_all=3,transport:send=2,transport:spawn=2,transport:spawn_command=1
 duduclaw-gateway/runtime_models.rs::run_probe_with_env#1|process|Process launch/wait candidate; retained for sink review|dff0f510013941be|transport:spawn=1
 duduclaw-gateway/server.rs::handle_first_run_network_status#1|process|Process launch/wait candidate; retained for sink review|2ab2b746df641ea5|transport:status=1
-duduclaw-gateway/server.rs::handle_socket#1|model-transport|Model/HTTP transport candidate; retained for sink review|e5b54dc838488308|transport:send=31,transport:spawn=4
+duduclaw-gateway/server.rs::handle_socket#1|model-transport|Model/HTTP transport candidate; retained for sink review|13a7796eade5d1c0|transport:send=31,transport:spawn=4
 duduclaw-gateway/server.rs::start_gateway#1|process|Process launch/wait candidate; retained for sink review|8830f93cde83085d|publication:bind=1,publication:remove_file=2,publication:write=1,transport:post=116,transport:send=4,transport:spawn=58
 duduclaw-gateway/server/files_snapshot.rs::office_preview#1|process|Process launch/wait candidate; retained for sink review|e526e2b3d7bcd4f2|transport:status=1
 duduclaw-gateway/server_company.rs::upload_route#1|model-transport|Model/HTTP transport candidate; retained for sink review|9b41c39f52f4a2c3|transport:post=1

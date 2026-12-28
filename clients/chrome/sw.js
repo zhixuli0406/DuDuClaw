@@ -16,6 +16,14 @@ async function isDuduClawGateway(base) {
   }
 }
 
+async function setImplicitGateway(gatewayUrl, expectedAccess) {
+  await navigator.locks.request('duduclaw-chrome-config', async () => {
+    const current = await chrome.storage.local.get(['gatewayUrl', 'accessToken', 'sessionIdentity']);
+    if (current.gatewayUrl || current.sessionIdentity || current.accessToken !== expectedAccess) return;
+    await chrome.storage.local.set({ gatewayUrl, gatewayMigrationPending: !gatewayUrl });
+  });
+}
+
 chrome.runtime.onInstalled.addListener(async (details) => {
   const { gatewayUrl, accessToken } = await chrome.storage.local.get([
     'gatewayUrl',
@@ -23,7 +31,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   ]);
   if (!gatewayUrl) {
     if (details.reason === 'install') {
-      await chrome.storage.local.set({ gatewayUrl: NEW_GATEWAY });
+      await setImplicitGateway(NEW_GATEWAY, accessToken);
     } else {
       const [legacyLive, currentLive] = await Promise.all([
         isDuduClawGateway(LEGACY_GATEWAY),
@@ -37,10 +45,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
         : !accessToken && currentLive
           ? NEW_GATEWAY
           : null;
-      await chrome.storage.local.set({
-        gatewayUrl: selected,
-        gatewayMigrationPending: !selected,
-      });
+      await setImplicitGateway(selected, accessToken);
     }
   }
   chrome.contextMenus.create({
