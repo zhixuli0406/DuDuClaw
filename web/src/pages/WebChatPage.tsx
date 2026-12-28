@@ -114,6 +114,7 @@ function InteractiveWebChatPage() {
     model,
     connectionState,
     reconnectExhausted,
+    connectionLimitReason,
     reconnect,
     isRecording,
     ttsEnabled,
@@ -730,11 +731,15 @@ function InteractiveWebChatPage() {
       {/* Composer — pinned to the bottom. */}
       <div className="shrink-0 border-t border-surface-border px-4 py-3">
         <div className="mx-auto max-w-3xl space-y-2">
-          {(connectionState === 'reconnecting' || connectionState === 'disconnected' || reconnectExhausted) && (
+          {(connectionState === 'reconnecting' || connectionState === 'disconnected' || reconnectExhausted || connectionLimitReason !== null) && (
             <div className="flex items-center justify-between gap-3 rounded-md border border-surface-border bg-secondary px-3 py-2 text-sm" role="status">
-              <span>{reconnectExhausted
-                ? intl.formatMessage({ id: 'webchat.reconnectExhausted' })
-                : `${statusText} ${intl.formatMessage({ id: 'webchat.draftKept' })}`}</span>
+              <span>{connectionLimitReason === 'global'
+                ? intl.formatMessage({ id: 'webchat.limitGlobalReached' })
+                : connectionLimitReason === 'user'
+                  ? intl.formatMessage({ id: 'webchat.limitUserReached' })
+                  : reconnectExhausted
+                    ? intl.formatMessage({ id: 'webchat.reconnectExhausted' })
+                    : `${statusText} ${intl.formatMessage({ id: 'webchat.draftKept' })}`}</span>
               <Button variant="outline" size="sm" onClick={reconnect}>
                 {intl.formatMessage({ id: 'webchat.reconnect' })}
               </Button>

@@ -982,7 +982,7 @@ duduclaw-gateway/web_push/store.rs::reserve#1|model-transport|Mints the device c
 duduclaw-gateway/web_push/store.rs::vapid#1|model-transport|Mints and caches ES256 VAPID authorization for the pinned push provider|c51e59956c72897a|transport:execute=2
 duduclaw-gateway/web_push/transport.rs::prepare#1|model-transport|Web Push request construction using allowlisted provider, validated DNS and bounded HTTPS client|1a3fdfdd5698db91|transport:post=1
 duduclaw-gateway/web_push/transport.rs::send#1|model-transport|Web Push provider transfer using the already-prepared, DNS-pinned HTTPS request|9eba9877a963636f|transport:execute=1,transport:status=1
-duduclaw-gateway/webchat.rs::handle_chat_socket#1|model-transport|Model/HTTP transport candidate; retained for sink review|64ac8e3d9eefe2f0|transport:execute=1,transport:send=39,transport:spawn=3
+duduclaw-gateway/webchat.rs::handle_chat_socket#1|model-transport|Model/HTTP transport candidate; retained for sink review|3b613e4693e71e0b|transport:execute=1,transport:send=44,transport:spawn=3
 duduclaw-gateway/webchat/ag_ui.rs::handle#1|model-transport|Model/HTTP transport candidate; retained for sink review|8dea1d8e1ce4e7ed|transport:send=1,transport:spawn=4
 duduclaw-gateway/webchat/ag_ui.rs::router#1|model-transport|Model/HTTP transport candidate; retained for sink review|68f44cdcfc702409|transport:post=1
 duduclaw-gateway/webchat/ag_ui.rs::send_frame#1|model-transport|Model/HTTP transport candidate; retained for sink review|fa676dc18061cd13|transport:send=1
