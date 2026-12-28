@@ -262,14 +262,26 @@ pub enum EnqueueOutcome {
     },
 }
 
-/// Terminal settlement payload written when a `running` row finishes.
+/// Writeback for a running queue row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueueSettlement {
-    pub run_id: String,
-    pub status: QueueRunStatus,
-    pub substatus: Option<QueueRunSubstatus>,
-    pub finished_at: i64,
-    pub error: Option<String>,
+pub enum QueueSettlement {
+    Finished {
+        run_id: String,
+        status: QueueRunStatus,
+        substatus: Option<QueueRunSubstatus>,
+        finished_at: i64,
+        error: Option<String>,
+    },
+    /// The owner-ask attempt was never claimed. Release its dedupe key.
+    ReleaseUnclaimedResume { run_id: String },
+}
+
+impl QueueSettlement {
+    pub(crate) fn run_id(&self) -> &str {
+        match self {
+            Self::Finished { run_id, .. } | Self::ReleaseUnclaimedResume { run_id } => run_id,
+        }
+    }
 }
 
 /// Outcome of [`CronStore::complete_run_with_retry`].
@@ -307,14 +319,14 @@ impl PendingSettlements {
     /// same `run_id` and evicts the oldest entry if the safety cap is exceeded.
     pub fn push(&self, settlement: QueueSettlement) {
         let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.iter().position(|item| item.run_id == settlement.run_id) {
+        if let Some(pos) = guard.iter().position(|item| item.run_id() == settlement.run_id()) {
             guard[pos] = settlement;
             return;
         }
         if guard.len() >= MAX_PENDING_SETTLEMENTS {
             if let Some(evicted) = guard.pop_front() {
                 warn!(
-                    run_id = %evicted.run_id,
+                    run_id = %evicted.run_id(),
                     cap = MAX_PENDING_SETTLEMENTS,
                     "pending cron settlement buffer full; evicting oldest entry"
                 );
@@ -353,7 +365,7 @@ impl PendingSettlements {
                 }
                 Err(err) if err.is_busy() => {
                     warn!(
-                        run_id = %settlement.run_id,
+                        run_id = %settlement.run_id(),
                         error = %err,
                         "cron settlement backfill hit SQLITE_BUSY; keeping buffered"
                     );
@@ -361,7 +373,7 @@ impl PendingSettlements {
                 }
                 Err(err) => {
                     warn!(
-                        run_id = %settlement.run_id,
+                        run_id = %settlement.run_id(),
                         error = %err,
                         "dropping permanently failing cron settlement backfill"
                     );
@@ -374,7 +386,7 @@ impl PendingSettlements {
             let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
             for item in retry_later.into_iter().rev() {
                 if guard.len() < MAX_PENDING_SETTLEMENTS
-                    && !guard.iter().any(|existing| existing.run_id == item.run_id)
+                    && !guard.iter().any(|existing| existing.run_id() == item.run_id())
                 {
                     guard.push_front(item);
                 }
@@ -845,41 +857,39 @@ impl CronStore {
         Ok(expired)
     }
 
-    /// Settle a `running` queue row into `completed` or `failed`.
+    /// Apply a completion or release an unclaimed owner-ask resume.
     pub async fn complete_run(
         &self,
         settlement: &QueueSettlement,
     ) -> Result<bool, QueueStoreError> {
-        if !matches!(
-            settlement.status,
-            QueueRunStatus::Completed | QueueRunStatus::Failed
-        ) {
-            return Err(QueueStoreError::InvalidState(format!(
-                "complete_run requires completed or failed status, got {}",
-                settlement.status.as_str()
-            )));
-        }
-
         let mut guard = self.conn.lock().await;
         let tx = begin_write_queue(&mut guard)?;
-        let changed = tx
-            .execute(
-                "UPDATE cron_run_queue
-                 SET status = ?2,
-                     substatus = ?3,
-                     finished_at = ?4,
-                     error = ?5,
-                     updated_at = ?4
-                 WHERE id = ?1 AND status = 'running'",
-                params![
-                    &settlement.run_id,
-                    settlement.status.as_str(),
-                    settlement.substatus.map(QueueRunSubstatus::as_str),
-                    settlement.finished_at,
-                    &settlement.error,
-                ],
-            )
-            .map_err(|e| map_rusqlite_err("complete queued run", e))?;
+        let changed = match settlement {
+            QueueSettlement::Finished { run_id, status, substatus, finished_at, error } => {
+                if !matches!(status, QueueRunStatus::Completed | QueueRunStatus::Failed) {
+                    return Err(QueueStoreError::InvalidState(format!(
+                        "complete_run requires completed or failed status, got {}",
+                        status.as_str()
+                    )));
+                }
+                tx.execute(
+                    "UPDATE cron_run_queue
+                     SET status = ?2,
+                         substatus = ?3,
+                         finished_at = ?4,
+                         error = ?5,
+                         updated_at = ?4
+                     WHERE id = ?1 AND status = 'running'",
+                    params![run_id, status.as_str(), substatus.map(QueueRunSubstatus::as_str), finished_at, error],
+                )
+            }
+            QueueSettlement::ReleaseUnclaimedResume { run_id } => tx.execute(
+                "DELETE FROM cron_run_queue
+                 WHERE id = ?1 AND status = 'running' AND trigger_source = 'owner_ask_resume'",
+                [run_id],
+            ),
+        }
+        .map_err(|e| map_rusqlite_err("settle queued run", e))?;
         commit_write_queue(tx)?;
         Ok(changed > 0)
     }
@@ -911,7 +921,7 @@ impl CronStore {
                 let mut last_err = err;
                 for (attempt, delay_ms) in delays_ms.iter().enumerate() {
                     warn!(
-                        run_id = %settlement.run_id,
+                        run_id = %settlement.run_id(),
                         attempt = attempt + 1,
                         delay_ms = *delay_ms,
                         error = %last_err,
@@ -928,7 +938,7 @@ impl CronStore {
                 }
                 if let Some(buf) = pending {
                     warn!(
-                        run_id = %settlement.run_id,
+                        run_id = %settlement.run_id(),
                         error = %last_err,
                         "cron settlement exhausted SQLITE_BUSY retries; buffering in pending_settlements"
                     );

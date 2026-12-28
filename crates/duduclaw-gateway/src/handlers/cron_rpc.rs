@@ -975,7 +975,7 @@ mod queue_rpc_tests {
         };
         store.claim_next_run("boot-1", 1_750_000_015, None).await.unwrap();
         store
-            .complete_run(&QueueSettlement {
+            .complete_run(&QueueSettlement::Finished {
                 run_id: u_row.id.clone(),
                 status: QueueRunStatus::Completed,
                 substatus: Some(QueueRunSubstatus::DeliveryUncertain),

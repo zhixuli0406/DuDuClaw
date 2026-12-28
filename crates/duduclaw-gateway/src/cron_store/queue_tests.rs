@@ -146,7 +146,7 @@ async fn enqueue_claim_complete_lifecycle_separates_timestamps_and_dedupes() {
 
     // Settle scheduled run into completed / ok.
     let settled = store
-        .complete_run(&QueueSettlement {
+        .complete_run(&QueueSettlement::Finished {
             run_id: enqueued.id.clone(),
             status: QueueRunStatus::Completed,
             substatus: Some(QueueRunSubstatus::Ok),
@@ -729,7 +729,7 @@ async fn complete_run_with_retry_recovers_after_transient_sqlite_busy() {
     let pending = PendingSettlements::new();
     let outcome = store
         .complete_run_with_retry_delays(
-            QueueSettlement {
+            QueueSettlement::Finished {
                 run_id: enqueued.id.clone(),
                 status: QueueRunStatus::Completed,
                 substatus: Some(QueueRunSubstatus::Ok),
@@ -791,7 +791,7 @@ async fn complete_run_with_retry_buffers_pending_settlements_and_drains_on_recov
     let pending = PendingSettlements::new();
     let outcome = store
         .complete_run_with_retry_delays(
-            QueueSettlement {
+            QueueSettlement::Finished {
                 run_id: enqueued.id.clone(),
                 status: QueueRunStatus::Failed,
                 substatus: None,

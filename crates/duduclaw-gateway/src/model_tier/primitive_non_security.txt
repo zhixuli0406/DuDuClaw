@@ -955,7 +955,7 @@ duduclaw-gateway/cron_scheduler.rs::run_now_routed#1|non-security|Reviewed non-s
 duduclaw-gateway/cron_scheduler.rs::run_now_scoped_mode#1|non-security|Rust task/thread scheduling; no model or OS process terminal|4263ea4e77a322a4|transport:spawn=1
 duduclaw-gateway/cron_scheduler.rs::scoped_schedule_admitted#1|non-security|Rust task/thread scheduling; no model or OS process terminal|2ea2d2e356bb55c7|transport:spawn=1
 duduclaw-gateway/cron_scheduler.rs::start_cron_scheduler#1|non-security|Rust task/thread scheduling; no model or OS process terminal|4b91e1d653b1aabb|transport:spawn=1
-duduclaw-gateway/cron_scheduler/queue_dispatch.rs::dispatch_step_with_invoker#1|non-security|Rust task/thread scheduling; no model or OS process terminal|eb09c10104b18cf1|transport:spawn=1
+duduclaw-gateway/cron_scheduler/queue_dispatch.rs::dispatch_step_with_invoker#1|non-security|Rust task/thread scheduling; no model or OS process terminal|262671ed37791a2d|transport:spawn=1
 duduclaw-gateway/cron_scheduler/queue_dispatch.rs::enqueue_due_tasks_at#1|non-security|RwLock write guard; no file or model publication|d74c2253bf1c2f08|publication:write=1
 duduclaw-gateway/cron_scheduler/routed.rs::stage_and_deliver#1|non-security|Reviewed non-security primitive; classification and source pinned in the 75112 receipts|152650ac9c15eee9|transport:execute=1
 duduclaw-gateway/cron_store.rs::advance_routine_cursor#1|non-security|SQLite execute; database mutation only|a0e12c28ffebf59c|transport:execute=1
@@ -980,7 +980,7 @@ duduclaw-gateway/cron_store/queue.rs::apply_routed_or_orphan_resolution#1|non-se
 duduclaw-gateway/cron_store/queue.rs::cancel_queued_for_task_in_tx#1|non-security|SQLite execute; database mutation only|b63f95eb35b5dd5c|transport:execute=1
 duduclaw-gateway/cron_store/queue.rs::cancel_queued_run#1|non-security|SQLite execute; database mutation only|ddf673c80a10167f|transport:execute=1
 duduclaw-gateway/cron_store/queue.rs::claim_next_run#1|non-security|SQLite execute; database mutation only|230cad985f5ea71b|transport:execute=1
-duduclaw-gateway/cron_store/queue.rs::complete_run#1|non-security|SQLite execute; database mutation only|0d9cb6e3be2243a0|transport:execute=1
+duduclaw-gateway/cron_store/queue.rs::complete_run#1|non-security|SQLite execute; database mutation only|6b928582306021e9|transport:execute=2
 duduclaw-gateway/cron_store/queue.rs::enqueue_run#1|non-security|SQLite execute; database mutation only|5df8aa9634dac5d3|transport:execute=2
 duduclaw-gateway/cron_store/queue.rs::expire_timed_out_runs#1|non-security|SQLite execute; database mutation only|43afee0cd556fce7|transport:execute=1
 duduclaw-gateway/cron_store/queue.rs::mark_first_deferred_once#1|non-security|SQLite execute; database mutation only|911a7458bae1ef0c|transport:execute=1
@@ -1783,7 +1783,7 @@ duduclaw-gateway/owner_ask/route.rs::router_with_backend#1|non-security|Axum inb
 duduclaw-gateway/owner_ask/routed.rs::save_presence#1|non-security|Reviewed non-security primitive; classification and source pinned in the 75112 receipts|f4ab7b0d7bf9e231|transport:execute=2
 duduclaw-gateway/owner_ask/schedule.rs::bind#1|non-security|SQLite execute; database mutation only|d8369bf835321c66|transport:execute=1
 duduclaw-gateway/owner_ask/schedule.rs::cancel#1|non-security|SQLite execute; database mutation only|ec6d45a04f48d292|transport:execute=1
-duduclaw-gateway/owner_ask/schedule.rs::claim#1|non-security|SQLite execute; database mutation only|14326fe99fd0d3f1|transport:execute=1
+duduclaw-gateway/owner_ask/schedule.rs::claim#1|non-security|SQLite execute; database mutation only|5d36553ef200d882|transport:execute=1
 duduclaw-gateway/owner_ask/schedule.rs::finish#1|non-security|SQLite execute; database mutation only|a9d25a24a15e39f3|transport:execute=2
 duduclaw-gateway/owner_ask/schedule.rs::start#1|non-security|SQLite execute; database mutation only|f2eb2aa1ffb6de68|transport:execute=2
 duduclaw-gateway/owner_ask/schedule.rs::timeout_notice_delivered#1|non-security|SQLite execute; database mutation only|7cdb1ed091423993|transport:execute=1

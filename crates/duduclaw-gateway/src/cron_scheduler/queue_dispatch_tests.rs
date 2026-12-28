@@ -102,6 +102,122 @@ fn new_test_scheduler(
     scheduler
 }
 
+#[tokio::test(start_paused = true)]
+async fn interactive_deferral_does_not_wake_its_own_slot_listener() {
+    let home = crate::fs_safe::private_test_home().unwrap();
+    let store = Arc::new(CronStore::open(home.path()).unwrap());
+    let scheduler = new_test_scheduler(
+        home.path(),
+        Arc::clone(&store),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let (invoker, calls) = RecordingInvoker::immediate();
+    let now = 1_750_000_000;
+    assert!(scheduler.ensure_lock_held_and_recover(now).await);
+    drop(scheduler.interactive_gate.enter());
+
+    for has_pending_run in [false, true] {
+        if has_pending_run {
+            let task = CronTaskRow::new(
+                "pending".into(), "Pending".into(), "worker".into(), "0 8 * * *".into(),
+                "run report".into(),
+            );
+            store.insert(&task).await.unwrap();
+            assert!(matches!(
+                store.enqueue_run(EnqueueRequest::scheduled("pending", now, None, None), now, 1800, 200)
+                    .await.unwrap(),
+                EnqueueOutcome::Enqueued(_)
+            ));
+        }
+        // Use the same pre-armed slot listener as the dispatcher loop.
+        let slot = scheduler.concurrency_gate.notified();
+        tokio::pin!(slot);
+        slot.as_mut().enable();
+        let DispatchStepOutcome::DeferredInteractive { cooldown_remaining_ms: Some(wait_ms) } =
+            scheduler.dispatch_step_with_invoker(now, invoker.clone()).await
+        else {
+            panic!("expected interactive cooldown");
+        };
+        assert!(wait_ms > 0);
+        tokio::select! {
+            biased;
+            _ = slot => panic!("the deferred dispatcher woke its own slot listener"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+        }
+        assert_eq!(scheduler.concurrency_gate.in_flight(), 0);
+    }
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn owner_ask_resume_waits_for_answer_and_releases_unclaimed_dedupe_key() {
+    use crate::owner_ask::{background, route::Kind, schedule, state::Answer, test_support::Fixture};
+
+    let fixture = Fixture::new(Kind::Schedule).await;
+    let home = fixture.home.path();
+    let store = Arc::new(CronStore::open(home).unwrap());
+    let row = store.get(&fixture.ask.ref_id).await.unwrap().unwrap();
+    let attempt = crate::execution_source::scope(
+        "worker",
+        fixture.ask.execution_source.clone(),
+        async {
+            let attempt = schedule::start(home, &row, "Continue the report").unwrap().unwrap();
+            schedule::bind(home, &fixture.ask).unwrap();
+            schedule::finish(home, &attempt, "Report drafted").unwrap().unwrap();
+            attempt
+        },
+    )
+    .await;
+    let scheduler = new_test_scheduler(home, Arc::clone(&store), Arc::new(AtomicBool::new(true)));
+    scheduler.registry.write().await.scan().await.unwrap();
+    let (invoker, calls) = RecordingInvoker::immediate();
+    let now = Utc::now();
+    for _ in 0..2 {
+        assert_eq!(scheduler.enqueue_due_tasks_at(now).await.resumes_enqueued, 0);
+        assert!(matches!(
+            scheduler.dispatch_step_with_invoker(now.timestamp(), invoker.clone()).await,
+            DispatchStepOutcome::QueueEmpty
+        ));
+    }
+    assert!(store.list_runs_for_task(&row.id, 10).await.unwrap().is_empty());
+
+    // A row written by a pre-fix producer must not consume the resume key.
+    let premature = store.enqueue_run(
+        EnqueueRequest::owner_ask_resume(&row.id, &attempt.id, Some(fixture.user.clone())),
+        now.timestamp(), 1800, 200,
+    ).await.unwrap();
+    let EnqueueOutcome::Enqueued(premature) = premature else {
+        panic!("expected a premature resume row");
+    };
+    let DispatchStepOutcome::Dispatched { join_handle, .. } =
+        scheduler.dispatch_step_with_invoker(now.timestamp(), invoker.clone()).await
+    else {
+        panic!("expected stale queue row to be processed");
+    };
+    join_handle.await.unwrap();
+    assert!(store.get_queued_run(&premature.id).await.unwrap().is_none());
+    assert!(calls.lock().unwrap().is_empty());
+
+    background::answer(home, &fixture.ask.id, &fixture.user, "dashboard", Answer::Option(0), None)
+        .await.unwrap();
+    assert_eq!(scheduler.enqueue_due_tasks_at(now).await.resumes_enqueued, 1);
+    assert_eq!(scheduler.enqueue_due_tasks_at(now).await.resumes_enqueued, 0);
+    let DispatchStepOutcome::Dispatched { run_id, join_handle, .. } =
+        scheduler.dispatch_step_with_invoker(now.timestamp(), invoker).await
+    else {
+        panic!("expected answered resume to dispatch");
+    };
+    join_handle.await.unwrap();
+    let settled = store.get_queued_run(&run_id).await.unwrap().unwrap();
+    assert_eq!(settled.status, QueueRunStatus::Completed);
+    assert!(schedule::active_runs(home).unwrap().is_empty());
+    assert_eq!(scheduler.enqueue_due_tasks_at(now).await.resumes_enqueued, 0);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].1.contains("Report drafted"));
+    assert!(calls[0].1.contains("picked=\"0\""));
+}
+
 #[tokio::test]
 async fn interactive_deferral_stamps_first_deferred_once_and_releases_on_max_defer() {
     let home = crate::fs_safe::private_test_home().unwrap();

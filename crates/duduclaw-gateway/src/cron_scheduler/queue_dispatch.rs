@@ -391,6 +391,14 @@ impl CronScheduler {
                 let _ = schedule::cancel(&self.home_dir, &run);
                 continue;
             };
+            match schedule::ready_to_resume(&self.home_dir, &run) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    warn!(schedule = %run.schedule_id, %error, "owner-ask readiness check failed");
+                    continue;
+                }
+            }
             let owner_user_id = resolve_owner_user_id(&row);
             let req = EnqueueRequest::owner_ask_resume(&run.schedule_id, &run.id, owner_user_id);
             match self
@@ -558,7 +566,7 @@ impl CronScheduler {
         {
             Ok(Some(row)) => row,
             Ok(None) => {
-                drop(slot_guard);
+                slot_guard.release_unclaimed();
                 if busy {
                     let cooldown_remaining_ms = self.interactive_gate.cooldown_remaining_ms(
                         Utc::now().timestamp_millis(),
@@ -572,11 +580,11 @@ impl CronScheduler {
             }
             Err(err) if err.is_busy() => {
                 // Spec B.3.4: release SlotGuard BEFORE backing off on SQLITE_BUSY.
-                drop(slot_guard);
+                slot_guard.release_unclaimed();
                 return DispatchStepOutcome::StoreBusy;
             }
             Err(err) => {
-                drop(slot_guard);
+                slot_guard.release_unclaimed();
                 warn!(error = %err, "cron_run_queue claim_next_run failed");
                 return DispatchStepOutcome::StoreError(err.to_string());
             }
@@ -596,7 +604,7 @@ impl CronScheduler {
 
         let join_handle = tokio::spawn(async move {
             let _slot_guard = slot_guard;
-            let (status, substatus, error) = execute_claimed_queue_run(
+            let outcome = execute_claimed_queue_run(
                 &home,
                 &store,
                 &registry,
@@ -606,12 +614,17 @@ impl CronScheduler {
             )
             .await;
 
-            let settlement = QueueSettlement {
-                run_id: claimed.id.clone(),
-                status,
-                substatus,
-                finished_at: Utc::now().timestamp(),
-                error,
+            let settlement = match outcome {
+                Some((status, substatus, error)) => QueueSettlement::Finished {
+                    run_id: claimed.id.clone(),
+                    status,
+                    substatus,
+                    finished_at: Utc::now().timestamp(),
+                    error,
+                },
+                None => QueueSettlement::ReleaseUnclaimedResume {
+                    run_id: claimed.id.clone(),
+                },
             };
             if let Err(err) = store
                 .complete_run_with_retry(settlement, Some(pending.as_ref()))
@@ -708,7 +721,7 @@ async fn execute_claimed_queue_run(
     reply_context: Option<Arc<crate::channel_reply::ReplyContext>>,
     invoker: &dyn AgentInvoker,
     claimed: &QueuedRunRow,
-) -> (QueueRunStatus, Option<QueueRunSubstatus>, Option<String>) {
+) -> Option<(QueueRunStatus, Option<QueueRunSubstatus>, Option<String>)> {
     QUEUE_EXECUTION_OUTCOME
         .scope(std::cell::RefCell::new(None), async {
             match claimed.trigger_source {
@@ -716,14 +729,14 @@ async fn execute_claimed_queue_run(
                     let task = match store.get(&claimed.task_id).await {
                         Ok(Some(row)) => row,
                         Ok(None) => {
-                            return (
+                            return Some((
                                 QueueRunStatus::Completed,
                                 Some(QueueRunSubstatus::SkippedAutonomy),
                                 Some("task_deleted".into()),
-                            );
+                            ));
                         }
                         Err(err) => {
-                            return (QueueRunStatus::Failed, None, Some(err));
+                            return Some((QueueRunStatus::Failed, None, Some(err)));
                         }
                     };
                     let is_routed = store.has_routed_source(&task.id).await.unwrap_or(false);
@@ -761,28 +774,31 @@ async fn execute_claimed_queue_run(
                     .await;
                 }
                 QueueTriggerSource::OwnerAskResume => {
-                    execute_claimed_owner_ask_resume(home, store, registry, invoker, claimed).await;
+                    if !execute_claimed_owner_ask_resume(home, store, registry, invoker, claimed).await {
+                        return None;
+                    }
                 }
             }
 
-            QUEUE_EXECUTION_OUTCOME
+            Some(QUEUE_EXECUTION_OUTCOME
                 .with(|cell| cell.borrow_mut().take())
                 .unwrap_or((
                     QueueRunStatus::Completed,
                     Some(QueueRunSubstatus::SkippedAutonomy),
                     None,
-                ))
+                )))
         })
         .await
 }
 
+/// Returns false when the owner-ask claim was declined and its key can be released.
 async fn execute_claimed_owner_ask_resume(
     home: &Path,
     store: &Arc<CronStore>,
     registry: &Arc<tokio::sync::RwLock<duduclaw_agent::registry::AgentRegistry>>,
     invoker: &dyn AgentInvoker,
     claimed: &QueuedRunRow,
-) {
+) -> bool {
     use crate::owner_ask::schedule;
     let prefix = format!("resume:{}:", claimed.task_id);
     let Some(resume_run_id) = claimed.dedupe_key.strip_prefix(&prefix) else {
@@ -791,13 +807,13 @@ async fn execute_claimed_owner_ask_resume(
             None,
             Some("invalid_resume_dedupe_key".into()),
         );
-        return;
+        return true;
     };
     let runs = match schedule::active_runs(home) {
         Ok(runs) => runs,
         Err(err) => {
             record_queue_outcome(QueueRunStatus::Failed, None, Some(err));
-            return;
+            return true;
         }
     };
     let Some(run) = runs
@@ -809,13 +825,13 @@ async fn execute_claimed_owner_ask_resume(
             Some(QueueRunSubstatus::SkippedAutonomy),
             None,
         );
-        return;
+        return true;
     };
     let row = match store.get(&run.schedule_id).await {
         Ok(row) => row,
         Err(err) => {
             record_queue_outcome(QueueRunStatus::Failed, None, Some(err));
-            return;
+            return true;
         }
     };
     let Some(row) = row.filter(|row| schedule::matches_current(&run, row)) else {
@@ -825,21 +841,14 @@ async fn execute_claimed_owner_ask_resume(
             Some(QueueRunSubstatus::SkippedAutonomy),
             None,
         );
-        return;
+        return true;
     };
     match schedule::claim(home, &run) {
         Ok(true) => {}
-        Ok(false) => {
-            record_queue_outcome(
-                QueueRunStatus::Completed,
-                Some(QueueRunSubstatus::SkippedAutonomy),
-                None,
-            );
-            return;
-        }
+        Ok(false) => return false,
         Err(err) => {
             record_queue_outcome(QueueRunStatus::Failed, None, Some(err));
-            return;
+            return true;
         }
     }
     schedule::RESUMING
@@ -865,4 +874,5 @@ async fn execute_claimed_owner_ask_resume(
             None,
         );
     }
+    true
 }

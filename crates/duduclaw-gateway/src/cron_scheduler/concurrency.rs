@@ -27,6 +27,14 @@ pub struct DynamicConcurrencyGate {
 /// wakes waiting dispatchers.
 pub struct SlotGuard {
     gate: Arc<DynamicConcurrencyGate>,
+    notify_on_drop: bool,
+}
+
+impl SlotGuard {
+    /// No execution started, so this dispatcher must not wake itself up.
+    pub(super) fn release_unclaimed(mut self) {
+        self.notify_on_drop = false;
+    }
 }
 
 impl Drop for SlotGuard {
@@ -35,7 +43,9 @@ impl Drop for SlotGuard {
             let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
             state.in_flight = state.in_flight.saturating_sub(1);
         }
-        self.gate.notify.notify_waiters();
+        if self.notify_on_drop {
+            self.gate.notify.notify_waiters();
+        }
     }
 }
 
@@ -94,14 +104,7 @@ impl DynamicConcurrencyGate {
 
     /// Non-blocking attempt to acquire one execution slot under the current limit.
     pub fn try_acquire(self: &Arc<Self>) -> Option<SlotGuard> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed || state.in_flight >= state.limit {
-            return None;
-        }
-        state.in_flight += 1;
-        Some(SlotGuard {
-            gate: Arc::clone(self),
-        })
+        self.try_acquire_under(usize::MAX)
     }
 
     /// Non-blocking attempt to acquire one execution slot under
@@ -115,6 +118,7 @@ impl DynamicConcurrencyGate {
         state.in_flight += 1;
         Some(SlotGuard {
             gate: Arc::clone(self),
+            notify_on_drop: true,
         })
     }
 
