@@ -113,9 +113,18 @@ fn main() {
             // Hot-update (§D4): stage new versions in the background, apply on
             // restart/quit. Without this the updater plugin is inert and the
             // shell silently freezes on whatever version was installed.
+            // Air-gapped or high-sensitivity deployments may disable automatic
+            // checks, downloads, and quit-time installs via
+            // DUDUCLAW_DISABLE_AUTO_UPDATE=1, desktop.json, or config.toml.
             app.manage(updater::PendingUpdate::default());
             app.manage(updater::UpdateMenuItem(std::sync::Mutex::new(None)));
-            updater::spawn_update_watcher(handle.clone());
+            if updater::auto_update_disabled() {
+                tracing::info!(
+                    "desktop auto-update disabled by configuration; skipping background watcher"
+                );
+            } else {
+                updater::spawn_update_watcher(handle.clone());
+            }
 
             // Create the desktop-pet window up front (hidden); the tray toggles
             // its visibility. Non-fatal if it fails (e.g. transparency

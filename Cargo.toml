@@ -61,7 +61,7 @@ members = [
 version = "1.89.0"
 edition = "2024"
 license = "Apache-2.0"
-authors = ["DuDuClaw Contributors"]
+authors = ["Dudu Technology Ltd."]
 
 [workspace.lints.rust]
 unsafe_code = "warn"
