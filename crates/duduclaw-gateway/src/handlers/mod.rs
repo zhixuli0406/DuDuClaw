@@ -206,6 +206,7 @@ mod mcp_oauth;
 mod mcp_ecosystem_rpc;
 pub use mcp_ecosystem_rpc::{finish_remote_sign_in, install_remote_entry_for_callback};
 mod google_rpc;
+mod google_onboarding_rpc;
 mod google_drive_write_rpc;
 mod google_identity_rpc;
 // v1.81 F5 UI-RPC: protected-mode Google tenant-source settings (Admin + step-up).
@@ -834,6 +835,13 @@ impl MethodHandler {
                 return google_signin_rpc::signin_error("signin_admin_required");
             }
             return boxed_frame(|| self.dispatch_org(method, params, ctx, conn)).await;
+        }
+
+        // Google onboarding, client JSON import, and Personal multi-account
+        // management are gateway-owned; secret-bearing payloads never reach
+        // extension handlers, and unknown namespace members fail closed.
+        if google_onboarding_rpc::owns(method) {
+            return boxed_frame(|| self.handle_google_onboarding_rpc(method, params, ctx)).await;
         }
 
         // Invitations are gateway-owned authentication methods. An extension

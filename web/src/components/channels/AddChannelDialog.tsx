@@ -123,12 +123,16 @@ export function AddChannelDialog({
   onClose,
   onCreated,
   fixedType,
+  initialType,
+  initialProjectId,
   lockedAgent,
 }: {
   open: boolean;
   onClose: () => void;
   onCreated: (createdType?: string) => void;
   fixedType?: string;
+  initialType?: string;
+  initialProjectId?: string;
   lockedAgent?: string;
 }) {
   const policy = useProductPolicy();
@@ -137,7 +141,7 @@ export function AddChannelDialog({
   const parsedPlatform = fixedType?.split(':')[0];
   const parsedAgent = fixedType?.includes(':') ? fixedType.split(':').slice(1).join(':') : undefined;
 
-  const [channelType, setChannelType] = useState(parsedPlatform ?? fixedType ?? 'line');
+  const [channelType, setChannelType] = useState(parsedPlatform ?? fixedType ?? initialType ?? 'line');
   const [selectedAgent, setSelectedAgent] = useState(parsedAgent ?? lockedAgent ?? '');
   const [agents, setAgents] = useState<AgentInfo[]>([]);
 
@@ -145,8 +149,10 @@ export function AddChannelDialog({
     if (fixedType) {
       setChannelType(parsedPlatform ?? fixedType);
       setSelectedAgent(parsedAgent ?? lockedAgent ?? '');
+    } else if (open) {
+      setChannelType(initialType ?? 'line');
     }
-  }, [fixedType, parsedPlatform, parsedAgent, lockedAgent]);
+  }, [fixedType, initialType, open, parsedPlatform, parsedAgent, lockedAgent]);
 
   useEffect(() => {
     if (open) {
@@ -427,7 +433,7 @@ export function AddChannelDialog({
           )}
 
           {/* Setup guide */}
-          {channelType === 'googlechat' ? <GoogleChatSetup connection={googlechatConnection} onConnectionChange={setGooglechatConnection} subscription={googlechatSubscription} onSubscriptionChange={setGooglechatSubscription} projectNumber={secret.trim()} /> : <div className="rounded-lg bg-warning/10 p-3 text-xs text-warning">
+          {channelType === 'googlechat' ? <GoogleChatSetup connection={googlechatConnection} onConnectionChange={setGooglechatConnection} subscription={googlechatSubscription} onSubscriptionChange={setGooglechatSubscription} projectNumber={secret.trim()} projectId={initialProjectId} /> : <div className="rounded-lg bg-warning/10 p-3 text-xs text-warning">
             <p className="mb-1 font-medium">{intl.formatMessage({ id: 'channels.dialog.setupGuide' })}</p>
             {steps.map((step) => {
               const isWarning = step.id.toLowerCase().includes('warning');

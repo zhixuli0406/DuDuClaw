@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-google-headed-browser-cdp-endpoint"
+description = "Enables the google_headed_browser_cdp_endpoint command without any pre-configured scope."
+commands.allow = ["google_headed_browser_cdp_endpoint"]
+
+[[permission]]
+identifier = "deny-google-headed-browser-cdp-endpoint"
+description = "Denies the google_headed_browser_cdp_endpoint command without any pre-configured scope."
+commands.deny = ["google_headed_browser_cdp_endpoint"]
