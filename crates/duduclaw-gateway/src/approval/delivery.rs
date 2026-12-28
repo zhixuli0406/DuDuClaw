@@ -243,7 +243,10 @@ impl TrustedReplyTarget {
         let mut body = match self.context.channel.as_str() {
             "telegram" => serde_json::json!({"chat_id":self.chat_id,"text":text}),
             "slack" => serde_json::json!({"channel":self.chat_id,"text":text}),
-            "googlechat" => serde_json::json!({"text":text}),
+            "googlechat" => serde_json::json!({
+                "text": text,
+                "markupSyntax": crate::googlechat::GOOGLE_CHAT_MARKUP_SYNTAX_CHAT,
+            }),
             "discord" => serde_json::json!({"content":text,"allowed_mentions":{"parse":[]}}),
             "line" => {
                 serde_json::json!({"to":self.chat_id,"messages":[{"type":"text","text":text}]})
@@ -448,6 +451,39 @@ mod tests {
             assert_eq!(target.chat_id, "chat");
             assert!(!body.to_string().contains("private-token-A"));
         }
+    }
+
+    #[test]
+    fn googlechat_exact_target_payload_sets_chat_markup_syntax() {
+        let context = DecisionContext {
+            channel: "googlechat".into(),
+            account_id: "bot@example.invalid".into(),
+            conversation_id: "spaces/DM:spaces/DM/threads/t1".into(),
+            principal_id: "users/42".into(),
+        };
+        let target = TrustedReplyTarget::new(
+            context,
+            "private-token-A".into(),
+            "spaces/DM".into(),
+            Some("spaces/DM/threads/t1".into()),
+        )
+        .unwrap();
+        let body = target.body("*approval*");
+        assert_eq!(body["text"], "*approval*");
+        assert_eq!(
+            body["markupSyntax"],
+            crate::googlechat::GOOGLE_CHAT_MARKUP_SYNTAX_CHAT
+        );
+        assert_eq!(body["thread"]["name"], "spaces/DM/threads/t1");
+        assert!(!body.to_string().contains("private-token-A"));
+
+        let watch = target.watch_body("*watch*");
+        assert_eq!(watch["text"], "*watch*");
+        assert_eq!(
+            watch["markupSyntax"],
+            crate::googlechat::GOOGLE_CHAT_MARKUP_SYNTAX_CHAT
+        );
+        assert_eq!(watch["thread"]["name"], "spaces/DM/threads/t1");
     }
 }
 
