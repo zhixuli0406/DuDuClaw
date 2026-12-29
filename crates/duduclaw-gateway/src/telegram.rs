@@ -874,7 +874,7 @@ async fn poll_loop(
                 let ack_id = msg.message_id;
                 let admission = telegram_admission(&ctx, &msg, &verified_account_id, agent_name.as_deref()).await;
                 let admitted = admission.is_some();
-                let future = crate::channel_routes::scope(admission, process_telegram_message(
+                let future = crate::channel_routes::scope(admission, Box::pin(process_telegram_message(
                     msg,
                     client.clone(),
                     api_base.clone(),
@@ -884,7 +884,7 @@ async fn poll_loop(
                     agent_name.clone(),
                     verified_account_id.clone(),
                     bot_username.clone(),
-                ));
+                )));
                 if !admitted {
                     // Control replies and setup guidance stay off the model queue.
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), future).await;
@@ -1109,7 +1109,7 @@ async fn process_telegram_message(
         if let Some(control) =
             unbound_control_text(raw).filter(|_| !telegram_message_principal(&msg).is_empty())
         {
-            handle_command(
+            Box::pin(handle_command(
                 control,
                 &client,
                 &api_base,
@@ -1120,7 +1120,7 @@ async fn process_telegram_message(
                 agent_name.as_deref(),
                 msg.from.as_ref().map(|user| user.id),
                 msg_id,
-            )
+            ))
             .await;
             return;
         }
@@ -1195,8 +1195,8 @@ async fn process_telegram_message(
                     }
                     // The handler owns access/admin checks; no media reference
                     // or quoted text may change the parsed exempt command.
-                    handle_command(&command, &client, &api_base, chat_id, thread_id,
-                        &ctx, &scope_id, agent_name.as_deref(), msg.from.as_ref().map(|u| u.id), msg_id).await;
+                    Box::pin(handle_command(&command, &client, &api_base, chat_id, thread_id,
+                        &ctx, &scope_id, agent_name.as_deref(), msg.from.as_ref().map(|u| u.id), msg_id)).await;
                     return;
                 }
                 crate::channel_reply::attachment_gate::AttachmentEntry::Refuse(reply) => {
@@ -1243,7 +1243,7 @@ async fn process_telegram_message(
         if text.starts_with('/') || crate::chat_commands::is_assign_command(text) {
             let from_user_id = msg.from.as_ref().map(|u| u.id);
             if !admission.current(&ctx).await { return; }
-            crate::channel_routes::scope(Some(admission.clone()), handle_command(
+            crate::channel_routes::scope(Some(admission.clone()), Box::pin(handle_command(
                 text,
                 &client,
                 &api_base,
@@ -1254,7 +1254,7 @@ async fn process_telegram_message(
                 agent_name.as_deref(),
                 from_user_id,
                 msg_id,
-            ))
+            )))
             .await;
             return;
         }
@@ -1693,7 +1693,8 @@ async fn process_telegram_message(
     } else {
         duduclaw_security::circuit_breaker::SenderKind::Person
     };
-    let (reply, guarded) = turn_status.scope(crate::channel_routes::scope(Some(admission.clone()), group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, &user_id, sender_kind == duduclaw_security::circuit_breaker::SenderKind::Bot, thinking.scope(crate::channel_reply::as_sender(sender_kind, crate::approval::scope_trusted_reply(target, crate::interactive_activity::human_turn_scope_if(&ctx.home_dir, sender_kind == duduclaw_security::circuit_breaker::SenderKind::Person, async {
+    // Box the reply work before the task-local scopes embed it in their poll frames.
+    let reply_work = Box::pin(async {
         if let Some((ref called_agent, via_trigger)) = called {
             // Called by `@` (or the one message a tapped employee was
             // waiting for): this message only, in that employee's own
@@ -1745,8 +1746,22 @@ async fn process_telegram_message(
             }
             (text, guard)
         }
-    }))))))))
-    .await;
+    });
+    let work = crate::interactive_activity::human_turn_scope_if(
+        &ctx.home_dir,
+        sender_kind == duduclaw_security::circuit_breaker::SenderKind::Person,
+        reply_work,
+    );
+    let work = crate::approval::scope_trusted_reply(target, work);
+    let work = thinking.scope(crate::channel_reply::as_sender(sender_kind, work));
+    let work = crate::computer_use_sessions::attended::verified_channel_message(
+        &session_id,
+        &user_id,
+        sender_kind == duduclaw_security::circuit_breaker::SenderKind::Bot,
+        work,
+    );
+    let work = crate::channel_routes::scope(Some(admission.clone()), group_turn.scope(work));
+    let (reply, guarded) = turn_status.scope(work).await;
     drop(typing_guard);
     let progress_id = progress_msg_cleanup.lock().await.take();
     if let Some(mid) = progress_id {
@@ -2646,9 +2661,9 @@ async fn handle_command(
             let reply_session = own_bot_session(&session_id, reply_agent);
             let work = crate::interactive_activity::human_turn_scope(
                 &ctx.home_dir,
-                build_guarded_reply_for_agent(
+                Box::pin(build_guarded_reply_for_agent(
                     args, ctx, admission.agent(), &session_id, &reply_user_id, None,
-                ),
+                )),
             );
             let guarded = turn_status.scope(async {
                 if reply_agent.is_some() {
@@ -2787,7 +2802,9 @@ async fn handle_command(
                 let sender = reply_principal_for_sender(from_user_id);
                 let guarded = crate::interactive_activity::human_turn_scope(
                     &ctx.home_dir,
-                    build_guarded_reply_with_session(&normalized, ctx, &session_id, &sender, None),
+                    Box::pin(build_guarded_reply_with_session(
+                        &normalized, ctx, &session_id, &sender, None,
+                    )),
                 )
                 .await;
                 if !guarded.text.trim().is_empty() && guarded.still_valid().await {

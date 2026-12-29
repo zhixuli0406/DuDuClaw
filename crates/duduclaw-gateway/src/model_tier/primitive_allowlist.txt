@@ -926,8 +926,8 @@ duduclaw-gateway/telegram.rs::download_telegram_file#1|model-transport|Model/HTT
 duduclaw-gateway/telegram.rs::edit_progress_message#1|model-transport|Model/HTTP transport candidate; retained for sink review|28f740b749d6b3c5|transport:post=1
 duduclaw-gateway/telegram.rs::get_bot_account_id#1|model-transport|Model/HTTP transport candidate; retained for sink review|5bbcb3d2dcfa4d4d|transport:send=1
 duduclaw-gateway/telegram.rs::get_bot_username#1|model-transport|Model/HTTP transport candidate; retained for sink review|b5fc954cf2fd13b9|transport:send=1
-duduclaw-gateway/telegram.rs::poll_loop#1|model-transport|Model/HTTP transport candidate; retained for sink review|dd920b1bfecacda8|transport:send=2
-duduclaw-gateway/telegram.rs::process_telegram_message#1|model-transport|Model/HTTP transport candidate; retained for sink review|c01befa5c551496c|transport:post=1
+duduclaw-gateway/telegram.rs::poll_loop#1|model-transport|Model/HTTP transport candidate; retained for sink review|55046eecf9c35909|transport:send=2
+duduclaw-gateway/telegram.rs::process_telegram_message#1|model-transport|Model/HTTP transport candidate; retained for sink review|57569f130fd8a1c2|transport:post=1
 duduclaw-gateway/telegram.rs::register_commands#1|model-transport|Model/HTTP transport candidate; retained for sink review|0bbb531106987460|transport:post=1,transport:send=1
 duduclaw-gateway/telegram.rs::replace_decision_message#1|model-transport|Model/HTTP transport candidate; retained for sink review|c3616803c372fe1c|transport:post=1,transport:send=1,transport:status=1
 duduclaw-gateway/telegram.rs::send_message_once#1|model-transport|Model/HTTP transport candidate; retained for sink review|9bace376d7596e21|transport:post=1,transport:send=1,transport:status=1
