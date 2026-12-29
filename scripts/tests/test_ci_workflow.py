@@ -1351,7 +1351,7 @@ gh() {
             "clients/streamdeck/src/plugin.ts":
                 "body.service === 'duduclaw-gateway'",
             "clients/chrome/options.js": "http://127.0.0.1:18889",
-            "clients/chrome/sw.js": "gatewayMigrationPending: !selected",
+            "clients/chrome/sw.js": "await setImplicitGateway(selected, accessToken);",
             "distribution/demo-sandbox/home-seed/config.toml": "port = 18889",
             "crates/duduclaw-gateway/src/handlers/system_status.rs":
                 '"localhost:18889"',
@@ -1421,13 +1421,29 @@ gh() {
         self.assertIn("this.settings.accessToken = '';", obsidian)
         self.assertIn("this.wsGateway !== this.plugin.gatewayBase()", obsidian)
 
+        chrome_worker = (ROOT / "clients/chrome/sw.js").read_text()
+        implicit_gateway = chrome_worker.split(
+            "async function setImplicitGateway(gatewayUrl, expectedAccess)", 1
+        )[1].split("\n}", 1)[0]
+        self.assertRegex(
+            implicit_gateway,
+            r"navigator\.locks\.request\('duduclaw-chrome-config', async \(\) => \{\s*"
+            r"const current = await chrome\.storage\.local\.get\(\['gatewayUrl', 'accessToken', 'sessionIdentity'\]\);\s*"
+            r"if \(current\.gatewayUrl \|\| current\.sessionIdentity \|\| current\.accessToken !== expectedAccess\) return;\s*"
+            r"await chrome\.storage\.local\.set\(\{ gatewayUrl, gatewayMigrationPending: !gatewayUrl \}\);",
+        )
+
         chrome_sidepanel = (ROOT / "clients/chrome/sidepanel.js").read_text()
         self.assertIn("function resetConnections", chrome_sidepanel)
         self.assertIn("rpcPending.clear();", chrome_sidepanel)
         self.assertIn(
-            "ch.accessToken || ch.gatewayUrl || ch.refreshToken",
+            "const CONFIG_KEYS = ['gatewayUrl', 'accessToken', 'refreshToken', 'sessionIdentity'];",
             chrome_sidepanel,
         )
+        config_listener = chrome_sidepanel.split(
+            "chrome.storage.local.onChanged.addListener(async (ch) => {", 1
+        )[1]
+        self.assertIn("if (CONFIG_KEYS.some((key) => ch[key]))", config_listener)
 
         self.assertIn(
             "port: 18789",
