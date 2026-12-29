@@ -77,6 +77,12 @@ async fn fixture_policy(
     }
     (dir, state, user)
 }
+fn set_fixture_mfa_policy(state: &AppState, enabled: bool) {
+    std::fs::write(state.home_dir.join("config.toml"), format!("[auth]\nmfa_enforced={enabled}\n")).unwrap();
+    crate::mfa::reload_policy(&state.home_dir);
+    assert_eq!(state.user_db.mfa_policy_enforced().unwrap(), enabled);
+}
+
 fn peer(n: u8) -> SocketAddr {
     SocketAddr::from(([192, 0, 2, n], 12000))
 }
@@ -230,13 +236,20 @@ async fn mfa_enforcement_off_preserves_login_response_for_every_edition() {
                 .keys()
                 .cloned()
                 .collect::<Vec<_>>(),
-            vec!["access_token", "refresh_token", "user"]
+            vec!["absolute_expires_at", "access_token", "idle_expires_at", "refresh_token", "session_id", "user"]
         );
         assert!(response["access_token"].is_string());
         assert!(response["refresh_token"].is_string());
         assert_eq!(response["user"]["email"], user.email);
         assert!(response["user"].get("credential_epoch").is_none());
         let claims=state.jwt_config.verify_access_token(response["access_token"].as_str().unwrap()).unwrap();
+        assert_eq!(claims.jti.as_deref(), response["session_id"].as_str());
+        let (family, generation) = duduclaw_auth::api_refresh::parse_token_public_parts(
+            response["refresh_token"].as_str().unwrap(),
+        ).unwrap();
+        assert_eq!(Some(family), claims.jti.as_deref());
+        assert_eq!(generation, 0);
+        assert!(response["idle_expires_at"].as_i64().unwrap() <= response["absolute_expires_at"].as_i64().unwrap());
         assert!(serde_json::to_value(claims).unwrap().get("credential_epoch").is_none());
     }
 }
@@ -349,11 +362,17 @@ async fn mfa_enrollment_capability_cannot_authenticate_ws_me_or_refresh() {
     assert_eq!(done["recovery_codes"].as_array().unwrap().len(), 10);
     assert!(done["access_token"].is_string());
     let access = state.jwt_config.verify_access_token(done["access_token"].as_str().unwrap()).unwrap();
-    let refresh = state.jwt_config.verify_refresh_token(done["refresh_token"].as_str().unwrap()).unwrap();
+    let (family, generation) = duduclaw_auth::api_refresh::parse_token_public_parts(
+        done["refresh_token"].as_str().unwrap(),
+    ).unwrap();
     let epoch = state.user_db.get_user(&user.id).unwrap().unwrap().credential_epoch;
     assert_eq!(access.credential_epoch, epoch);
-    assert_eq!(refresh.credential_epoch, epoch);
-    assert_eq!(access.jti, refresh.jti);
+    assert_eq!(access.jti.as_deref(), Some(family));
+    assert_eq!(done["session_id"].as_str(), Some(family));
+    assert_eq!(generation, 0);
+    assert!(state.user_db.remember_session_valid_for_token(
+        Some(family), &user.id, Some(access.iat), chrono::Utc::now().timestamp(),
+    ).unwrap());
     assert!(authenticate_jwt(&state, done["access_token"].as_str().unwrap()).is_ok());
     assert!(state.user_db.mfa_active(&user.id).unwrap());
     assert_eq!(
@@ -519,16 +538,19 @@ async fn mfa_heartbeat_retires_legacy_and_epoch_but_preserves_default_off() {
     let ctx=authenticate_jwt(&state,&token).unwrap();
     assert!(!socket_expired(&state,&ctx,Some(1),false).await);
     assert!(!socket_expired(&state,&UserContext::admin_fallback(),None,true).await);
-    std::fs::write(state.home_dir.join("config.toml"),"[auth]\nmfa_enforced=true").unwrap();
-    crate::mfa::reload_policy(&state.home_dir);
+    set_fixture_mfa_policy(&state, true);
     assert!(socket_expired(&state,&UserContext::admin_fallback(),None,true).await);
     assert!(!socket_expired(&state,&ctx,Some(u64::MAX),false).await);
     assert!(socket_expired(&state,&ctx,Some(1),false).await);
     state.user_db.mfa_operator_reset(&user.email).unwrap();
     assert!(socket_expired(&state,&ctx,Some(u64::MAX),false).await);
     let fresh=state.user_db.get_user(&user.id).unwrap().unwrap();
-    let token=crate::auth_config::issue_test_access_token(&state.user_db,&state.jwt_config,&fresh,&[]);
-    let mut ctx=authenticate_jwt(&state,&token).unwrap();
+    assert!(crate::auth_config::issue_test_api_session(&state.user_db, &state.jwt_config, &fresh, &[]).is_err());
+    set_fixture_mfa_policy(&state, false);
+    let issued = crate::auth_config::issue_test_api_session(&state.user_db, &state.jwt_config, &fresh, &[]).unwrap();
+    let mut ctx = authenticate_jwt(&state, &issued.access_token).unwrap();
+    set_fixture_mfa_policy(&state, true);
+    assert!(!socket_expired(&state, &ctx, Some(u64::MAX), false).await);
     ctx.credential_epoch+=1;
     assert!(socket_expired(&state,&ctx,Some(u64::MAX),false).await);
     let db=rusqlite::Connection::open(state.home_dir.join("users.db")).unwrap();
@@ -577,22 +599,25 @@ async fn folder_access_is_in_system_status_only_when_degraded() {
 #[tokio::test]
 async fn mfa_channel_bind_refuses_enforced_self_but_accepts_other_admin() {
     for personal in [false, true] {
-        let (_dir,state,user)=fixture(personal,true).await;
-        let headers_for=|u:&duduclaw_auth::User| {
-            let mut headers=axum::http::HeaderMap::new();
-            let token=crate::auth_config::issue_test_access_token(&state.user_db,&state.jwt_config,u,&[]);
-            headers.insert("authorization",format!("Bearer {token}").parse().unwrap());
+        let (_dir, state, user) = fixture(personal, false).await;
+        let other = state.user_db.create_user("other@example.test", "Other", "password-test", UserRole::Admin).unwrap();
+        let headers_for = |u: &duduclaw_auth::User| {
+            let issued = crate::auth_config::issue_test_api_session(&state.user_db, &state.jwt_config, u, &[]).unwrap();
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("authorization", format!("Bearer {}", issued.access_token).parse().unwrap());
             headers
         };
-        let binding=||ChannelBindBody {user_id:user.id.clone(),channel:"telegram".into(),channel_user_id:"12345".into()};
-        let response=handle_channel_bind(State(state.clone()),headers_for(&user),Json(binding())).await.into_response();
-        assert_eq!(response.status(),StatusCode::CONFLICT);
-        let other=state.user_db.create_user("other@example.test","Other","password-test",UserRole::Admin).unwrap();
-        let response=handle_channel_bind(State(state.clone()),headers_for(&other),Json(binding())).await.into_response();
-        assert_eq!(response.status(),StatusCode::OK);
-        let now=chrono::Utc::now().timestamp();
-        let challenge=state.user_db.mfa_challenge(&user.id,duduclaw_auth::mfa::FirstFactor::Password,true,now).unwrap();
-        assert!(state.user_db.mfa_prepare_enrollment(&challenge,true,now).unwrap().is_none());
+        let own_headers = headers_for(&user);
+        let other_headers = headers_for(&other);
+        set_fixture_mfa_policy(&state, true);
+        let binding = || ChannelBindBody { user_id: user.id.clone(), channel: "telegram".into(), channel_user_id: "12345".into() };
+        let response = handle_channel_bind(State(state.clone()), own_headers, Json(binding())).await.into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let response = handle_channel_bind(State(state.clone()), other_headers, Json(binding())).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let now = chrono::Utc::now().timestamp();
+        let challenge = state.user_db.mfa_challenge(&user.id, duduclaw_auth::mfa::FirstFactor::Password, true, now).unwrap();
+        assert!(state.user_db.mfa_prepare_enrollment(&challenge, true, now).unwrap().is_none());
     }
 }
 
@@ -945,10 +970,11 @@ async fn mfa_disable_password_attempts_share_enrollment_rate_limit() {
 
 #[tokio::test]
 async fn mfa_personal_self_service_requires_proof_and_admin_policy_disable() {
-    let (_dir, state, user) = fixture(true, true).await;
-    let access = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &user, &[]);
-    let ctx = authenticate_jwt(&state, &access).unwrap();
-    let session = Some((user.id.clone(), uuid::Uuid::new_v4().to_string()));
+    let (_dir, state, user) = fixture(true, false).await;
+    let issued = crate::auth_config::issue_test_api_session(&state.user_db, &state.jwt_config, &user, &[]).unwrap();
+    let ctx = authenticate_jwt(&state, &issued.access_token).unwrap();
+    set_fixture_mfa_policy(&state, true);
+    let session = Some((user.id.clone(), issued.session_id));
     let begin = crate::google_personal::DASHBOARD_SESSION.scope(session.clone(),
         state.handler.handle("mfa.enroll_begin", json!({"password":"correct horse battery"}), &ctx)).await;
     let WsFrame::Response { ok: true, payload: Some(begin), .. } = begin else { panic!("begin failed") };

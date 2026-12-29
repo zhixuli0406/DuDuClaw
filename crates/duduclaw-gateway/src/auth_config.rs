@@ -208,3 +208,18 @@ pub(crate) fn issue_test_access_token(
             .expect("fallback test access token"),
     }
 }
+
+#[cfg(test)]
+pub(crate) async fn with_test_dashboard_claims<T>(
+    claims: &duduclaw_auth::jwt::Claims,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    let session = (claims.sub.clone(), claims.jti.clone().expect("fixture session ID"));
+    crate::google_personal::DASHBOARD_IAT.scope(
+        Some(claims.iat),
+        crate::mfa::ACCESS_EXPIRY.scope(
+            Some(claims.exp),
+            crate::google_personal::DASHBOARD_SESSION.scope(Some(session), call),
+        ),
+    ).await
+}

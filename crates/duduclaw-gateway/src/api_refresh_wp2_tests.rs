@@ -561,6 +561,7 @@ async fn forced_password_change_admin_local_hands_over_session_and_invalidates_o
 #[tokio::test]
 async fn admin_users_revoke_sessions_immediately_invalidates_api_refresh_family() {
     let f = Wp2Fixture::new("boss@example.test", "boss-pass-1234", UserRole::Admin).await;
+    f.state.handler.set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise)).await;
     let emp = f
         .state
         .user_db
@@ -595,7 +596,7 @@ async fn admin_users_revoke_sessions_immediately_invalidates_api_refresh_family(
     assert!(matches!(
         response,
         crate::protocol::WsFrame::Response { ok: true, .. }
-    ));
+    ), "{response:?}");
     assert!(authenticate_jwt(&f.state, &emp_session.access_token).is_err());
     assert!(crate::webchat::authenticate_with(
         &f.state.jwt_config,

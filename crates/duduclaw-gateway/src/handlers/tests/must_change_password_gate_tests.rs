@@ -86,7 +86,14 @@ fn e2e_frame_ok(frame: &WsFrame) -> bool {
 /// the gateway over loopback or a LAN/bridge address; `authenticate_jwt`
 /// never looks at the connection's source address at all, unlike
 /// `local_session::evaluate`'s Personal+loopback auto-login escape hatch.
-async fn handler_with_flagged_admin() -> (tempfile::TempDir, MethodHandler, UserContext, Arc<UserDb>, String) {
+async fn handler_with_flagged_admin() -> (
+    tempfile::TempDir,
+    MethodHandler,
+    UserContext,
+    Arc<UserDb>,
+    String,
+    duduclaw_auth::jwt::Claims,
+) {
     let home = tempfile::tempdir().unwrap();
     let db_path = home.path().join("users.db");
     let db = UserDb::new(&db_path).expect("open user db");
@@ -106,21 +113,12 @@ async fn handler_with_flagged_admin() -> (tempfile::TempDir, MethodHandler, User
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
     let db = Arc::new(db);
     let jwt = Arc::new(JwtConfig::new(b"test-secret-at-least-32-bytes-long!!"));
-    handler.set_user_db(db.clone(), jwt).await;
+    handler.set_user_db(db.clone(), jwt.clone()).await;
 
-    let ctx = UserContext {
-        origin: duduclaw_auth::acl::ContextOrigin::Other,
-        member_key_id: None,
-        credential_epoch: 0,
-        user_id: admin.id.clone(),
-        email: admin.email.clone(),
-        role: UserRole::Admin,
-        agent_access: std::collections::HashMap::new(),
-        must_change_password: true,
-        team_access: Default::default(),
-        acl_generation: 0,
-    };
-    (home, handler, ctx, db, one_time_password)
+    let issued = crate::auth_config::issue_test_api_session(&db, &jwt, &admin, &[]).unwrap();
+    let claims = jwt.verify_access_token(&issued.access_token).unwrap();
+    let ctx = UserContext::from_claims(&claims, admin.must_change_password).unwrap();
+    (home, handler, ctx, db, one_time_password, claims)
 }
 
 /// Case 1 from the TODO's acceptance list: a LAN-reachable, flagged
@@ -129,18 +127,19 @@ async fn handler_with_flagged_admin() -> (tempfile::TempDir, MethodHandler, User
 /// build a ctx with `must_change_password = false`).
 #[tokio::test]
 async fn flagged_caller_can_change_password_and_unlock() {
-    let (_home, handler, ctx, db, one_time_password) = handler_with_flagged_admin().await;
+    let (_home, handler, ctx, db, one_time_password, claims) = handler_with_flagged_admin().await;
 
-    let frame = handler
-        .handle(
+    let frame = crate::auth_config::with_test_dashboard_claims(
+        &claims,
+        handler.handle(
             "users.change_password",
             json!({
                 "current_password": one_time_password,
                 "new_password": "a-Str0ng-New-Passw0rd!",
             }),
             &ctx,
-        )
-        .await;
+        ),
+    ).await;
     assert!(
         e2e_frame_ok(&frame),
         "change-password must succeed while flagged: {frame:?}"
@@ -162,7 +161,7 @@ async fn flagged_caller_can_change_password_and_unlock() {
 /// permission-denied indistinguishable from an ordinary ACL failure.
 #[tokio::test]
 async fn flagged_caller_is_blocked_from_everything_else() {
-    let (_home, handler, ctx, _db, _pw) = handler_with_flagged_admin().await;
+    let (_home, handler, ctx, _db, _pw, _) = handler_with_flagged_admin().await;
 
     for method in [
         "agents.list",
@@ -203,7 +202,7 @@ async fn flagged_caller_is_blocked_from_everything_else() {
 /// existing "prove you know the current password" check.
 #[tokio::test]
 async fn wrong_current_password_is_still_rejected() {
-    let (_home, handler, ctx, db, _pw) = handler_with_flagged_admin().await;
+    let (_home, handler, ctx, db, _pw, _) = handler_with_flagged_admin().await;
 
     let frame = handler
         .handle(

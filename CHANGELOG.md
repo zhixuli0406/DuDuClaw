@@ -5,6 +5,7 @@
 ### Fixed
 
 - Reduce MCP tool dispatch stack usage on debug worker threads.
+- Recognize the v1.90 account database during migration without importing login sessions.
 
 ### Security
 
