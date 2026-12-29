@@ -14,6 +14,7 @@ use tokio_rustls::{
     client::TlsStream,
     rustls::{
         self, ClientConfig, RootCertStore,
+        crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519},
         pki_types::{CertificateDer, ServerName},
     },
 };
@@ -198,12 +199,14 @@ pub(super) async fn handshake<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
 ) -> Option<Ready<T>> {
     let host = url.domain()?;
     let name = ServerName::try_from(host.to_owned()).ok()?;
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .ok()?
-            .with_root_certificates(r.network.roots()?)
-            .with_no_client_auth();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    // Preserve the existing groups for TLS 1.2 and TLS 1.3 peers.
+    provider.kx_groups = vec![X25519, SECP256R1, SECP384R1];
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(r.network.roots()?)
+        .with_no_client_auth();
     let stream = TlsConnector::from(Arc::new(config))
         .connect(name, socket)
         .await
