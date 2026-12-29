@@ -4,7 +4,7 @@ version = "1.33.0"
 description = "DuDuClaw desktop shell (Tauri 2) — wraps the gateway + dashboard in a native window"
 edition = "2021"
 license = "Apache-2.0"
-authors = ["DuDuClaw Contributors"]
+authors = ["Dudu Technology Ltd."]
 
 # Detached from the Rust workspace on purpose (see root Cargo.toml `exclude`):
 # the desktop shell carries heavy GUI deps and its own lockfile.

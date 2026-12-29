@@ -1263,6 +1263,7 @@ duduclaw-gateway/google_identity/owner_test_support.rs::new#1|non-security|State
 duduclaw-gateway/google_identity/owner_test_support.rs::post#1|non-security|HTTP response status inspection; no process launch|1817e1d40be58d64|transport:status=1
 duduclaw-gateway/google_identity/write_scope_guard.rs::isolate_personal#1|non-security|Rust task/thread scheduling; no model or OS process terminal|0617cf85ba7906f2|transport:spawn=1
 duduclaw-gateway/google_identity/write_scope_test_support.rs::new#1|non-security|Rust task/thread scheduling; no model or OS process terminal|c62008a68b7fb3e0|publication:bind=1,transport:spawn=1
+duduclaw-gateway/google_onboarding/routes.rs::router#1|non-security|Axum HTTP router registration; no outbound HTTP or process terminal|4948adfbd96dc62b|transport:post=8
 duduclaw-gateway/google_personal/access.rs::resolve_with_authority#1|non-security|Rust task/thread scheduling; no model or OS process terminal|411ae172e526f6c8|transport:spawn=1
 duduclaw-gateway/google_personal/grants.rs::acquire#1|non-security|State/file publication; no model or process terminal|048b6f41fc681267|publication:create=1,publication:truncate=1,publication:write=1
 duduclaw-gateway/google_personal/grants.rs::begin_revoke_unix#1|non-security|State/file publication; no model or process terminal|976f44057fade056|publication:create_new=1,publication:write=1,publication:write_all=1
@@ -1278,8 +1279,8 @@ duduclaw-gateway/googlechat.rs::cleanup_placeholder#1|non-security|HTTP response
 duduclaw-gateway/googlechat.rs::delete_placeholder#1|non-security|HTTP response status inspection; no process launch|e1170ee0e80ce126|transport:status=3
 duduclaw-gateway/googlechat.rs::notify_queue_full#1|non-security|Rust task/thread scheduling; no model or OS process terminal|9e2f1d6bcb86cd52|transport:spawn=1
 duduclaw-gateway/googlechat.rs::remind_approval_card_as#1|non-security|HTTP response status inspection; no process launch|b73b9327b63f3099|transport:status=1
-duduclaw-gateway/googlechat.rs::replace_approval_card_as#1|non-security|HTTP response status inspection; no process launch|9e727a8617eb3fbf|transport:status=1
-duduclaw-gateway/googlechat.rs::update_message#1|non-security|HTTP response status inspection; no process launch|94a69bda6dc3950e|transport:status=2
+duduclaw-gateway/googlechat.rs::replace_approval_card_as#1|non-security|HTTP response status inspection; no process launch|5857c0711e470496|transport:status=1
+duduclaw-gateway/googlechat.rs::update_message#1|non-security|HTTP response status inspection; no process launch|5a91c81b124f6bd1|transport:status=2
 duduclaw-gateway/googlechat/quote.rs::fetch#1|non-security|HTTP response status inspection; no process launch|fb9ec73ca42423c6|transport:status=1
 duduclaw-gateway/googlechat_agents.rs::probe#1|non-security|State/file publication; no model or process terminal|88a0fb004b82df91|publication:write=1
 duduclaw-gateway/googlechat_agents.rs::spawn_boot_probes#1|non-security|Rust task/thread scheduling; no model or OS process terminal|8c3d4a105df0e435|transport:spawn=1

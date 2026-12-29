@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { memberGoogleSignin, type MemberGoogleSigninStatus } from '@/lib/google-signin';
+import { isTauriDesktop, openExternalUrl } from '@/lib/external-link';
 import { settingsRefusal } from '@/lib/settings-refusal';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, useErrorMessage } from '@/components/mds';
 
@@ -10,6 +11,7 @@ export function GoogleSigninCard() {
   const errorText = useErrorMessage();
   const [status, setStatus] = useState<MemberGoogleSigninStatus | null>(null);
   const [error, setError] = useState('');
+  const [manualAuthUrl, setManualAuthUrl] = useState<string | null>(null);
   const [dialog, setDialog] = useState<'link' | 'unlink' | null>(null);
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -50,7 +52,13 @@ export function GoogleSigninCard() {
           setError(t('invalidUrl')); return;
         }
         setDialog(null);
-        window.location.assign(url.href);
+        setManualAuthUrl(null);
+        if (isTauriDesktop()) {
+          const opened = await openExternalUrl(url.href, { allowedOrigins: ['https://accounts.google.com'] });
+          if (opened.blocked) setManualAuthUrl(opened.url);
+        } else {
+          window.location.assign(url.href);
+        }
       } else {
         await memberGoogleSignin.unlink(currentPassword);
         setDialog(null);
@@ -77,6 +85,7 @@ export function GoogleSigninCard() {
         <p className="text-sm text-muted-foreground">{t('linkNote')}</p>
       </>)}
       {error && !dialog && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {manualAuthUrl && <div role="status" data-testid="google-signin-external-fallback" className="space-y-1.5 rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs"><p className="font-medium text-foreground">{intl.formatMessage({ id: 'google.onboarding.popupBlocked.title' })}</p><a href={manualAuthUrl} target="_blank" rel="noopener noreferrer" className="inline-block font-medium text-brand underline">{intl.formatMessage({ id: 'google.onboarding.popupBlocked.openLink' })}</a></div>}
       <Dialog open={dialog !== null} onOpenChange={open => { if (!open && !lock.current) { setDialog(null); setPassword(''); } }}>
         <DialogContent>
           <form onSubmit={event => { event.preventDefault(); void attempt(); }} className="space-y-4">

@@ -38,7 +38,7 @@ DATABASE_DSN      → (未設定)
 ```
 DUDUCLAW_DELEGATION_SENDER=duduclaw-eng-memory
 DUDUCLAW_DELEGATION_DEPTH=0
-DUDUCLAW_HOME=/Users/lizhixu/.duduclaw
+DUDUCLAW_HOME=~/.duduclaw
 DUDUCLAW_DELEGATION_ORIGIN=cron
 ```
 

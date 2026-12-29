@@ -4397,9 +4397,9 @@ unchanged. The builder name was inventoried; its historical IP is not a current
 reachability assertion.
 
 ```sh
-GS=/Users/lizhixu/Project/commercial-wt-v180-linux/scripts/v180-gcp-builder/gssh.sh
+GS=<workspace>/commercial-wt-v180-linux/scripts/v180-gcp-builder/gssh.sh
 rsync -az -e "$GS" --exclude target/ --exclude node_modules/ --exclude .git --exclude artifacts/ --exclude web/dist/ \
-  /Users/lizhixu/Project/DuDuClaw-wt-iso-i1/ duduclaw-v180-builder-4:wt/iso-i1-r3/
+  <workspace>/DuDuClaw-wt-iso-i1/ duduclaw-v180-builder-4:wt/iso-i1-r3/
 "$GS" duduclaw-v180-builder-4 'cd ~/wt/iso-i1-r3 && . ~/.cargo/env && CARGO_BUILD_JOBS=12 CARGO_INCREMENTAL=0 cargo check -p duduclaw-gateway -p duduclaw-cli --tests'
 ```
 
@@ -4936,12 +4936,12 @@ DUDUCLAW_ISO_DISPOSABLE=1 cargo test -p duduclaw-spawnd --lib \
 ```
 
 For prebuilt executables, use the supplied `accept/build.sh`/push convention and
-place `exes.txt` at `/home/lizhixu/wt/iso-accept/exes.txt`. On the VM, with
+place `exes.txt` at `~/wt/iso-accept/exes.txt`. On the VM, with
 `ISO_EGRESS_ECHO_ADDR` and the fixture variables above exported, the supplied
 `runall.sh` can select exactly these existing four tests:
 
 ```sh
-bash runall.sh /home/lizhixu/wt/iso-accept/i1-r4 \
+bash runall.sh ~/wt/iso-accept/i1-r4 \
   '^installed::(root_acceptance::iso_root_e2e_installed_publication_(signed_policy_and_gateway_consumer|live_install_evidence|actual_run_mcp_receipt)|account_root_acceptance::iso_root_e2e_installed_account_real_denials)$'
 ```
 

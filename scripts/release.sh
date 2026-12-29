@@ -562,11 +562,14 @@ else
     PRO_NOTICE_TOKEN="${DUDUCLAW_CONTROL_ADMIN_TOKEN:-}"
     if [[ "${DUDUCLAW_DISTRIBUTOR_NOTICE:-fetch}" == "fetch" && -z "$PRO_NOTICE_TOKEN" ]] && \
         command -v gcloud >/dev/null 2>&1; then
-        PRO_NOTICE_TOKEN="$(gcloud secrets versions access latest --secret=duduclaw-admin-token \
-            --project "${DUDUCLAW_GCP_PROJECT:-louis-460302}" 2>/dev/null || true)"
+        PRO_NOTICE_PROJECT="${DUDUCLAW_GCP_PROJECT:-$(gcloud config get-value project 2>/dev/null || true)}"
+        if [[ -n "$PRO_NOTICE_PROJECT" && "$PRO_NOTICE_PROJECT" != "(unset)" ]]; then
+            PRO_NOTICE_TOKEN="$(gcloud secrets versions access latest --secret=duduclaw-admin-token \
+                --project "$PRO_NOTICE_PROJECT" 2>/dev/null || true)"
+        fi
     fi
     if [[ "${DUDUCLAW_DISTRIBUTOR_NOTICE:-fetch}" == "fetch" && -z "$PRO_NOTICE_TOKEN" ]]; then
-        PRO_MISSING+=("the distributor-notice token (DUDUCLAW_CONTROL_ADMIN_TOKEN, read access to Secret Manager duduclaw-admin-token, or DUDUCLAW_DISTRIBUTOR_NOTICE=skip)")
+        PRO_MISSING+=("the distributor-notice token (DUDUCLAW_CONTROL_ADMIN_TOKEN, DUDUCLAW_GCP_PROJECT / active gcloud project with Secret Manager duduclaw-admin-token access, or DUDUCLAW_DISTRIBUTOR_NOTICE=skip)")
     fi
     # The release commits the re-resolved enterprise Cargo.lock in the private
     # checkout (see the gate at the end), so that checkout must sit on a
