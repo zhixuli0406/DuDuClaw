@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reduce MCP tool dispatch stack usage on debug worker threads.
+
 ### Security
 
 - RM-255 rechecks the caller's original session when changing passwords and invalidates older Google sign-in and computer-use viewer credentials after role changes.
