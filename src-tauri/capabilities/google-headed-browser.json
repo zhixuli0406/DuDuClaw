@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "google-headed-browser",
+  "description": "Least-privilege capability granting the 4 RM-247 headed OAuth browser commands strictly to the main window (never mascot). Covers both local bundled and remote gateway dashboard origins.",
+  "local": true,
+  "windows": [
+    "main"
+  ],
+  "remote": {
+    "urls": [
+      "http://localhost:*",
+      "http://127.0.0.1:*",
+      "http://*:*",
+      "https://*:*"
+    ]
+  },
+  "permissions": [
+    "allow-google-headed-browser-probe",
+    "allow-google-headed-browser-launch",
+    "allow-google-headed-browser-cdp-endpoint",
+    "allow-google-headed-browser-cleanup"
+  ]
+}

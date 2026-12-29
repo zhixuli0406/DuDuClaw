@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-google-headed-browser-probe"
+description = "Enables the google_headed_browser_probe command without any pre-configured scope."
+commands.allow = ["google_headed_browser_probe"]
+
+[[permission]]
+identifier = "deny-google-headed-browser-probe"
+description = "Denies the google_headed_browser_probe command without any pre-configured scope."
+commands.deny = ["google_headed_browser_probe"]

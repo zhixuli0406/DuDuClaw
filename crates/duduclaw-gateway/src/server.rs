@@ -3740,6 +3740,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     app = app.merge(crate::google_identity::execute::router(Arc::new(
         crate::google_identity::execute::ExecuteState::new(home_dir.clone(), Some(knowledge_users)),
     )));
+    // ── RM-247 WP1: Google onboarding state machine, Zero-Exposure client JSON
+    //    import, and Personal multi-account REST JSON endpoints (Admin JWT).
+    app = app.merge(crate::google_onboarding::routes::router(state.clone()));
     // ── Device operations for the `os_*` MCP tools (internal) ─────
     // The mcp-server process reaches duduclaw-sysd only through this route
     // (sysd may answer only the gateway's main process). Same loopback +
@@ -5933,6 +5936,71 @@ fn authorize_causal_admin(
         return Err((
             axum::http::StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "admin role required" })),
+        )
+            .into_response());
+    }
+    Ok(ctx)
+}
+
+/// Admin HTTP gate for `/api/google/onboarding/*` REST JSON endpoints.
+/// Enforces Origin allowlist, Bearer JWT, completed password change, Admin role,
+/// and refuses member API keys (fail closed).
+pub(crate) fn authorize_google_onboarding_admin(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<UserContext, axum::response::Response> {
+    if !origin_is_allowed(headers) {
+        return Err((
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": { "code": "origin_not_allowed", "message": "來源網址不在允許清單中。" }
+            })),
+        )
+            .into_response());
+    }
+    let unauthorized = || {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": { "code": "unauthorized", "message": "請重新登入後再操作。" }
+            })),
+        )
+            .into_response()
+    };
+    let token = extract_bearer_token(headers).ok_or_else(unauthorized)?;
+    let ctx = authenticate_jwt(state, token).map_err(|_| unauthorized())?;
+    if ctx.must_change_password {
+        return Err((
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": crate::handlers::MUST_CHANGE_PASSWORD_ERROR_CODE,
+                    "message": "請先變更密碼後再設定 Google 連線。"
+                }
+            })),
+        )
+            .into_response());
+    }
+    if ctx.member_key_id.is_some() {
+        return Err((
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": { "code": "dashboard_session_required", "message": "請從控制台登入後再設定 Google 連線，不可使用 API 金鑰。" }
+            })),
+        )
+            .into_response());
+    }
+    if !ctx.is_admin() {
+        return Err((
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": { "code": "admin_required", "message": "請以管理員帳號登入後再設定 Google 連線。" }
+            })),
         )
             .into_response());
     }
@@ -18146,19 +18214,41 @@ async fn handle_mcp_oauth_callback(
     State(state): State<Arc<AppState>>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> axum::response::Response {
-    let user_db = Arc::clone(&state.user_db);
-    let result = crate::mcp_oauth::complete_callback_query(
-        state.handler.home_dir(),
-        state.handler.mcp_oauth_pending(),
-        query.as_deref().unwrap_or(""),
-        move |actor| {
-            user_db
-                .live_user_context(actor)
-                .is_ok_and(|ctx| ctx.is_some_and(|ctx| ctx.is_admin()))
-                || (actor == "system" && !has_users(&user_db))
-        },
-    )
-    .await;
+    let raw_query = query.as_deref().unwrap_or("");
+    let user_db_personal = Arc::clone(&state.user_db);
+    let result = if let Some(personal_result) =
+        crate::google_onboarding::personal_accounts::try_complete_callback(
+            state.handler.home_dir(),
+            raw_query,
+            move |actor| {
+                user_db_personal
+                    .live_user_context(actor)
+                    .is_ok_and(|ctx| ctx.is_some_and(|ctx| ctx.is_admin()))
+                    || (actor == "system" && !has_users(&user_db_personal))
+            },
+        )
+        .await
+    {
+        personal_result
+    } else {
+        let user_db = Arc::clone(&state.user_db);
+        let outcome = crate::mcp_oauth::complete_callback_query(
+            state.handler.home_dir(),
+            state.handler.mcp_oauth_pending(),
+            raw_query,
+            move |actor| {
+                user_db
+                    .live_user_context(actor)
+                    .is_ok_and(|ctx| ctx.is_some_and(|ctx| ctx.is_admin()))
+                    || (actor == "system" && !has_users(&user_db))
+            },
+        )
+        .await;
+        if matches!(outcome.as_deref(), Ok("google")) {
+            crate::google_onboarding::state::mark_connected_if_waiting(state.handler.home_dir());
+        }
+        outcome
+    };
     if matches!(result.as_deref(), Ok("github")) {
         match crate::github_workspace::enable_integration(state.handler.home_dir()) {
             Ok(true) => info!("enabled [integrations] github in config.toml"),

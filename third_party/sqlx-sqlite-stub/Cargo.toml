@@ -2,6 +2,7 @@
 name = "sqlx-sqlite"
 version = "0.8.6"
 edition = "2021"
+license = "Apache-2.0"
 publish = false
 description = "Local stub replacing sqlx-sqlite (CVE-2026-119375 / RUSTSEC-2026-0459); see src/lib.rs"
 

@@ -21,7 +21,7 @@ FROM ghcr.io/zhixuli0406/duduclaw:latest
 COPY --chown=duduclaw:duduclaw home-seed/ /home/duduclaw/.duduclaw/
 EOF
 gcloud run deploy duduclaw-demo \
-  --source . --region asia-east1 --project louis-460302 \
+  --source . --region asia-east1 --project <your-gcp-project-id> \
   --port 18889 --memory 1Gi --max-instances 1 --min-instances 0 \
   --set-env-vars DUDUCLAW_BIND=0.0.0.0 \
   --set-secrets ANTHROPIC_API_KEY=duduclaw-demo-anthropic:latest \

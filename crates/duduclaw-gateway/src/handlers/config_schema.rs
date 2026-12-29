@@ -241,6 +241,8 @@ pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
     ("mail", "outbound_ttl_secs", UInt),
     ("webchat", "public_widget", Bool),
     ("webchat", "widget_key", Str),
+    ("webchat", "max_total_connections", UInt),
+    ("webchat", "max_connections_per_user", UInt),
     ("files", "allowed_roots", StrArray),
     ("night", "llm_enabled", Bool),
     ("tick", "enabled", Bool),
@@ -371,6 +373,8 @@ pub(crate) fn check_config_types_with_stored(
         ("cron", "interactive_cron_concurrency", 0, 64),
         ("cron", "max_defer_secs", 30, 3600),
         ("cron", "interactive_cooldown_secs", 0, 60),
+        ("webchat", "max_total_connections", 10, 10000),
+        ("webchat", "max_connections_per_user", 1, 50),
     ] {
         if unchanged_legacy_limit(section, key) { continue; }
         if let Some(value) = table.get(section).and_then(|v| v.get(key)) {
@@ -590,6 +594,19 @@ mod tests {
         ] {
             assert!(check(bad).is_err(), "expected schema refusal for: {bad}");
         }
+    }
+
+    #[test]
+    fn webchat_connection_limit_schema_checks_types_and_bounds() {
+        check("[webchat]\nmax_total_connections = 100\nmax_connections_per_user = 5\n").unwrap();
+        check("[webchat]\nmax_total_connections = 10\nmax_connections_per_user = 1\n").unwrap();
+        check("[webchat]\nmax_total_connections = 10000\nmax_connections_per_user = 50\n").unwrap();
+        assert!(check("[webchat]\nmax_total_connections = 9\n").is_err());
+        assert!(check("[webchat]\nmax_total_connections = 10001\n").is_err());
+        assert!(check("[webchat]\nmax_total_connections = \"100\"\n").is_err());
+        assert!(check("[webchat]\nmax_connections_per_user = 0\n").is_err());
+        assert!(check("[webchat]\nmax_connections_per_user = 51\n").is_err());
+        assert!(check("[webchat]\nmax_connections_per_user = \"5\"\n").is_err());
     }
 
 }

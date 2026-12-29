@@ -1,20 +1,21 @@
 ---
-title: "Apache 2.0 開源核心，為什麼還要付 NT$1,490？"
+title: "Apache 2.0 開源核心，為什麼企業仍會選擇商用授權？"
 slug: why-pay-for-apache-2
 date: 2026-06-05
-author: zhixuli
-tags: [pricing, business-model, open-source, apache-2]
+author: Dudu Technology Ltd.
+tags: [licensing, business-model, open-source, apache-2]
 description: >
-  DuDuClaw 的程式碼 100% Apache 2.0 開源。你可以下載、修改、商業使用，
-  完全不必付錢。那 Self-Host Pro 訂閱在賣什麼？這篇文章把帳算給你看。
+  DuDuClaw 的核心程式碼 100% Apache 2.0 開源。你可以下載、修改、商業使用，
+  完全不必付費。那企業商用授權的價值在哪裡？這篇文章把帳算給你看。
 ---
 
-# Apache 2.0 開源核心，為什麼還要付 NT$1,490？
+# Apache 2.0 開源核心，為什麼企業仍會選擇商用授權？
 
 > 經常被問的問題：「我看到你們的程式碼是 Apache 2.0，我自己 clone 不就好了？
-> 那 Self-Host Pro 一個月 NT$1,490 你到底在賣什麼？」
+> 那商用授權到底在提供什麼價值？」
 >
-> 直接回答：我賣的是**你的時間**，外加你自己扛不太動的四件事。
+> 直接回答：商用授權買的是**你的時間與落地保障**，外加多數團隊自己扛不太動的四件事。
+> 商用授權、企業導入、培訓與支援由授權總經銷 [未來企業股份有限公司](https://www.futurecorp.tw/) 提供，原廠不直接販售。
 
 ---
 
@@ -33,9 +34,9 @@ description: >
    **8 小時內**的補丁，包含像 RFC-23 redaction、prompt injection 規則更新等
    風險邊界的修補。
 
-4. **私人 Discord support 頻道**
-   你發 issue，我看見；你 LINE OA 問問題，我看見。不是 8x5、不是 24x7，
-   但「有一個人會接電話」這件事本身，就值 NT$1,490。
+4. **企業導入、教育訓練與支援窗口**
+   當系統在正式環境運作、需要企業導入規劃、團隊培訓與技術支援時，
+   由授權總經銷提供完整導入與支援服務，讓團隊不必獨自承擔維運風險。
 
 如果上面四件事你不需要——**真的，不要付錢**。Apache 2.0 拿去用就好。
 
@@ -73,24 +74,17 @@ description: >
 而且這只是「建起來」的成本。**後續每個月** Anthropic / Claude CLI 改版你都要追，
 每出一個安全補丁你都要評估，每個產業客戶你都要重新調 SOUL.md。
 
-### 方案 B：付 Self-Host Pro 訂閱
+### 方案 B：透過授權總經銷採購商用授權
 
-NT$1,490 × 12 = **NT$17,880 / 年**。
+與自行從頭打造並長期追蹤上游改版的工程投入（動輒 15-18 週以上）相比，透過授權總經銷 [未來企業股份有限公司](https://www.futurecorp.tw/) 取得商用授權，可獲得：
 
-換到的東西：
+- 開源版裡所有核心功能，全部保留
+- 加上付費產業模板與團隊劇本（由商用授權解鎖）
+- 加上商業環境實戰調校參數與企業級治理功能
+- 加上優先安全補丁
+- 加上授權總經銷提供的企業導入、培訓與技術支援服務
 
-- 開源版裡所有東西，都還在
-- 加上 `commercial/templates-premium/`（5 套產業模板）
-- 加上 `commercial/evolution-params/`（調好的 GVU 閾值 + MetaCognition 參數）
-- 加上 `commercial/dashboard-enterprise/`（audit log 匯出、ROI 報表）
-- 加上 8 小時內的安全補丁
-- 加上一個我可以親自接的 Discord 頻道
-
-**用上面實際估計的成本比較：NT$17,880 vs NT$900,000+。**
-
-> 補一句話：Self-Host Pro 跟 Cloud 不一樣。Cloud（Studio NT$2,990/月、
-> Business NT$8,900/月）是「我幫你跑基礎設施」；Self-Host Pro 是
-> 「你自己跑，但我繼續幫你維護產品和補丁」。資料 100% 不離開你的網路。
+> 補一句話：自架商用方案讓你的業務資料 100% 留在你自己的基礎設施與網路內，同時持續獲得產品更新、安全補丁與專業導入支援。實際方案規格與報價請洽授權總經銷 [未來企業股份有限公司](https://www.futurecorp.tw/)。
 
 ---
 
@@ -153,7 +147,7 @@ Anti-tamper 防得了沒誠意的人，防不了想 crack 的人。
 - **5-50 人台灣中小企業**：你需要的不是「另一個工具」，是「能解決問題的人」。
 - **律師事務所 / 會計師事務所 / 製造業**：合規敏感，自架是硬需求，
   但你又不想花一年自己搞 audit 匯出 + redaction pipeline。
-- **想知道「東西壞了有人接電話」的所有人**：說真的，這就值 NT$1,490 了。
+- **想知道「系統上線後有專業團隊支援」的企業**：導入與維運保障能大幅降低內部試錯成本。
 
 ---
 
@@ -182,20 +176,17 @@ Anti-tamper 防得了沒誠意的人，防不了想 crack 的人。
    duduclaw onboard
    duduclaw start
    ```
-2. 跑得順了再評估要不要訂閱。
-3. 想訂閱請來 [duduclaw.dudustudio.monster](https://duduclaw.dudustudio.monster)，
-   或直接 LINE OA [@duduclaw](https://line.me/R/ti/p/@duduclaw)。
+2. 跑得順了再評估是否需要商用授權與企業導入服務。
+3. 商用授權、企業導入、培訓與報價請聯繫授權總經銷 [未來企業股份有限公司](https://www.futurecorp.tw/)（原廠不直接販售）。
 
-問題、批評、想罵我都可以寄到 info@dudustudio.monster。
+開源技術問題歡迎於 GitHub Issues 提出，一般聯絡請寄到 info@dudustudio.monster。
 
-—— zhixuli
-2026-06-05 於台北
+—— Dudu Technology Ltd.
 
 ---
 
 **相關連結**
 
 - 開源 repo：[github.com/zhixuli0406/DuDuClaw](https://github.com/zhixuli0406/DuDuClaw)
-- 完整定價：[duduclaw.dudustudio.monster#pricing](https://duduclaw.dudustudio.monster#pricing)
-- 商業模式背後的思考：[Solo-Founder Business Plan v2.0](https://github.com/zhixuli0406/DuDuClaw/blob/main/commercial/docs/business/business-plan.md)（僅內部，公開版本 2026 Q3）
-- PayUni 整合筆記：[PayUni reverse-engineered](https://github.com/zhixuli0406/DuDuClaw/blob/main/commercial/docs/business/payuni-integration-notes.md)（同上）
+- 授權說明：[LICENSING.md](../../LICENSING.md)
+- 授權總經銷：[未來企業股份有限公司](https://www.futurecorp.tw/)

@@ -103,7 +103,7 @@ Dual-process router skips the LLM call entirely when input resembles past dialog
 📱 Multi-channel native, not bolted-on
 LINE / Telegram / Discord built into the core. Per-channel agent routing. Discord uses real op-6 RESUME (not fresh IDENTIFY on every reconnect). Token routing cascades through the reports_to hierarchy so sub-agents can use parent's bot tokens.
 
-The Apache 2.0 core gets you everything above. The NT$1,490/month commercial subscription pays for industry-tuned SOUL.md templates, Evolution best parameters, Dashboard Enterprise (audit + ROI exports), and a private Discord with the founder.
+The Apache 2.0 core gets you everything above. Commercial licensing, enterprise deployment, industry-tuned SOUL.md templates, and priority support are available through our authorized distributor (Future Corp., https://www.futurecorp.tw/).
 
 Built on:
 • Rust (12 workspace crates) + Python bridge via PyO3
