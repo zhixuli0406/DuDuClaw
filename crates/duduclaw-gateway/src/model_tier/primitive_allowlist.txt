@@ -1372,7 +1372,7 @@ duduclaw-updated/linux/service.rs::start_worker#1|process|Process launch/wait ca
 duduclaw-updated/linux/trust_init.rs::install_slot_a#1|process|Installs the updater in slot A by staged rename and checks the slot receipt|7d1737ee2135b13d|publication:create=1,publication:rename=1
 duduclaw-updated/state.rs::admit#1|process|Process launch/wait candidate; retained for sink review|b399e3fa084343e9|transport:status=1
 duduclaw-gateway/autopilot_webhook/transport.rs::connect_pinned#1|non-model-egress|Absolute DNS set must equal registration before connecting only to pinned numerical peer|84c4486a2dc55a57|egress:connect=1,egress:lookup_host=1
-duduclaw-gateway/autopilot_webhook/transport.rs::handshake#1|non-model-egress|TLS authenticates original name and registration trust on pinned socket before private leaf check|1573b4bba7fc3efb|egress:connect=1,transport:request=1
+duduclaw-gateway/autopilot_webhook/transport.rs::handshake#1|non-model-egress|TLS authenticates original name and registration trust on pinned socket before private leaf check|70082fe3c89c2e45|egress:connect=1,transport:request=1
 duduclaw-gateway/autopilot_webhook/transport.rs::request#1|non-model-egress|Fixed HTTPS POST request built only from approved path and projected JSON|e693074391f7cd50|transport:post=1
 duduclaw-gateway/autopilot_webhook/transport.rs::enqueue#1|non-model-egress|One HTTP enqueue inside rule and account fences before network polling without retry|ac7d7bd56060ab1a|egress:send_request=1,transport:status=3
 duduclaw-gateway/session/scheduled_delivery.rs::send_googlechat_reminder#1|model-transport|Exact routed reminder send with source proof, current pending occurrence, delivery ticket and live transport check|931fa82dceafe314|transport:send=1
