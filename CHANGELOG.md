@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reduce MCP tool dispatch stack usage on debug worker threads.
+- Recognize the v1.90 account database during migration without importing login sessions.
+
+### Security
+
+- RM-255 rechecks the caller's original session when changing passwords and invalidates older Google sign-in and computer-use viewer credentials after role changes.
+- Dashboard refreshes follow the access token expiry and preserve the latest session across tabs. Chrome and Stream Deck keep refreshed credentials bound to the gateway and account that requested them.
+- Session revocation updates both remembered and API session records. Refresh and logout report storage failures as retryable service errors.
+
 ## [1.89.1] - 2026-12-28
 
 ### Fixed

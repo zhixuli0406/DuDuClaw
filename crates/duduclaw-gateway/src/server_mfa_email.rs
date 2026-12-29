@@ -90,13 +90,39 @@ pub(super) async fn verify(State(state):State<Arc<AppState>>,ConnectInfo(addr):C
     let personal=state.handler.resolve_edition_profile().await.is_personal();
     if crate::mfa::enforced(&state.home_dir,personal).is_err() {return denied();}
     let work=state.clone();
+    let ip_str = crate::server::login_throttle_ip(addr.ip()).to_string();
     let result=tokio::task::spawn_blocking(move ||->Result<serde_json::Value,String> {
         let now=chrono::Utc::now().timestamp();
         if enrollment {work.user_db.mfa_http_enrollment(&token,body.password.as_deref(),now)?;}
-        work.user_db.mfa_email_verify_and_issue(&token,body.code.as_deref().unwrap_or(""),enrollment,now,|user,access,codes| {
-            let (access_token,refresh_token)=work.jwt_config.issue_session_tokens(user,access)?;
-            Ok(serde_json::json!({"access_token":access_token,"refresh_token":refresh_token,"user":user,"recovery_codes":codes}))
-        })
+        let policy = crate::auth_config::load_from_home(&work.home_dir);
+        let (tokens, codes) = work.user_db.mfa_email_verify_and_issue_api(
+            &token,
+            body.code.as_deref().unwrap_or(""),
+            enrollment,
+            now,
+            duduclaw_auth::api_refresh::ApiSessionMeta {
+                label: "Email MFA",
+                ip: Some(&ip_str),
+                now,
+            },
+            &policy,
+            |user, access, sid| {
+                crate::auth_config::issue_access_with_policy(
+                    &work.jwt_config,
+                    &policy,
+                    user,
+                    access,
+                    sid,
+                    now,
+                    None,
+                )
+            },
+        )?;
+        let claims = work.jwt_config.verify_access_token(&tokens.access_token)?;
+        let user = work.user_db.get_user(&claims.sub)?.ok_or("account not found")?;
+        let mut payload = crate::auth_config::session_payload(&tokens, &user);
+        payload["recovery_codes"] = serde_json::json!(codes);
+        Ok(payload)
     }).await;
     match result {
         Ok(Ok(value))=> {

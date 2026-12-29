@@ -58,7 +58,7 @@ async fn json_body(response: axum::response::Response) -> Value {
 }
 
 async fn login_from(state: &Arc<AppState>, peer: SocketAddr) -> Value {
-    let response = handle_login(State(state.clone()), ConnectInfo(peer),
+    let response = handle_login(State(state.clone()), ConnectInfo(peer), axum::http::HeaderMap::new(),
         Json(LoginRequest { email: OWNER.into(), password: PASSWORD.into() })).await.into_response();
     assert_eq!(response.status(), StatusCode::OK);
     json_body(response).await
@@ -261,7 +261,7 @@ fn reasons(home: &std::path::Path) -> Vec<String> {
 
 async fn admin_ctx(state: &Arc<AppState>, id: &str) -> UserContext {
     let user = state.user_db.get_user(id).unwrap().unwrap();
-    authenticate_jwt(state, &state.jwt_config.issue_access_token(&user, &[]).unwrap()).unwrap()
+    authenticate_jwt(state, &crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &user, &[])).unwrap()
 }
 
 #[tokio::test]

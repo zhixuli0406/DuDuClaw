@@ -50,6 +50,7 @@ pub mod isolation;
 pub use isolation::{IsolationAuthoritySnapshot, read_isolation_authority, read_isolation_authority_in};
 
 pub mod remembered_sessions;
+pub mod api_refresh;
 
 pub mod status_tokens;
 pub mod member_keys;

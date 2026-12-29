@@ -41,7 +41,7 @@ impl MethodHandler {
                 Ok(lease) => Some(lease), Err(_) => return signin_error("signin_storage_unavailable"),
             }
         } else { None };
-        let binding = SessionBinding { user_id: ctx.user_id.clone(), session_id: session, epoch: ctx.credential_epoch };
+        let binding = SessionBinding { user_id: ctx.user_id.clone(), session_id: session, epoch: ctx.credential_epoch, issued_at: crate::google_personal::dashboard_iat() };
         let home = self.home_dir.clone();
         let method = method.to_owned();
         let cache = self.live_ctx_cache.clone();

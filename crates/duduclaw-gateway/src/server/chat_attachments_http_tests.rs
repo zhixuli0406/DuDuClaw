@@ -12,7 +12,7 @@ async fn chat_attachment_http_requires_header_jwt_and_rejects_query_tokens() {
         "attachment-admin@example.invalid", "Admin", "isolated-test-password", duduclaw_auth::UserRole::Admin,
     ).unwrap();
     let jwt_config = Arc::new(JwtConfig::new(b"attachment-http-test-secret-32-bytes!!"));
-    let token = jwt_config.issue_access_token(&user, &[]).unwrap();
+    let token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &user, &[]);
     let handler = MethodHandler::new(home.clone()).await;
     handler.set_user_db(user_db.clone(), jwt_config.clone()).await;
     #[cfg(unix)]
@@ -116,7 +116,7 @@ async fn files_download_and_inline_preview_bind_snapshot_and_enforce_caps() {
         let user_db = Arc::new(UserDb::new(&home.join("users.db")).unwrap());
         let user = user_db.create_user("files@test.invalid", "Reader", "isolated-test-password", duduclaw_auth::UserRole::Admin).unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"files-http-test-secret-32-bytes!!"));
-        let token = jwt_config.issue_access_token(&user, &[]).unwrap();
+        let token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &user, &[]);
         let handler = MethodHandler::new(home.clone()).await;
         handler.set_user_db(user_db.clone(), jwt_config.clone()).await;
         let path = crate::media::save_webchat_attachment_in_base(&home.join("agents/sales"), b"image bytes", "image.png").await.unwrap();

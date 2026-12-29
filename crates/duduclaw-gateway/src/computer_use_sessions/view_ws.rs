@@ -355,13 +355,38 @@ mod mfa_tests {
         let claims=jwt.verify_access_token(&token).unwrap();
         let ticket=ViewTicket {agent_id:"alice".into(),session_id:"cu-1".into(),
             ctx:duduclaw_auth::UserContext::from_claims(&claims,false).unwrap(),
-            expires:Instant::now()+Duration::from_secs(30),access_expires:Some(claims.exp),dashboard_session:Some(session.clone())};
+            expires:Instant::now()+Duration::from_secs(30),access_expires:Some(claims.exp),dashboard_session:Some(session.clone()),dashboard_issued_at:Some(claims.iat)};
         assert!(ticket.credential_valid(home.path()));
         db.remember_revoke(&user.id,Some(&session)).unwrap();
         assert!(!ticket.credential_valid(home.path()));
-        let mut legacy=ticket.clone();legacy.dashboard_session=None;
-        assert!(legacy.credential_valid(home.path()));
         assert!(!ticket.credential_valid(&home.path().join("missing")));
+    }
+    #[test]
+    fn legacy_view_ticket_is_rejected_at_same_second_role_fence() {
+        let home = tempfile::tempdir().unwrap();
+        let db = duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
+        let user = db.create_user("legacy-viewer@example.test", "Viewer", "password-test",
+            duduclaw_auth::UserRole::Admin).unwrap();
+        let jwt = duduclaw_auth::JwtConfig::new(b"legacy-viewer-long-enough-test-secret");
+        let claims = jwt.verify_access_token(&jwt.issue_access_token(&user, &[]).unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+        conn.execute("UPDATE auth_meta SET value = ?1 WHERE key = 'api_refresh_cutover_at'",
+            [claims.iat + 10]).unwrap();
+        let mut ticket = ViewTicket {
+            agent_id: "alice".into(),
+            session_id: "cu-1".into(),
+            ctx: duduclaw_auth::UserContext::from_claims(&claims, false).unwrap(),
+            expires: Instant::now() + Duration::from_secs(30),
+            access_expires: Some(claims.exp),
+            dashboard_session: None,
+            dashboard_issued_at: Some(claims.iat),
+        };
+        assert!(ticket.credential_valid(home.path()));
+        conn.execute("INSERT INTO api_refresh_role_fences(user_id, role_changed_at) VALUES(?1, ?2)",
+            rusqlite::params![user.id, claims.iat]).unwrap();
+        assert!(!ticket.credential_valid(home.path()));
+        ticket.dashboard_issued_at = Some(claims.iat + 1);
+        assert!(ticket.credential_valid(home.path()));
     }
     #[test]
     fn computer_use_mfa_viewer_revalidates_epoch_and_original_jwt_expiry() {
@@ -374,7 +399,7 @@ mod mfa_tests {
         let claims=jwt.verify_access_token(&jwt.issue_access_token(&user,&[]).unwrap()).unwrap();
         let ctx=duduclaw_auth::UserContext::from_claims(&claims,false).unwrap();
         assert_eq!(live_identity(home.path(),&ctx).unwrap().credential_epoch,1);
-        let mut ticket=ViewTicket { agent_id:"alice".into(),session_id:"cu-1".into(),ctx:ctx.clone(),expires:Instant::now()+Duration::from_secs(30),access_expires:Some(1),dashboard_session:None };
+        let mut ticket=ViewTicket { agent_id:"alice".into(),session_id:"cu-1".into(),ctx:ctx.clone(),expires:Instant::now()+Duration::from_secs(30),access_expires:Some(1),dashboard_session:None,dashboard_issued_at:Some(claims.iat) };
         assert!(!ticket.credential_unexpired());
         ticket.access_expires=Some(u64::MAX);
         assert!(ticket.credential_unexpired());

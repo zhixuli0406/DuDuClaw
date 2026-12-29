@@ -164,11 +164,19 @@ async fn socket_expired(state: &AppState, ctx: &UserContext, expires: Option<u64
     socket_validity(state, ctx, expires, legacy, true).await != crate::handlers::live_context::SocketValidity::Valid
 }
 
-/// Only these two short local operations must exclude interleaved socket
-/// gates between their commit and handover. Long-running RPCs stay spawned.
+/// Only these short local operations must exclude interleaved socket gates
+/// between their commit and handover. Long-running RPCs stay spawned.
 pub(super) fn is_session_handover(method: &str) -> bool {
-    matches!(method, "mfa.enroll_confirm" | "mfa.disable" | "mfa.email_confirm" | "mfa.email_remove"
-        | "mfa.passkey_register_finish" | "mfa.passkey_delete")
+    matches!(
+        method,
+        "mfa.enroll_confirm"
+            | "mfa.disable"
+            | "mfa.email_confirm"
+            | "mfa.email_remove"
+            | "mfa.passkey_register_finish"
+            | "mfa.passkey_delete"
+            | "users.change_password"
+    )
 }
 
 pub(super) struct MfaRpcResult {
@@ -180,10 +188,15 @@ pub(super) struct MfaRpcResult {
 pub(super) struct MfaSessionHandover {
     ctx: UserContext,
     session: String,
+    issued_at: u64,
     expires: u64,
 }
 
 impl MfaSessionHandover {
+    pub(super) fn issued_at(&self) -> u64 {
+        self.issued_at
+    }
+
     pub(super) fn apply(self, ctx: &mut UserContext,
         session: &mut Option<(String, String)>, expires: &mut Option<u64>) {
         *session = Some((self.ctx.user_id.clone(), self.session));
@@ -193,8 +206,9 @@ impl MfaSessionHandover {
 }
 
 /// Run the real authorized dispatcher, then attach an explicit handover only
-/// to a successful MFA epoch transition for this caller. The normal send gate
-/// still checks the new context, including any intervening reset/suspension.
+/// to a successful MFA or self-service password epoch transition for this
+/// caller. The normal send gate still checks the new context, including any
+/// intervening reset/suspension.
 pub(super) async fn call_with_handover(
     state: &AppState, method: &str, params: serde_json::Value, ctx: &UserContext,
     conn: crate::power_local::RpcConnInfo,
@@ -209,11 +223,22 @@ pub(super) async fn call_with_handover(
                         && ctx.credential_epoch.checked_add(1) == Some(claims.credential_epoch))
                     .and_then(|claims| {
                         let session = claims.jti.clone()?;
-                        let new_ctx = UserContext::from_claims(&claims, ctx.must_change_password).ok()?;
+                        // P2-I5: clear must_change_password on successful password-change handover.
+                        let next_must_change = if method == "users.change_password" {
+                            false
+                        } else {
+                            ctx.must_change_password
+                        };
+                        let new_ctx = UserContext::from_claims(&claims, next_must_change).ok()?;
                         let new_ctx = crate::machine_employee::without_restricted_access(
                             state.handler.home_dir(), new_ctx,
                         );
-                        Some(MfaSessionHandover { ctx: new_ctx, session, expires: claims.exp })
+                        Some(MfaSessionHandover {
+                            ctx: new_ctx,
+                            session,
+                            issued_at: claims.iat,
+                            expires: claims.exp,
+                        })
                     })
             }
             _ => None,
@@ -228,20 +253,36 @@ fn session(
     verified_epoch: u64,
     recovery_codes: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
+    let now = chrono::Utc::now().timestamp();
+    let policy = crate::auth_config::load_from_home(&state.home_dir);
+    let tokens = state.user_db.api_session_issue_mfa_verified(
+        user_id,
+        verified_epoch,
+        duduclaw_auth::api_refresh::ApiSessionMeta {
+            label: "MFA Login",
+            ip: None,
+            now,
+        },
+        &policy,
+        |user, access, sid| {
+            crate::auth_config::issue_access_with_policy(
+                &state.jwt_config,
+                &policy,
+                user,
+                access,
+                sid,
+                now,
+                None,
+            )
+        },
+    )?;
     let user = state
         .user_db
         .get_user(user_id)?
         .filter(|u| u.status == duduclaw_auth::UserStatus::Active && duduclaw_auth::mfa::credential_epoch_matches(verified_epoch, u.credential_epoch))
-        .ok_or("無法登入此帳號。")?;
-    let bindings = state.user_db.get_user_agents(user_id)?;
-    let access = bindings
-        .iter()
-        .map(|b| (b.agent_name.clone(), b.access_level))
-        .collect::<Vec<_>>();
-    let (access_token, refresh_token) = state.jwt_config.issue_session_tokens(&user, &access)?;
+        .ok_or("account cannot sign in")?;
     state.user_db.update_last_login(user_id)?;
-    let mut body =
-        serde_json::json!({"access_token":access_token,"refresh_token":refresh_token,"user":user});
+    let mut body = crate::auth_config::session_payload(&tokens, &user);
     if let Some(codes) = recovery_codes {
         body["recovery_codes"] = serde_json::json!(codes);
     }
@@ -354,16 +395,40 @@ async fn enroll(
         work.user_db.mfa_require_independent_proof(&body.enrollment_token,now)?;
         let cipher = Cipher(&work.home_dir);
         if confirm {
-            let epoch = work.user_db.get_user(&id)?.ok_or("無法登入此帳號。")?.credential_epoch;
-            let payload = work.user_db.mfa_confirm_and_issue(
+            let epoch = work.user_db.get_user(&id)?.ok_or("account cannot sign in")?.credential_epoch;
+            let policy = crate::auth_config::load_from_home(&work.home_dir);
+            let ip_str = crate::server::login_throttle_ip(addr.ip()).to_string();
+            let (tokens, codes) = work.user_db.mfa_confirm_and_issue_api(
                 &id,
                 Some(&body.enrollment_token),
                 body.code.as_deref().unwrap_or(""),
                 &cipher,
                 now,
-                |user, access, codes| crate::mfa::replacement_session(
-                    &work.jwt_config, user, access, epoch, codes, true,
-                ),
+                duduclaw_auth::api_refresh::ApiSessionMeta {
+                    label: "MFA Enroll",
+                    ip: Some(&ip_str),
+                    now,
+                },
+                &policy,
+                |user, access, sid| {
+                    crate::auth_config::issue_access_with_policy(
+                        &work.jwt_config,
+                        &policy,
+                        user,
+                        access,
+                        sid,
+                        now,
+                        None,
+                    )
+                },
+            )?;
+            let updated_user = work.user_db.get_user(&id)?.ok_or("account cannot sign in")?;
+            let payload = crate::mfa::replacement_session_from_tokens(
+                &tokens,
+                &updated_user,
+                epoch,
+                codes,
+                true,
             )?;
             if work.user_db.update_last_login(&id).is_err() {
                 tracing::warn!("MFA enrollment succeeded but last-login bookkeeping failed");

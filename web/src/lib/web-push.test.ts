@@ -705,15 +705,26 @@ describe('embedded Web Push service worker', () => {
     expect(browser.getRegistration).toHaveBeenCalledTimes(normalLookups);
     expect(useAuthStore.getState().jwt).toBe(jwt);
 
-    browser.fetcher.mockRejectedValueOnce(new Error('Offline at sign out'));
+    const retire = vi.fn(async () => Response.json({ confirmed: true }))
+      .mockRejectedValueOnce(new Error('Offline at sign out'))
+      .mockResolvedValueOnce(Response.json({ confirmed: false }, { status: 401 }));
+    browser.fetcher.mockImplementation(async (path, options) => {
+      if (path === '/team/api/logout') return Response.json({ ok: true });
+      if (path === '/team/api/web-push' && JSON.parse(String(options.body)).action === 'retire') {
+        return retire();
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    });
     await useAuthStore.getState().logout();
+    expect(browser.fetcher).toHaveBeenCalledWith('/team/api/logout', expect.objectContaining({
+      method: 'POST', headers: expect.objectContaining({ Authorization: `Bearer ${jwt}` }),
+    }));
+    expect(retire).toHaveBeenCalledOnce();
     expect(useAuthStore.getState().pushRevocationPending).toBe(true);
     expect(hasPendingPushDeparture()).toBe(true);
 
-    const expired = vi.fn(async () => ({ ok: false, status: 401, json: async () => ({ confirmed: false }) }));
-    browser.fetcher.mockImplementationOnce(expired);
     window.dispatchEvent(new Event('online'));
-    await vi.waitFor(() => expect(expired).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(retire).toHaveBeenCalledTimes(2));
     expect(useAuthStore.getState().pushRevocationPending).toBe(true);
 
     localConfirmed = false;

@@ -106,13 +106,6 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), String> {
          BEGIN
              UPDATE auth_meta SET value=value+1 WHERE key='acl_generation';
          END;
-         CREATE TRIGGER IF NOT EXISTS member_keys_password_epoch
-         AFTER UPDATE OF password_hash ON users
-         WHEN OLD.password_hash != NEW.password_hash AND OLD.credential_epoch=0
-              AND EXISTS(SELECT 1 FROM member_api_keys WHERE user_id=NEW.id)
-         BEGIN
-             UPDATE users SET credential_epoch=CASE WHEN credential_epoch=0 THEN 1 ELSE credential_epoch END WHERE id=NEW.id;
-         END;
          CREATE INDEX IF NOT EXISTS idx_member_api_keys_user ON member_api_keys(user_id);
          CREATE TRIGGER IF NOT EXISTS member_api_keys_revoke_offboarded
          AFTER UPDATE OF status ON users
@@ -497,7 +490,17 @@ impl UserDb {
                 |r| r.get(0),
             )
             .map_err(store_error)?;
-        if !active || !crate::remembered_sessions::session_valid(&tx, proof_binding.map(|(session, _)| session), user_id, Utc::now().timestamp()).map_err(store_error)? {
+        let session_ok = match proof_binding {
+            Some((session, _)) => crate::remembered_sessions::session_valid(
+                &tx,
+                Some(session),
+                user_id,
+                Utc::now().timestamp(),
+            )
+            .map_err(store_error)?,
+            None => true,
+        };
+        if !active || !session_ok {
             return Err(MemberKeyError::AccountInactive);
         }
         tx.execute(

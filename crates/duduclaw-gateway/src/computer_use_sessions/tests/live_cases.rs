@@ -43,6 +43,15 @@ fn manager_ctx(id: &str) -> UserContext {
     }
 }
 
+fn viewer_claims(
+    db: &duduclaw_auth::UserDb,
+    user: &duduclaw_auth::User,
+) -> duduclaw_auth::jwt::Claims {
+    let jwt = duduclaw_auth::JwtConfig::new(b"viewer-fixture-signing-key-32-bytes");
+    let issued = crate::auth_config::issue_test_api_session(db, &jwt, user, &[]).unwrap();
+    jwt.verify_access_token(&issued.access_token).unwrap()
+}
+
 fn audit_actions(home: &std::path::Path) -> Vec<(String, Value)> {
     BrowserAuditLog::new(home, AUDIT_RETENTION_DAYS)
         .entries_for_agent("alice", 1000)
@@ -193,7 +202,13 @@ async fn an_idle_takeover_expires_on_the_reaper_and_control_returns() {
     let state = Arc::new(FakeState::default());
     let mgr = manager(tmp.path(), &state, IDLE_TIMEOUT);
     insert_session(&mgr, &state, "alice", ComputerUseConfig::default());
-    crate::mfa::ACCESS_EXPIRY.scope(Some(u64::MAX), mgr.live_takeover("alice", &manager_ctx("u1"))).await.unwrap();
+    let db = duduclaw_auth::UserDb::new(&tmp.path().join("users.db")).unwrap();
+    let user = db.create_user("operator@test.invalid", "Operator", "password-test",
+        duduclaw_auth::UserRole::Manager).unwrap();
+    db.bind_agent(&user.id, "alice", AccessLevel::Operator).unwrap();
+    let claims = viewer_claims(&db, &user);
+    let ctx = UserContext::from_claims(&claims, false).unwrap();
+    crate::auth_config::with_test_dashboard_claims(&claims, mgr.live_takeover("alice", &ctx)).await.unwrap();
     let entry = mgr.entry("alice").unwrap();
     entry.shared.live.takeover.lock().unwrap().as_mut().unwrap().last_input =
         ago(Duration::from_secs(601));
@@ -375,21 +390,31 @@ async fn viewer_tickets_are_single_use_bound_to_the_session_and_capped() {
 }
 
 #[tokio::test]
-async fn a_ticket_issued_to_a_non_users_db_identity_is_refused_on_connect() {
+async fn a_viewer_removed_from_users_db_cannot_connect_or_get_a_ticket() {
     let tmp = home();
     let state = Arc::new(FakeState::default());
     let mgr = manager(tmp.path(), &state, IDLE_TIMEOUT);
     insert_session(&mgr, &state, "alice", ComputerUseConfig::default());
-    // Issued to a Manager context that `users.db` does not know (no store):
-    // the re-read on connect fails closed.
-    let t = crate::mfa::ACCESS_EXPIRY.scope(Some(u64::MAX), mgr.live_view_open("alice", &manager_ctx("ghost"))).await.unwrap()["ticket"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let db_path = tmp.path().join("users.db");
+    let db = duduclaw_auth::UserDb::new(&db_path).unwrap();
+    let user = db.create_user("viewer@test.invalid", "Viewer", "password-test",
+        duduclaw_auth::UserRole::Admin).unwrap();
+    let claims = viewer_claims(&db, &user);
+    let ctx = UserContext::from_claims(&claims, false).unwrap();
+    let ticket = crate::auth_config::with_test_dashboard_claims(
+        &claims, mgr.live_view_open("alice", &ctx),
+    ).await.unwrap();
+    rusqlite::Connection::open(db_path).unwrap().execute(
+        "DELETE FROM users WHERE id = ?1", [&user.id],
+    ).unwrap();
     assert_eq!(
-        view_ws::admit_viewer(&mgr, &t, Instant::now()).err(),
-        Some(axum::http::StatusCode::FORBIDDEN)
+        view_ws::admit_viewer(&mgr, ticket["ticket"].as_str().unwrap(), Instant::now()).err(),
+        Some(axum::http::StatusCode::UNAUTHORIZED)
     );
+    let err = crate::auth_config::with_test_dashboard_claims(
+        &claims, mgr.live_view_open("alice", &ctx),
+    ).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unavailable);
 }
 
 // ── sweep ────────────────────────────────────────────────────────────────
@@ -426,21 +451,29 @@ async fn computer_use_mfa_ticket_keeps_epoch_and_access_deadline_at_admission() 
     let db = duduclaw_auth::UserDb::new(&tmp.path().join("users.db")).unwrap();
     let user = db.create_user("viewer@test.invalid", "Viewer", "password-test", duduclaw_auth::UserRole::Admin).unwrap();
     db.mfa_operator_reset(&user.email).unwrap();
-    let ctx = db.live_user_context(&user.id).unwrap().unwrap();
+    let user = db.get_user(&user.id).unwrap().unwrap();
+    let mut claims = viewer_claims(&db, &user);
+    let ctx = UserContext::from_claims(&claims, false).unwrap();
     let state = Arc::new(FakeState::default());
     let mgr = manager(tmp.path(), &state, IDLE_TIMEOUT);
     insert_session(&mgr, &state, "alice", ComputerUseConfig::default());
     let exp = chrono::Utc::now().timestamp() as u64 + 10;
-    let body = crate::mfa::ACCESS_EXPIRY.scope(Some(exp), mgr.live_view_open("alice", &ctx)).await.unwrap();
+    claims.exp = exp;
+    let body = crate::auth_config::with_test_dashboard_claims(&claims, mgr.live_view_open("alice", &ctx)).await.unwrap();
     assert!(body["expires_in"].as_u64().unwrap() <= 10);
     let admitted = view_ws::admit_viewer(&mgr, body["ticket"].as_str().unwrap(), Instant::now()).unwrap();
     assert_eq!(admitted.ticket.ctx.credential_epoch, 1);
     assert_eq!(admitted.ticket.access_expires, Some(exp));
     drop(admitted);
-    let body = crate::mfa::ACCESS_EXPIRY.scope(Some(exp), mgr.live_view_open("alice", &ctx)).await.unwrap();
+    let body = crate::auth_config::with_test_dashboard_claims(&claims, mgr.live_view_open("alice", &ctx)).await.unwrap();
     db.mfa_operator_reset(&user.email).unwrap();
-    assert_eq!(view_ws::admit_viewer(&mgr, body["ticket"].as_str().unwrap(), Instant::now()).err(), Some(axum::http::StatusCode::FORBIDDEN));
+    assert_eq!(view_ws::admit_viewer(&mgr, body["ticket"].as_str().unwrap(), Instant::now()).err(), Some(axum::http::StatusCode::UNAUTHORIZED));
     let ctx = db.live_user_context(&user.id).unwrap().unwrap();
-    assert!(crate::mfa::ACCESS_EXPIRY.scope(Some(1), mgr.live_view_open("alice", &ctx)).await.is_err());
+    let fresh = db.get_user(&user.id).unwrap().unwrap();
+    let mut expired = viewer_claims(&db, &fresh);
+    expired.exp = 1;
+    assert!(crate::auth_config::with_test_dashboard_claims(
+        &expired, mgr.live_view_open("alice", &ctx),
+    ).await.is_err());
     assert!(mgr.live_view_open("alice", &ctx).await.is_err());
 }

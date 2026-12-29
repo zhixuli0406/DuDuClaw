@@ -30,7 +30,7 @@ async fn fixture(scopes: &[&str]) -> Fixture {
     let key = db.member_key_create(&user.id, "MCP", 30, user.credential_epoch, false,
         &scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
     let jwt_config = Arc::new(JwtConfig::new(b"person-key-route-isolated-test-secret-32-bytes"));
-    let jwt = jwt_config.issue_access_token(&user, &[]).unwrap();
+    let jwt = crate::auth_config::issue_test_access_token(&db, &jwt_config, &user, &[]);
     let handler = Arc::new(MethodHandler::new(home.path().to_path_buf()).await);
     handler.set_user_db(db.clone(), jwt_config).await;
     handler.set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise)).await;

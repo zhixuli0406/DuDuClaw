@@ -26,8 +26,8 @@ impl Fixture {
         let admin = user_db.create_user("admin@example.test", "Admin", "test-password", UserRole::Admin).unwrap();
         let employee = user_db.create_user("employee@example.test", "Employee", "test-password", UserRole::Employee).unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"company-api-test-secret-32-bytes!!!!"));
-        let token = jwt_config.issue_access_token(&admin, &[]).unwrap();
-        let employee_token = jwt_config.issue_access_token(&employee, &[]).unwrap();
+        let token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &admin, &[]);
+        let employee_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &employee, &[]);
         let (tx, _) = broadcast::channel(4);
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
@@ -70,7 +70,7 @@ fn unpolled_body() -> Body {
 #[tokio::test]
 async fn company_upload_authentication_and_live_admin_precede_body_poll() {
     let fixture = Fixture::new().await;
-    let refresh = fixture.state.jwt_config.issue_refresh_token(&fixture.admin.id).unwrap();
+    let refresh = crate::auth_config::issue_test_api_session(&fixture.state.user_db, &fixture.state.jwt_config, &fixture.admin, &[]).unwrap().refresh_token;
     for token in [None, Some("invalid-jwt"), Some(refresh.as_str())] {
         let mut request = fixture.request(token, "image/png", unpolled_body());
         // Neither cookies nor query credentials authorize uploads. Oversize
@@ -82,15 +82,25 @@ async fn company_upload_authentication_and_live_admin_precede_body_poll() {
     }
     let request = fixture.request(Some(&fixture.employee_token), "image/png", unpolled_body());
     assert_eq!(fixture.send(request).await.status(), StatusCode::FORBIDDEN);
-    // The JWT still says Admin. The database no longer does.
+    // Role demotion immediately revokes the prior session before polling the body.
     fixture.state.user_db.update_user(&fixture.admin.id, None, Some(UserRole::Employee), None).unwrap();
     let request = fixture.request(Some(&fixture.token), "image/png", unpolled_body());
+    assert_eq!(fixture.send(request).await.status(), StatusCode::UNAUTHORIZED);
+    // Even with a fresh live session whose JWT payload still claims Admin, the live DB role is enforced.
+    let fresh_session = crate::auth_config::issue_test_api_session(
+        &fixture.state.user_db, &fixture.state.jwt_config, &fixture.admin, &[],
+    ).unwrap();
+    let stale_admin_jwt = fixture.state.jwt_config
+        .issue_access_token_in_session(&fixture.admin, &[], Some(&fresh_session.session_id))
+        .unwrap();
+    let request = fixture.request(Some(&stale_admin_jwt), "image/png", unpolled_body());
     assert_eq!(fixture.send(request).await.status(), StatusCode::FORBIDDEN);
     assert!(!fixture.state.home_dir.join("company_logos").exists());
     let audit = std::fs::read_to_string(fixture.state.home_dir.join("security_audit.jsonl")).unwrap();
     assert!(audit.contains("company.logo.upload"));
     assert!(audit.contains("refused"));
     assert!(!audit.contains(&fixture.token));
+    assert!(!audit.contains(&stale_admin_jwt));
 }
 
 #[tokio::test]

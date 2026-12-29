@@ -102,6 +102,10 @@ var require_constants = __commonJS({
 var require_buffer_util = __commonJS({
   "node_modules/ws/lib/buffer-util.js"(exports, module) {
     "use strict";
+    var { websocketMask, websocketUnmask } = __require("http");
+    var {
+      types: { isAnyArrayBuffer }
+    } = __require("util");
     var { EMPTY_BUFFER } = require_constants();
     var FastBuffer = Buffer[Symbol.species];
     function concat(list, totalLength) {
@@ -139,7 +143,7 @@ var require_buffer_util = __commonJS({
       toBuffer.readOnly = true;
       if (Buffer.isBuffer(data)) return data;
       let buf;
-      if (data instanceof ArrayBuffer) {
+      if (isAnyArrayBuffer(data)) {
         buf = new FastBuffer(data);
       } else if (ArrayBuffer.isView(data)) {
         buf = new FastBuffer(data.buffer, data.byteOffset, data.byteLength);
@@ -156,7 +160,16 @@ var require_buffer_util = __commonJS({
       toBuffer,
       unmask: _unmask
     };
-    if (!process.env.WS_NO_BUFFER_UTIL) {
+    if (websocketMask) {
+      module.exports.mask = function(source, mask, output, offset, length) {
+        if (length < 24) _mask(source, mask, output, offset, length);
+        else websocketMask(source, mask, output, offset, length);
+      };
+      module.exports.unmask = function(buffer, mask) {
+        if (buffer.length < 24) _unmask(buffer, mask);
+        else websocketUnmask(buffer, mask);
+      };
+    } else if (!process.env.WS_NO_BUFFER_UTIL) {
       try {
         const bufferUtil = __require("bufferutil");
         module.exports.mask = function(source, mask, output, offset, length) {
@@ -238,6 +251,7 @@ var require_permessage_deflate = __commonJS({
     var kCallback = Symbol("callback");
     var kBuffers = Symbol("buffers");
     var kError = Symbol("error");
+    var windowBitsRegex = /^(?:[89]|1[0-5])$/;
     var zlibLimiter;
     var PerMessageDeflate2 = class {
       /**
@@ -310,7 +324,7 @@ var require_permessage_deflate = __commonJS({
       /**
        * Accept an extension negotiation offer/response.
        *
-       * @param {Array} configurations The extension negotiation offers/reponse
+       * @param {Array} configurations The extension negotiation offers/response
        * @return {Object} Accepted configuration
        * @public
        */
@@ -402,7 +416,7 @@ var require_permessage_deflate = __commonJS({
       /**
        * Normalize parameters.
        *
-       * @param {Array} configurations The extension negotiation offers/reponse
+       * @param {Array} configurations The extension negotiation offers/response
        * @return {Array} The offers/response with normalized parameters
        * @private
        */
@@ -416,26 +430,24 @@ var require_permessage_deflate = __commonJS({
             value = value[0];
             if (key === "client_max_window_bits") {
               if (value !== true) {
-                const num = +value;
-                if (!Number.isInteger(num) || num < 8 || num > 15) {
+                if (!windowBitsRegex.test(value)) {
                   throw new TypeError(
                     `Invalid value for parameter "${key}": ${value}`
                   );
                 }
-                value = num;
+                value = +value;
               } else if (!this._isServer) {
                 throw new TypeError(
                   `Invalid value for parameter "${key}": ${value}`
                 );
               }
             } else if (key === "server_max_window_bits") {
-              const num = +value;
-              if (!Number.isInteger(num) || num < 8 || num > 15) {
+              if (!windowBitsRegex.test(value)) {
                 throw new TypeError(
                   `Invalid value for parameter "${key}": ${value}`
                 );
               }
-              value = num;
+              value = +value;
             } else if (key === "client_no_context_takeover" || key === "server_no_context_takeover") {
               if (value !== true) {
                 throw new TypeError(
@@ -985,7 +997,17 @@ var require_receiver = __commonJS({
           this._loop = false;
           return;
         }
-        const buf = this.consume(2);
+        let buf = this._buffers[0];
+        if (buf.length > 2) {
+          this._bufferedBytes -= 2;
+          this._buffers[0] = new FastBuffer(
+            buf.buffer,
+            buf.byteOffset + 2,
+            buf.length - 2
+          );
+        } else {
+          buf = this.consume(2);
+        }
         if ((buf[0] & 48) !== 0) {
           const error = this.createError(
             RangeError,
@@ -1219,6 +1241,7 @@ var require_receiver = __commonJS({
             unmask(data, this._mask);
           }
         }
+        this._mask = void 0;
         if (this._opcode > 7) {
           this.controlMessage(data, cb);
           return;
@@ -1551,12 +1574,15 @@ var require_sender = __commonJS({
           target[2] = target[3] = 0;
           target.writeUIntBE(dataLength, 4, 6);
         }
-        if (!options.mask) return [target, data];
+        if (!options.mask) {
+          return dataLength ? [target, data] : [target];
+        }
         target[1] |= 128;
         target[offset - 4] = mask[0];
         target[offset - 3] = mask[1];
         target[offset - 2] = mask[2];
         target[offset - 1] = mask[3];
+        if (!dataLength) return [target];
         if (skipMasking) return [target, data];
         if (merge) {
           applyMask(data, mask, target, offset, dataLength);
@@ -2313,6 +2339,7 @@ var require_websocket = __commonJS({
     var https = __require("https");
     var http = __require("http");
     var net = __require("net");
+    var querystring = __require("querystring");
     var tls = __require("tls");
     var { randomBytes, createHash } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
@@ -2370,21 +2397,38 @@ var require_websocket = __commonJS({
           this._isServer = false;
           this._redirects = 0;
           if (protocols === void 0) {
-            protocols = [];
+            if (!options || options.protocols === void 0) {
+              protocols = [];
+            } else if (Array.isArray(options.protocols)) {
+              protocols = options.protocols;
+            } else {
+              protocols = [options.protocols];
+            }
           } else if (!Array.isArray(protocols)) {
             if (typeof protocols === "object" && protocols !== null) {
               options = protocols;
-              protocols = [];
+              if (options.protocols === void 0) {
+                protocols = [];
+              } else if (Array.isArray(options.protocols)) {
+                protocols = options.protocols;
+              } else {
+                protocols = [options.protocols];
+              }
             } else {
               protocols = [protocols];
             }
           }
-          initAsClient(this, address, protocols, options);
+          options = initAsClient(this, address, protocols, options);
         } else {
-          this._autoPong = options.autoPong;
-          this._closeTimeout = options.closeTimeout;
           this._isServer = true;
         }
+        if (options.autoPong) {
+          this._autoPong = true;
+          this._autoPongComplete = () => autoPongComplete(this);
+          this._pendingAutoPongs = 0;
+          this._maxPendingAutoPongs = options.maxPendingAutoPongs | 0;
+        }
+        this._closeTimeout = options.closeTimeout;
       }
       /**
        * For historical reasons, the custom "nodebuffer" type is used by the default
@@ -2571,7 +2615,6 @@ var require_websocket = __commonJS({
           }
           return;
         }
-        this._readyState = _WebSocket.CLOSING;
         this._sender.close(code, data, !this._isServer, (err) => {
           if (err) return;
           this._closeFrameSent = true;
@@ -2579,6 +2622,7 @@ var require_websocket = __commonJS({
             this._socket.end();
           }
         });
+        this._readyState = _WebSocket.CLOSING;
         setCloseTimer(this);
       }
       /**
@@ -2795,6 +2839,7 @@ var require_websocket = __commonJS({
         maxBufferedChunks: 256 * 1024,
         maxFragments: 16 * 1024,
         maxPayload: 100 * 1024 * 1024,
+        maxPendingAutoPongs: 60,
         skipUTF8Validation: false,
         perMessageDeflate: true,
         followRedirects: false,
@@ -2803,14 +2848,13 @@ var require_websocket = __commonJS({
         socketPath: void 0,
         hostname: void 0,
         protocol: void 0,
+        protocols: void 0,
         timeout: void 0,
         method: "GET",
         host: void 0,
         path: void 0,
         port: void 0
       };
-      websocket._autoPong = opts.autoPong;
-      websocket._closeTimeout = opts.closeTimeout;
       if (!protocolVersions.includes(opts.protocolVersion)) {
         throw new RangeError(
           `Unsupported protocol version: ${opts.protocolVersion} (supported versions: ${protocolVersions.join(", ")})`
@@ -2826,10 +2870,9 @@ var require_websocket = __commonJS({
           throw new SyntaxError(`Invalid URL: ${address}`);
         }
       }
-      if (parsedUrl.protocol === "http:") {
-        parsedUrl.protocol = "ws:";
-      } else if (parsedUrl.protocol === "https:") {
-        parsedUrl.protocol = "wss:";
+      if (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") {
+        parsedUrl = new URL2(parsedUrl);
+        parsedUrl.protocol = parsedUrl.protocol === "http:" ? "ws:" : "wss:";
       }
       websocket._url = parsedUrl.href;
       const isSecure = parsedUrl.protocol === "wss:";
@@ -2898,12 +2941,19 @@ var require_websocket = __commonJS({
         }
       }
       if (parsedUrl.username || parsedUrl.password) {
-        opts.auth = `${parsedUrl.username}:${parsedUrl.password}`;
+        const username = querystring.unescape(parsedUrl.username);
+        const password = querystring.unescape(parsedUrl.password);
+        opts.auth = `${username}:${password}`;
       }
       if (isIpcUrl) {
-        const parts = opts.path.split(":");
-        opts.socketPath = parts[0];
-        opts.path = parts[1];
+        const i = opts.path.indexOf(":");
+        if (i === -1) {
+          opts.socketPath = opts.path;
+          opts.path = "";
+        } else {
+          opts.socketPath = opts.path.slice(0, i);
+          opts.path = opts.path.slice(i + 1);
+        }
       }
       let req;
       if (opts.followRedirects) {
@@ -2930,7 +2980,13 @@ var require_websocket = __commonJS({
         if (opts.auth && !options.headers.authorization) {
           options.headers.authorization = "Basic " + Buffer.from(opts.auth).toString("base64");
         }
-        req = websocket._req = request(opts);
+        try {
+          req = websocket._req = request(opts);
+        } catch (err) {
+          if (websocket._redirects === 0) throw err;
+          emitErrorAndClose(websocket, err);
+          return;
+        }
         if (websocket._redirects) {
           websocket.emit("redirect", websocket.url, req);
         }
@@ -3047,6 +3103,7 @@ var require_websocket = __commonJS({
       } else {
         req.end();
       }
+      return opts;
     }
     function emitErrorAndClose(websocket, err) {
       websocket._readyState = WebSocket2.CLOSING;
@@ -3098,8 +3155,13 @@ var require_websocket = __commonJS({
     function receiverOnConclude(code, reason) {
       const websocket = this[kWebSocket];
       websocket._closeFrameReceived = true;
-      websocket._closeMessage = reason;
       websocket._closeCode = code;
+      if (reason.length === 0) {
+        websocket._closeMessage = EMPTY_BUFFER;
+      } else {
+        websocket._closeMessage = Buffer.allocUnsafeSlow(reason.length);
+        websocket._closeMessage.set(reason);
+      }
       if (websocket._socket[kWebSocket] === void 0) return;
       websocket._socket.removeListener("data", socketOnData);
       process.nextTick(resume, websocket._socket);
@@ -3130,8 +3192,18 @@ var require_websocket = __commonJS({
     }
     function receiverOnPing(data) {
       const websocket = this[kWebSocket];
-      if (websocket._autoPong) websocket.pong(data, !this._isServer, NOOP);
+      if (websocket._autoPong && websocket.readyState === WebSocket2.OPEN) {
+        if (websocket._maxPendingAutoPongs > 0 && websocket._pendingAutoPongs >= websocket._maxPendingAutoPongs) {
+          websocket.terminate();
+        } else {
+          websocket._pendingAutoPongs++;
+          websocket.pong(data, !this._isServer, websocket._autoPongComplete);
+        }
+      }
       websocket.emit("ping", data);
+    }
+    function autoPongComplete(websocket) {
+      websocket._pendingAutoPongs--;
     }
     function receiverOnPong(data) {
       this[kWebSocket].emit("pong", data);
@@ -3386,6 +3458,8 @@ var require_websocket_server = __commonJS({
        *     fragments
        * @param {Number} [options.maxPayload=104857600] The maximum allowed message
        *     size
+       * @param {Number} [options.maxPendingAutoPongs=60] The maximum number of
+       *     pending automatic pongs
        * @param {Boolean} [options.noServer=false] Enable no server mode
        * @param {String} [options.path] Accept only connections matching this path
        * @param {(Boolean|Object)} [options.perMessageDeflate=false] Enable/disable
@@ -3408,6 +3482,7 @@ var require_websocket_server = __commonJS({
           maxBufferedChunks: 256 * 1024,
           maxFragments: 16 * 1024,
           maxPayload: 100 * 1024 * 1024,
+          maxPendingAutoPongs: 60,
           skipUTF8Validation: false,
           perMessageDeflate: false,
           handleProtocols: null,
@@ -3552,7 +3627,7 @@ var require_websocket_server = __commonJS({
         socket.on("error", socketOnError);
         const key = req.headers["sec-websocket-key"];
         const upgrade = req.headers.upgrade;
-        const version = +req.headers["sec-websocket-version"];
+        const version = req.headers["sec-websocket-version"];
         if (req.method !== "GET") {
           const message = "Invalid HTTP method";
           abortHandshakeOrEmitwsClientError(this, req, socket, 405, message);
@@ -3568,7 +3643,7 @@ var require_websocket_server = __commonJS({
           abortHandshakeOrEmitwsClientError(this, req, socket, 400, message);
           return;
         }
-        if (version !== 13 && version !== 8) {
+        if (version !== "13" && version !== "8") {
           const message = "Missing or invalid Sec-WebSocket-Version header";
           abortHandshakeOrEmitwsClientError(this, req, socket, 400, message, {
             "Sec-WebSocket-Version": "13, 8"
@@ -3612,7 +3687,7 @@ var require_websocket_server = __commonJS({
         }
         if (this.options.verifyClient) {
           const info = {
-            origin: req.headers[`${version === 8 ? "sec-websocket-origin" : "origin"}`],
+            origin: req.headers[`${version === "8" ? "sec-websocket-origin" : "origin"}`],
             secure: !!(req.socket.authorized || req.socket.encrypted),
             req
           };
@@ -6442,29 +6517,60 @@ async function isDuduClawGateway(base) {
     return false;
   }
 }
-async function resolveImplicitGateway(settings2) {
+function sameIdentity(left, right) {
+  return left.gatewayUrl === right.gatewayUrl && left.email === right.email && left.password === right.password;
+}
+var settingsQueue = Promise.resolve();
+function writeSettings(expected, patch, isCurrent2) {
+  const write = settingsQueue.then(async () => {
+    if (!isCurrent2()) return;
+    const latest = await streamDeck.settings.getGlobalSettings();
+    if (!isCurrent2() || !sameIdentity(latest, expected) || latest.refreshToken !== expected.refreshToken) return;
+    const next = { ...latest, ...patch };
+    await streamDeck.settings.setGlobalSettings(next);
+    return isCurrent2() ? next : void 0;
+  });
+  settingsQueue = write.catch(() => {
+  });
+  return write;
+}
+async function resolveImplicitGateway(settings2, isCurrent2) {
   if (settings2.gatewayUrl) return settings2;
-  const [currentLive, legacyLive] = await Promise.all([
-    isDuduClawGateway(NEW_GATEWAY),
-    isDuduClawGateway(LEGACY_GATEWAY)
-  ]);
-  const hasCredentials = Boolean(settings2.email || settings2.password);
+  const legacyLive = await isDuduClawGateway(LEGACY_GATEWAY);
+  const hasCredentials = Boolean(settings2.email || settings2.password || settings2.refreshToken);
   const gatewayUrl = hasCredentials ? legacyLive ? LEGACY_GATEWAY : void 0 : NEW_GATEWAY;
   if (!gatewayUrl) return settings2;
-  const resolved = { ...settings2, gatewayUrl };
-  await streamDeck.settings.setGlobalSettings(resolved);
-  return resolved;
+  return writeSettings(settings2, { gatewayUrl }, isCurrent2);
 }
 var Gateway = class {
   constructor(settings2) {
     this.settings = settings2;
+    this.refreshToken = settings2.refreshToken || void 0;
   }
   ws;
-  ready;
+  connecting;
+  authenticated = false;
+  retired = false;
   seq = 0;
   pending = /* @__PURE__ */ new Map();
   accessToken;
   refreshToken;
+  writingRefresh;
+  async persistRefreshToken(token) {
+    const expected = this.settings;
+    this.refreshToken = token;
+    this.writingRefresh = { token };
+    try {
+      const updated = await writeSettings(expected, { refreshToken: token }, () => !this.retired);
+      if (!updated) throw new Error("\u767B\u5165\u8A2D\u5B9A\u5DF2\u8B8A\u66F4");
+      this.settings = updated;
+    } finally {
+      this.writingRefresh = void 0;
+    }
+  }
+  ensureCurrent() {
+    if (this.retired) throw new Error("\u767B\u5165\u8A2D\u5B9A\u5DF2\u8B8A\u66F4");
+  }
   base() {
     if (!this.settings.gatewayUrl) {
       throw new Error("\u5C1A\u672A\u78BA\u8A8D DuDuClaw gateway\uFF0C\u8ACB\u5148\u5728\u8A2D\u5B9A\u4E2D\u6307\u5B9A gateway URL");
@@ -6472,88 +6578,119 @@ var Gateway = class {
     return this.settings.gatewayUrl.replace(/\/+$/, "");
   }
   async login() {
+    this.ensureCurrent();
     const { email, password } = this.settings;
     if (!email || !password) throw new Error("\u672A\u8A2D\u5B9A\u5E33\u5BC6\uFF08\u6309\u9375\u8A2D\u5B9A\u9801\u586B gateway/Email/\u5BC6\u78BC\uFF09");
     const res = await fetch(`${this.base()}/api/login`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-duduclaw-client": "streamdeck/1.90"
+      },
       body: JSON.stringify({ email, password })
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.access_token) throw new Error(`\u767B\u5165\u5931\u6557\uFF1A${data.error ?? res.status}`);
+    this.ensureCurrent();
+    await this.persistRefreshToken(data.refresh_token);
+    this.ensureCurrent();
     this.accessToken = data.access_token;
-    this.refreshToken = data.refresh_token;
   }
   async refresh() {
-    if (!this.refreshToken) return false;
-    try {
-      if (!await isDuduClawGateway(this.base())) return false;
-      const res = await fetch(`${this.base()}/api/refresh`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ refresh_token: this.refreshToken })
-      });
-      if (!res.ok) return false;
-      const data = await res.json();
-      if (!data.access_token) return false;
-      this.accessToken = data.access_token;
-      if (data.refresh_token) this.refreshToken = data.refresh_token;
-      return true;
-    } catch {
+    this.ensureCurrent();
+    const refreshToken = this.refreshToken;
+    if (!refreshToken) return false;
+    const base = this.base();
+    if (!await isDuduClawGateway(base)) return false;
+    this.ensureCurrent();
+    const res = await fetch(`${base}/api/refresh`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-duduclaw-client": "streamdeck/1.90"
+      },
+      body: JSON.stringify({ refresh_token: refreshToken })
+    });
+    this.ensureCurrent();
+    if (res.status === 401 || res.status === 403) {
+      await this.persistRefreshToken(void 0);
       return false;
     }
+    if (!res.ok) throw new Error(`\u7E8C\u671F\u5931\u6557\uFF1A${res.status}`);
+    const data = await res.json();
+    this.ensureCurrent();
+    if (!data.access_token) throw new Error("\u7E8C\u671F\u56DE\u61C9\u7F3A\u5C11\u6191\u8B49");
+    if (data.refresh_token) await this.persistRefreshToken(data.refresh_token);
+    this.ensureCurrent();
+    this.accessToken = data.access_token;
+    return true;
   }
   connect() {
-    if (this.ws && this.ws.readyState === wrapper_default.OPEN && this.ready) return this.ready;
-    this.ready = (async () => {
+    if (this.authenticated && this.ws?.readyState === wrapper_default.OPEN) return Promise.resolve();
+    if (this.connecting) return this.connecting;
+    this.connecting = (async () => {
       if (!await isDuduClawGateway(this.base())) {
         throw new Error("\u62D2\u7D55\u50B3\u9001\u6191\u8B49\uFF1A\u76EE\u6A19\u4E0D\u662F DuDuClaw gateway");
       }
-      if (!this.accessToken) await this.login();
-      const sock = new wrapper_default(this.base().replace(/^http/, "ws") + "/ws");
-      this.ws = sock;
-      sock.on("message", (raw) => {
-        let f;
-        try {
-          f = JSON.parse(raw.toString("utf8"));
-        } catch {
-          return;
-        }
-        if (f.type !== "res" || f.id == null) return;
-        const p = this.pending.get(String(f.id));
-        if (!p) return;
-        this.pending.delete(String(f.id));
-        if (f.ok === false) {
-          const msg = typeof f.error === "string" ? f.error : JSON.stringify(f.error);
-          p.reject(new Error(msg || "rpc error"));
-        } else {
-          p.resolve(f.payload);
-        }
-      });
-      sock.on("close", () => {
-        if (this.ws === sock) {
-          this.ws = void 0;
-          this.ready = void 0;
-        }
-        for (const [, p] of this.pending) p.reject(new Error("connection closed"));
-        this.pending.clear();
-      });
+      this.ensureCurrent();
+      if (!this.accessToken && !await this.refresh()) await this.login();
+      try {
+        await this.openSocket();
+      } catch (error) {
+        this.accessToken = void 0;
+        if (!await this.refresh()) throw error;
+        await this.openSocket();
+      }
+    })().finally(() => {
+      this.connecting = void 0;
+    });
+    return this.connecting;
+  }
+  async openSocket() {
+    this.ensureCurrent();
+    const sock = new wrapper_default(this.base().replace(/^http/, "ws") + "/ws");
+    this.ws = sock;
+    sock.on("message", (raw) => {
+      if (this.ws !== sock || this.retired) return;
+      let f;
+      try {
+        f = JSON.parse(raw.toString("utf8"));
+      } catch {
+        return;
+      }
+      if (f.type !== "res" || f.id == null) return;
+      const p = this.pending.get(String(f.id));
+      if (!p) return;
+      this.pending.delete(String(f.id));
+      if (f.ok === false) {
+        const msg = typeof f.error === "string" ? f.error : JSON.stringify(f.error);
+        p.reject(new Error(msg || "rpc error"));
+      } else {
+        p.resolve(f.payload);
+      }
+    });
+    sock.on("close", () => {
+      if (this.ws !== sock) return;
+      this.ws = void 0;
+      this.authenticated = false;
+      for (const [, p] of this.pending) p.reject(new Error("connection closed"));
+      this.pending.clear();
+    });
+    try {
       await new Promise((resolve, reject) => {
         sock.once("open", () => resolve());
-        sock.once("error", (e) => reject(e));
+        sock.once("error", (error) => reject(error));
+        sock.once("close", () => reject(new Error("connection closed")));
       });
-      try {
-        await this.raw("connect", { jwt: this.accessToken });
-      } catch (e) {
-        sock.close();
-        if (await this.refresh()) {
-          this.ready = void 0;
-          return this.connect();
-        }
-        throw e;
-      }
-    })();
-    return this.ready;
+      this.ensureCurrent();
+      await this.raw("connect", { jwt: this.accessToken });
+      this.ensureCurrent();
+      if (this.ws !== sock || sock.readyState !== wrapper_default.OPEN) throw new Error("connection closed");
+      this.authenticated = true;
+    } catch (error) {
+      sock.close();
+      throw error;
+    }
   }
   raw(method, params) {
     return new Promise((resolve, reject) => {
@@ -6567,21 +6704,41 @@ var Gateway = class {
   }
   async rpc(method, params) {
     await this.connect();
+    this.ensureCurrent();
     return this.raw(method, params);
   }
-  updateSettings(s) {
-    this.settings = s;
-    this.accessToken = void 0;
-    this.refreshToken = void 0;
-    try {
-      this.ws?.close();
-    } catch {
-    }
+  matches(settings2) {
+    return sameIdentity(settings2, this.settings) && (settings2.refreshToken === this.settings.refreshToken || (this.writingRefresh && settings2.refreshToken === this.writingRefresh.token) === true);
+  }
+  retire() {
+    this.retired = true;
+    this.ws?.close();
   }
 };
 var gateway = new Gateway({});
-streamDeck.settings.onDidReceiveGlobalSettings(async (ev) => {
-  gateway.updateSettings(await resolveImplicitGateway(ev.settings));
+var observedSettings = {};
+var settingsRevision = 0;
+streamDeck.settings.onDidReceiveGlobalSettings((ev) => {
+  const settings2 = ev.settings;
+  if (!sameIdentity(observedSettings, settings2)) {
+    settingsRevision++;
+    observedSettings = settings2;
+  }
+  if (!gateway.matches(settings2)) {
+    gateway.retire();
+    gateway = new Gateway(settings2);
+  }
+  if (settings2.gatewayUrl) return;
+  const revision = settingsRevision;
+  const isCurrent2 = () => settingsRevision === revision;
+  void resolveImplicitGateway(settings2, isCurrent2).then((resolved) => {
+    if (!resolved || !isCurrent2() || gateway.matches(resolved)) return;
+    observedSettings = resolved;
+    settingsRevision++;
+    gateway.retire();
+    gateway = new Gateway(resolved);
+  }).catch(() => {
+  });
 });
 async function oldestApproval() {
   const res = await gateway.rpc("approvals.list", {});
@@ -6663,9 +6820,7 @@ var StatusAction = class extends (_a3 = SingletonAction) {
     setInterval(refresh, 15e3);
   }
   async onKeyDown() {
-    const settings2 = await resolveImplicitGateway(
-      await streamDeck.settings.getGlobalSettings()
-    );
+    const settings2 = await streamDeck.settings.getGlobalSettings();
     const url = settings2.gatewayUrl ?? NEW_GATEWAY;
     await streamDeck.system.openUrl(url);
   }

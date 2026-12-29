@@ -315,13 +315,20 @@ fn google_signin_link_password_change_invalidates_epoch_zero_proof() {
     let id = user(&db, "self");
     let revision = db.google_signin_credential_revision(&id).unwrap();
     let epoch = db.get_user(&id).unwrap().unwrap().credential_epoch;
+    assert_eq!(epoch, 0);
     db.google_signin_verify_password(&id, epoch, "password123").unwrap();
     db.change_own_password(&id, "replacement123").unwrap();
-    assert_eq!(db.get_user(&id).unwrap().unwrap().credential_epoch, epoch);
+    let current_epoch = db.get_user(&id).unwrap().unwrap().credential_epoch;
+    assert_eq!(current_epoch, epoch + 1);
     let identity = crate::signin_members::VerifiedGoogleIdentity {
         sub: "123".into(), email: "self@test.invalid".into(), hd: "test.invalid".into(), display_name: "Self".into(),
     };
+    let current_revision = db.google_signin_credential_revision(&id).unwrap();
+    assert!(current_revision > revision);
     assert_eq!(db.self_link_google_signin(&id, epoch, revision, &identity, 2), Err("signin_session_expired"));
+    assert_eq!(db.self_link_google_signin(&id, epoch, current_revision, &identity, 2), Err("signin_session_expired"));
+    assert_eq!(db.self_link_google_signin(&id, current_epoch, revision, &identity, 2), Err("signin_session_expired"));
+    assert!(db.google_signin_link_for_user(&id).unwrap().is_none());
 }
 
 #[test]

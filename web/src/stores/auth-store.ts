@@ -121,7 +121,9 @@ interface AuthStore {
   googleComplete: (ticket: string) => Promise<GoogleLoginResult>;
   establishSession: (tokens: SessionTokens, attempt?: number, isActive?: () => boolean) => Promise<boolean>;
   /** The MFA RPC has already rebound this socket; keep the mounted route. */
-  replaceSessionTokens: (tokens: SessionTokens, previousRefreshToken: string | null) => void;
+  replaceSessionTokens: (
+    tokens: SessionTokens, previousRefreshToken: string | null, expectedAttempt?: number,
+  ) => boolean;
   /** Passwordless login step 1: ask the gateway to DM a code. Returns the
    *  challenge id (+ masked target hint when the account has a channel). */
   otpRequest: (email: string) => Promise<{ challenge_id: string; hint?: string }>;
@@ -140,7 +142,7 @@ interface AuthStore {
   /** First-run onboarding: set the initial admin password, then establish the
    *  session (no console one-time password needed). */
   firstRunClaim: (email: string, password: string) => Promise<LoginResult>;
-  logout: () => Promise<void>;
+  logout: (revoke?: boolean) => Promise<void>;
   readonly pushRevocationPending: boolean;
   retryPushRevocation: () => Promise<void>;
   refresh: () => Promise<void>;
@@ -151,7 +153,41 @@ interface AuthStore {
 const STORAGE_KEY_REFRESH = 'duduclaw-refresh-token';
 const REMEMBER_MARKER = 'duduclaw-remembered';
 const COOKIE_SESSION = 'cookie';
+const API_REFRESH_CHANNEL_NAME = 'duduclaw-api-refresh';
 let pendingRemember: boolean | null = null;
+
+interface ApiRefreshParts {
+  familyId: string;
+  generation: number;
+}
+
+type ApiRefreshBroadcast =
+  | {
+      type: 'rotated';
+      familyId: string;
+      generation: number;
+      accessToken: string;
+      refreshToken: string;
+    }
+  | {
+      type: 'logout';
+      familyId: string;
+    };
+
+/** Parse the non-secret public family id and generation counter from a v1.90
+ *  opaque refresh token (`ddc_rt_<uuid>.<generation>.<64-hex-mac>`). */
+export function parseApiRefreshParts(token: string | null): ApiRefreshParts | null {
+  if (!token || !token.startsWith('ddc_rt_')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const familyId = parts[0].slice('ddc_rt_'.length);
+  if (!familyId) return null;
+  const generation = Number(parts[1]);
+  if (!Number.isSafeInteger(generation) || generation < 0 || String(generation) !== parts[1]) {
+    return null;
+  }
+  return { familyId, generation };
+}
 
 // Serialize locally even when Web Locks are unavailable. Web Locks also protect
 // cross-tab rotation, including response-cookie updates before the next request.
@@ -167,6 +203,33 @@ function cookieOperation<T>(run: () => Promise<T>): Promise<T> {
   }).finally(() => { cookieOperationsPending--; });
   cookieQueue = result.catch(() => undefined);
   return result;
+}
+
+// Serialize non-cookie API refresh rotation across duplicated tabs sharing the
+// same cloned sessionStorage family, falling back to a local promise queue
+// when Web Locks are unavailable.
+let apiRefreshQueue: Promise<unknown> = Promise.resolve();
+function apiRefreshOperation<T>(familyId: string, run: () => Promise<T>): Promise<T> {
+  const lockName = `duduclaw-api-refresh:${familyId}`;
+  const result = apiRefreshQueue.then<T>(async () => {
+    if (typeof navigator !== 'undefined' && navigator.locks) {
+      return await navigator.locks.request(lockName, run);
+    }
+    return await run();
+  });
+  apiRefreshQueue = result.catch(() => undefined);
+  return result;
+}
+
+const apiRefreshChannel: BroadcastChannel | null =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(API_REFRESH_CHANNEL_NAME) : null;
+
+function broadcastApiRefresh(message: ApiRefreshBroadcast): void {
+  try {
+    apiRefreshChannel?.postMessage(message);
+  } catch {
+    /* Best-effort sibling-tab sync; server grace window remains the backstop. */
+  }
 }
 
 // Ordinary sessions retain the existing tab-scoped JWT. Remembered sessions
@@ -217,17 +280,142 @@ const refreshTokenStorage = {
   },
 };
 
-// Auto-refresh interval — JWT access token TTL is 30min server-side,
-// refresh at 25min so we never serve a request with an expired token.
-const REFRESH_INTERVAL_MS = 25 * 60 * 1000;
+function jwtPayload(token: string | null): { exp?: number; jti?: string } {
+  try {
+    const payload = token?.split('.')[1];
+    return payload ? JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/'))) ?? {} : {};
+  } catch {
+    return {};
+  }
+}
 
-let refreshTimer: ReturnType<typeof setInterval> | null = null;
+function refreshRank(token: string | null): ApiRefreshParts | null {
+  if (token === COOKIE_SESSION) return null;
+  const opaque = parseApiRefreshParts(token);
+  if (opaque) return opaque;
+  const jti = jwtPayload(token).jti;
+  return typeof jti === 'string' && jti ? { familyId: jti, generation: 0 } : null;
+}
+
+function sameRefreshSession(first: string | null, second: string | null): boolean {
+  if (first === second) return true;
+  const firstRank = refreshRank(first);
+  return firstRank !== null && firstRank.familyId === refreshRank(second)?.familyId;
+}
+
+const SHARED_REFRESH_PREFIX = 'duduclaw-api-refresh-result:';
+const SHARED_REFRESH_TTL = 30_000;
+type Rotation = { refresh: string; access: string };
+type SharedRotation = { generation: number; expiresAt: number; tokens?: Rotation };
+class StaleRefresh extends Error {}
+
+function readSharedRotation(familyId: string): SharedRotation | null {
+  const key = SHARED_REFRESH_PREFIX + familyId;
+  const raw = localStorage.getItem(key);
+  if (!raw) return null;
+  return JSON.parse(raw) as SharedRotation;
+}
+
+function scrubSharedRotation(familyId: string, expiresAt: number): void {
+  setTimeout(() => {
+    void apiRefreshOperation(familyId, async () => {
+      const latest = readSharedRotation(familyId);
+      if (!latest?.tokens || latest.expiresAt !== expiresAt) return;
+      const { generation } = latest;
+      localStorage.setItem(SHARED_REFRESH_PREFIX + familyId, JSON.stringify({ generation, expiresAt }));
+    }).catch(() => {});
+  }, Math.max(0, expiresAt - Date.now()));
+}
+
+function publishRotation(rank: ApiRefreshParts, tokens: Rotation): void {
+  const key = SHARED_REFRESH_PREFIX + rank.familyId;
+  const expiresAt = Date.now() + SHARED_REFRESH_TTL;
+  const record: SharedRotation = { generation: rank.generation, expiresAt, tokens };
+  localStorage.setItem(key, JSON.stringify(record));
+  // Keep the generation watermark after scrubbing the bearer credentials.
+  // A suspended tab must never send an old generation after the handoff expires.
+  scrubSharedRotation(rank.familyId, expiresAt);
+  broadcastApiRefresh({
+    type: 'rotated', ...rank, accessToken: tokens.access, refreshToken: tokens.refresh,
+  });
+}
+
+function latestTabRefresh(current: string | null): string | null {
+  const saved = refreshTokenStorage.get();
+  if (current === null) return saved;
+  const rank = refreshRank(current);
+  const savedRank = refreshRank(saved);
+  return rank && savedRank?.familyId === rank.familyId && savedRank.generation > rank.generation
+    ? saved : current;
+}
+
+function rotationIsCurrent(rotation: Rotation, current: string | null): boolean {
+  const rank = refreshRank(rotation.refresh);
+  if (!sameRefreshSession(rotation.refresh, current)) {
+    return !rank && refreshTokenStorage.get() === rotation.refresh;
+  }
+  if (!rank) return true;
+  const tab = refreshRank(current);
+  const shared = readSharedRotation(rank.familyId);
+  return rank.generation >= (tab?.generation ?? 0) && rank.generation >= (shared?.generation ?? 0);
+}
+
+async function rotateApiSession(
+  original: string, current: () => string | null, isCurrent: () => boolean,
+): Promise<Rotation | null> {
+  const originalRank = refreshRank(original);
+  return apiRefreshOperation(originalRank?.familyId ?? 'legacy', async () => {
+    if (!isCurrent()) return null;
+    const latest = current();
+    if (!latest || !sameRefreshSession(original, latest)) return null;
+    const rank = refreshRank(latest);
+    const shared = rank && readSharedRotation(rank.familyId);
+    if (shared && rank && (shared.generation > rank.generation
+      || (shared.generation === rank.generation && shared.generation > (originalRank?.generation ?? 0)))) {
+      if (shared.tokens && shared.expiresAt > Date.now()) {
+        const wire = refreshRank(shared.tokens.refresh);
+        if (wire?.familyId === rank.familyId && wire.generation === shared.generation) {
+          refreshTokenStorage.set(shared.tokens.refresh);
+          return shared.tokens;
+        }
+      }
+      if (shared.generation > rank.generation) throw new StaleRefresh();
+    }
+
+    let data: SessionTokens;
+    try {
+      data = await apiPost<SessionTokens>(
+        '/api/refresh', { refresh_token: latest }, { 'X-DuDuClaw-Client': 'web/1.90' },
+      );
+    } catch (error) {
+      // A departed tab or a newer generation can make the submitted token
+      // obsolete while its response is outstanding.
+      if (!isCurrent() || !rotationIsCurrent({ refresh: latest, access: '' }, current())) return null;
+      throw error;
+    }
+    if (!isCurrent()) return null;
+    const rotation = { refresh: data.refresh_token ?? latest, access: data.access_token };
+    const next = refreshRank(rotation.refresh);
+    if (rank && !rotationIsCurrent(rotation, current())) return null;
+    if (rotation.refresh !== latest) {
+      // Store the refresh even if /api/me fails or this page reloads during it.
+      refreshTokenStorage.set(rotation.refresh);
+      if (next) publishRotation(next, rotation);
+    }
+    return rotation;
+  });
+}
+
+const FALLBACK_REFRESH_MS = 25 * 60 * 1000;
+const REFRESH_MARGIN_MS = 60_000;
+const REFRESH_RETRY_MS = 15_000;
+
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 let visibilityHandler: (() => void) | null = null;
-let lastRefreshAt = 0;
 
 function stopRefreshTimer() {
-  if (refreshTimer) {
-    clearInterval(refreshTimer);
+  if (refreshTimer !== null) {
+    clearTimeout(refreshTimer);
     refreshTimer = null;
   }
   if (visibilityHandler && typeof document !== 'undefined') {
@@ -236,26 +424,29 @@ function stopRefreshTimer() {
   }
 }
 
-function startRefreshTimer(refresh: () => Promise<void>) {
+function startRefreshTimer(refresh: () => Promise<void>, jwt: string | null) {
   stopRefreshTimer();
-  lastRefreshAt = Date.now();
-
+  const exp = jwtPayload(jwt).exp;
+  let refreshAt = typeof exp === 'number' && Number.isFinite(exp)
+    ? Math.max(Date.now() + REFRESH_RETRY_MS, exp * 1000 - REFRESH_MARGIN_MS)
+    : Date.now() + FALLBACK_REFRESH_MS;
+  let inFlight = false;
   const tick = () => {
-    void refresh()
-      .then(() => { lastRefreshAt = Date.now(); void refreshBrandRevision(); })
-      .catch(() => { /* refresh handles its own logout */ });
+    if (inFlight) return;
+    inFlight = true;
+    const timer = refreshTimer;
+    void refresh().then(() => { void refreshBrandRevision(); }).catch(() => {}).finally(() => {
+      inFlight = false;
+      if (refreshTimer !== timer || timer === null) return;
+      clearTimeout(timer);
+      refreshAt = Date.now() + REFRESH_RETRY_MS;
+      refreshTimer = setTimeout(tick, REFRESH_RETRY_MS);
+    });
   };
-
-  refreshTimer = setInterval(tick, REFRESH_INTERVAL_MS);
-
-  // Background tabs throttle setInterval to ~1/min; when the user returns,
-  // proactively refresh if more than the interval has elapsed since last refresh.
+  refreshTimer = setTimeout(tick, refreshAt - Date.now());
   if (typeof document !== 'undefined') {
     visibilityHandler = () => {
-      if (document.visibilityState === 'visible'
-          && Date.now() - lastRefreshAt >= REFRESH_INTERVAL_MS) {
-        tick();
-      }
+      if (document.visibilityState === 'visible' && Date.now() >= refreshAt) tick();
     };
     document.addEventListener('visibilitychange', visibilityHandler);
   }
@@ -295,12 +486,16 @@ const RETRY_MAX_ATTEMPTS = 4;
 
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-export async function apiPost<T>(path: string, body: Record<string, unknown>): Promise<T> {
+export async function apiPost<T>(
+  path: string,
+  body: Record<string, unknown>,
+  extraHeaders?: Record<string, string>,
+): Promise<T> {
   const res = await fetch(dashboardEndpoint(path), {
     method: 'POST',
     credentials: 'same-origin',
     cache: 'no-store',
-    headers: { 'Content-Type': 'application/json', 'X-DuDuClaw-CSRF': '1' },
+    headers: { 'Content-Type': 'application/json', 'X-DuDuClaw-CSRF': '1', ...extraHeaders },
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
@@ -405,19 +600,22 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     pendingRemember = null;
     set({ ...grantState(me), user: me.user, jwt: data.access_token, refreshToken: token,
       isAuthenticated: true, initialized: true, pushRevocationPending: false, bindings: me.bindings });
-    startRefreshTimer(get().refresh);
+    startRefreshTimer(get().refresh, get().jwt);
     return true;
   },
 
-  replaceSessionTokens: (data, previousRefreshToken) => {
+  replaceSessionTokens: (data, previousRefreshToken, expectedAttempt) => {
     // A response arriving after logout or a different login belongs to the
     // departed session and must not replace the current account's tokens.
-    if (!get().isAuthenticated || get().refreshToken !== previousRefreshToken) return;
+    const current = get();
+    if (!current.isAuthenticated
+      || (expectedAttempt !== undefined && expectedAttempt !== current.authAttempt)
+      || !sameRefreshSession(previousRefreshToken, current.refreshToken)) return false;
     // No /api/me fetch or socket reconnect between receipt and showing codes.
     // The connected socket is already authenticated at this token's epoch;
     // its reconnect token getter reads jwt directly from this store.
     const token = data.remembered ? COOKIE_SESSION : data.refresh_token;
-    if (!token) return;
+    if (!token) return false;
     set({ jwt: data.access_token, refreshToken: token });
     try { refreshTokenStorage.set(token); }
     catch { /* Keep the live session and recovery codes if storage is unavailable. */ }
@@ -433,7 +631,8 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         refreshTokenStorage.set(COOKIE_SESSION);
       }).catch(() => { /* The short session remains usable; the revoked persistent credential is never restored. */ });
     }
-    startRefreshTimer(get().refresh);
+    startRefreshTimer(get().refresh, get().jwt);
+    return true;
   },
 
   login: async (email, password, remember = false) => {
@@ -544,13 +743,32 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   },
 
   // R2 fix: disconnect WebSocket on logout (via client singleton, avoids circular dep)
-  logout: async () => {
+  logout: async (revoke = true) => {
     if (signingOut && !get().isAuthenticated) return signingOut;
-    const remembered = (get().refreshToken ?? refreshTokenStorage.get()) === COOKIE_SESSION || cookieOperationsPending > 0;
-    pendingRemember = null;
-    if (remembered) void cookieOperation(() => apiPost('/api/session/logout', {})).catch(() => { /* Local logout remains immediate; retry on the next explicit sign-in. */ });
-    const attempt = get().authAttempt + 1;
+    const previousRefresh = get().refreshToken ?? refreshTokenStorage.get();
+    const remembered = previousRefresh === COOKIE_SESSION || cookieOperationsPending > 0;
     const previousJwt = get().jwt;
+    pendingRemember = null;
+    if (revoke && remembered) {
+      void cookieOperation(() => apiPost('/api/session/logout', {})).catch(() => {
+        /* Local logout remains immediate; retry on the next explicit sign-in. */
+      });
+    } else if (revoke && (previousRefresh || previousJwt)) {
+      const parsed = parseApiRefreshParts(previousRefresh);
+      if (parsed) broadcastApiRefresh({ type: 'logout', familyId: parsed.familyId });
+      if (typeof fetch === 'function') {
+        const headers: Record<string, string> = { 'X-DuDuClaw-Client': 'web/1.90' };
+        if (previousJwt) headers.Authorization = `Bearer ${previousJwt}`;
+        void apiPost(
+          '/api/logout',
+          previousRefresh ? { refresh_token: previousRefresh } : {},
+          headers,
+        ).catch(() => {
+          /* Best-effort server family revocation; local sign-out stays immediate. */
+        });
+      }
+    }
+    const attempt = get().authAttempt + 1;
     set({ authAttempt: attempt });
     stopRefreshTimer();
     client.disconnect();
@@ -591,28 +809,33 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     refreshPromise = (async () => {
       const refreshToken = get().refreshToken ?? refreshTokenStorage.get();
       const authAttempt = get().authAttempt;
-      // Remembered sessions share a local sentinel across accounts.
-      const stillCurrent = () => authAttempt === get().authAttempt
-        && refreshToken === (get().refreshToken ?? refreshTokenStorage.get());
+      const current = () => latestTabRefresh(get().refreshToken);
+      const sameSession = () => authAttempt === get().authAttempt
+        && sameRefreshSession(refreshToken, current());
+      let rotation: Rotation | null = null;
+      const stillCurrent = () => sameSession()
+        && (!rotation || rotationIsCurrent(rotation, current()));
       try {
         if (!refreshToken) {
           await get().logout();
           return;
         }
-
-        const data = refreshToken === COOKIE_SESSION
-          ? await cookieOperation(() => apiPost<SessionTokens>('/api/session/refresh', {}))
-          : await apiPost<SessionTokens>('/api/refresh', { refresh_token: refreshToken });
-        if (!stillCurrent()) return;
-
+        if (refreshToken === COOKIE_SESSION) {
+          const data = await cookieOperation(() => apiPost<SessionTokens>('/api/session/refresh', {}));
+          rotation = { refresh: COOKIE_SESSION, access: data.access_token };
+        } else {
+          rotation = await rotateApiSession(refreshToken, current, sameSession);
+        }
+        if (!rotation || !stillCurrent()) return;
+        const { access, refresh: nextRefresh } = rotation;
         const me = await apiGet<AuthMe>(
           '/api/me',
-          data.access_token
+          access
         );
 
         if (!stillCurrent()) return;
-        if (pushOwner(data.access_token) !== pushOwner(get().jwt, false)) {
-          const confirmed = await stagePushOwner(data.access_token, get().jwt, authAttempt, stillCurrent);
+        if (pushOwner(access) !== pushOwner(get().jwt, false)) {
+          const confirmed = await stagePushOwner(access, get().jwt, authAttempt, stillCurrent);
           if (!stillCurrent()) return;
           if (!confirmed) {
             stopRefreshTimer();
@@ -624,7 +847,8 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           }
         }
         set({
-          jwt: data.access_token,
+          jwt: access,
+          refreshToken: nextRefresh,
           ...grantState(me),
           user: me.user,
           bindings: me.bindings,
@@ -632,15 +856,11 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           initialized: true,
         });
         // Re-arm in case timer was lost (e.g., first refresh after loadFromStorage)
-        startRefreshTimer(get().refresh);
+        startRefreshTimer(get().refresh, get().jwt);
       } catch (err) {
-        // Only a rejected credential (401/403) means the refresh token is dead
-        // and we must log out. A transient failure (429 rate-limit / 5xx /
-        // network) keeps the session — the current access token is usually
-        // still valid (we refresh at 25min for a 30min TTL) and the next timer
-        // tick (or an on-demand call) retries. Never bounce to login here (#1).
-        if (stillCurrent() && !isRetryableAuthError(err)) {
-          await get().logout();
+        if (stillCurrent()) {
+          if (err instanceof StaleRefresh) await get().logout(false);
+          else if (!isRetryableAuthError(err)) await get().logout();
         }
       } finally {
         // Defer cleanup by one microtask so all concurrent awaiters
@@ -690,21 +910,32 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     // spike (429, tripped by opening many tabs) or a network blip doesn't wipe
     // the token and bounce a valid session to /login (#1). Only an explicit
     // 401/403 clears the token.
+    const current = () => latestTabRefresh(get().refreshToken);
+    const activeRefresh = refreshToken;
     for (let attempt = 0; attempt < RETRY_MAX_ATTEMPTS; attempt++) {
       if (!restoring()) return get().isAuthenticated;
+      let rotation: Rotation | null = null;
+      const stillCurrent = () => restoring() && (!rotation || rotationIsCurrent(rotation, current()));
       try {
-        const data = refreshToken === COOKIE_SESSION
-          ? await cookieOperation(() => apiPost<SessionTokens>('/api/session/refresh', {}))
-          : await apiPost<SessionTokens>('/api/refresh', { refresh_token: refreshToken });
-
+        if (activeRefresh === COOKIE_SESSION) {
+          const data = await cookieOperation(() => apiPost<SessionTokens>('/api/session/refresh', {}));
+          rotation = { refresh: COOKIE_SESSION, access: data.access_token };
+        } else {
+          rotation = await rotateApiSession(activeRefresh, current, restoring);
+        }
+        if (!restoring()) return get().isAuthenticated;
+        if (!rotation || !stillCurrent()) continue;
+        const { access, refresh: nextRefresh } = rotation;
         const me = await apiGet<AuthMe>(
           '/api/me',
-          data.access_token
+          access
         );
 
         if (!restoring()) return get().isAuthenticated;
-        const confirmed = await stagePushOwner(data.access_token, get().jwt, authAttempt, () => get().authAttempt === authAttempt);
+        if (!stillCurrent()) continue;
+        const confirmed = await stagePushOwner(access, get().jwt, authAttempt, stillCurrent);
         if (!restoring()) return get().isAuthenticated;
+        if (!stillCurrent()) continue;
         if (!confirmed) {
           refreshTokenStorage.clear();
           set({ initialized: true, isAuthenticated: false, jwt: null, refreshToken: null, pushRevocationPending: true });
@@ -713,18 +944,19 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         set({
           ...grantState(me),
           user: me.user,
-          jwt: data.access_token,
-          refreshToken,
+          jwt: access,
+          refreshToken: nextRefresh,
           isAuthenticated: true,
           initialized: true,
           pushRevocationPending: false,
           bindings: me.bindings,
         });
-        startRefreshTimer(get().refresh);
+        startRefreshTimer(get().refresh, get().jwt);
         return true;
       } catch (err) {
         if (!restoring()) return get().isAuthenticated;
-        if (!isRetryableAuthError(err)) {
+        if (!stillCurrent()) continue;
+        if (err instanceof StaleRefresh || !isRetryableAuthError(err)) {
           // 401/403: the refresh token is genuinely invalid — re-login. On a
           // Personal loopback install "re-login" is passwordless.
           refreshTokenStorage.clear();
@@ -803,7 +1035,53 @@ answerPushOwnerQueries(() => {
   return { owner: pushOwner(jwt), initialized };
 });
 
+if (apiRefreshChannel) {
+  apiRefreshChannel.onmessage = (event: MessageEvent<ApiRefreshBroadcast>) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== 'object') return;
+    const state = useAuthStore.getState();
+    const currentRefresh = latestTabRefresh(state.refreshToken);
+    const current = refreshRank(currentRefresh);
+    if (!current || current.familyId !== msg.familyId) return;
+    if (msg.type === 'rotated') {
+      const next = parseApiRefreshParts(msg.refreshToken);
+      if (!state.isAuthenticated || !next || next.familyId !== msg.familyId
+        || next.generation !== msg.generation
+        || next.generation <= (refreshRank(state.refreshToken)?.generation ?? 0)
+        || !rotationIsCurrent({ refresh: msg.refreshToken, access: msg.accessToken }, currentRefresh)) return;
+      refreshTokenStorage.set(msg.refreshToken);
+      useAuthStore.setState({ jwt: msg.accessToken, refreshToken: msg.refreshToken });
+      startRefreshTimer(state.refresh, msg.accessToken);
+    } else if (msg.type === 'logout') {
+      stopRefreshTimer();
+      client.disconnect();
+      refreshTokenStorage.clear();
+      useAuthStore.setState({
+        authAttempt: state.authAttempt + 1,
+        ...grantState(),
+        user: null,
+        jwt: null,
+        refreshToken: null,
+        isAuthenticated: false,
+        initialized: true,
+        bindings: [],
+      });
+    }
+  };
+}
+
 if (typeof window !== 'undefined') {
+  // Re-arm cleanup for a publisher that closed before its timer ran.
+  for (const key of Object.keys(localStorage)) {
+    if (!key.startsWith(SHARED_REFRESH_PREFIX)) continue;
+    const familyId = key.slice(SHARED_REFRESH_PREFIX.length);
+    try {
+      const record = readSharedRotation(familyId);
+      if (record?.tokens) scrubSharedRotation(familyId, record.expiresAt);
+    } catch {
+      localStorage.removeItem(key);
+    }
+  }
   window.addEventListener('online', () => {
     const { pushRevocationPending, retryPushRevocation } = useAuthStore.getState();
     if (pushRevocationPending) void retryPushRevocation().catch(() => {});

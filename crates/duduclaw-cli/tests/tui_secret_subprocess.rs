@@ -12,13 +12,14 @@ use std::{path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Durati
 
 struct Fixture {
     jwt: String,
+    refresh: String,
     authenticated: AtomicBool,
 }
 fn user() -> Value {
     json!({"id":"canary-user","email":"canary@example.invalid","role":"employee"})
 }
 async fn local(State(f): State<Arc<Fixture>>) -> Json<Value> {
-    Json(json!({"access_token":f.jwt,"refresh_token":f.jwt,"user":user()}))
+    Json(json!({"access_token":f.jwt,"refresh_token":f.refresh,"user":user()}))
 }
 async fn upgrade(ws: WebSocketUpgrade, State(f): State<Arc<Fixture>>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| serve(socket, f))
@@ -81,7 +82,8 @@ async fn tui_inbox_real_binary_does_not_log_jwt_at_trace() {
     let exp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
     let jwt = format!("e30.{}.TUI_CANARY_SIGNATURE_20261030", URL_SAFE_NO_PAD.encode(
         serde_json::to_vec(&json!({"sub":"canary-user","exp":exp})).unwrap()));
-    let fixture = Arc::new(Fixture { jwt: jwt.clone(), authenticated: AtomicBool::new(false) });
+    let refresh = "ddc_rt_33333333-3333-4333-8333-333333333333.0.TUI_REFRESH_CANARY_MAC_20261030_00000000000000000000000000000000".to_string();
+    let fixture = Arc::new(Fixture { jwt: jwt.clone(), refresh: refresh.clone(), authenticated: AtomicBool::new(false) });
     let app = Router::new().route("/api/session/local", post(local)).route("/ws", get(upgrade)).with_state(fixture.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_duduclaw"));
@@ -101,6 +103,9 @@ async fn tui_inbox_real_binary_does_not_log_jwt_at_trace() {
     assert_no_canary(&output.stdout, &jwt, "stdout");
     assert_no_canary(&output.stderr, &jwt, "stderr");
     inspect_logs(&home.path().join("logs"), &jwt);
+    assert_no_canary(&output.stdout, &refresh, "stdout");
+    assert_no_canary(&output.stderr, &refresh, "stderr");
+    inspect_logs(&home.path().join("logs"), &refresh);
     assert!(output.status.success(), "CLI failed: {}", output.status);
     assert!(fixture.authenticated.load(Ordering::SeqCst), "CLI did not connect with canary");
     let snapshot: Value = serde_json::from_slice(&output.stdout).expect("one JSON snapshot");

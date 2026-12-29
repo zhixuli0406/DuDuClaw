@@ -187,6 +187,44 @@ impl UserDb {
     #[allow(clippy::too_many_arguments)]
     pub fn mfa_passkey_register_finish<T>(&self, id: &str, token: &str, session: Option<&str>, origin: &str, credential: Value, now: i64, exempt: bool,
         issue: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], Vec<String>) -> Result<T>) -> Result<T> {
+        self.mfa_passkey_register_finish_tx(id, token, session, origin, credential, now, exempt, |_tx, account, access, codes| {
+            issue(account, access, codes)
+        })
+    }
+
+    /// Single-transaction passkey registration completion issuing a stateful
+    /// API refresh family at the bumped epoch (RM-255 P1-5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mfa_passkey_register_finish_api(
+        &self,
+        id: &str,
+        token: &str,
+        session: Option<&str>,
+        origin: &str,
+        credential: Value,
+        now: i64,
+        exempt: bool,
+        meta: crate::api_refresh::ApiSessionMeta<'_>,
+        policy: &crate::api_refresh::ApiRefreshPolicy,
+        issue_access: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], &str) -> Result<(String, i64)>,
+    ) -> Result<(crate::api_refresh::ApiSessionTokens, Vec<String>)> {
+        self.mfa_passkey_register_finish_tx(id, token, session, origin, credential, now, exempt, |tx, account, access, codes| {
+            let tokens = crate::api_refresh::issue_family_in_tx(
+                tx,
+                &self.api_refresh_key,
+                account,
+                access,
+                meta,
+                policy,
+                issue_access,
+            )?;
+            Ok((tokens, codes))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mfa_passkey_register_finish_tx<T>(&self, id: &str, token: &str, session: Option<&str>, origin: &str, credential: Value, now: i64, exempt: bool,
+        issue: impl FnOnce(&Connection, &crate::User, &[(String, crate::AccessLevel)], Vec<String>) -> Result<T>) -> Result<T> {
         let rp = relying_party(origin)?;
         let _authority = self.google_authority_write()?;
         let mut conn = self.conn();
@@ -222,8 +260,9 @@ impl UserDb {
         bump_epoch(&tx,&ceremony.user)?;
         audit(&tx,&ceremony.user,"mfa.passkey_added",None)?;
         stamp_self(&tx,since,&ceremony.user)?;
-        let result = issue_mfa_result(&tx,&ceremony.user,codes,issue)?;
+        let result = issue_mfa_result_tx(&tx,&ceremony.user,codes,issue)?;
         tx.commit().map_err(|e|e.to_string())?;
+        self.api_refresh_cache.evict_user(&ceremony.user);
         Ok(result)
     }
 
@@ -243,7 +282,42 @@ impl UserDb {
 
     pub fn mfa_passkey_login_finish<T>(&self, id: &str, token: &str, origin: &str, credential: Value, now: i64,
         issue: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], Vec<String>) -> Result<T>) -> Result<T> {
+        self.mfa_passkey_login_finish_tx(id, token, origin, credential, now, |_tx, account, access, codes| {
+            issue(account, access, codes)
+        })
+    }
+
+    /// Single-transaction passkey login verification issuing a stateful API
+    /// refresh family (RM-255 P1-5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mfa_passkey_login_finish_api(
+        &self,
+        id: &str,
+        token: &str,
+        origin: &str,
+        credential: Value,
+        now: i64,
+        meta: crate::api_refresh::ApiSessionMeta<'_>,
+        policy: &crate::api_refresh::ApiRefreshPolicy,
+        issue_access: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], &str) -> Result<(String, i64)>,
+    ) -> Result<crate::api_refresh::ApiSessionTokens> {
+        self.mfa_passkey_login_finish_tx(id, token, origin, credential, now, |tx, account, access, _codes| {
+            crate::api_refresh::issue_family_in_tx(
+                tx,
+                &self.api_refresh_key,
+                account,
+                access,
+                meta,
+                policy,
+                issue_access,
+            )
+        })
+    }
+
+    fn mfa_passkey_login_finish_tx<T>(&self, id: &str, token: &str, origin: &str, credential: Value, now: i64,
+        issue: impl FnOnce(&Connection, &crate::User, &[(String, crate::AccessLevel)], Vec<String>) -> Result<T>) -> Result<T> {
         let rp = relying_party(origin)?;
+        let _authority = self.google_authority_write()?;
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
         let user = challenge_user(&tx,token,"login",now)?;
@@ -258,7 +332,7 @@ impl UserDb {
         tx.execute("UPDATE mfa_challenges SET consumed=1 WHERE token_hash=?1", [token_hash(token)]).map_err(|e|e.to_string())?;
         tx.execute("INSERT INTO mfa_factor_preferences(user_id,last_used) VALUES(?1,'passkey') ON CONFLICT(user_id) DO UPDATE SET last_used='passkey'", [&user]).map_err(|e|e.to_string())?;
         audit(&tx,&user,"mfa.passkey_login",None)?;
-        let result = issue_mfa_result(&tx,&user,Vec::new(),issue)?;
+        let result = issue_mfa_result_tx(&tx,&user,Vec::new(),issue)?;
         tx.commit().map_err(|e|e.to_string())?;
         Ok(result)
     }
@@ -266,6 +340,42 @@ impl UserDb {
     #[allow(clippy::too_many_arguments)]
     pub fn mfa_passkey_delete<T>(&self, user: &str, id: &str, reauth: &str, session: &str, now: i64, _exempt: bool,
         issue: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], Vec<String>) -> Result<T>) -> Result<T> {
+        self.mfa_passkey_delete_tx(user, id, reauth, session, now, _exempt, |_tx, account, access, codes| {
+            issue(account, access, codes)
+        })
+    }
+
+    /// Single-transaction passkey deletion issuing a fresh stateful API refresh
+    /// family at the bumped epoch (RM-255 P1-5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mfa_passkey_delete_api(
+        &self,
+        user: &str,
+        id: &str,
+        reauth: &str,
+        session: &str,
+        now: i64,
+        exempt: bool,
+        meta: crate::api_refresh::ApiSessionMeta<'_>,
+        policy: &crate::api_refresh::ApiRefreshPolicy,
+        issue_access: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], &str) -> Result<(String, i64)>,
+    ) -> Result<crate::api_refresh::ApiSessionTokens> {
+        self.mfa_passkey_delete_tx(user, id, reauth, session, now, exempt, |tx, account, access, _codes| {
+            crate::api_refresh::issue_family_in_tx(
+                tx,
+                &self.api_refresh_key,
+                account,
+                access,
+                meta,
+                policy,
+                issue_access,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mfa_passkey_delete_tx<T>(&self, user: &str, id: &str, reauth: &str, session: &str, now: i64, _exempt: bool,
+        issue: impl FnOnce(&Connection, &crate::User, &[(String, crate::AccessLevel)], Vec<String>) -> Result<T>) -> Result<T> {
         let _authority = self.google_authority_write()?;
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
@@ -282,8 +392,9 @@ impl UserDb {
         bump_epoch(&tx,user)?;
         audit(&tx,user,"mfa.passkey_removed",None)?;
         stamp_self(&tx,since,user)?;
-        let result = issue_mfa_result(&tx,user,Vec::new(),issue)?;
+        let result = issue_mfa_result_tx(&tx,user,Vec::new(),issue)?;
         tx.commit().map_err(|e|e.to_string())?;
+        self.api_refresh_cache.evict_user(user);
         Ok(result)
     }
 }
