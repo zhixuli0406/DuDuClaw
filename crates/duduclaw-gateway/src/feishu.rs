@@ -1106,12 +1106,18 @@ async fn handle_message(
         None => None,
     };
     let reply = crate::channel_routes::guarded(
-        &state.ctx, admission.as_ref(), app, build_guarded_reply_with_session(
-            &input_text,
-            &state.ctx,
-            &session_id,
-            crate::ccr_runtime::reply_principal_for_sender(sender),
-            Some(on_progress),
+        &state.ctx,
+        admission.as_ref(),
+        app,
+        crate::interactive_activity::human_turn_scope(
+            &state.ctx.home_dir,
+            build_guarded_reply_with_session(
+                &input_text,
+                &state.ctx,
+                &session_id,
+                crate::ccr_runtime::reply_principal_for_sender(sender),
+                Some(on_progress),
+            ),
         ),
     );
     let guarded = crate::conversation_ledger::quote::with_thread_receipt(

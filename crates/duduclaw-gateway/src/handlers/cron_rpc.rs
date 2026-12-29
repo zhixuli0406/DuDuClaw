@@ -58,6 +58,49 @@ impl MethodHandler {
         self.handle_cron_list_for_user(None).await
     }
 
+    /// Attach persistent queue state and timestamps (`enqueued_at`,
+    /// `started_at`, `finished_at`, `queue_position`, `deferred_secs`,
+    /// `queue_state`, `queue_substatus`) onto a serialized cron task row.
+    pub(super) fn attach_queue_fields(
+        value: &mut Value,
+        active: Option<&crate::cron_store::TaskQueueSnapshot>,
+        latest: Option<&crate::cron_store::QueuedRunRow>,
+    ) {
+        let unix_iso = |ts: i64| {
+            chrono::DateTime::<Utc>::from_timestamp(ts, 0).map(|dt| dt.to_rfc3339())
+        };
+        if let Some(snap) = active {
+            value["queue_run_id"] = json!(snap.run_id);
+            value["queue_state"] = json!(snap.status.as_str());
+            value["queue_status"] = json!(snap.status.as_str());
+            value["queue_substatus"] = Value::Null;
+            value["enqueued_at"] = json!(unix_iso(snap.enqueued_at));
+            value["started_at"] = json!(snap.started_at.and_then(unix_iso));
+            value["finished_at"] = Value::Null;
+            value["queue_position"] = json!(snap.queue_position);
+            value["deferred_secs"] = json!(snap.deferred_secs);
+            return;
+        }
+        if let Some(row) = latest {
+            let state_label = if row.status == crate::cron_store::QueueRunStatus::Failed
+                && row.substatus == Some(crate::cron_store::QueueRunSubstatus::InterruptedByRestart)
+            {
+                crate::cron_store::ERROR_INTERRUPTED_BY_RESTART
+            } else {
+                row.status.as_str()
+            };
+            value["queue_run_id"] = json!(row.id);
+            value["queue_state"] = json!(state_label);
+            value["queue_status"] = json!(row.status.as_str());
+            value["queue_substatus"] = json!(row.substatus.map(|s| s.as_str()));
+            value["enqueued_at"] = json!(unix_iso(row.enqueued_at));
+            value["started_at"] = json!(row.started_at.and_then(unix_iso));
+            value["finished_at"] = json!(row.finished_at.and_then(unix_iso));
+            value["queue_position"] = Value::Null;
+            value["deferred_secs"] = Value::Null;
+        }
+    }
+
     pub(super) async fn handle_cron_list_for_user(&self, user: Option<&str>) -> WsFrame {
         let store = match self.cron_store().await {
             Ok(s) => s,
@@ -65,6 +108,12 @@ impl MethodHandler {
         };
         match store.list_all().await {
             Ok(rows) => {
+                let now_unix = Utc::now().timestamp();
+                let queue_summary = store
+                    .active_queue_summary(now_unix)
+                    .await
+                    .unwrap_or_default();
+                let cron_cfg = crate::cron_config::CronConfig::from_home(&self.home_dir);
                 let mut display = crate::dept_grants::DisplayCreatorAccessCache::load(self).await;
                 let mut tasks = Vec::new();
                 for row in &rows {
@@ -80,9 +129,37 @@ impl MethodHandler {
                     value["can_trial"] = json!(legacy && target && self.cron_mail_trial_available(row, user));
                     value["creator_access_lost"] = json!(display.display_creator_access_lost(
                         row.created_by_user_id.as_deref(), &row.agent_id));
+                    let active_snap = queue_summary.per_task.get(&row.id);
+                    let latest_run = if active_snap.is_none() {
+                        store
+                            .list_runs_for_task(&row.id, 1)
+                            .await
+                            .ok()
+                            .and_then(|mut v| v.pop())
+                    } else {
+                        None
+                    };
+                    Self::attach_queue_fields(&mut value, active_snap, latest_run.as_ref());
                     tasks.push(value);
                 }
-                WsFrame::ok_response("", json!({ "tasks": tasks }))
+                let oldest_iso = queue_summary
+                    .oldest_queued_at
+                    .and_then(|ts| chrono::DateTime::<Utc>::from_timestamp(ts, 0))
+                    .map(|dt| dt.to_rfc3339());
+                WsFrame::ok_response(
+                    "",
+                    json!({
+                        "tasks": tasks,
+                        "queue_summary": {
+                            "max_concurrent": cron_cfg.max_concurrent,
+                            "max_concurrent_cron": cron_cfg.max_concurrent,
+                            "queued_count": queue_summary.queued_count,
+                            "running_count": queue_summary.running_count,
+                            "deferred_count": queue_summary.deferred_count,
+                            "oldest_queued_at": oldest_iso,
+                        }
+                    }),
+                )
             }
             Err(e) => WsFrame::error_response("", &format!("list cron tasks: {e}")),
         }
@@ -694,6 +771,87 @@ impl MethodHandler {
             json!({ "templates": crate::cron_templates::templates_json() }),
         )
     }
+
+    /// Admin-only aggregate status of the persistent cron execution queue and
+    /// live concurrency/interactive settings.
+    pub(super) async fn handle_cron_queue_status(&self) -> WsFrame {
+        let store = match self.cron_store().await {
+            Ok(s) => s,
+            Err(f) => return f,
+        };
+        let now_unix = Utc::now().timestamp();
+        let summary = match store.active_queue_summary(now_unix).await {
+            Ok(summary) => summary,
+            Err(err) => return WsFrame::error_response("", &format!("cron queue status: {err}")),
+        };
+        let cfg = crate::cron_config::CronConfig::from_home(&self.home_dir);
+        let gate = crate::interactive_activity::gate_for_home(&self.home_dir);
+        let oldest_iso = summary
+            .oldest_queued_at
+            .and_then(|ts| chrono::DateTime::<Utc>::from_timestamp(ts, 0))
+            .map(|dt| dt.to_rfc3339());
+        WsFrame::ok_response(
+            "",
+            json!({
+                "max_concurrent": cfg.max_concurrent,
+                "max_concurrent_cron": cfg.max_concurrent,
+                "max_queue_wait_secs": cfg.max_queue_wait_secs,
+                "max_queue_depth": cfg.max_queue_depth,
+                "max_defer_secs": cfg.max_defer_secs,
+                "interactive_priority": cfg.interactive_priority,
+                "interactive_cron_concurrency": cfg.interactive_cron_concurrency,
+                "interactive_cooldown_secs": cfg.interactive_cooldown_secs,
+                "interactive_active_turns": gate.active_turns(),
+                "interactive_busy": gate.is_busy(cfg.interactive_cooldown_secs),
+                "queued_count": summary.queued_count,
+                "running_count": summary.running_count,
+                "deferred_count": summary.deferred_count,
+                "oldest_queued_at": oldest_iso,
+            }),
+        )
+    }
+
+    /// Admin-only cancellation of a single pending `queued` run by `run_id`.
+    /// Never cancels `running` or terminal rows.
+    pub(super) async fn handle_cron_cancel_queued(&self, params: Value) -> WsFrame {
+        let run_id = params
+            .get("run_id")
+            .or_else(|| params.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if run_id.is_empty() {
+            return WsFrame::error_response("", "Missing 'run_id' parameter");
+        }
+        let store = match self.cron_store().await {
+            Ok(s) => s,
+            Err(f) => return f,
+        };
+        let now_unix = Utc::now().timestamp();
+        match store
+            .cancel_queued_run(run_id, now_unix, Some("cancelled_by_admin"))
+            .await
+        {
+            Ok(cancelled) => {
+                if cancelled {
+                    self.emit_cron_changed(json!({
+                        "action": "cancelled_queued",
+                        "run_id": run_id,
+                    }))
+                    .await;
+                }
+                WsFrame::ok_response(
+                    "",
+                    json!({
+                        "success": cancelled,
+                        "cancelled": cancelled,
+                        "run_id": run_id,
+                    }),
+                )
+            }
+            Err(err) => WsFrame::error_response("", &format!("cancel queued run: {err}")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -763,5 +921,138 @@ mod company_timezone_tests {
         })).await);
         assert_eq!(created["task"]["cron_timezone"], "America/New_York");
         assert!(created["zone_note"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod queue_rpc_tests {
+    use super::*;
+    use crate::cron_store::{
+        EnqueueOutcome, EnqueueRequest, QueueRunStatus, QueueRunSubstatus, QueueSettlement,
+    };
+
+    fn ok_payload(frame: WsFrame) -> Value {
+        match frame {
+            WsFrame::Response { ok: true, payload: Some(value), .. } => value,
+            other => panic!("expected ok response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cron_list_queue_status_cancel_queued_and_non_admin_boundary() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[cron]\nmax_concurrent = 6\nmax_queue_wait_secs = 900\nmax_defer_secs = 120\n",
+        )
+        .unwrap();
+        let handler = MethodHandler::new(home.path().to_path_buf()).await;
+        let store = Arc::new(CronStore::open(home.path()).unwrap());
+        handler.set_cron_store(store.clone()).await;
+
+        let t_queued = CronTaskRow::new("t-q".into(), "Queued Job".into(), "worker".into(), "0 8 * * *".into(), "work".into());
+        let t_uncertain = CronTaskRow::new("t-u".into(), "Uncertain Job".into(), "worker".into(), "0 9 * * *".into(), "work".into());
+        store.insert(&t_queued).await.unwrap();
+        store.insert(&t_uncertain).await.unwrap();
+
+        let q_row = match store
+            .enqueue_run(EnqueueRequest::scheduled("t-q", 1_750_000_000, None, None), 1_750_000_010, 900, 200)
+            .await
+            .unwrap()
+        {
+            EnqueueOutcome::Enqueued(r) => r,
+            other => panic!("{other:?}"),
+        };
+        store.mark_first_deferred_once(1_750_000_020).await.unwrap();
+
+        let u_row = match store
+            .enqueue_run(EnqueueRequest::scheduled("t-u", 1_750_000_000, None, None), 1_750_000_005, 900, 200)
+            .await
+            .unwrap()
+        {
+            EnqueueOutcome::Enqueued(r) => r,
+            other => panic!("{other:?}"),
+        };
+        store.claim_next_run("boot-1", 1_750_000_015, None).await.unwrap();
+        store
+            .complete_run(&QueueSettlement::Finished {
+                run_id: u_row.id.clone(),
+                status: QueueRunStatus::Completed,
+                substatus: Some(QueueRunSubstatus::DeliveryUncertain),
+                finished_at: 1_750_000_030,
+                error: Some(crate::cron_store::DELIVERY_UNCERTAIN_ON_RESTART.into()),
+            })
+            .await
+            .unwrap();
+
+        let admin = UserContext::admin_fallback();
+        let non_admin = UserContext {
+            user_id: "emp-1".into(),
+            email: "emp@example.invalid".into(),
+            role: UserRole::Employee,
+            agent_access: std::collections::HashMap::from([(
+                "worker".into(),
+                AccessLevel::Operator,
+            )]),
+            ..UserContext::admin_fallback()
+        };
+
+        // Non-Admin must be refused for cron.queue_status and cron.cancel_queued.
+        for method in ["cron.queue_status", "cron.cancel_queued"] {
+            let resp = handler
+                .handle_scoped_cron(method, json!({ "run_id": q_row.id }), &non_admin)
+                .await;
+            assert!(
+                matches!(resp, WsFrame::Response { ok: false, .. }),
+                "non-admin must be denied {method}: {resp:?}"
+            );
+        }
+
+        // Admin cron.queue_status exposes configured limits and live queue counts.
+        let status = ok_payload(
+            handler
+                .handle_scoped_cron("cron.queue_status", json!({}), &admin)
+                .await,
+        );
+        assert_eq!(status["max_concurrent"], 6);
+        assert_eq!(status["max_concurrent_cron"], 6);
+        assert_eq!(status["queued_count"], 1);
+        assert_eq!(status["running_count"], 0);
+        assert_eq!(status["deferred_count"], 1);
+
+        // Admin cron.list exposes queue fields + queue_summary.
+        let list = ok_payload(
+            handler
+                .handle_scoped_cron("cron.list", json!({}), &admin)
+                .await,
+        );
+        assert_eq!(list["queue_summary"]["max_concurrent_cron"], 6);
+        assert_eq!(list["queue_summary"]["queued_count"], 1);
+        let tasks = list["tasks"].as_array().unwrap();
+        let listed_q = tasks.iter().find(|t| t["id"] == "t-q").unwrap();
+        assert_eq!(listed_q["queue_state"], "queued");
+        assert_eq!(listed_q["queue_run_id"], q_row.id);
+        assert_eq!(listed_q["queue_position"], 1);
+        assert!(listed_q["enqueued_at"].is_string());
+        assert!(listed_q["started_at"].is_null());
+
+        let listed_u = tasks.iter().find(|t| t["id"] == "t-u").unwrap();
+        assert_eq!(listed_u["queue_state"], "completed");
+        assert_eq!(listed_u["queue_substatus"], "delivery_uncertain");
+        assert!(listed_u["enqueued_at"].is_string());
+        assert!(listed_u["started_at"].is_string());
+        assert!(listed_u["finished_at"].is_string());
+
+        // Admin cron.cancel_queued cancels the pending queued run.
+        let cancelled = ok_payload(
+            handler
+                .handle_scoped_cron("cron.cancel_queued", json!({ "run_id": q_row.id }), &admin)
+                .await,
+        );
+        assert_eq!(cancelled["cancelled"], true);
+        assert_eq!(
+            store.get_queued_run(&q_row.id).await.unwrap().unwrap().status,
+            QueueRunStatus::Cancelled
+        );
     }
 }

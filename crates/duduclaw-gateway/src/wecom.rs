@@ -807,13 +807,21 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>, corp_id: &str, a
     );
     let on_progress = thinking.wrap(on_progress);
     let guarded = thinking
-        .scope(crate::channel_routes::guarded(&state.ctx, admission.as_ref(), &account, build_guarded_reply_with_session(
-            &text,
+        .scope(crate::channel_routes::guarded(
             &state.ctx,
-            &session_id,
-            &from_user,
-            Some(on_progress),
-        )))
+            admission.as_ref(),
+            &account,
+            crate::interactive_activity::human_turn_scope(
+                &state.ctx.home_dir,
+                build_guarded_reply_with_session(
+                    &text,
+                    &state.ctx,
+                    &session_id,
+                    &from_user,
+                    Some(on_progress),
+                ),
+            ),
+        ))
         .await;
     let thinking_footer = thinking.finish().await;
     if guarded.text.trim().is_empty() {

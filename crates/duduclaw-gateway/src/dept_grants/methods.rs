@@ -28,6 +28,8 @@ pub(crate) const METHOD_COVERAGE: &[(&str, GrantGroup, Coverage)] = &[
     ("assign_schedules.remove", Schedules, Scoped(Remove)),
     ("cron.run_now", Schedules, Scoped(RunNow)),
     ("cron.templates", Schedules, NotDelegated("no agent data")),
+    ("cron.queue_status", Schedules, AdminOnly),
+    ("cron.cancel_queued", Schedules, AdminOnly),
     ("heartbeat.trigger", Schedules, Scoped(RunNow)),
     ("heartbeat.status", Schedules, NotDelegated("company-wide summary, unchanged in v1.86")),
     // Rules are department-scoped; breakers and ticks remain AdminOnly.

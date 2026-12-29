@@ -77,6 +77,14 @@ pub(crate) fn is_human_interactive(home: &Path) -> bool {
     CONTEXT.try_with(|_| ()).is_err() && HUMAN_INTERACTIVE.try_with(|h| h == home).unwrap_or(false)
 }
 
+/// True iff the current task is running inside an autonomous background scope
+/// (cron, goal loop, heartbeat, task runner, etc.). Used by
+/// [`crate::interactive_activity`] so background work never counts as an
+/// interactive human turn.
+pub(crate) fn is_autonomous_context() -> bool {
+    CONTEXT.try_with(|_| ()).is_ok()
+}
+
 /// Host-owned employees whose model ceilings follow autonomous child work.
 /// A utility's telemetry label is not an identity and cannot replace these.
 pub(crate) fn model_subjects(home: &Path) -> Result<Vec<String>, ()> {

@@ -505,7 +505,8 @@ impl MethodHandler {
 
             // Record authorization lives in the scoped handler; Admin retains the full API.
             "cron.list" | "cron.add" | "cron.update" | "cron.pause" | "cron.resume"
-            | "cron.remove" | "cron.run_now" | "cron.templates" => {
+            | "cron.remove" | "cron.run_now" | "cron.templates"
+            | "cron.queue_status" | "cron.cancel_queued" => {
                 boxed_frame(|| self.handle_scoped_cron(method, params, ctx)).await
             }
 

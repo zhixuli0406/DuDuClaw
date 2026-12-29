@@ -14,6 +14,16 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+pub mod queue;
+pub use queue::{
+    DELIVERY_UNCERTAIN_ON_RESTART, ERROR_CRON_QUEUE_FULL, ERROR_INTERRUPTED_BY_RESTART,
+    ERROR_QUEUE_TIMED_OUT, EnqueueOutcome, EnqueueRequest, PendingSettlements, QueueRunStatus,
+    QueueRunSubstatus, QueueSettlement, QueueStoreError, QueueSummary, QueueTriggerSource,
+    QueuedRunRow, SettlementFlushReport, SettlementOutcome, StartupRecoveryReport,
+    TaskQueueSnapshot,
+};
+#[cfg(test)]
+mod queue_tests;
 mod scoped;
 pub use scoped::MAX_CRON_BYTES;
 pub(crate) use scoped::{requires_admission, scoped_cron_timezone_allowed, validate_scoped_schedule};
@@ -460,6 +470,7 @@ impl CronStore {
                 UPDATE cron_routed_sources_v1 SET generation=generation+1 WHERE cron_id=OLD.id;
             END;")
             .map_err(|e| e.to_string())?;
+        queue::init_schema(conn)?;
         Ok(())
     }
 
@@ -670,10 +681,14 @@ impl CronStore {
                 tx.execute("UPDATE cron_tasks SET name=?2,cron=?3,task=?4,enabled=?5,on_behalf_of=?6,updated_at=?7,scoped_by_user_id=?8 WHERE id=?1",
                     params![expected.id,row.name,row.cron,row.task,row.enabled,row.on_behalf_of,Utc::now().to_rfc3339(),row.scoped_by_user_id])
                     .map_err(|e| e.to_string())?;
+                if current.enabled && !row.enabled {
+                    queue::cancel_queued_for_task_in_tx(&tx, &row.id, Utc::now().timestamp(), "task_disabled")?;
+                }
             }
             if !scoped::requires_admission(row) || scoped::validate_scoped_schedule(row).is_ok() { Self::clear_scoped_schedule_skip_in_transaction(&tx, &row.id)?; }
         } else {
             crate::approval::standing_send::lifecycle::invalidate_source(&tx, "cron", &current.id)?;
+            queue::cancel_queued_for_task_in_tx(&tx, &current.id, Utc::now().timestamp(), "task_deleted")?;
             tx.execute("DELETE FROM cron_tasks WHERE id=?1", params![expected.id]).map_err(|e| e.to_string())?;
         }
         commit_write(tx)?;
@@ -703,6 +718,9 @@ impl CronStore {
                 row.notify_chat_id,row.notify_thread_id,row.cron_timezone,row.trigger_kind,
                 row.condition_script,row.watch_command,row.on_behalf_of,Utc::now().to_rfc3339()],
         ).map_err(|e| e.to_string())?;
+        if before.enabled && !row.enabled {
+            queue::cancel_queued_for_task_in_tx(conn, &row.id, Utc::now().timestamp(), "task_disabled")?;
+        }
         if !scoped::requires_admission(row) || scoped::validate_scoped_schedule(row).is_ok() { Self::clear_scoped_schedule_skip_in_transaction(conn, &row.id)?; }
         Ok(())
     }
@@ -847,6 +865,7 @@ impl CronStore {
         let mut guard = self.conn.lock().await;
         let conn = begin_write(&mut guard)?;
         crate::approval::standing_send::lifecycle::invalidate_source(&conn, "cron", id)?;
+        queue::cancel_queued_for_task_in_tx(&conn, id, Utc::now().timestamp(), "task_deleted")?;
         let changed = conn
             .execute("DELETE FROM cron_tasks WHERE id = ?1", params![id])
             .map_err(|e| format!("delete cron task: {e}"))?;
@@ -860,7 +879,11 @@ impl CronStore {
         let ids = conn.prepare("SELECT id FROM cron_tasks WHERE name=?1").map_err(|e| e.to_string())?
             .query_map([name], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
-        for id in ids { crate::approval::standing_send::lifecycle::invalidate_source(&conn, "cron", &id)?; }
+        let now_unix = Utc::now().timestamp();
+        for id in ids {
+            crate::approval::standing_send::lifecycle::invalidate_source(&conn, "cron", &id)?;
+            queue::cancel_queued_for_task_in_tx(&conn, &id, now_unix, "task_deleted")?;
+        }
         let changed = conn
             .execute("DELETE FROM cron_tasks WHERE name = ?1", params![name])
             .map_err(|e| format!("delete_by_name: {e}"))?;

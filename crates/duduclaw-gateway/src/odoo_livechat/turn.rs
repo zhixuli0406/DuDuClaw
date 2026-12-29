@@ -217,8 +217,13 @@ pub(super) async fn run(
     } else {
         text
     };
-    let guarded =
-        build_guarded_reply_for_agent(&prompt, ctx, &agent, &session_key, &principal, None).await;
+    // Exclude anonymous public guests from human interactive throttling (spec B.1.3).
+    let guarded = crate::interactive_activity::human_turn_scope_if(
+        home,
+        matches!(visitor, VisitorIdentity::Partner(_)),
+        build_guarded_reply_for_agent(&prompt, ctx, &agent, &session_key, &principal, None),
+    )
+    .await;
     if !guarded.still_valid().await || guarded.text.trim().is_empty() {
         warn!(session = sid, "odoo livechat: reply withdrawn or empty — nothing posted");
         return;

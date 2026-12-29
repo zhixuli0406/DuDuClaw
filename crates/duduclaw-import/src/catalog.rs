@@ -61,6 +61,11 @@ pub(crate) const CRON_V189: &str = concat!(
     include_str!("cron-v182.sql"),
     include_str!("cron-routed-sources-v189.sql"),
 );
+pub(crate) const CRON_V190: &str = concat!(
+    include_str!("cron-v182.sql"),
+    include_str!("cron-routed-sources-v189.sql"),
+    include_str!("cron-run-queue-v190.sql"),
+);
 pub(crate) const MEMORY_V1793: &str = include_str!("memory-v1793.sql");
 pub(crate) const MEMORY_V180: &str = include_str!("memory-v180.sql");
 pub(crate) const MEMORY_V187: &str = include_str!("memory-v187.sql");
@@ -341,9 +346,11 @@ static TASKS: [Catalog; 9] = [Catalog::new(SchemaVersion::V1793, TASKS_V1793), C
     Catalog { version: SchemaVersion::V180, sql: TASKS_V189_UPGRADED, label: "v1.89 upgraded" }];
 // v1.82 adds routing provenance and delivery state, never imported as authority.
 // v1.89 adds routed source bindings and their generation trigger. Neither is read.
-static CRON: [Catalog; 4] = [Catalog::new(SchemaVersion::V1793, CRON_V1793), Catalog::new(SchemaVersion::V180, CRON_V180),
+// v1.90 adds a local execution queue. The schedule reader never reads queue rows.
+static CRON: [Catalog; 5] = [Catalog::new(SchemaVersion::V1793, CRON_V1793), Catalog::new(SchemaVersion::V180, CRON_V180),
     Catalog { version: SchemaVersion::V180, sql: CRON_V182, label: "v1.82" },
-    Catalog { version: SchemaVersion::V180, sql: CRON_V189, label: "v1.89" }];
+    Catalog { version: SchemaVersion::V180, sql: CRON_V189, label: "v1.89" },
+    Catalog { version: SchemaVersion::V180, sql: CRON_V190, label: "v1.90" }];
 // v1.87 adds installation-local display projections and FTS erasure state.
 // These rows are never imported; the content reader retains the v1.80 mapping.
 static MEMORY: [Catalog; 3] = [Catalog::new(SchemaVersion::V1793, MEMORY_V1793), Catalog::new(SchemaVersion::V180, MEMORY_V180),

@@ -610,3 +610,142 @@ fn protected_primary_repair_uses_gate_ownership_and_survives_hidden_row_filter()
     assert_eq!(changed.members, preview.members);
     assert_eq!(h.db.configured_primary_agent(&h.alice).unwrap().as_deref(), Some(SHARED));
 }
+
+#[tokio::test]
+async fn p1g_cancel_queued_trims_run_id_and_fails_closed_on_missing_rows() {
+    use crate::cron_store::{CronStore, CronTaskRow, EnqueueOutcome, EnqueueRequest};
+
+    let h = home();
+    let store = CronStore::open(h.path()).unwrap();
+    let on = AclRestriction::with_flag(h.path(), true);
+    let admin = h.db.live_user_context(&h.admin).unwrap().unwrap();
+    let alice = h.db.live_user_context(&h.alice).unwrap().unwrap();
+
+    let personal_task = CronTaskRow::new(
+        "t-personal".into(),
+        "Alice Personal Job".into(),
+        PERSONAL.into(),
+        "0 9 * * *".into(),
+        "report".into(),
+    );
+    let shared_task = CronTaskRow::new(
+        "t-shared".into(),
+        "Shared Job".into(),
+        SHARED.into(),
+        "0 9 * * *".into(),
+        "report".into(),
+    );
+    let orphan_task = CronTaskRow::new(
+        "t-orphan-p1g".into(),
+        "Orphan Job".into(),
+        PERSONAL.into(),
+        "0 9 * * *".into(),
+        "report".into(),
+    );
+    store.insert(&personal_task).await.unwrap();
+    store.insert(&shared_task).await.unwrap();
+    store.insert(&orphan_task).await.unwrap();
+
+    let personal_run = match store
+        .enqueue_run(
+            EnqueueRequest::scheduled("t-personal", 1_750_000_000, Some(h.alice.clone()), None),
+            1_750_000_001,
+            1800,
+            200,
+        )
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Enqueued(r) => r,
+        other => panic!("{other:?}"),
+    };
+    let shared_run = match store
+        .enqueue_run(
+            EnqueueRequest::scheduled("t-shared", 1_750_000_000, Some(h.admin.clone()), None),
+            1_750_000_002,
+            1800,
+            200,
+        )
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Enqueued(r) => r,
+        other => panic!("{other:?}"),
+    };
+    let orphan_run = match store
+        .enqueue_run(
+            EnqueueRequest::scheduled("t-orphan-p1g", 1_750_000_000, Some(h.alice.clone()), None),
+            1_750_000_003,
+            1800,
+            200,
+        )
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Enqueued(r) => r,
+        other => panic!("{other:?}"),
+    };
+    // Delete the parent task while leaving the queued row intact (no CASCADE).
+    assert!(store.delete("t-orphan-p1g").await.unwrap());
+
+    // Exact and whitespace-padded run_id / id on another user's Personal employee MUST be denied.
+    for payload in [
+        json!({ "run_id": personal_run.id }),
+        json!({ "run_id": format!("  {}  ", personal_run.id) }),
+        json!({ "id": format!("\t{}\n", personal_run.id) }),
+    ] {
+        let res = p1g_admin_cron_cancel_queued_check(&store, &payload, &admin, |agent| {
+            on.denies_delegation(&admin.user_id, agent)
+        })
+        .await;
+        assert!(res.is_err(), "admin must be denied cancel_queued for {payload}");
+    }
+
+    // Owner Alice is allowed even with padded run_id.
+    assert!(
+        p1g_admin_cron_cancel_queued_check(
+            &store,
+            &json!({ "run_id": format!(" {} ", personal_run.id) }),
+            &alice,
+            |agent| on.denies_delegation(&alice.user_id, agent),
+        )
+        .await
+        .is_ok()
+    );
+
+    // Shared employee queued run is allowed for Admin.
+    assert!(
+        p1g_admin_cron_cancel_queued_check(
+            &store,
+            &json!({ "run_id": format!(" {} ", shared_run.id) }),
+            &admin,
+            |agent| on.denies_delegation(&admin.user_id, agent),
+        )
+        .await
+        .is_ok()
+    );
+
+    // Unknown run_id fails closed for Admin in protected mode.
+    assert!(
+        p1g_admin_cron_cancel_queued_check(
+            &store,
+            &json!({ "run_id": "nonexistent-run-id" }),
+            &admin,
+            |agent| on.denies_delegation(&admin.user_id, agent),
+        )
+        .await
+        .is_err()
+    );
+
+    // Queued run whose parent task is missing fails closed for non-owner Admin.
+    assert!(
+        p1g_admin_cron_cancel_queued_check(
+            &store,
+            &json!({ "run_id": format!(" {} ", orphan_run.id) }),
+            &admin,
+            |agent| on.denies_delegation(&admin.user_id, agent),
+        )
+        .await
+        .is_err()
+    );
+}

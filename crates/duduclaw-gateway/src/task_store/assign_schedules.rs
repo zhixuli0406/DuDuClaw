@@ -325,17 +325,58 @@ impl TaskStore {
         now: DateTime<Utc>,
         limit: i64,
     ) -> Result<Vec<AssignScheduleRow>, String> {
+        self.due_assign_schedules_excluding(now, limit, &[]).await
+    }
+
+    /// Active schedules whose next fire is at or before `now`, oldest first
+    /// (at most `limit`), excluding any schedule IDs in `exclude_ids` so
+    /// deferred `plan_first` rows cannot cause `PER_TICK` head-of-line blocking.
+    pub async fn due_assign_schedules_excluding(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+        exclude_ids: &[String],
+    ) -> Result<Vec<AssignScheduleRow>, String> {
         let conn = self.conn.lock().await;
         verify_live_io()?;
+        let capped_limit = limit.clamp(1, 500);
+        if exclude_ids.is_empty() {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {COLUMNS} FROM assign_schedules WHERE status = 'active' AND next_fire_at IS NOT NULL \
+                     AND julianday(next_fire_at) <= julianday(?1) ORDER BY next_fire_at LIMIT {capped_limit}"
+                ))
+                .map_err(|e| format!("due schedules: {e}"))?;
+            let rows = stmt
+                .query_map(params![now.to_rfc3339()], row_to_schedule)
+                .map_err(|e| format!("due schedules: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("due schedules: {e}"))?;
+            return Ok(rows);
+        }
+        let capped_excludes = &exclude_ids[..exclude_ids.len().min(500)];
+        let placeholders = (0..capped_excludes.len())
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT {COLUMNS} FROM assign_schedules WHERE status = 'active' AND next_fire_at IS NOT NULL \
+             AND julianday(next_fire_at) <= julianday(?) AND id NOT IN ({placeholders}) \
+             ORDER BY next_fire_at LIMIT {capped_limit}"
+        );
+        let mut values = Vec::with_capacity(1 + capped_excludes.len());
+        values.push(rusqlite::types::Value::Text(now.to_rfc3339()));
+        values.extend(
+            capped_excludes
+                .iter()
+                .cloned()
+                .map(rusqlite::types::Value::Text),
+        );
         let mut stmt = conn
-            .prepare(&format!(
-                "SELECT {COLUMNS} FROM assign_schedules WHERE status = 'active' AND next_fire_at IS NOT NULL \
-                 AND julianday(next_fire_at) <= julianday(?1) ORDER BY next_fire_at LIMIT {}",
-                limit.clamp(1, 500)
-            ))
+            .prepare(&sql)
             .map_err(|e| format!("due schedules: {e}"))?;
         let rows = stmt
-            .query_map(params![now.to_rfc3339()], row_to_schedule)
+            .query_map(rusqlite::params_from_iter(values), row_to_schedule)
             .map_err(|e| format!("due schedules: {e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("due schedules: {e}"))?;

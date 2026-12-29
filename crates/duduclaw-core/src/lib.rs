@@ -121,7 +121,7 @@ pub use config::{
     gateway_bind_for_home, gateway_port_for_home, read_gateway_raw_settings, resolve_gateway_bind,
     resolve_gateway_port, write_minimal_config, GatewaySettingSource, DEFAULT_GATEWAY_PORT,
 };
-pub use cron_tz::{parse_timezone, should_fire_in_tz};
+pub use cron_tz::{canonical_due_slot, parse_created_at_for_slot, parse_timezone, should_fire_in_tz};
 pub use delegation_policy::{
     can_delegate, can_delegate_ext, can_delegate_rules, can_delegate_rules_ext, evaluate_delegation,
     DelegationAllowSource, DelegationBoundaries, DelegationContext, DelegationOverrides,

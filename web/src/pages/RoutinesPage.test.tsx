@@ -586,3 +586,141 @@ describe('P27 trial run and authorize mail', () => {
     expect(success).not.toHaveBeenCalled();
   });
 });
+
+describe('RM-256 cron queue status UI', () => {
+  const queueTasks = [
+    {
+      id: 'queued-job',
+      name: 'Queued report',
+      agent_id: 'sales',
+      cron: '0 9 * * *',
+      enabled: true,
+      can_manage: true,
+      can_edit: true,
+      can_run: true,
+      queue_run_id: 'run-queued-1',
+      queue_state: 'queued',
+      queue_status: 'queued',
+      queue_position: 1,
+      deferred_secs: 45,
+      enqueued_at: '2026-12-26T09:00:00Z',
+      started_at: null,
+    },
+    {
+      id: 'running-job',
+      name: 'Running sync',
+      agent_id: 'sales',
+      cron: '0 9 * * *',
+      enabled: true,
+      can_manage: true,
+      queue_run_id: 'run-running-1',
+      queue_state: 'running',
+      queue_status: 'running',
+      enqueued_at: '2026-12-26T09:00:00Z',
+      started_at: '2026-12-26T09:01:00Z',
+    },
+    {
+      id: 'timed-out-job',
+      name: 'Timed out digest',
+      agent_id: 'sales',
+      cron: '0 9 * * *',
+      enabled: true,
+      can_manage: true,
+      queue_run_id: 'run-timeout-1',
+      queue_state: 'queue_timed_out',
+      queue_status: 'queue_timed_out',
+      enqueued_at: '2026-12-26T08:00:00Z',
+      started_at: null,
+    },
+    {
+      id: 'interrupted-job',
+      name: 'Interrupted alert',
+      agent_id: 'sales',
+      cron: '0 9 * * *',
+      enabled: true,
+      can_manage: true,
+      queue_run_id: 'run-interrupted-1',
+      queue_state: 'interrupted_by_restart',
+      queue_status: 'interrupted_by_restart',
+      queue_substatus: 'delivery_uncertain',
+      enqueued_at: '2026-12-26T07:00:00Z',
+      started_at: '2026-12-26T07:00:10Z',
+    },
+  ];
+
+  const queueSummary = {
+    max_concurrent: 4,
+    max_concurrent_cron: 4,
+    queued_count: 1,
+    running_count: 1,
+    deferred_count: 1,
+    oldest_queued_at: '2026-12-26T09:00:00Z',
+  };
+
+  it('renders admin queue summary, queue badges, delivery_uncertain warning, distinct times, and cancel action', async () => {
+    const user = userEvent.setup();
+    const success = vi.spyOn(toast, 'success');
+    try {
+      useAuthStore.setState({ user: { id: 'admin', role: 'admin' } as never, bindings: [] });
+      useConnectionStore.setState({ state: 'authenticated' });
+      mockWsClient.call.mockImplementation(async (method: string) => {
+        if (method === 'cron.list') return { tasks: queueTasks, queue_summary: queueSummary };
+        if (method === 'cron.cancel_queued') return { cancelled: true, run_id: 'run-queued-1' };
+        if (method === 'agents.list') return { agents: [] };
+        return {};
+      });
+
+      renderWithProviders(<RoutinesPage />);
+      expect(await screen.findByText('Queued report')).toBeInTheDocument();
+      expect(screen.getByRole('status')).toHaveTextContent('1/4 running');
+      expect(screen.getByRole('status')).toHaveTextContent('1 queued');
+      expect(screen.getByText('Queued (#1)')).toBeInTheDocument();
+      expect(screen.getByText('Yielding to live chat')).toBeInTheDocument();
+      expect(screen.getByText('Running')).toBeInTheDocument();
+      expect(screen.getByText('Queue timed out')).toBeInTheDocument();
+      expect(screen.getByText('Interrupted by restart')).toBeInTheDocument();
+      expect(screen.getByText('Delivery uncertain')).toBeInTheDocument();
+      expect(
+        screen.getByText('The server restarted while delivering this message. Check the channel to confirm whether it arrived.'),
+      ).toBeInTheDocument();
+
+      // Distinct Enqueued vs Started timestamps are rendered separately.
+      expect(screen.getAllByText(/^Enqueued /).length).toBeGreaterThanOrEqual(4);
+      expect(screen.getAllByText(/^Started /).length).toBeGreaterThanOrEqual(2);
+
+      // Admin can cancel a queued run from the row action menu.
+      const menuButtons = screen.getAllByRole('button', { name: 'More actions' });
+      await user.click(menuButtons[0]);
+      await user.click(await screen.findByRole('menuitem', { name: 'Cancel queued run' }));
+      await waitFor(() =>
+        expect(mockWsClient.call).toHaveBeenCalledWith('cron.cancel_queued', { run_id: 'run-queued-1' }),
+      );
+      expect(success).toHaveBeenCalledWith('Queued run cancelled');
+    } finally {
+      success.mockRestore();
+    }
+  });
+
+  it('hides global queue summary and cancel action for non-admin employees while keeping row queue status', async () => {
+    const user = userEvent.setup();
+    useAuthStore.setState({
+      user: { id: 'emp-1', email: 'emp@example.invalid', display_name: 'Emp', role: 'employee', status: 'active' },
+      bindings: [{ user_id: 'emp-1', agent_name: 'sales', access_level: 'operator', bound_at: '' }],
+    });
+    useConnectionStore.setState({ state: 'authenticated' });
+    mockWsClient.call.mockImplementation(async (method: string) => {
+      if (method === 'cron.list') return { tasks: [queueTasks[0]], queue_summary: queueSummary };
+      if (method === 'agents.list') return { agents: [] };
+      return {};
+    });
+
+    renderWithProviders(<RoutinesPage />);
+    expect(await screen.findByText('Queued report')).toBeInTheDocument();
+    expect(screen.getByText('Queued (#1)')).toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'More actions' }));
+    expect(await screen.findByRole('menuitem', { name: 'Test run' })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: 'Cancel queued run' })).not.toBeInTheDocument();
+  });
+});

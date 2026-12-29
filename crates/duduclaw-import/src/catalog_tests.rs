@@ -380,7 +380,7 @@ fn import_refuses_unknown_schema_with_diff() {
     assert!(refusal.differences.contains(&Difference::Missing { object: "index".into(), name: "idx_cron_scoped_actor".into() }));
     assert!(refusal.differences.contains(&Difference::Changed { object: "table".into(), name: "cron_tasks".into(), missing_columns: vec!["scoped_by_user_id".into()] }));
     let message = refusal.to_string();
-    for expected in ["cron_tasks.db", "known catalogs (v1.79.3, v1.80.x, v1.82, v1.89)", "closest (v1.80.x)",
+    for expected in ["cron_tasks.db", "known catalogs (v1.79.3, v1.80.x, v1.82, v1.89, v1.90)", "closest (v1.80.x)",
         "missing index idx_cron_scoped_actor", "changed table cron_tasks (missing column scoped_by_user_id)"] {
         assert!(message.contains(expected), "{message}");
     }
@@ -485,6 +485,29 @@ fn cron_v189_catalog_imports_schedule_without_routed_authority() {
     let conn = Connection::open(current.path()).unwrap();
     conn.execute_batch("DROP TABLE cron_routed_sources_v1;").unwrap();
     assert_eq!(detect(&conn, Store::Cron, None).unwrap().version, SchemaVersion::V180);
+}
+
+#[test]
+fn cron_v190_catalog_imports_schedules_without_queue_state() {
+    let request = request(SourceKind::AuthorityCronSqlite, "cron_tasks");
+    let schedule = "INSERT INTO cron_tasks(id,name,agent_id,cron,task,created_at,updated_at)
+        VALUES('c','Daily','sales','0 9 * * *','report','then','then');";
+    let legacy = store(CRON_V189, schedule);
+    let current = store(CRON_V190, &format!(
+        "{schedule}
+         INSERT INTO cron_run_queue(id,task_id,trigger_source,dedupe_key,status,enqueued_at,
+                                    queue_deadline_at,owner_user_id,delivery_slot_json,updated_at)
+         VALUES('run','c','owner_ask_resume','dedupe','queued',1,2,'PRIVATE-OWNER','PRIVATE-SLOT',1);"
+    ));
+    let expected = extract(&request, source(&legacy), None).unwrap();
+    let actual = extract(&request, source(&current), None).unwrap();
+    assert_eq!(actual.len(), 1);
+    assert_eq!(serde_json::to_value(actual).unwrap(), serde_json::to_value(expected).unwrap());
+
+    Connection::open(current.path()).unwrap()
+        .execute_batch("DROP INDEX idx_cron_queue_dispatch;").unwrap();
+    assert_eq!(extract(&request, source(&current), None).err(), Some(Error::Schema));
+    let _ = take_schema_refusal();
 }
 
 #[test]
