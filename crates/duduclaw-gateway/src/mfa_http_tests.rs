@@ -1,5 +1,6 @@
 //! In-process handler tests: no socket binding required.
 use super::*;
+use crate::mfa::reload_policy;
 use axum::http::StatusCode;
 use duduclaw_auth::UserRole;
 use serde_json::{Value, json};
