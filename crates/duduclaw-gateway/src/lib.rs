@@ -890,4 +890,6 @@ pub mod meeting_links;
 
 mod mcp_start;
 
+pub(crate) mod auth_config;
+
 mod google_authorization_requests;

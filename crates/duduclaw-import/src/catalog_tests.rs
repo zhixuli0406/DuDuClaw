@@ -766,7 +766,7 @@ fn migration_v187_chat_link_catalog_matches_auth_migration() {
 
 #[test]
 fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
-    for schema in [include_str!("users-v187.sql"), USERS_V187_SECURITY, USERS_V188] {
+    for schema in [include_str!("users-v187.sql"), USERS_V187_SECURITY, USERS_V188, USERS_V190] {
     assert_eq!(detected(schema,Store::Users,None).version,SchemaVersion::V1793);
     let file=store(schema,"INSERT INTO users(id,email,display_name,password_hash,role,created_at,updated_at)
         VALUES('owner','owner@example.com','Owner','PASSWORD-CANARY','admin','now','now');
@@ -779,19 +779,28 @@ fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
         INSERT INTO chat_link_handshakes(id,user_id,channel,code_digest,session_hash,status,expires_at,created_at)
         VALUES('HANDSHAKE-CANARY','owner','telegram',X'0102','SESSION-CANARY','waiting',100,1);
         INSERT INTO chat_link_attempts VALUES(X'0304',1,1,0);");
-    if schema == USERS_V187_SECURITY || schema == USERS_V188 {
+    if [USERS_V187_SECURITY, USERS_V188, USERS_V190].contains(&schema) {
         Connection::open(file.path()).unwrap().execute_batch("INSERT INTO channel_identities
             (user_id,channel,channel_user_id,verified,created_at,proof_id)
             VALUES('owner','telegram','123',1,'now','PROOF-CANARY');").unwrap();
     }
-    if schema == USERS_V188 {
+    if [USERS_V188, USERS_V190].contains(&schema) {
         Connection::open(file.path()).unwrap().execute_batch(
             "INSERT INTO model_tier_caps VALUES('user','owner','TIER-CANARY','owner','now');
              UPDATE model_tier_authority SET incarnation='abcdef0123456789abcdef0123456789' WHERE singleton=1;
              PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
     }
+    if schema == USERS_V190 {
+        Connection::open(file.path()).unwrap().execute_batch(
+            "INSERT INTO api_refresh_families
+                (id,user_id,credential_epoch,current_token_hash,created_at,last_used_at,idle_expires_at,absolute_expires_at)
+             VALUES('FAMILY-CANARY','owner',0,'HASH-CANARY',1,1,100,200);
+             INSERT INTO api_refresh_legacy_upgrades VALUES('LEGACY-CANARY','owner','FAMILY-CANARY',1,100);
+             INSERT INTO api_refresh_role_fences VALUES('owner',1);
+             PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    }
     let proposals=extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).unwrap();
-    assert_eq!(proposals.len(), if schema == USERS_V187_SECURITY || schema == USERS_V188 { 2 } else { 1 });
+    assert_eq!(proposals.len(), if [USERS_V187_SECURITY, USERS_V188, USERS_V190].contains(&schema) { 2 } else { 1 });
     assert_eq!(proposals[0].category,C::User);
     assert!(!serde_json::to_string(&proposals).unwrap().contains("CANARY"));
     assert!(!serde_json::to_string(&proposals).unwrap().contains("abcdef0123456789abcdef0123456789"));

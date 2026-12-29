@@ -374,23 +374,27 @@ pub(crate) fn enrollment_payload(secret: String, email: &str) -> Value {
     json!({"secret":secret,"otpauth_uri":format!("otpauth://totp/{label}?secret={secret}&issuer=DuDuClaw&algorithm=SHA1&digits=6&period=30")})
 }
 
-/// Called inside the MFA write transaction. No token-issuance failure can
-/// commit enrollment without its recovery codes or commit a partial disable.
-pub(crate) fn replacement_session(
-    jwt: &duduclaw_auth::JwtConfig,
+/// Build the MFA replacement-session payload from tokens minted inside the
+/// same `BEGIN IMMEDIATE` MFA write transaction (RM-255 P1-5).
+pub(crate) fn replacement_session_from_tokens(
+    tokens: &duduclaw_auth::api_refresh::ApiSessionTokens,
     user: &duduclaw_auth::User,
-    access: &[(String, duduclaw_auth::AccessLevel)],
     previous_epoch: u64,
     codes: Vec<String>,
     enabled: bool,
 ) -> Result<serde_json::Value, String> {
     if previous_epoch.checked_add(1) != Some(user.credential_epoch) {
-        return Err("登入憑證已失效，請重新登入。".into());
+        return Err("credential epoch mismatch; please sign in again".into());
     }
-    let (access_token, refresh_token) = jwt.issue_session_tokens(user, access)?;
     Ok(serde_json::json!({
-        "enabled": enabled, "recovery_codes": codes,
-        "access_token": access_token, "refresh_token": refresh_token, "user": user,
+        "enabled": enabled,
+        "recovery_codes": codes,
+        "access_token": tokens.access_token,
+        "refresh_token": tokens.refresh_token,
+        "session_id": tokens.session_id,
+        "idle_expires_at": tokens.idle_expires_at,
+        "absolute_expires_at": tokens.absolute_expires_at,
+        "user": user,
     }))
 }
 

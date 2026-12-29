@@ -304,17 +304,17 @@ impl ComputerUseSessions {
         let remaining = access_expires.map(|exp| exp.saturating_sub(chrono::Utc::now().timestamp().max(0) as u64));
         if remaining == Some(0) { return Err(stream_unavailable()); }
         let ttl = remaining.map(|secs| TICKET_TTL.min(Duration::from_secs(secs))).unwrap_or(TICKET_TTL);
-        let ticket = self.tickets.issue(
-            ViewTicket {
-                agent_id: agent_id.to_string(),
-                session_id: entry.session_id.clone(),
-                ctx: ctx.clone(),
-                expires: now + ttl,
-                access_expires,
-                dashboard_session: crate::google_personal::session_for(&ctx.user_id).ok(),
-            },
-            now,
-        );
+        let credential = ViewTicket {
+            agent_id: agent_id.to_string(),
+            session_id: entry.session_id.clone(),
+            ctx: ctx.clone(),
+            expires: now + ttl,
+            access_expires,
+            dashboard_session: crate::google_personal::session_for(&ctx.user_id).ok(),
+            dashboard_issued_at: crate::google_personal::dashboard_iat(),
+        };
+        if !credential.credential_valid(self.home()) { return Err(stream_unavailable()); }
+        let ticket = self.tickets.issue(credential, now);
         let mine = entry
             .shared
             .live

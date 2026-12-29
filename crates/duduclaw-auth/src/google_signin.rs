@@ -124,8 +124,7 @@ impl UserDb {
         self.conn().query_row("SELECT password_hash<>'' FROM users WHERE id=?1", [user], |r| r.get(0)).map_err(error)
     }
 
-    /// Credential changes also fence epoch-zero accounts, whose first password
-    /// change deliberately preserves epoch zero for legacy login compatibility.
+    /// Fences a link proof against changes to the credentials it verified.
     pub fn google_signin_credential_revision(&self, user: &str) -> Result<i64, String> {
         self.conn().query_row("SELECT COALESCE(MAX(seq),0) FROM credential_changes WHERE user_id=?1", [user], |r| r.get(0)).map_err(error)
     }

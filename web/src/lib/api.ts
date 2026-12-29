@@ -11198,7 +11198,14 @@ export const api = {
       client.call('users.change_password', {
         current_password: currentPassword,
         new_password: newPassword,
-      }) as Promise<{ status: string }>,
+      }) as Promise<{
+        status: string;
+        access_token?: string;
+        refresh_token?: string;
+        session_id?: string;
+        idle_expires_at?: number;
+        absolute_expires_at?: number;
+      }>,
     auditLog: (params?: { user_id?: string; action?: string; limit?: number }) =>
       client.call('users.audit_log', params ?? {}) as Promise<{ entries: AuditEntry[] }>,
   },

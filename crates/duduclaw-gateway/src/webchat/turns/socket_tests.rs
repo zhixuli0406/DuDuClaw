@@ -132,10 +132,7 @@ impl Fixture {
                 duduclaw_auth::UserRole::Admin,
             )
             .unwrap();
-        self.state
-            .jwt_config
-            .issue_access_token(&user, &[])
-            .unwrap()
+        crate::auth_config::issue_test_access_token(&self.state.user_db, &self.state.jwt_config, &user, &[])
     }
 
     async fn connect(&self, token: &str) -> (Socket, Value) {
@@ -882,7 +879,7 @@ impl Fixture {
         }
         self.state.ctx.registry.write().await.scan().await.unwrap();
         self.state.user_db.set_primary_agent(&user.id, primary).unwrap();
-        let token = self.state.jwt_config.issue_access_token(&user, &[]).unwrap();
+        let token = crate::auth_config::issue_test_access_token(&self.state.user_db, &self.state.jwt_config, &user, &[]);
         (user.id, token)
     }
 
@@ -1425,7 +1422,7 @@ async fn assert_final_policy_window(change: &str) {
             let access = db.effective_access(&manager.id).unwrap().unwrap();
             assert!(access.direct.is_empty(), "permission must come only from the team grant");
             assert!(access.team.contains_key("finance"));
-            let token = fixture.state.jwt_config.issue_access_token(&manager, &[]).unwrap();
+            let token = crate::auth_config::issue_test_access_token(&fixture.state.user_db, &fixture.state.jwt_config, &manager, &[]);
             (manager.id, token)
         } else { (user, token) };
         let credential = fixture.state.jwt_config.verify_access_token(&token).unwrap();

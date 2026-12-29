@@ -237,6 +237,12 @@ pub(crate) const USERS_V188: &str = concat!(include_str!("users-v187.sql"),
     "ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;\n",
     include_str!("users-model-tiers-v188.sql"),
     include_str!("users-password-only-step-up-v188.sql"));
+pub(crate) const USERS_V190: &str = concat!(include_str!("users-v187.sql"),
+    include_str!("users-incarnation-v187.sql"),
+    "ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;\n",
+    include_str!("users-model-tiers-v188.sql"),
+    include_str!("users-password-only-step-up-v188.sql"),
+    include_str!("users-api-refresh-v190.sql"));
 pub(crate) const ROUTED_REMINDER_CALLBACK_SCHEMA_V189: &str =
     include_str!("session-routed-reminder-callback-v189.sql");
 pub(crate) const ROUTED_SESSION_SCHEMA_V189: &str = concat!(
@@ -380,11 +386,13 @@ static GOOGLECHAT_INBOX: [Catalog; 3] = [
 // be confirmed afresh; attempts, handshakes and policy state are not archived.
 // MFA restore email codes join the exact pin for recognition only; their secrets are never carried.
 // Existing users and bindings still produce only inactive authority proposals.
-static USERS: [Catalog; 4] = [
+// API refresh families, legacy upgrade records, and role fences are recognized only.
+static USERS: [Catalog; 5] = [
     Catalog::new(SchemaVersion::V1793, include_str!("users-v1793.sql")),
     Catalog { version: SchemaVersion::V1793, sql: include_str!("users-v187.sql"), label: "v1.87" },
     Catalog { version: SchemaVersion::V1793, sql: USERS_V187_SECURITY, label: "v1.87 security fixes" },
     Catalog { version: SchemaVersion::V1793, sql: USERS_V188, label: "v1.88" },
+    Catalog { version: SchemaVersion::V1793, sql: USERS_V190, label: "v1.90" },
 ];
 fn catalogs(store: Store) -> &'static [Catalog] {
     match store {

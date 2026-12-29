@@ -15,6 +15,7 @@ type GlobalSettings = {
   gatewayUrl?: string;
   email?: string;
   password?: string;
+  refreshToken?: string;
 };
 
 const NEW_GATEWAY = 'http://127.0.0.1:18889';
@@ -32,20 +33,35 @@ async function isDuduClawGateway(base: string): Promise<boolean> {
   }
 }
 
-async function resolveImplicitGateway(settings: GlobalSettings): Promise<GlobalSettings> {
+function sameIdentity(left: GlobalSettings, right: GlobalSettings): boolean {
+  return left.gatewayUrl === right.gatewayUrl && left.email === right.email && left.password === right.password;
+}
+
+let settingsQueue: Promise<unknown> = Promise.resolve();
+function writeSettings(
+  expected: GlobalSettings, patch: Partial<GlobalSettings>, isCurrent: () => boolean,
+): Promise<GlobalSettings | undefined> {
+  const write = settingsQueue.then(async () => {
+    if (!isCurrent()) return;
+    const latest = await streamDeck.settings.getGlobalSettings<GlobalSettings>();
+    if (!isCurrent() || !sameIdentity(latest, expected) || latest.refreshToken !== expected.refreshToken) return;
+    const next = { ...latest, ...patch };
+    await streamDeck.settings.setGlobalSettings(next);
+    return isCurrent() ? next : undefined;
+  });
+  settingsQueue = write.catch(() => {});
+  return write;
+}
+
+async function resolveImplicitGateway(
+  settings: GlobalSettings, isCurrent: () => boolean,
+): Promise<GlobalSettings | undefined> {
   if (settings.gatewayUrl) return settings;
-  const [currentLive, legacyLive] = await Promise.all([
-    isDuduClawGateway(NEW_GATEWAY),
-    isDuduClawGateway(LEGACY_GATEWAY),
-  ]);
-  const hasCredentials = Boolean(settings.email || settings.password);
-  const gatewayUrl = hasCredentials
-    ? legacyLive ? LEGACY_GATEWAY : undefined
-    : NEW_GATEWAY;
+  const legacyLive = await isDuduClawGateway(LEGACY_GATEWAY);
+  const hasCredentials = Boolean(settings.email || settings.password || settings.refreshToken);
+  const gatewayUrl = hasCredentials ? legacyLive ? LEGACY_GATEWAY : undefined : NEW_GATEWAY;
   if (!gatewayUrl) return settings;
-  const resolved = { ...settings, gatewayUrl };
-  await streamDeck.settings.setGlobalSettings(resolved);
-  return resolved;
+  return writeSettings(settings, { gatewayUrl }, isCurrent);
 }
 
 type Approval = {
@@ -60,13 +76,35 @@ type Approval = {
 
 class Gateway {
   private ws: WebSocket | undefined;
-  private ready: Promise<void> | undefined;
+  private connecting: Promise<void> | undefined;
+  private authenticated = false;
+  private retired = false;
   private seq = 0;
   private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private accessToken: string | undefined;
   private refreshToken: string | undefined;
+  private writingRefresh: { token: string | undefined } | undefined;
 
-  constructor(private settings: GlobalSettings) {}
+  constructor(private settings: GlobalSettings) {
+    this.refreshToken = settings.refreshToken || undefined;
+  }
+
+  private async persistRefreshToken(token: string | undefined): Promise<void> {
+    const expected = this.settings;
+    this.refreshToken = token;
+    this.writingRefresh = { token };
+    try {
+      const updated = await writeSettings(expected, { refreshToken: token }, () => !this.retired);
+      if (!updated) throw new Error('\u767b\u5165\u8a2d\u5b9a\u5df2\u8b8a\u66f4');
+      this.settings = updated;
+    } finally {
+      this.writingRefresh = undefined;
+    }
+  }
+
+  private ensureCurrent(): void {
+    if (this.retired) throw new Error('\u767b\u5165\u8a2d\u5b9a\u5df2\u8b8a\u66f4');
+  }
 
   private base(): string {
     if (!this.settings.gatewayUrl) {
@@ -76,11 +114,15 @@ class Gateway {
   }
 
   private async login(): Promise<void> {
+    this.ensureCurrent();
     const { email, password } = this.settings;
     if (!email || !password) throw new Error('未設定帳密（按鍵設定頁填 gateway/Email/密碼）');
     const res = await fetch(`${this.base()}/api/login`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        'x-duduclaw-client': 'streamdeck/1.90',
+      },
       body: JSON.stringify({ email, password }),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -89,90 +131,116 @@ class Gateway {
       error?: string;
     };
     if (!res.ok || !data.access_token) throw new Error(`登入失敗：${data.error ?? res.status}`);
+    this.ensureCurrent();
+    await this.persistRefreshToken(data.refresh_token);
+    this.ensureCurrent();
     this.accessToken = data.access_token;
-    this.refreshToken = data.refresh_token;
   }
 
   private async refresh(): Promise<boolean> {
-    if (!this.refreshToken) return false;
-    try {
-      if (!(await isDuduClawGateway(this.base()))) return false;
-      const res = await fetch(`${this.base()}/api/refresh`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ refresh_token: this.refreshToken }),
-      });
-      if (!res.ok) return false;
-      const data = (await res.json()) as { access_token?: string; refresh_token?: string };
-      if (!data.access_token) return false;
-      this.accessToken = data.access_token;
-      if (data.refresh_token) this.refreshToken = data.refresh_token;
-      return true;
-    } catch {
+    this.ensureCurrent();
+    const refreshToken = this.refreshToken;
+    if (!refreshToken) return false;
+    const base = this.base();
+    if (!(await isDuduClawGateway(base))) return false;
+    this.ensureCurrent();
+    const res = await fetch(`${base}/api/refresh`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-duduclaw-client': 'streamdeck/1.90',
+      },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    this.ensureCurrent();
+    if (res.status === 401 || res.status === 403) {
+      await this.persistRefreshToken(undefined);
       return false;
     }
+    if (!res.ok) throw new Error(`\u7e8c\u671f\u5931\u6557\uff1a${res.status}`);
+    const data = (await res.json()) as { access_token?: string; refresh_token?: string };
+    this.ensureCurrent();
+    if (!data.access_token) throw new Error('\u7e8c\u671f\u56de\u61c9\u7f3a\u5c11\u6191\u8b49');
+    if (data.refresh_token) await this.persistRefreshToken(data.refresh_token);
+    this.ensureCurrent();
+    this.accessToken = data.access_token;
+    return true;
   }
 
   private connect(): Promise<void> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) return this.ready;
-    this.ready = (async () => {
+    if (this.authenticated && this.ws?.readyState === WebSocket.OPEN) return Promise.resolve();
+    if (this.connecting) return this.connecting;
+    this.connecting = (async () => {
       if (!(await isDuduClawGateway(this.base()))) {
         throw new Error('拒絕傳送憑證：目標不是 DuDuClaw gateway');
       }
-      if (!this.accessToken) await this.login();
-      const sock = new WebSocket(this.base().replace(/^http/, 'ws') + '/ws');
-      this.ws = sock;
-      // Replies are `{type:"res", id, ok, payload, error}` (see
-      // `crates/duduclaw-gateway/src/protocol.rs`); `error` is a bare JSON
-      // value, and server-pushed `event` frames carry no `id`.
-      sock.on('message', (raw: Buffer) => {
-        let f: {
-          type?: string;
-          id?: unknown;
-          ok?: boolean;
-          payload?: unknown;
-          error?: unknown;
-        };
-        try {
-          f = JSON.parse(raw.toString('utf8'));
-        } catch {
-          return;
-        }
-        if (f.type !== 'res' || f.id == null) return;
-        const p = this.pending.get(String(f.id));
-        if (!p) return;
-        this.pending.delete(String(f.id));
-        if (f.ok === false) {
-          const msg = typeof f.error === 'string' ? f.error : JSON.stringify(f.error);
-          p.reject(new Error(msg || 'rpc error'));
-        } else {
-          p.resolve(f.payload);
-        }
-      });
-      sock.on('close', () => {
-        if (this.ws === sock) {
-          this.ws = undefined;
-          this.ready = undefined;
-        }
-        for (const [, p] of this.pending) p.reject(new Error('connection closed'));
-        this.pending.clear();
-      });
+      this.ensureCurrent();
+      if (!this.accessToken && !(await this.refresh())) await this.login();
+      try {
+        await this.openSocket();
+      } catch (error) {
+        this.accessToken = undefined;
+        if (!(await this.refresh())) throw error;
+        await this.openSocket();
+      }
+    })().finally(() => { this.connecting = undefined; });
+    return this.connecting;
+  }
+
+  private async openSocket(): Promise<void> {
+    this.ensureCurrent();
+    const sock = new WebSocket(this.base().replace(/^http/, 'ws') + '/ws');
+    this.ws = sock;
+    // Replies are `{type:"res", id, ok, payload, error}` (see
+    // `crates/duduclaw-gateway/src/protocol.rs`); `error` is a bare JSON
+    // value, and server-pushed `event` frames carry no `id`.
+    sock.on('message', (raw: Buffer) => {
+      if (this.ws !== sock || this.retired) return;
+      let f: {
+        type?: string;
+        id?: unknown;
+        ok?: boolean;
+        payload?: unknown;
+        error?: unknown;
+      };
+      try {
+        f = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return;
+      }
+      if (f.type !== 'res' || f.id == null) return;
+      const p = this.pending.get(String(f.id));
+      if (!p) return;
+      this.pending.delete(String(f.id));
+      if (f.ok === false) {
+        const msg = typeof f.error === 'string' ? f.error : JSON.stringify(f.error);
+        p.reject(new Error(msg || 'rpc error'));
+      } else {
+        p.resolve(f.payload);
+      }
+    });
+    sock.on('close', () => {
+      if (this.ws !== sock) return;
+      this.ws = undefined;
+      this.authenticated = false;
+      for (const [, p] of this.pending) p.reject(new Error('connection closed'));
+      this.pending.clear();
+    });
+    try {
       await new Promise<void>((resolve, reject) => {
         sock.once('open', () => resolve());
-        sock.once('error', (e: Error) => reject(e));
+        sock.once('error', (error: Error) => reject(error));
+        sock.once('close', () => reject(new Error('connection closed')));
       });
-      try {
-        await this.raw('connect', { jwt: this.accessToken });
-      } catch (e) {
-        sock.close();
-        if (await this.refresh()) {
-          this.ready = undefined;
-          return this.connect();
-        }
-        throw e;
-      }
-    })();
-    return this.ready;
+      this.ensureCurrent();
+      await this.raw('connect', { jwt: this.accessToken });
+      this.ensureCurrent();
+      if (this.ws !== sock || sock.readyState !== WebSocket.OPEN) throw new Error('connection closed');
+      this.authenticated = true;
+    } catch (error) {
+      sock.close();
+      throw error;
+    }
   }
 
   private raw(method: string, params: unknown): Promise<unknown> {
@@ -190,24 +258,45 @@ class Gateway {
 
   async rpc(method: string, params: unknown): Promise<unknown> {
     await this.connect();
+    this.ensureCurrent();
     return this.raw(method, params);
   }
 
-  updateSettings(s: GlobalSettings): void {
-    this.settings = s;
-    this.accessToken = undefined;
-    this.refreshToken = undefined;
-    try {
-      this.ws?.close();
-    } catch {
-      /* noop */
-    }
+  matches(settings: GlobalSettings): boolean {
+    return sameIdentity(settings, this.settings)
+      && (settings.refreshToken === this.settings.refreshToken
+        || (this.writingRefresh && settings.refreshToken === this.writingRefresh.token) === true);
+  }
+
+  retire(): void {
+    this.retired = true;
+    this.ws?.close();
   }
 }
 
 let gateway = new Gateway({});
-streamDeck.settings.onDidReceiveGlobalSettings<GlobalSettings>(async (ev) => {
-  gateway.updateSettings(await resolveImplicitGateway(ev.settings));
+let observedSettings: GlobalSettings = {};
+let settingsRevision = 0;
+streamDeck.settings.onDidReceiveGlobalSettings<GlobalSettings>((ev) => {
+  const settings = ev.settings;
+  if (!sameIdentity(observedSettings, settings)) {
+    settingsRevision++;
+    observedSettings = settings;
+  }
+  if (!gateway.matches(settings)) {
+    gateway.retire();
+    gateway = new Gateway(settings);
+  }
+  if (settings.gatewayUrl) return;
+  const revision = settingsRevision;
+  const isCurrent = () => settingsRevision === revision;
+  void resolveImplicitGateway(settings, isCurrent).then((resolved) => {
+    if (!resolved || !isCurrent() || gateway.matches(resolved)) return;
+    observedSettings = resolved;
+    settingsRevision++;
+    gateway.retire();
+    gateway = new Gateway(resolved);
+  }).catch(() => {});
 });
 
 async function oldestApproval(): Promise<Approval | undefined> {
@@ -288,9 +377,7 @@ class StatusAction extends SingletonAction {
   }
 
   override async onKeyDown(): Promise<void> {
-    const settings = await resolveImplicitGateway(
-      await streamDeck.settings.getGlobalSettings<GlobalSettings>(),
-    );
+    const settings = await streamDeck.settings.getGlobalSettings<GlobalSettings>();
     const url = settings.gatewayUrl ?? NEW_GATEWAY;
     await streamDeck.system.openUrl(url);
   }

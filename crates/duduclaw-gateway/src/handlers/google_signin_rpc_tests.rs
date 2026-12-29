@@ -363,13 +363,12 @@ async fn unlink_revokes_sessions_and_live_socket_cache() {
     let user = f.db.get_user(&id).unwrap().unwrap();
     let ctx = f.db.live_user_context(&id).unwrap().unwrap();
     let jwt = JwtConfig::new(b"google-signin-rpc-tests-32-byte-secret");
-    let (_, refresh) = jwt.issue_session_tokens(&user, &[]).unwrap();
-    let claims = jwt.verify_refresh_token(&refresh).unwrap();
-    assert!(f.db.mfa_refresh_and_issue(&id, claims.credential_epoch, claims.jti.as_deref(), false, |_, _| Ok(())).is_ok());
+    let issued = crate::auth_config::issue_test_api_session(&f.db, &jwt, &user, &[]).unwrap();
+    assert!(f.db.remember_session_valid(Some(&issued.session_id), &id, chrono::Utc::now().timestamp()).unwrap());
     super::super::live_context::resolve_socket_context(&f.db, &f.handler.live_ctx_cache, &ctx, true).unwrap();
     payload(f.admin("users.google_signin.unlink", json!({"user_id": id})).await);
     assert_eq!(f.db.get_user(&id).unwrap().unwrap().credential_epoch, user.credential_epoch + 1);
-    assert!(f.db.mfa_refresh_and_issue(&id, claims.credential_epoch, claims.jti.as_deref(), false, |_, _| Ok(())).is_err());
+    assert!(!f.db.remember_session_valid(Some(&issued.session_id), &id, chrono::Utc::now().timestamp()).unwrap());
     assert!(super::super::live_context::resolve_socket_context(&f.db, &f.handler.live_ctx_cache, &ctx, false).is_err());
     assert!(f.db.google_signin_link_for_user(&id).unwrap().is_none());
     assert_eq!(code(f.admin("users.google_signin.unlink", json!({"user_id": id})).await), "signin_not_linked");

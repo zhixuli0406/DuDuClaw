@@ -66,6 +66,7 @@ skill_security_scan = true
 struct Fixture {
     handler: MethodHandler,
     db: Arc<UserDb>,
+    jwt: Arc<JwtConfig>,
     home: tempfile::TempDir,
 }
 
@@ -77,11 +78,11 @@ async fn fixture() -> Fixture {
     let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
     let jwt = Arc::new(JwtConfig::new(b"test-secret-at-least-32-bytes-long!!"));
-    handler.set_user_db(db.clone(), jwt).await;
+    handler.set_user_db(db.clone(), jwt.clone()).await;
     handler
         .set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise))
         .await;
-    Fixture { handler, db, home }
+    Fixture { handler, db, jwt, home }
 }
 
 fn person(db: &UserDb, name: &str, role: UserRole) -> String {
@@ -514,21 +515,29 @@ async fn the_forced_password_change_flag_is_live() {
     let f = fixture().await;
     let pw = f.db.ensure_default_admin().unwrap().expect("bootstrap admin");
     let owner = f.db.get_bootstrap_owner().unwrap().unwrap();
-    let mut ctx = handshake_ctx(&owner.id, UserRole::Admin, &[]);
-    ctx.must_change_password = true;
+    let issued = crate::auth_config::issue_test_api_session(&f.db, &f.jwt, &owner, &[]).unwrap();
+    let claims = f.jwt.verify_access_token(&issued.access_token).unwrap();
+    let ctx = UserContext::from_claims(&claims, true).unwrap();
     let blocked = f.handler.handle("agents.list", json!({}), &ctx).await;
     assert_eq!(error_of(&blocked)["code"], MUST_CHANGE_PASSWORD_ERROR_CODE);
 
-    ok_payload(
-        &f.handler
-            .handle(
-                "users.change_password",
-                json!({"current_password": pw, "new_password": "a-Str0ng-New-Passw0rd!"}),
-                &ctx,
-            )
-            .await,
-    );
-    // The handshake snapshot still says "flagged"; the database does not.
+    let changed = crate::auth_config::with_test_dashboard_claims(
+        &claims,
+        f.handler.handle(
+            "users.change_password",
+            json!({"current_password": pw, "new_password": "a-Str0ng-New-Passw0rd!"}),
+            &ctx,
+        ),
+    ).await;
+    let payload = ok_payload(&changed);
+    let replacement = f.jwt.verify_access_token(payload["access_token"].as_str().unwrap()).unwrap();
+    assert_ne!(replacement.jti, claims.jti);
+    assert_eq!(replacement.credential_epoch, claims.credential_epoch + 1);
+    assert!(!f.db.remember_session_valid_for_token(
+        claims.jti.as_deref(), &owner.id, Some(claims.iat), chrono::Utc::now().timestamp(),
+    ).unwrap());
+    // Even with stale flag metadata, the replacement sees the live unlock.
+    let ctx = UserContext::from_claims(&replacement, true).unwrap();
     ok_payload(&f.handler.handle("agents.list", json!({}), &ctx).await);
 
     // The other direction: a context that thinks it is clear, for an account

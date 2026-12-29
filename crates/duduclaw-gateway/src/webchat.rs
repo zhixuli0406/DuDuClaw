@@ -975,17 +975,18 @@ pub fn owns_webchat_session(want: &str, owner_tag: &str) -> bool {
 /// account-settings screen behind the same gate), so that was a dead end,
 /// not a recoverable failure. The socket loop reads this flag and restricts
 /// the connection to a guidance-only reply for every `user_message` instead.
-fn authenticate_with(
+pub(crate) fn authenticate_with(
     jwt_config: &JwtConfig,
     user_db: &UserDb,
     token: &str,
 ) -> Result<(String, bool), String> {
     if duduclaw_auth::member_keys::is_member_key(token)
-        || duduclaw_auth::status_tokens::is_status_token(token) { return Err("invalid token type".into()); }
+        || duduclaw_auth::status_tokens::is_status_token(token)
+        || duduclaw_auth::api_refresh::is_api_refresh_token(token) { return Err("invalid token type".into()); }
     let claims = jwt_config
         .verify_access_token(token)
         .map_err(|e| format!("invalid token: {e}"))?;
-    if !user_db.remember_session_valid(claims.jti.as_deref(), &claims.sub, chrono::Utc::now().timestamp())? {
+    if !user_db.remember_session_valid_for_token(claims.jti.as_deref(), &claims.sub, Some(claims.iat), chrono::Utc::now().timestamp())? {
         return Err("登入裝置已登出，請重新登入。".into());
     }
     match user_db.get_user(&claims.sub) {
@@ -1002,7 +1003,7 @@ fn webchat_credential_valid(home: &std::path::Path, user_db: &UserDb, claims: &d
     live: &duduclaw_auth::UserContext, now: u64) -> bool {
     if !duduclaw_auth::remembered_sessions::socket_age_valid(now.saturating_sub(claims.iat))
         || !duduclaw_auth::mfa::credential_epoch_matches(claims.credential_epoch, live.credential_epoch)
-        || !user_db.remember_session_valid(claims.jti.as_deref(), &claims.sub, i64::try_from(now).unwrap_or(i64::MAX)).unwrap_or(false) { return false; }
+        || !user_db.remember_session_valid_for_token(claims.jti.as_deref(), &claims.sub, Some(claims.iat), i64::try_from(now).unwrap_or(i64::MAX)).unwrap_or(false) { return false; }
     webchat_credential_expiry(home, claims).is_ok_and(|expiry| expiry.is_none_or(|expiry| now < expiry))
 }
 
@@ -2481,9 +2482,9 @@ mod tests {
     }
 
     /// Issue an access token for `user` with no agent bindings.
-    fn token_for(jwt: &JwtConfig, user: &duduclaw_auth::User) -> String {
+    fn token_for(db: &UserDb, jwt: &JwtConfig, user: &duduclaw_auth::User) -> String {
         let access: Vec<(String, AccessLevel)> = Vec::new();
-        jwt.issue_access_token(user, &access).expect("issue token")
+        crate::auth_config::issue_test_access_token(db, jwt, user, &access)
     }
 
     #[test]
@@ -2497,7 +2498,7 @@ mod tests {
                 UserRole::Employee,
             )
             .expect("create user");
-        let token = token_for(&jwt, &user);
+        let token = token_for(&db, &jwt, &user);
 
         let result = authenticate_with(&jwt, &db, &token);
         assert_eq!(result, Ok((user.id.clone(), false)));
@@ -2529,7 +2530,7 @@ mod tests {
             .expect("admin row");
         assert!(admin.must_change_password, "precondition: flag set");
 
-        let token = token_for(&jwt, &admin);
+        let token = token_for(&db, &jwt, &admin);
         let result = authenticate_with(&jwt, &db, &token);
         assert_eq!(
             result,
@@ -3057,7 +3058,7 @@ mod tests {
             .expect("create user");
         // Token is issued while active, then the account is suspended — mirrors
         // an operator disabling a user whose JWT is still unexpired.
-        let token = token_for(&jwt, &user);
+        let token = token_for(&db, &jwt, &user);
         db.set_user_status(&user.id, UserStatus::Suspended)
             .expect("suspend user");
 
@@ -3400,7 +3401,7 @@ mod mfa_tests {
         let db=UserDb::new(&home.path().join("users.db")).unwrap();
         let user=db.create_user("chat@example.com","Chat","password-test",duduclaw_auth::UserRole::Admin).unwrap();
         let jwt=JwtConfig::new(b"webchat-mfa-long-enough-test-secret");
-        let token=jwt.issue_access_token(&user,&[]).unwrap();
+        let token=crate::auth_config::issue_test_access_token(&db,&jwt,&user,&[]);
         let mut claims=jwt.verify_access_token(&token).unwrap();
         let cache=crate::handlers::live_context::LiveContextCache::default();
         let ctx=duduclaw_auth::UserContext::from_claims(&claims,false).unwrap();

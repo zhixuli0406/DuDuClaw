@@ -1389,9 +1389,16 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
         crate::company_timezone_init::run_once(&home_dir);
         crate::handlers::drain_reset_audit_outbox(&home_dir, &user_db, true);
     }
-    let jwt_config = Arc::new(JwtConfig::load_or_generate(&home_dir).map_err(|e| {
-        duduclaw_core::error::DuDuClawError::Gateway(format!("Failed to initialize JWT: {e}"))
-    })?);
+    let auth_policy = crate::auth_config::load_from_home(&home_dir);
+    let jwt_config = Arc::new(
+        JwtConfig::load_or_generate(&home_dir)
+            .map_err(|e| {
+                duduclaw_core::error::DuDuClawError::Gateway(format!(
+                    "Failed to initialize JWT: {e}"
+                ))
+            })?
+            .with_access_ttl_secs(auth_policy.access_ttl_secs()),
+    );
     info!("User authentication system initialized");
 
     // Initialize session manager
@@ -1455,10 +1462,12 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
     // ── Cost telemetry: periodic cleanup + adaptive routing ────
     {
         let hd = home_dir.clone();
+        let maint_user_db = user_db.clone();
         tokio::spawn(async move {
             // Wait 10 minutes before first check
             tokio::time::sleep(std::time::Duration::from_secs(600)).await;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            let mut last_api_refresh_prune: Option<Instant> = None;
             loop {
                 interval.tick().await;
                 // Reuse this hourly maintenance timer. Only the gateway lock
@@ -1490,6 +1499,22 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
                         Ok(Ok(())) => {},
                         Ok(Err(error)) => warn!(%error, "owner ask dispatch cleanup deferred"),
                         Err(error) => warn!(%error, "owner ask dispatch cleanup worker failed"),
+                    }
+                    let should_prune_api_refresh = last_api_refresh_prune
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(86400));
+                    if should_prune_api_refresh {
+                        let db = maint_user_db.clone();
+                        let now = chrono::Utc::now().timestamp();
+                        match tokio::task::spawn_blocking(move || db.api_refresh_prune_expired(now)).await {
+                            Ok(Ok(pruned)) => {
+                                last_api_refresh_prune = Some(Instant::now());
+                                if pruned > 0 {
+                                    info!(pruned, "Pruned expired API refresh token families");
+                                }
+                            }
+                            Ok(Err(error)) => warn!(%error, "API refresh family prune failed"),
+                            Err(error) => warn!(%error, "API refresh family prune worker failed"),
+                        }
                     }
                 }
                 crate::cost_telemetry::adaptive_routing_check(&hd).await;
@@ -3160,6 +3185,9 @@ pub async fn start_gateway(config: GatewayConfig) -> duduclaw_core::error::Resul
             get(handle_channel_identity_list),
         )
         .route("/api/refresh", post(handle_refresh))
+        .route("/api/logout", post(handle_logout))
+        .route("/api/sessions", get(handle_sessions_list))
+        .route("/api/sessions/revoke", post(handle_sessions_revoke))
         .route("/api/session/remember", post(remembered_sessions::remember))
         .route("/api/session/refresh", post(remembered_sessions::refresh))
         .route("/api/session/logout", post(remembered_sessions::logout))
@@ -4050,6 +4078,7 @@ struct RefreshRequest {
 async fn handle_login(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> impl IntoResponse {
     let ip = addr.ip();
@@ -4101,16 +4130,40 @@ async fn handle_login(
     }
 
     let policy_exempt = state.handler.resolve_edition_profile().await.is_personal();
+    let now = chrono::Utc::now().timestamp();
+    let policy = crate::auth_config::load_from_home(&state.home_dir);
+    let label = crate::auth_config::user_agent_label(&headers);
+    let client_ip_str = crate::auth_config::trusted_client_ip(addr, &headers).to_string();
 
-    // Issue tokens
-    let (access_token, refresh_token) =
-        match state.user_db.mfa_issue_if_unenrolled(&user.id, user.credential_epoch, policy_exempt, |current, access| state.jwt_config.issue_session_tokens(current, access)) {
-            Ok(t) => t,
-            Err(e) => {
-                error!("Failed to issue access token: {e}");
-                return server_mfa::require_after_first_factor(&state, &user, duduclaw_auth::mfa::FirstFactor::Password).await;
-            }
-        };
+    // Issue stateful API refresh family and access JWT in one transaction.
+    let tokens = match state.user_db.api_session_issue_if_unenrolled(
+        &user.id,
+        user.credential_epoch,
+        policy_exempt,
+        duduclaw_auth::api_refresh::ApiSessionMeta {
+            label: &label,
+            ip: Some(&client_ip_str),
+            now,
+        },
+        &policy,
+        |current, access, sid| {
+            crate::auth_config::issue_access_with_policy(
+                &state.jwt_config,
+                &policy,
+                current,
+                access,
+                sid,
+                now,
+                None,
+            )
+        },
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            error!("Failed to issue access token: {e}");
+            return server_mfa::require_after_first_factor(&state, &user, duduclaw_auth::mfa::FirstFactor::Password).await;
+        }
+    };
 
     // M2: clear the failed-attempt counter on success so legitimate users are
     // not penalised by earlier typos and an attacker cannot lock the account.
@@ -4125,12 +4178,10 @@ async fn handle_login(
         .user_db
         .log_action(Some(&user.id), "login", None, None, Some(&ip_str));
 
-    Json(serde_json::json!({
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "user": user,
-    }))
-    .into_response()
+    crate::auth_config::no_store_json(
+        axum::http::StatusCode::OK,
+        crate::auth_config::session_payload(&tokens, &user),
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -4255,27 +4306,48 @@ async fn handle_otp_verify(
     }
 
     let policy_exempt = state.handler.resolve_edition_profile().await.is_personal();
+    let now = chrono::Utc::now().timestamp();
+    let policy = crate::auth_config::load_from_home(&state.home_dir);
+    let client_ip_str = login_throttle_ip(ip).to_string();
 
-    let (access_token, refresh_token) =
-        match state.user_db.mfa_issue_if_unenrolled(&user.id, user.credential_epoch, policy_exempt, |current, access| state.jwt_config.issue_session_tokens(current, access)) {
-            Ok(t) => t,
-            Err(e) => {
-                error!("Failed to issue access token: {e}");
-                return server_mfa::require_after_first_factor(&state, &user, duduclaw_auth::mfa::FirstFactor::ChannelOtp).await;
-            }
-        };
+    let tokens = match state.user_db.api_session_issue_if_unenrolled(
+        &user.id,
+        user.credential_epoch,
+        policy_exempt,
+        duduclaw_auth::api_refresh::ApiSessionMeta {
+            label: "Channel OTP",
+            ip: Some(&client_ip_str),
+            now,
+        },
+        &policy,
+        |current, access, sid| {
+            crate::auth_config::issue_access_with_policy(
+                &state.jwt_config,
+                &policy,
+                current,
+                access,
+                sid,
+                now,
+                None,
+            )
+        },
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            error!("Failed to issue access token: {e}");
+            return server_mfa::require_after_first_factor(&state, &user, duduclaw_auth::mfa::FirstFactor::ChannelOtp).await;
+        }
+    };
 
     let ip_str = ip.to_string();
     let _ = state
         .user_db
         .log_action(Some(&user.id), "login_otp", None, None, Some(&ip_str));
 
-    Json(serde_json::json!({
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "user": user,
-    }))
-    .into_response()
+    crate::auth_config::no_store_json(
+        axum::http::StatusCode::OK,
+        crate::auth_config::session_payload(&tokens, &user),
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -4800,71 +4872,318 @@ fn check_refresh_rate_limit(ip: IpAddr) -> Result<(), u64> {
     }
 }
 
-/// POST /api/refresh — Exchange a refresh token for a new access token.
+fn mfa_refresh_required_response() -> axum::response::Response {
+    // Preserves the existing zh-TW MFA enrollment prompt expected by clients/tests
+    // while keeping added Rust source strictly ASCII.
+    const MSG: &str = "\u{8acb}\u{91cd}\u{65b0}\u{767b}\u{5165}\u{4e26}\u{5b8c}\u{6210}\u{96d9}\u{56e0}\u{7d20}\u{9a57}\u{8b49}\u{8a3b}\u{518a}\u{3002}";
+    crate::auth_config::no_store_json(
+        axum::http::StatusCode::UNAUTHORIZED,
+        serde_json::json!({"error": MSG}),
+    )
+}
+
+/// POST /api/refresh - Rotate a stateful `ddc_rt_` refresh token (or perform
+/// a pre-sunset one-time upgrade of a legacy stateless refresh JWT).
 async fn handle_refresh(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<RefreshRequest>,
 ) -> impl IntoResponse {
-    // H9 fix: rate limit refresh endpoint (60/5min — see REFRESH_RATE_MAX).
+    // H9 fix: rate limit refresh endpoint (60/5min - see REFRESH_RATE_MAX).
     if let Err(retry_after) = check_refresh_rate_limit(addr.ip()) {
-        return (
+        let mut resp = crate::auth_config::no_store_json(
             axum::http::StatusCode::TOO_MANY_REQUESTS,
-            [(axum::http::header::RETRY_AFTER, retry_after.to_string())],
-            Json(serde_json::json!({"error": "too many refresh attempts"})),
-        )
-            .into_response();
+            serde_json::json!({"error": "too many refresh attempts"}),
+        );
+        if let Ok(val) = axum::http::HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, val);
+        }
+        return resp;
     }
 
-    // Verify refresh token — generic error messages to prevent info leakage
+    let now = chrono::Utc::now().timestamp();
+    let policy = crate::auth_config::load_from_home(&state.home_dir);
+    let ua = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    let client_ip = crate::auth_config::trusted_client_ip(addr, &headers).to_string();
+    let refresh_ctx = duduclaw_auth::api_refresh::ApiRefreshContext {
+        user_agent: ua,
+        ip: Some(&client_ip),
+        now,
+        legacy_client_hint: crate::auth_config::is_legacy_client_hint(&headers),
+    };
+    let personal = state.handler.resolve_edition_profile().await.is_personal();
+
+    if let Err(error) = crate::mfa::enforced(&state.home_dir, personal) {
+        return auth_storage_unavailable(&error);
+    }
+
+    if duduclaw_auth::api_refresh::is_api_refresh_token(&body.refresh_token) {
+        let outcome = state.user_db.api_refresh_rotate(
+            &body.refresh_token,
+            refresh_ctx,
+            &policy,
+            |user, access, sid, fixed_exp| {
+                crate::auth_config::issue_access_with_policy(
+                    &state.jwt_config,
+                    &policy,
+                    user,
+                    access,
+                    sid,
+                    now,
+                    fixed_exp,
+                )
+            },
+        );
+        return match outcome {
+            Ok(refreshed) => {
+                let tokens = refreshed.into_tokens();
+                crate::auth_config::no_store_json(
+                    axum::http::StatusCode::OK,
+                    crate::auth_config::refresh_payload(&tokens),
+                )
+            }
+            Err(duduclaw_auth::api_refresh::ApiRefreshError::ReuseDetected { family_id, reason }) => {
+                warn!(family = %family_id, reason, "API refresh token reuse detected; family revoked");
+                crate::auth_config::no_store_json(
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    serde_json::json!({"error": "invalid or expired refresh token"}),
+                )
+            }
+            Err(duduclaw_auth::api_refresh::ApiRefreshError::Storage(error)) => auth_storage_unavailable(&error),
+            Err(_) => {
+                match state.user_db.mfa_policy_enforced() {
+                    Ok(true) => return mfa_refresh_required_response(),
+                    Err(error) => return auth_storage_unavailable(&error),
+                    Ok(false) => {}
+                }
+                crate::auth_config::no_store_json(
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    serde_json::json!({"error": "invalid or expired refresh token"}),
+                )
+            }
+        };
+    }
+
+    // Legacy stateless refresh JWT transition path (auto-sunsets at cutover + 7d + 300s).
     let claims = match state.jwt_config.verify_refresh_token(&body.refresh_token) {
         Ok(c) => c,
         Err(_) => {
-            return (
+            return crate::auth_config::no_store_json(
                 axum::http::StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "invalid or expired refresh token"})),
-            )
-                .into_response();
+                serde_json::json!({"error": "invalid or expired refresh token"}),
+            );
         }
     };
 
-    if state.user_db.remember_login_exchanged(claims.jti.as_deref()).unwrap_or(true) {
-        return (axum::http::StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error":"refresh credential was exchanged"}))).into_response();
-    }
-
-    // Fetch fresh user data and bindings
-    let user = match state.user_db.get_user(&claims.sub) {
-        Ok(Some(u)) if u.status == duduclaw_auth::UserStatus::Active && duduclaw_auth::mfa::credential_epoch_matches(claims.credential_epoch, u.credential_epoch) => u,
-        _ => {
-            return (
-                axum::http::StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "user not found or inactive"})),
+    match state.user_db.api_refresh_upgrade_legacy(
+        claims.jti.as_deref(),
+        &claims.sub,
+        claims.credential_epoch,
+        claims.iat,
+        claims.exp,
+        refresh_ctx,
+        &policy,
+        |user, access, sid, fixed_exp| {
+            crate::auth_config::issue_access_with_policy(
+                &state.jwt_config,
+                &policy,
+                user,
+                access,
+                sid,
+                now,
+                fixed_exp,
             )
-                .into_response();
-        }
-    };
-
-    // Existing access tokens and open connections are not revoked. Stop renewal;
-    // the caller enrolls when its current access token naturally expires.
-    if !server_mfa::refresh_allowed(&state, &user.id).await {
-        return (axum::http::StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "請重新登入並完成雙因素驗證註冊。"}))).into_response();
-    }
-
-    let access_token = match state.user_db.mfa_refresh_and_issue(
-        &user.id, claims.credential_epoch, claims.jti.as_deref(), false,
-        |user, access| state.jwt_config.issue_access_token_in_session(user, access, claims.jti.as_deref()),
+        },
     ) {
-        Ok(t) => t,
-        Err(e) => {
-            error!("Failed to refresh access token: {e}");
-            return (axum::http::StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "請重新登入並完成雙因素驗證註冊。"}))).into_response();
+        Ok(upgraded) => crate::auth_config::no_store_json(
+            axum::http::StatusCode::OK,
+            crate::auth_config::refresh_payload(upgraded.tokens()),
+        ),
+        Err(duduclaw_auth::api_refresh::ApiRefreshError::ReuseDetected { family_id, reason }) => {
+            warn!(family = %family_id, reason, "Legacy refresh JWT replay detected; family revoked");
+            crate::auth_config::no_store_json(
+                axum::http::StatusCode::UNAUTHORIZED,
+                serde_json::json!({"error": "invalid or expired refresh token"}),
+            )
         }
-    };
+        Err(duduclaw_auth::api_refresh::ApiRefreshError::Storage(error)) => auth_storage_unavailable(&error),
+        Err(_) => {
+            let mfa_required = state.user_db.mfa_policy_enforced().and_then(|enforced| {
+                if enforced { state.user_db.mfa_active(&claims.sub).map(|active| !active) }
+                else { Ok(false) }
+            });
+            match mfa_required {
+                Ok(true) => return mfa_refresh_required_response(),
+                Err(error) => return auth_storage_unavailable(&error),
+                Ok(false) => {}
+            }
+            crate::auth_config::no_store_json(
+                axum::http::StatusCode::UNAUTHORIZED,
+                serde_json::json!({"error": "invalid or expired refresh token"}),
+            )
+        }
+    }
+}
 
-    Json(serde_json::json!({"access_token": access_token})).into_response()
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct LogoutRequest {
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+/// POST /api/logout - Revoke the caller's current API session family by
+/// `Authorization: Bearer` access token and/or `refresh_token`.
+async fn handle_logout(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    body: Option<Json<LogoutRequest>>,
+) -> impl IntoResponse {
+    let now = chrono::Utc::now().timestamp();
+    if let Some(Json(req)) = body {
+        if let Some(raw_refresh) = req.refresh_token.as_deref() {
+            if duduclaw_auth::api_refresh::is_api_refresh_token(raw_refresh) {
+                match state.user_db.api_refresh_logout_by_token(raw_refresh, now) {
+                    Err(duduclaw_auth::api_refresh::ApiRefreshError::Storage(error)) => return auth_storage_unavailable(&error),
+                    Err(_) => return crate::auth_config::no_store_json(
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        serde_json::json!({"error": "invalid refresh token"}),
+                    ),
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+    if let Some(token) = extract_bearer_token(&headers) {
+        // A signed access JWT can revoke only its own family, even if that
+        // family is already revoked. Avoid a separate database liveness read.
+        if let Ok(claims) = state.jwt_config.verify_access_token(token) {
+            if let Some(jti) = claims.jti.as_deref() {
+                if let Err(error) = state.user_db.api_refresh_logout_by_session(&claims.sub, jti, now) {
+                    return auth_storage_unavailable(&error);
+                }
+            }
+        }
+    }
+    crate::auth_config::no_store_json(
+        axum::http::StatusCode::OK,
+        serde_json::json!({"ok": true}),
+    )
+}
+
+fn auth_storage_unavailable(error: &str) -> axum::response::Response {
+    warn!("session storage unavailable: {error}");
+    crate::auth_config::no_store_json(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({"error": "session storage temporarily unavailable"}),
+    )
+}
+
+/// GET /api/sessions - List active API and remembered sessions for the
+/// authenticated user.
+async fn handle_sessions_list(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return crate::auth_config::no_store_json(
+            axum::http::StatusCode::UNAUTHORIZED,
+            serde_json::json!({"error": "missing Authorization header"}),
+        );
+    };
+    if authenticate_jwt(&state, token).is_err() {
+        return crate::auth_config::no_store_json(
+            axum::http::StatusCode::UNAUTHORIZED,
+            serde_json::json!({"error": "invalid or expired token"}),
+        );
+    }
+    let Ok(claims) = state.jwt_config.verify_access_token(token) else {
+        return crate::auth_config::no_store_json(
+            axum::http::StatusCode::UNAUTHORIZED,
+            serde_json::json!({"error": "invalid or expired token"}),
+        );
+    };
+    let now = chrono::Utc::now().timestamp();
+    match state.user_db.api_refresh_list(&claims.sub, now) {
+        Ok(sessions) => {
+            let items: Vec<serde_json::Value> = sessions
+                .into_iter()
+                .map(|s| {
+                    let current = claims.jti.as_deref() == Some(s.id.as_str());
+                    let mut obj = serde_json::json!(s);
+                    obj["current"] = serde_json::json!(current);
+                    obj
+                })
+                .collect();
+            crate::auth_config::no_store_json(
+                axum::http::StatusCode::OK,
+                serde_json::json!({"sessions": items}),
+            )
+        }
+        Err(_) => crate::auth_config::no_store_json(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": "failed to list sessions"}),
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionsRevokeRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+/// POST /api/sessions/revoke - Revoke one owned session (`{"id": "..."}`) or
+/// every session of the authenticated caller (`{"all": true}`).
+async fn handle_sessions_revoke(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<SessionsRevokeRequest>,
+) -> impl IntoResponse {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return crate::auth_config::no_store_json(
+            axum::http::StatusCode::UNAUTHORIZED,
+            serde_json::json!({"error": "missing Authorization header"}),
+        );
+    };
+    if authenticate_jwt(&state, token).is_err() {
+        return crate::auth_config::no_store_json(
+            axum::http::StatusCode::UNAUTHORIZED,
+            serde_json::json!({"error": "invalid or expired token"}),
+        );
+    }
+    let Ok(claims) = state.jwt_config.verify_access_token(token) else {
+        return crate::auth_config::no_store_json(
+            axum::http::StatusCode::UNAUTHORIZED,
+            serde_json::json!({"error": "invalid or expired token"}),
+        );
+    };
+    if body.all == body.id.is_some() {
+        return crate::auth_config::no_store_json(
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "specify either id or all=true"}),
+        );
+    }
+    let now = chrono::Utc::now().timestamp();
+    match state
+        .user_db
+        .api_refresh_revoke(&claims.sub, body.id.as_deref(), now)
+    {
+        Ok(revoked) => crate::auth_config::no_store_json(
+            axum::http::StatusCode::OK,
+            serde_json::json!({"ok": true, "revoked": revoked}),
+        ),
+        Err(_) => crate::auth_config::no_store_json(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": "failed to revoke sessions"}),
+        ),
+    }
 }
 
 /// GET /api/me — Return the current user's info from the Authorization header.
@@ -4982,24 +5301,76 @@ async fn handle_change_password(
             .into_response();
     }
 
-    match state
-        .user_db
-        .update_user(&claims.sub, None, None, Some(&body.new_password))
-    {
-        Ok(()) => {
+    // P2-I5: invalidate standing-send grants before changing password, and
+    // leave the owner-authenticated stamp unset because this Bearer-only route does
+    // not verify `current_password`.
+    if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
+        &state.home_dir,
+        "owner",
+        &claims.sub,
+        "account credential changed",
+    ) {
+        warn!(user = %claims.sub, "change-password standing-send invalidate failed: {error}");
+        return crate::auth_config::no_store_json(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": "failed to update password"}),
+        );
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let policy = crate::auth_config::load_from_home(&state.home_dir);
+    let label = crate::auth_config::user_agent_label(&headers);
+    match state.user_db.change_own_password_and_issue_api_session(
+        &claims.sub,
+        &body.new_password,
+        duduclaw_auth::api_refresh::PasswordChangeProof {
+            expected_epoch: claims.credential_epoch,
+            expected_session_id: claims.jti.as_deref(),
+            expected_iat: Some(claims.iat),
+            access_expires_at: Some(claims.exp),
+            current_password_verified: false,
+        },
+        duduclaw_auth::api_refresh::ApiSessionMeta {
+            label: &label,
+            ip: None,
+            now,
+        },
+        &policy,
+        |updated, access, sid| {
+            crate::auth_config::issue_access_with_policy(
+                &state.jwt_config,
+                &policy,
+                updated,
+                access,
+                sid,
+                now,
+                None,
+            )
+        },
+    ) {
+        Ok(tokens) => {
             let _ =
                 state
                     .user_db
                     .log_action(Some(&claims.sub), "change_password", None, None, None);
-            Json(serde_json::json!({"ok": true})).into_response()
+            crate::auth_config::no_store_json(
+                axum::http::StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "access_token": tokens.access_token,
+                    "refresh_token": tokens.refresh_token,
+                    "session_id": tokens.session_id,
+                    "idle_expires_at": tokens.idle_expires_at,
+                    "absolute_expires_at": tokens.absolute_expires_at,
+                }),
+            )
         }
         Err(e) => {
             warn!(user = %claims.sub, "change-password failed: {e}");
-            (
+            crate::auth_config::no_store_json(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "failed to update password"})),
+                serde_json::json!({"error": "failed to update password"}),
             )
-                .into_response()
         }
     }
 }
@@ -5625,18 +5996,40 @@ async fn handle_local_session(
         return refused();
     }
 
-    let (access_token, refresh_token) =
-        match state.user_db.mfa_issue_local_session(&user.id, user.credential_epoch,
-            |user, access| state.jwt_config.issue_session_tokens(user, access)) {
-            Ok(t) => t,
-            Err(e) => {
-                error!("local session: failed to issue access token: {e}");
-                return refused();
-            }
-        };
+    let now = chrono::Utc::now().timestamp();
+    let policy = crate::auth_config::load_from_home(&state.home_dir);
+    let label = crate::auth_config::user_agent_label(&headers);
+    let client_ip_str = crate::auth_config::trusted_client_ip(addr, &headers).to_string();
+    let tokens = match state.user_db.api_session_issue_local(
+        &user.id,
+        user.credential_epoch,
+        duduclaw_auth::api_refresh::ApiSessionMeta {
+            label: &label,
+            ip: Some(&client_ip_str),
+            now,
+        },
+        &policy,
+        |current, access, sid| {
+            crate::auth_config::issue_access_with_policy(
+                &state.jwt_config,
+                &policy,
+                current,
+                access,
+                sid,
+                now,
+                None,
+            )
+        },
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            error!("local session: failed to issue access token: {e}");
+            return refused();
+        }
+    };
 
     let _ = state.user_db.update_last_login(&user.id);
-    // Attributed to the real user id — the reason plan A was chosen over
+    // Attributed to the real user id - the reason plan A was chosen over
     // synthesising an `admin_fallback` context whose audit rows read "system".
     let ip_str = addr.ip().to_string();
     let _ = state.user_db.log_action(
@@ -5647,12 +6040,10 @@ async fn handle_local_session(
         Some(&ip_str),
     );
 
-    Json(serde_json::json!({
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "user": user,
-    }))
-    .into_response()
+    crate::auth_config::no_store_json(
+        axum::http::StatusCode::OK,
+        crate::auth_config::session_payload(&tokens, &user),
+    )
 }
 
 /// Built-in loopback origins that are always allowed for the local dashboard,
@@ -10310,8 +10701,8 @@ mod decision_shadow_api_tests {
             )
             .unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"shadow-api-test-secret-32-bytes!!!!"));
-        let admin_token = jwt_config.issue_access_token(&admin, &[]).unwrap();
-        let employee_token = jwt_config.issue_access_token(&employee, &[]).unwrap();
+        let admin_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &admin, &[]);
+        let employee_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &employee, &[]);
         let (tx, _) = broadcast::channel(4);
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
@@ -11141,8 +11532,8 @@ mod decision_sla_shadow_api_tests {
             )
             .unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"sla-shadow-api-test-secret-32-bytes!!"));
-        let admin_token = jwt_config.issue_access_token(&admin, &[]).unwrap();
-        let employee_token = jwt_config.issue_access_token(&employee, &[]).unwrap();
+        let admin_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &admin, &[]);
+        let employee_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &employee, &[]);
         let (tx, _) = broadcast::channel(4);
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
@@ -11591,8 +11982,8 @@ mod decision_model_candidate_api_tests {
             )
             .unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"candidate-api-test-secret-32-bytes!!!"));
-        let admin_token = jwt_config.issue_access_token(&admin, &[]).unwrap();
-        let employee_token = jwt_config.issue_access_token(&employee, &[]).unwrap();
+        let admin_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &admin, &[]);
+        let employee_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &employee, &[]);
         let (tx, _) = broadcast::channel(4);
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
@@ -12605,8 +12996,8 @@ mod causal_curation_api_tests {
             )
             .unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"pilot-upload-test-secret-32-bytes!!!"));
-        let admin_token = jwt_config.issue_access_token(&admin, &[]).unwrap();
-        let employee_token = jwt_config.issue_access_token(&employee, &[]).unwrap();
+        let admin_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &admin, &[]);
+        let employee_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &employee, &[]);
         let (tx, _) = broadcast::channel(4);
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
@@ -13269,8 +13660,8 @@ mod causal_curation_api_tests {
             )
             .unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"ccr-replay-test-secret-32-bytes!!!"));
-        let admin_token = jwt_config.issue_access_token(&admin, &[]).unwrap();
-        let employee_token = jwt_config.issue_access_token(&employee, &[]).unwrap();
+        let admin_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &admin, &[]);
+        let employee_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &employee, &[]);
         let (tx, _) = broadcast::channel(4);
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
@@ -13455,8 +13846,8 @@ mod causal_curation_api_tests {
             )
             .unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"causal-evaluation-test-secret-32-bytes"));
-        let admin_token = jwt_config.issue_access_token(&admin, &[]).unwrap();
-        let employee_token = jwt_config.issue_access_token(&employee, &[]).unwrap();
+        let admin_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &admin, &[]);
+        let employee_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &employee, &[]);
         let (tx, _) = broadcast::channel(4);
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
@@ -13618,8 +14009,8 @@ mod causal_curation_api_tests {
             )
             .unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"causal-curation-test-secret-32-bytes"));
-        let admin_token = jwt_config.issue_access_token(&admin, &[]).unwrap();
-        let employee_token = jwt_config.issue_access_token(&employee, &[]).unwrap();
+        let admin_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &admin, &[]);
+        let employee_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &employee, &[]);
         let (tx, _) = broadcast::channel(4);
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
@@ -15483,8 +15874,8 @@ mod causal_curation_api_tests {
             )
             .unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"fence-clear-test-secret-32-bytes!!!!"));
-        let admin_token = jwt_config.issue_access_token(&admin, &[]).unwrap();
-        let employee_token = jwt_config.issue_access_token(&employee, &[]).unwrap();
+        let admin_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &admin, &[]);
+        let employee_token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &employee, &[]);
         let (tx, _) = broadcast::channel(4);
         let (event_tx, _) = broadcast::channel(4);
         let state = Arc::new(AppState {
@@ -17022,6 +17413,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
     let mut pre_auth = false;
     let mut legacy_admin_authenticated = false;
     let mut dashboard_session: Option<(String, String)> = None;
+    let mut dashboard_session_iat: Option<u64> = None;
     let mut access_expires: Option<u64> = None;
 
     // --- Authentication gate ---
@@ -17116,6 +17508,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                             .ok()
                                             .and_then(|claims| {
                                                 access_expires = Some(claims.exp);
+                                                dashboard_session_iat = Some(claims.iat);
                                                 claims.jti.map(|jti| (claims.sub, jti))
                                             });
                                         // `must_change_password` is surfaced here so a
@@ -17434,8 +17827,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                 let _ = sink.send(Message::Close(None)).await;
                 break;
             }
-            if let Some((user, session)) = dashboard_session.as_ref() {
-                if !state.user_db.remember_session_valid(Some(session), user, chrono::Utc::now().timestamp()).unwrap_or(false) {
+            if dashboard_session_iat.is_some() {
+                let session = dashboard_session.as_ref().map(|(_, session)| session.as_str());
+                if !state.user_db.remember_session_valid_for_token(session, &user_ctx.user_id, dashboard_session_iat, chrono::Utc::now().timestamp()).unwrap_or(false) {
                     let _ = sink.send(Message::Close(None)).await;
                     break;
                 }
@@ -17525,12 +17919,14 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                     // local MFA operations do not call external services. A
                                     // spawned response would let a heartbeat retire this
                                     // connection after commit but before it could rebind.
-                                    let result = crate::mfa::ACCESS_EXPIRY.scope(access_expires,
-                                        crate::google_personal::DASHBOARD_SESSION.scope(
-                                            dashboard_session.clone(),
-                                            server_mfa::call_with_handover(&state, &method, params, &user_ctx, conn_info),
-                                        )).await;
+                                    let result = crate::google_personal::DASHBOARD_IAT.scope(dashboard_session_iat,
+                                        crate::mfa::ACCESS_EXPIRY.scope(access_expires,
+                                            crate::google_personal::DASHBOARD_SESSION.scope(
+                                                dashboard_session.clone(),
+                                                server_mfa::call_with_handover(&state, &method, params, &user_ctx, conn_info),
+                                            ))).await;
                                     if let Some(handover) = result.handover {
+                                        dashboard_session_iat = Some(handover.issued_at());
                                         handover.apply(&mut user_ctx, &mut dashboard_session, &mut access_expires);
                                         push_gate = crate::handlers::PushGate::new_with_legacy(
                                             &state.home_dir, &user_ctx, pre_auth, legacy_admin_authenticated,
@@ -17598,10 +17994,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, peer: Socket
                                 let task_tx = rpc_tx.clone();
                                 let task_session = dashboard_session.clone();
                                 tokio::spawn(async move {
-                                    let call = crate::mfa::ACCESS_EXPIRY.scope(access_expires, crate::google_personal::DASHBOARD_SESSION.scope(
-                                        task_session,
-                                        task_state.handler.handle_conn(&method, params, &task_ctx, conn_info),
-                                    ));
+                                    let call = crate::google_personal::DASHBOARD_IAT.scope(dashboard_session_iat,
+                                        crate::mfa::ACCESS_EXPIRY.scope(access_expires, crate::google_personal::DASHBOARD_SESSION.scope(
+                                            task_session,
+                                            task_state.handler.handle_conn(&method, params, &task_ctx, conn_info),
+                                        )));
                                     let (mut response, receipt) = if method == crate::handlers::receipt_audit_rpc::GET {
                                         crate::handlers::receipt_audit_rpc::queue_receipt(call).await
                                     } else {
@@ -17973,11 +18370,12 @@ fn authenticate_jwt(state: &AppState, jwt_str: &str) -> Result<UserContext, Stri
     // Refuse it by type before any verification, so no dashboard surface
     // (WebSocket handshake, `/api/*` bearer routes) can ever accept one.
     if duduclaw_auth::status_tokens::is_status_token(jwt_str)
-        || duduclaw_auth::member_keys::is_member_key(jwt_str) {
+        || duduclaw_auth::member_keys::is_member_key(jwt_str)
+        || duduclaw_auth::api_refresh::is_api_refresh_token(jwt_str) {
         return Err("authentication failed".to_string());
     }
     let claims = state.jwt_config.verify_access_token(jwt_str)?;
-    if !state.user_db.remember_session_valid(claims.jti.as_deref(), &claims.sub, chrono::Utc::now().timestamp())? {
+    if !state.user_db.remember_session_valid_for_token(claims.jti.as_deref(), &claims.sub, Some(claims.iat), chrono::Utc::now().timestamp())? {
         return Err("登入裝置已登出，請重新登入。".into());
     }
 
@@ -19712,10 +20110,13 @@ mod live_events_socket_tests {
     }
     impl MfaSocket {
         async fn new() -> Self {
+            Self::new_with_role(duduclaw_auth::UserRole::Admin).await
+        }
+        async fn new_with_role(role: duduclaw_auth::UserRole) -> Self {
             let home = tempfile::tempdir().unwrap();
             std::fs::write(home.path().join("config.toml"), "[auth]\nmfa_enforced=false\n").unwrap();
             let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
-            let user = db.create_user(&format!("socket-{}@example.test", uuid::Uuid::new_v4()), "Socket", "password-test", duduclaw_auth::UserRole::Admin).unwrap();
+            let user = db.create_user(&format!("socket-{}@example.test", uuid::Uuid::new_v4()), "Socket", "password-test", role).unwrap();
             let jwt = Arc::new(JwtConfig::new(b"live-events-test-secret-32-bytes!!"));
             let handler = MethodHandler::new(home.path().to_path_buf()).await;
             handler.set_user_db(db.clone(), jwt.clone()).await;
@@ -19731,7 +20132,7 @@ mod live_events_socket_tests {
             Self::connect(Arc::new(home), state, user).await
         }
         async fn connect(home: Arc<tempfile::TempDir>, state: Arc<AppState>, user: duduclaw_auth::User) -> Self {
-            let token = state.jwt_config.issue_access_token(&user, &[]).unwrap();
+            let token = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &user, &[]);
             let ctx = authenticate_jwt(&state, &token).unwrap();
             Self::connect_credential(home, state, user, json!({"jwt":token}), ctx).await
         }
@@ -20012,10 +20413,9 @@ mod live_events_socket_tests {
 
     #[tokio::test]
     async fn mfa_live_events_handover_revoked_in_flight_push_is_silent() {
-        let mut f = MfaSocket::new().await;
-        // Admins bypass bindings. Make this reader depend on the sales binding
-        // before the old gate authorizes the identity-checked Agent event.
-        f.state.user_db.update_user(&f.user.id, None, Some(duduclaw_auth::UserRole::Employee), None).unwrap();
+        // Admins bypass bindings. Connect as an Employee so this reader depends on
+        // the sales binding before the old gate authorizes the identity-checked Agent event.
+        let mut f = MfaSocket::new_with_role(duduclaw_auth::UserRole::Employee).await;
         f.state.user_db.bind_agent(&f.user.id, "sales", duduclaw_auth::AccessLevel::Viewer).unwrap();
         let params = f.begin_enrollment().await;
         f.event(0).await;
@@ -20197,9 +20597,7 @@ mod live_events_socket_tests {
 
     #[tokio::test]
     async fn activity_subscribe_filters_per_connection_employee_access() {
-        let mut allowed = MfaSocket::new().await;
-        allowed.state.user_db.update_user(&allowed.user.id, None,
-            Some(duduclaw_auth::UserRole::Employee), None).unwrap();
+        let mut allowed = MfaSocket::new_with_role(duduclaw_auth::UserRole::Employee).await;
         allowed.state.user_db.bind_agent(&allowed.user.id, "sales",
             duduclaw_auth::AccessLevel::Viewer).unwrap();
         let user = allowed.state.user_db.create_user("unbound@example.test", "Unbound",
@@ -20489,3 +20887,7 @@ async fn handle_approval_step_up_confirm(State(state): State<Arc<AppState>>, hea
 #[cfg(test)]
 #[path = "server_approval_step_up_tests.rs"]
 mod approval_step_up_tests;
+
+#[cfg(test)]
+#[path = "api_refresh_wp2_tests.rs"]
+mod api_refresh_wp2_tests;

@@ -490,8 +490,7 @@ impl GatewayHandler<'_> {
     }
 
     async fn invoke(&self, tool_name: &str, arguments: &Value) -> std::result::Result<Value, Value> {
-        // Every tool shares the large match below. Box before any caller or
-        // task-local scope embeds it, including the ordinary/background routes.
+        // Keep handler futures out of the caller's task-local state.
         Box::pin(self.invoke_inner(tool_name, arguments)).await
     }
 
@@ -502,13 +501,25 @@ impl GatewayHandler<'_> {
                 .is_some_and(|p| p.route == duduclaw_mcp_boundary::tool_policy::Route::Connector) {
             return Ok(tool_error("隔離連線服務尚未就緒。"));
         }
-        let Self { id, home_dir, http, memory, default_agent, odoo, ns_ctx, daily_quota,
-            caller_client_id, caller_is_admin, wiki_agent, record_actor, google_caller,
-            acting_for_target, personal_protected } = *self;
         let execution_arguments = crate::mcp_redaction::execution_arguments(tool_name, arguments).await
-            .map_err(|message| jsonrpc_error(id, -32003, message))?;
+            .map_err(|message| jsonrpc_error(self.id, -32003, message))?;
         let arguments = execution_arguments.as_ref().unwrap_or(arguments);
-        Ok(match tool_name {
+        // Debug builds reserve await temporaries for every arm in a poll
+        // frame. Poll each group separately to bound stack use on worker threads.
+        if let Some(result) = Box::pin(self.invoke_core_tool(tool_name, arguments)).await {
+            return Ok(result);
+        }
+        if let Some(result) = Box::pin(self.invoke_operational_tool(tool_name, arguments)).await? {
+            return Ok(result);
+        }
+        Box::pin(self.invoke_connector_tool(tool_name, arguments)).await
+    }
+
+    async fn invoke_core_tool(&self, tool_name: &str, arguments: &Value) -> Option<Value> {
+        let Self { home_dir, http, memory, default_agent, ns_ctx, daily_quota,
+            caller_client_id, caller_is_admin, wiki_agent, record_actor,
+            acting_for_target, personal_protected, .. } = *self;
+        Some(match tool_name {
         "send_message" => handle_send_message(&arguments, home_dir, http, default_agent).await,
         "web_search" => handle_web_search(&arguments, http).await,
         // ── W19-P0 M1: namespace-aware memory endpoints ────────────────────
@@ -812,6 +823,14 @@ impl GatewayHandler<'_> {
         "skill_bank_feedback" => handle_skill_bank_feedback(&arguments).await,
         // Session tools
         "session_restore_context" => handle_session_restore_context(&arguments).await,
+        _ => return None,
+        })
+    }
+
+    async fn invoke_operational_tool(&self, tool_name: &str, arguments: &Value) -> std::result::Result<Option<Value>, Value> {
+        let Self { id, home_dir, default_agent, caller_client_id, record_actor,
+            acting_for_target, personal_protected, .. } = *self;
+        Ok(Some(match tool_name {
         // Task Board tools
         // v1.81 P1d: wildcard listings leave out other Personal employees.
         "tasks_list" => super::personal_wildcard::tasks_list(&arguments, home_dir, default_agent, record_actor,
@@ -1066,6 +1085,13 @@ impl GatewayHandler<'_> {
                 }
             }
         }
+        _ => return Ok(None),
+        }))
+    }
+
+    async fn invoke_connector_tool(&self, tool_name: &str, arguments: &Value) -> std::result::Result<Value, Value> {
+        let Self { id, home_dir, default_agent, odoo, google_caller, .. } = *self;
+        Ok(match tool_name {
         // Native tools cover eight Google Workspace services. Scope gates
         // (google:read / google:write) are enforced upstream in mcp_dispatch;
         // the identity route selects the authorized credential source.
@@ -1192,17 +1218,17 @@ mod future_size_tests {
             daily_quota: &quota, caller_client_id: "main", caller_is_admin: false,
             wiki_agent: "main", record_actor: RecordActor::Agent("main"), google_caller: &google_caller,
             acting_for_target: "main", personal_protected: false };
-        // The match state machine is shared by memory_*, wiki_* and tasks_*.
+        // Every tool uses the same boxed entry point.
         for name in ["memory_store", "memory_search", "wiki_write", "tasks_create"] {
             let future = handler.invoke(name, &arguments);
             let size = std::mem::size_of_val(&future);
             eprintln!("gateway.invoke({name}): {size} bytes");
-            assert!(size <= 1024, "{name}: {size}; keep the all-tools future boxed");
+            assert!(size <= 1024, "{name}: {size}; keep the dispatch future boxed");
         }
         let params = json!({"name":"memory_store", "arguments":arguments});
         let principal = audit_test_principal("main", false);
         let sizes = [
-            ("gateway.invoke_inner", std::mem::size_of_val(&handler.invoke_inner("memory_store", &arguments)), 64 * 1024),
+            ("gateway.invoke_inner", std::mem::size_of_val(&handler.invoke_inner("memory_store", &arguments)), 2 * 1024),
             ("gateway.tools_call", std::mem::size_of_val(&handle_tools_call(&id, &params,
                 home.path(), &http, &memory, "main", &odoo, &ns, &quota, &principal, false)), 8 * 1024),
             ("wiki.write", std::mem::size_of_val(&handle_wiki_write(&arguments, home.path(), "main")), 16 * 1024),

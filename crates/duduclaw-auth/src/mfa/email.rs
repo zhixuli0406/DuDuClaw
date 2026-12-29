@@ -209,6 +209,40 @@ impl UserDb {
     /// token issuance share the same transaction, including recovery codes.
     pub fn mfa_email_verify_and_issue<T>(&self, token: &str, code: &str, enrollment: bool, now: i64,
         issue: impl FnOnce(&crate::User,&[(String,crate::AccessLevel)],Vec<String>)->Result<T>) -> Result<T> {
+        self.mfa_email_verify_and_issue_tx(token, code, enrollment, now, |_tx, account, access, codes| {
+            issue(account, access, codes)
+        })
+    }
+
+    /// Single-transaction email MFA verification/enrollment issuing a stateful
+    /// API refresh family at the committed epoch (RM-255 P1-5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mfa_email_verify_and_issue_api(
+        &self,
+        token: &str,
+        code: &str,
+        enrollment: bool,
+        now: i64,
+        meta: crate::api_refresh::ApiSessionMeta<'_>,
+        policy: &crate::api_refresh::ApiRefreshPolicy,
+        issue_access: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], &str) -> Result<(String, i64)>,
+    ) -> Result<(crate::api_refresh::ApiSessionTokens, Vec<String>)> {
+        self.mfa_email_verify_and_issue_tx(token, code, enrollment, now, |tx, account, access, codes| {
+            let tokens = crate::api_refresh::issue_family_in_tx(
+                tx,
+                &self.api_refresh_key,
+                account,
+                access,
+                meta,
+                policy,
+                issue_access,
+            )?;
+            Ok((tokens, codes))
+        })
+    }
+
+    fn mfa_email_verify_and_issue_tx<T>(&self, token: &str, code: &str, enrollment: bool, now: i64,
+        issue: impl FnOnce(&Connection,&crate::User,&[(String,crate::AccessLevel)],Vec<String>)->Result<T>) -> Result<T> {
         let _authority = self.google_authority_write()?;
         let mut conn=self.conn();
         let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
@@ -252,13 +286,50 @@ impl UserDb {
         tx.execute("UPDATE mfa_challenges SET consumed=1 WHERE token_hash=?1",[token_hash(token)]).map_err(|e|e.to_string())?;
         if enrollment { tx.execute("DELETE FROM mfa_challenges WHERE user_id=?1",[&user]).map_err(|e|e.to_string())?; }
         set_last_factor(&tx,&user,"email")?;
-        let result=issue_mfa_result(&tx,&user,codes,issue)?;
+        let result=issue_mfa_result_tx(&tx,&user,codes,issue)?;
         tx.commit().map_err(|e|e.to_string())?;
+        if enrollment {
+            self.api_refresh_cache.evict_user(&user);
+        }
         Ok(result)
     }
 
     pub fn mfa_email_remove_and_issue<T>(&self,user:&str,token:&str,session:&str,now:i64,_policy_exempt:bool,
         issue:impl FnOnce(&crate::User,&[(String,crate::AccessLevel)],Vec<String>)->Result<T>)->Result<T> {
+        self.mfa_email_remove_and_issue_tx(user, token, session, now, _policy_exempt, |_tx, account, access, codes| {
+            issue(account, access, codes)
+        })
+    }
+
+    /// Single-transaction email MFA removal issuing a fresh stateful API
+    /// refresh family at the bumped epoch (RM-255 P1-5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mfa_email_remove_and_issue_api(
+        &self,
+        user: &str,
+        token: &str,
+        session: &str,
+        now: i64,
+        policy_exempt: bool,
+        meta: crate::api_refresh::ApiSessionMeta<'_>,
+        policy: &crate::api_refresh::ApiRefreshPolicy,
+        issue_access: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], &str) -> Result<(String, i64)>,
+    ) -> Result<crate::api_refresh::ApiSessionTokens> {
+        self.mfa_email_remove_and_issue_tx(user, token, session, now, policy_exempt, |tx, account, access, _codes| {
+            crate::api_refresh::issue_family_in_tx(
+                tx,
+                &self.api_refresh_key,
+                account,
+                access,
+                meta,
+                policy,
+                issue_access,
+            )
+        })
+    }
+
+    fn mfa_email_remove_and_issue_tx<T>(&self,user:&str,token:&str,session:&str,now:i64,_policy_exempt:bool,
+        issue:impl FnOnce(&Connection,&crate::User,&[(String,crate::AccessLevel)],Vec<String>)->Result<T>)->Result<T> {
         let _authority = self.google_authority_write()?;
         let mut conn=self.conn();
         let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
@@ -272,8 +343,9 @@ impl UserDb {
         bump_epoch(&tx,user)?;
         audit(&tx,user,"mfa.email_removed",None)?;
         stamp_self(&tx,since,user)?;
-        let result=issue_mfa_result(&tx,user,Vec::new(),issue)?;
+        let result=issue_mfa_result_tx(&tx,user,Vec::new(),issue)?;
         tx.commit().map_err(|e|e.to_string())?;
+        self.api_refresh_cache.evict_user(user);
         Ok(result)
     }
 }

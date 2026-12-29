@@ -787,6 +787,7 @@ mod tests {
         expected.execute_batch("ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;").unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/users-model-tiers-v188.sql")).unwrap();
         expected.execute_batch(include_str!("../../duduclaw-import/src/users-password-only-step-up-v188.sql")).unwrap();
+        expected.execute_batch(include_str!("../../duduclaw-import/src/users-api-refresh-v190.sql")).unwrap();
         assert_eq!(schema(&actual),schema(&expected));
         let upgraded_home=tempfile::tempdir().unwrap();
         let upgraded_path=upgraded_home.path().join("users.db");

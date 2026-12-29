@@ -709,7 +709,7 @@ async fn credential_revocation_drops_work_and_fences_even_without_socket_body() 
         let home = tempfile::tempdir().unwrap();
         let state = credential_fixture(home.path()).await;
         let user = state.user_db.create_user("alice@test.invalid", "Alice", "Test-Password-12345", duduclaw_auth::UserRole::Admin).unwrap();
-        let token = state.jwt_config.issue_access_token(&user, &[]).unwrap();
+        let token = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &user, &[]);
         let claims = state.jwt_config.verify_access_token(&token).unwrap();
         assert_eq!(state.credential_validity(Some(&claims), true).await, crate::handlers::live_context::SocketValidity::Valid);
         let ticket = state.turns.admit("alice", "session", None, "m", 3, 10).unwrap();
@@ -918,7 +918,7 @@ async fn execute_revoked_running_credential_withdraws_and_refuses_card() {
     crate::trigger_route::tests::write_agent(&home.path().join("agents"), "dudu", "Main", "@dudu", "main", "");
     let state = credential_fixture(home.path()).await;
     let user = state.user_db.create_user("alice@test.invalid", "Alice", "Test-Password-12345", duduclaw_auth::UserRole::Admin).unwrap();
-    let token = state.jwt_config.issue_access_token(&user, &[]).unwrap();
+    let token = crate::auth_config::issue_test_access_token(&state.user_db, &state.jwt_config, &user, &[]);
     let claims = state.jwt_config.verify_access_token(&token).unwrap();
     assert_eq!(state.credential_validity(Some(&claims), true).await,
         crate::handlers::live_context::SocketValidity::Valid);
