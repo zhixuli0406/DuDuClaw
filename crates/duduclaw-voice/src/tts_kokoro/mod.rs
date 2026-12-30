@@ -25,7 +25,7 @@ impl TtsProvider for KokoroTtsProvider {
         let text = duduclaw_core::truncate_chars(text, 2000).to_string();
         let selected_voice = select_voice(&text, voice);
         if !voice.is_empty() && selected_voice != voice {
-            tracing::warn!(configured_voice = %duduclaw_core::truncate_chars(voice, 80), fallback_voice = selected_voice, "Unknown Kokoro voice; using default");
+            tracing::warn!(target: "duduclaw_gateway::tts_kokoro", configured_voice = %duduclaw_core::truncate_chars(voice, 80), fallback_voice = selected_voice, "Unknown Kokoro voice; using default");
         }
         let voice = selected_voice.to_string();
         let home = self.home.clone();

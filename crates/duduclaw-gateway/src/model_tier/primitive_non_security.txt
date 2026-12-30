@@ -2002,7 +2002,6 @@ duduclaw-gateway/skill_trust.rs::update_state#1|non-security|State/file publicat
 duduclaw-gateway/slack.rs::slack_message_receipt#1|non-security|Reviewed non-security primitive; classification and source pinned in the 75112 receipts|3c36f953720f35ea|transport:status=2
 duduclaw-gateway/slack.rs::spawn_slack_bot#1|non-security|Rust task/thread scheduling; no model or OS process terminal|76f464a66e91d178|transport:spawn=1
 duduclaw-gateway/slack.rs::with_slack_thinking_reaction#1|non-security|Reviewed non-security primitive; classification and source pinned in the 75112 receipts|5b3868fc004efa38|transport:send=1
-duduclaw-gateway/stt.rs::transcribe#2|non-security|State/file publication; no model or process terminal|a7fba020a346a20a|publication:remove_file=1,publication:write=1
 duduclaw-gateway/task_changes.rs::append_rows#1|non-security|State/file publication; no model or process terminal|5e56fe535878a7e7|publication:create=1,publication:write_all=1
 duduclaw-gateway/task_changes.rs::collect_task_changes#1|non-security|State/file publication; no model or process terminal|7eff745ba7a77baf|publication:truncate=1
 duduclaw-gateway/task_changes.rs::maybe_rotate#1|non-security|State/file publication; no model or process terminal|78ace56c66f8b300|publication:rename=1
@@ -2131,8 +2130,6 @@ duduclaw-gateway/trajectory_guard.rs::append_anomaly#1|non-security|State/file p
 duduclaw-gateway/trigger_route/access.rs::create_audit_key#1|non-security|State/file publication; no model or process terminal|6acf1f990e2a3db2|publication:create_new=1,publication:write=1,publication:write_all=1
 duduclaw-gateway/trigger_route/assign.rs::execute#1|non-security|State/file publication; no model or process terminal|e65a455e2914e09f|publication:create=2
 duduclaw-gateway/trigger_route/schedule_chat.rs::create#1|non-security|State/file publication; no model or process terminal|e3a934470259e05e|publication:create=1
-duduclaw-gateway/tts.rs::synthesize#1|non-security|State/file publication; no model or process terminal|6ac78f6b47ed7fab|publication:write=1
-duduclaw-gateway/tts_kokoro/install.rs::install_start#1|non-security|Rust task/thread scheduling; no model or OS process terminal|540148690c73542a|transport:spawn=1
 duduclaw-gateway/update_report_reconcile.rs::reconcile_system#1|non-security|Rust task/thread scheduling; no model or OS process terminal|83d02bae298741f2|transport:spawn=1
 duduclaw-gateway/updater.rs::copy_binary#1|non-security|State/file publication; no model or process terminal|30d21dc499e76df3|publication:write_all=1
 duduclaw-gateway/updater.rs::extract_from_zip_to#1|non-security|State/file publication; no model or process terminal|e747819ab76a8b01|publication:copy=1
@@ -2786,3 +2783,6 @@ duduclaw-gateway/autopilot_scope.rs::approval_queue_gate#1|non-security|Method n
 duduclaw-gateway/dept_grants/rules.rs::dept_rule_contained#1|non-security|Method name collision: Odoo assignee projection replaces the target in an in-memory step value without binding a socket or persisting a grant|7a7f5392f169428f|publication:bind=1
 duduclaw-gateway/odoo_events.rs::router#1|non-security|Method name collision: Axum post registers ordinary and assignment inbound routes and performs no outbound HTTP call|987eb5600e40ef9c|transport:post=2
 duduclaw-gateway/autopilot_engine.rs::receive_events#1|non-security|Tokio task scheduling moves the existing local lag-activity append to the receive loop; no subprocess or outbound transport|f946755ce3c0195b|transport:spawn=1
+duduclaw-voice/stt.rs::transcribe#2|non-security|State/file publication; no model or process terminal|a7fba020a346a20a|publication:remove_file=1,publication:write=1
+duduclaw-voice/tts.rs::synthesize#1|non-security|State/file publication; no model or process terminal|6ac78f6b47ed7fab|publication:write=1
+duduclaw-voice/tts_kokoro/install.rs::install_start#1|non-security|Rust task/thread scheduling; no model or OS process terminal|540148690c73542a|transport:spawn=1

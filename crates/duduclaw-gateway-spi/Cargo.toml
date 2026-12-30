@@ -1,0 +1,12 @@
+[package]
+name = "duduclaw-gateway-spi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+zeroize = "1"

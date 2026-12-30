@@ -2095,6 +2095,7 @@ dependencies = [
  "duduclaw-db",
  "duduclaw-execution",
  "duduclaw-fork",
+ "duduclaw-gateway-spi",
  "duduclaw-identity",
  "duduclaw-import",
  "duduclaw-inference",
@@ -2116,6 +2117,7 @@ dependencies = [
  "duduclaw-spawnd",
  "duduclaw-sysd",
  "duduclaw-updated",
+ "duduclaw-voice",
  "ece",
  "ed25519-dalek",
  "flate2",
@@ -2129,7 +2131,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
- "jieba-rs",
  "jsonwebtoken",
  "lettre",
  "libc",
@@ -2141,8 +2142,6 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
- "ort",
- "pinyin",
  "portable-pty",
  "rand 0.8.6",
  "regex",
@@ -2182,6 +2181,13 @@ dependencies = [
  "zbus",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "duduclaw-gateway-spi"
+version = "1.89.1"
+dependencies = [
+ "zeroize",
 ]
 
 [[package]]
@@ -2759,6 +2765,32 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "duduclaw-voice"
+version = "1.89.1"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "duduclaw-core",
+ "duduclaw-gateway-spi",
+ "duduclaw-inference",
+ "duduclaw-mcp-boundary",
+ "duduclaw-onnx",
+ "duduclaw-parse-worker",
+ "jieba-rs",
+ "ort",
+ "pinyin",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
