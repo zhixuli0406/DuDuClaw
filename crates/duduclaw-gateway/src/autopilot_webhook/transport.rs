@@ -14,40 +14,22 @@ use tokio_rustls::{
     client::TlsStream,
     rustls::{
         self, ClientConfig, RootCertStore,
+        crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519},
         pki_types::{CertificateDer, ServerName},
     },
 };
 
 fn public(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v) => {
-            !v.is_private()
-                && !matches!(
-                    v.octets(),
-                    [0 | 10 | 127 | 224..=255, ..]
-                        | [100, 64..=127, ..]
-                        | [169, 254, ..]
-                        | [168, 63, 129, 16]
-                        | [192, 0, 0 | 2, ..]
-                        | [192, 88, 99, ..]
-                        | [192, 31, 196, ..]
-                        | [192, 52, 193, ..]
-                        | [192, 175, 48, ..]
-                        | [198, 18 | 19, ..]
-                        | [198, 51, 100, ..]
-                        | [203, 0, 113, ..]
-                )
-        }
+        IpAddr::V4(v) => duduclaw_core::net_addr::is_public_ipv4(&v),
         // Only global unicast, excluding protocol allocations, transition
-        // mechanisms and documentation ranges. Never unwrap mapped addresses.
+        // mechanisms, documentation ranges and embedded IPv4 forms.
         IpAddr::V6(v) => {
-            matches!(v.segments()[0], 0x2000..=0x3fff)
+            duduclaw_core::net_addr::is_public_ipv6(&v)
+                && matches!(v.segments()[0], 0x2000..=0x3fff)
                 && !matches!(
                     v.segments(),
-                    [0x2001, 0..=0x1ff | 0xdb8, ..]
-                        | [0x2002, ..]
-                        | [0x3fff, 0..=0xfff, ..]
-                        | [0x2620, 0x4f, 0x8000, ..]
+                    [0x2001, 0..=0x1ff, ..] | [0x2620, 0x4f, 0x8000, ..]
                 )
         }
     }
@@ -125,6 +107,7 @@ impl Network {
 impl Registration {
     pub(super) fn endpoint(&self) -> Option<Url> {
         self.network.approved()?;
+        self.network.roots()?;
         let u = Url::parse(&self.url).ok()?;
         let host = u.domain()?;
         if self.url.len() > 2048
@@ -216,12 +199,14 @@ pub(super) async fn handshake<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
 ) -> Option<Ready<T>> {
     let host = url.domain()?;
     let name = ServerName::try_from(host.to_owned()).ok()?;
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .ok()?
-            .with_root_certificates(r.network.roots()?)
-            .with_no_client_auth();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    // Preserve the existing groups for TLS 1.2 and TLS 1.3 peers.
+    provider.kx_groups = vec![X25519, SECP256R1, SECP384R1];
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(r.network.roots()?)
+        .with_no_client_auth();
     let stream = TlsConnector::from(Arc::new(config))
         .connect(name, socket)
         .await

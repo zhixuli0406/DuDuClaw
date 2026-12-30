@@ -2,6 +2,7 @@
 name = "duduclaw-redaction"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 # RFC-23 — Sensitive Data Redaction Pipeline.
 #

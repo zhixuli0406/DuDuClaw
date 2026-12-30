@@ -70,10 +70,21 @@ impl UserDb {
             tx.commit().map_err(|e|e.to_string())?;
             return Err(error);
         }
+        tx.execute(
+            "UPDATE api_refresh_families
+                SET state = 'revoked',
+                    revoked_at = COALESCE(revoked_at, CAST(strftime('%s','now') AS INTEGER)),
+                    revoked_reason = COALESCE(revoked_reason, 'admin_revoke')
+              WHERE user_id = ?1 AND state != 'revoked'",
+            [target],
+        )
+        .map_err(|e| e.to_string())?;
         tx.execute("UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=?1", [target]).map_err(|e|e.to_string())?;
         tx.execute("UPDATE remembered_families SET revoked=1 WHERE user_id=?1", [target]).map_err(|e|e.to_string())?;
         crate::user_row::bump_acl_generation(&tx).map_err(|e|e.to_string())?;
         audit(&tx, actor, "session.admin_revoked", target)?;
-        tx.commit().map_err(|e|e.to_string())
+        tx.commit().map_err(|e|e.to_string())?;
+        self.api_refresh_cache.evict_user(target);
+        Ok(())
     }
 }

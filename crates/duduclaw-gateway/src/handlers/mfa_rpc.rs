@@ -116,10 +116,27 @@ impl MethodHandler {
                     db.mfa_check_session(token,&id,session.as_deref().unwrap(),now)?;
                     let code=params.get("code").and_then(Value::as_str).unwrap_or("");
                     db.mfa_prove_enrollment(token,params.get("proof_code").and_then(Value::as_str).unwrap_or(""),now)?;
-                    let jwt=jwt.as_ref().ok_or("登入服務無法使用。")?;
-                    db.mfa_email_verify_and_issue(token,code,true,now,|user,access,codes| {
-                        crate::mfa::replacement_session(jwt,user,access,previous_epoch,codes,true)
-                    })
+                    let jwt=jwt.as_ref().ok_or("login service unavailable")?;
+                    let policy = crate::auth_config::load_from_home(&home);
+                    let (tokens, codes) = db.mfa_email_verify_and_issue_api(
+                        token,
+                        code,
+                        true,
+                        now,
+                        duduclaw_auth::api_refresh::ApiSessionMeta {
+                            label: "Dashboard MFA",
+                            ip: None,
+                            now,
+                        },
+                        &policy,
+                        |user, access, sid| {
+                            crate::auth_config::issue_access_with_policy(
+                                jwt, &policy, user, access, sid, now, None,
+                            )
+                        },
+                    )?;
+                    let updated = db.get_user(&id)?.ok_or("account not found")?;
+                    crate::mfa::replacement_session_from_tokens(&tokens, &updated, previous_epoch, codes, true)
                 },
                 "mfa.email_remove"=> {
                     let password=if db.has_local_password(&id)? {
@@ -127,11 +144,28 @@ impl MethodHandler {
                     } else { params.get("password").and_then(Value::as_str).unwrap_or("") };
                     let session=session.as_deref().unwrap();
                     let token=crate::google_signin::routes::me::challenge(&home,&db,&id,session,previous_epoch,password,now,true)?;
-                    let jwt=jwt.as_ref().ok_or("登入服務無法使用。")?;
-                    let result=db.mfa_email_remove_and_issue(&id,&token,session,now,personal,|user,access,codes| {
-                        crate::mfa::replacement_session(jwt,user,access,previous_epoch,codes,false)
-                    })?;
-                    Ok(result)
+                    let jwt=jwt.as_ref().ok_or("login service unavailable")?;
+                    let policy = crate::auth_config::load_from_home(&home);
+                    let tokens = db.mfa_email_remove_and_issue_api(
+                        &id,
+                        &token,
+                        session,
+                        now,
+                        personal,
+                        duduclaw_auth::api_refresh::ApiSessionMeta {
+                            label: "Dashboard MFA",
+                            ip: None,
+                            now,
+                        },
+                        &policy,
+                        |user, access, sid| {
+                            crate::auth_config::issue_access_with_policy(
+                                jwt, &policy, user, access, sid, now, None,
+                            )
+                        },
+                    )?;
+                    let updated = db.get_user(&id)?.ok_or("account not found")?;
+                    crate::mfa::replacement_session_from_tokens(&tokens, &updated, previous_epoch, Vec::new(), false)
                 },
                 "mfa.enroll_begin"=> {
                     let password=if db.has_local_password(&id)? {
@@ -160,10 +194,28 @@ impl MethodHandler {
                     let token=params.get("enrollment_token").and_then(Value::as_str).ok_or("缺少註冊憑證。");
                     let token=token?;
                     db.mfa_check_session(token,&id,session.as_deref().unwrap(),now)?;
-                    let jwt = jwt.as_ref().ok_or("登入服務無法使用。")?;
-                    db.mfa_confirm_and_issue(&id, Some(token), code, &cipher, now, |user, access, codes| {
-                        crate::mfa::replacement_session(jwt, user, access, previous_epoch, codes, true)
-                    })
+                    let jwt = jwt.as_ref().ok_or("login service unavailable")?;
+                    let policy = crate::auth_config::load_from_home(&home);
+                    let (tokens, codes) = db.mfa_confirm_and_issue_api(
+                        &id,
+                        Some(token),
+                        code,
+                        &cipher,
+                        now,
+                        duduclaw_auth::api_refresh::ApiSessionMeta {
+                            label: "Dashboard MFA",
+                            ip: None,
+                            now,
+                        },
+                        &policy,
+                        |user, access, sid| {
+                            crate::auth_config::issue_access_with_policy(
+                                jwt, &policy, user, access, sid, now, None,
+                            )
+                        },
+                    )?;
+                    let updated = db.get_user(&id)?.ok_or("account not found")?;
+                    crate::mfa::replacement_session_from_tokens(&tokens, &updated, previous_epoch, codes, true)
                 }
                 "mfa.disable" | "mfa.recovery_regenerate" => {
                     let code=params.get("code").and_then(Value::as_str).unwrap_or("");
@@ -180,10 +232,28 @@ impl MethodHandler {
                                 .ok_or("請先用公司 Google 帳號重新驗證身分；無法驗證時，請管理員重設兩步驟驗證。")?;
                             crate::google_signin::routes::me::consume_grant(&home,&db,&id,session,previous_epoch)?;
                         }
-                        let jwt = jwt.as_ref().ok_or("登入服務無法使用。")?;
-                        db.mfa_change_and_issue(&id, code, true, &cipher, now, |user, access, codes| {
-                            crate::mfa::replacement_session(jwt, user, access, previous_epoch, codes, false)
-                        })
+                        let jwt = jwt.as_ref().ok_or("login service unavailable")?;
+                        let policy = crate::auth_config::load_from_home(&home);
+                        let (tokens, codes) = db.mfa_change_and_issue_api(
+                            &id,
+                            code,
+                            true,
+                            &cipher,
+                            now,
+                            duduclaw_auth::api_refresh::ApiSessionMeta {
+                                label: "Dashboard MFA",
+                                ip: None,
+                                now,
+                            },
+                            &policy,
+                            |user, access, sid| {
+                                crate::auth_config::issue_access_with_policy(
+                                    jwt, &policy, user, access, sid, now, None,
+                                )
+                            },
+                        )?;
+                        let updated = db.get_user(&id)?.ok_or("account not found")?;
+                        crate::mfa::replacement_session_from_tokens(&tokens, &updated, previous_epoch, codes, false)
                     } else {
                         Ok(json!({"recovery_codes": db.mfa_change(&id, code, false, &cipher, now)?}))
                     }

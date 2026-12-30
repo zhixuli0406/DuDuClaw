@@ -55,6 +55,21 @@ const CHAT_JWKS_URL: &str =
     "https://www.googleapis.com/service_accounts/v1/jwk/chat@system.gserviceaccount.com";
 const CHAT_SCOPE: &str = "https://www.googleapis.com/auth/chat.bot";
 
+/// Explicit Google Chat `Message.markupSyntax` value for Google Chat's legacy
+/// markup syntax (`*bold*`, `<url|text>`, bullet lists). Required so new Chat
+/// apps whose default syntax is Markdown still parse the syntax emitted by
+/// `markdown_render::to_googlechat_text`.
+pub const GOOGLE_CHAT_MARKUP_SYNTAX_CHAT: &str = "MARKUP_SYNTAX_CHAT";
+
+/// Attach `"markupSyntax": "MARKUP_SYNTAX_CHAT"` to a Google Chat `Message`
+/// payload when it carries a `text` field.
+pub(crate) fn with_chat_markup_syntax(mut body: serde_json::Value) -> serde_json::Value {
+    if body.get("text").is_some() {
+        body["markupSyntax"] = serde_json::json!(GOOGLE_CHAT_MARKUP_SYNTAX_CHAT);
+    }
+    body
+}
+
 /// Google Chat text messages accept up to 32,000 bytes; chunk well below
 /// for display comfort.
 const GCHAT_TEXT_CHUNK: usize = 4000;
@@ -857,7 +872,11 @@ impl RoutedTakeoverNotice {
             "{}/{space}/messages?messageReplyOption=REPLY_MESSAGE_OR_FAIL&messageId={message_id}",
             self.creds.api_base(),
         );
-        let body = serde_json::json!({"text": text, "thread": {"name": thread}});
+        let body = serde_json::json!({
+            "text": text,
+            "markupSyntax": GOOGLE_CHAT_MARKUP_SYNTAX_CHAT,
+            "thread": {"name": thread},
+        });
         let request = self.creds.http.post(url).bearer_auth(token).json(&body);
         let response = self.access.scope(async {
             crate::channel_routes::check_transport(final_check, async {
@@ -2024,9 +2043,12 @@ async fn handle_message(
         crate::session::routed_takeover::with_event(
             message.get("name").and_then(serde_json::Value::as_str).filter(|name| quote::same_space(name, &space)).map(str::to_owned),
             crate::channel_reply::track_silence(group_turn.scope(crate::ccr_runtime::ATTESTED_ONE_TO_ONE.scope(one_to_one, Box::pin(async {
-        let reply = crate::channel_reply::build_guarded_reply_for_agent(
-            &input_text, &state.ctx, &employee_id, &session_id,
-            crate::ccr_runtime::reply_principal_for_sender(&sender_id), Some(on_progress),
+        let reply = crate::interactive_activity::human_turn_scope(
+            &state.ctx.home_dir,
+            crate::channel_reply::build_guarded_reply_for_agent(
+                &input_text, &state.ctx, &employee_id, &session_id,
+                crate::ccr_runtime::reply_principal_for_sender(&sender_id), Some(on_progress),
+            ),
         );
         let reply = crate::channel_reply::OUTBOUND_TURN_GENERATION.scope(
             generation.clone(), Box::pin(public_thread::INBOUND.scope(public_history, reply)),
@@ -2696,7 +2718,11 @@ pub(crate) async fn replace_approval_card_as(
     let token = creds.get_token().await.map_err(|_| "Google Chat authorization failed")?;
     let url = format!("{}/spaces/{space}/messages/{message}?updateMask=text,cardsV2", creds.api_base());
     let response = creds.http.patch(url).bearer_auth(token)
-        .json(&serde_json::json!({"text":text, "cardsV2":[]}))
+        .json(&serde_json::json!({
+            "text": text,
+            "markupSyntax": GOOGLE_CHAT_MARKUP_SYNTAX_CHAT,
+            "cardsV2": [],
+        }))
         .send_authorized().await.map_err(|_| "Google Chat card replacement failed")?;
     if response.status().is_success() { Ok(()) } else { Err("Google Chat card replacement failed".into()) }
 }
@@ -2954,9 +2980,10 @@ async fn post_message_with_id(
 /// spaces.messages.create with a prepared message body (`text`, optionally
 /// `cardsV2`).
 async fn post_message_json(
-    creds: &GoogleChatCreds, space: &str, thread: Option<&str>, mut body: serde_json::Value,
+    creds: &GoogleChatCreds, space: &str, thread: Option<&str>, body: serde_json::Value,
     message_id: Option<&str>,
 ) -> Result<Option<String>, Option<u16>> {
+    let mut body = with_chat_markup_syntax(body);
     if OUTBOUND_ACCESS.try_with(|access| {
         let matches = access.targets(creds, space, thread);
         if !matches { access.refuse(); }
@@ -3157,7 +3184,10 @@ pub(crate) async fn update_message(creds: &GoogleChatCreds, message_name: &str, 
         status: None, retry_after: std::time::Duration::from_secs(1),
     })?;
     let url = format!("{}/spaces/{space}/messages/{message}?updateMask=text", creds.api_base());
-    let body = serde_json::json!({ "text": text });
+    let body = serde_json::json!({
+        "text": text,
+        "markupSyntax": GOOGLE_CHAT_MARKUP_SYNTAX_CHAT,
+    });
     match creds.http.patch(&url).bearer_auth(&token).json(&body).send_authorized().await {
         Ok(resp) if resp.status().is_success() => Ok(()),
         Ok(resp) => {
@@ -3496,6 +3526,112 @@ mod tests {
             creds2.client_email, "rotated-bot@my-project.iam.gserviceaccount.com",
             "a fresh from_config must see the rotated key, not a cached first read"
         );
+    }
+
+    #[test]
+    fn with_chat_markup_syntax_sets_chat_syntax_only_when_text_is_present() {
+        let text_only = with_chat_markup_syntax(json!({ "text": "*bold*" }));
+        assert_eq!(text_only["markupSyntax"], GOOGLE_CHAT_MARKUP_SYNTAX_CHAT);
+        assert_eq!(text_only["text"], "*bold*");
+
+        let text_with_cards = with_chat_markup_syntax(json!({
+            "text": "*bold*",
+            "cardsV2": [{ "cardId": "card-1" }],
+        }));
+        assert_eq!(text_with_cards["markupSyntax"], GOOGLE_CHAT_MARKUP_SYNTAX_CHAT);
+        assert_eq!(text_with_cards["cardsV2"], json!([{ "cardId": "card-1" }]));
+
+        let cards_only = with_chat_markup_syntax(json!({
+            "cardsV2": [{ "cardId": "card-only" }],
+        }));
+        assert!(cards_only.get("markupSyntax").is_none());
+    }
+
+    #[tokio::test]
+    async fn post_and_patch_requests_declare_chat_markup_syntax_without_masking_it() {
+        use crate::agent_channels::e2e_gchat_tests::{
+            chat_calls, chat_queries, service_account, start_fake,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let fake = start_fake().await;
+        let email = format!("markup-{}@example.invalid", uuid::Uuid::new_v4().simple());
+        let sa = service_account(&fake, &email);
+        let enc = crate::config_crypto::encrypt_value(&sa, home).unwrap();
+        tokio::fs::write(
+            home.join("config.toml"),
+            format!("[channels]\ngooglechat_service_account_json_enc = \"{enc}\"\n"),
+        )
+        .await
+        .unwrap();
+        let creds = GoogleChatCreds::from_service_account_json(&sa, home).unwrap();
+
+        post_message_json(
+            &creds,
+            "spaces/MARKUP",
+            Some("spaces/MARKUP/threads/t1"),
+            json!({ "text": "*bold*" }),
+            None,
+        )
+        .await
+        .unwrap();
+        send_card_to_space_as_with_id(
+            home,
+            None,
+            "spaces/MARKUP",
+            "**bold**",
+            json!([{ "cardId": "card-1" }]),
+        )
+        .await
+        .unwrap();
+        update_message(&creds, "spaces/MARKUP/messages/m1", "*edited*")
+            .await
+            .unwrap();
+        replace_approval_card_as(home, None, "spaces/MARKUP/messages/m2", "*replaced*")
+            .await
+            .unwrap();
+
+        let calls = chat_calls(&fake);
+        assert_eq!(calls.len(), 4);
+
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[0].1, "/spaces/MARKUP/messages");
+        assert_eq!(calls[0].3["text"], "*bold*");
+        assert_eq!(calls[0].3["markupSyntax"], GOOGLE_CHAT_MARKUP_SYNTAX_CHAT);
+        assert_eq!(calls[0].3["thread"]["name"], "spaces/MARKUP/threads/t1");
+
+        assert_eq!(calls[1].0, "POST");
+        assert_eq!(calls[1].1, "/spaces/MARKUP/messages");
+        assert_eq!(calls[1].3["text"], "*bold*");
+        assert_eq!(calls[1].3["markupSyntax"], GOOGLE_CHAT_MARKUP_SYNTAX_CHAT);
+        assert_eq!(calls[1].3["cardsV2"], json!([{ "cardId": "card-1" }]));
+
+        assert_eq!(calls[2].0, "PATCH");
+        assert_eq!(calls[2].1, "/spaces/MARKUP/messages/m1");
+        assert_eq!(calls[2].3["text"], "*edited*");
+        assert_eq!(calls[2].3["markupSyntax"], GOOGLE_CHAT_MARKUP_SYNTAX_CHAT);
+
+        assert_eq!(calls[3].0, "PATCH");
+        assert_eq!(calls[3].1, "/spaces/MARKUP/messages/m2");
+        assert_eq!(calls[3].3["text"], "*replaced*");
+        assert_eq!(calls[3].3["markupSyntax"], GOOGLE_CHAT_MARKUP_SYNTAX_CHAT);
+        assert_eq!(calls[3].3["cardsV2"], json!([]));
+
+        let queries = chat_queries(&fake);
+        let patch_m1 = queries
+            .iter()
+            .find(|(path, _)| path == "/spaces/MARKUP/messages/m1")
+            .expect("update_message query recorded");
+        assert_eq!(patch_m1.1, "updateMask=text");
+        assert!(!patch_m1.1.contains("markupSyntax"));
+
+        let patch_m2 = queries
+            .iter()
+            .find(|(path, _)| path == "/spaces/MARKUP/messages/m2")
+            .expect("replace_approval_card_as query recorded");
+        assert_eq!(patch_m2.1, "updateMask=text,cardsV2");
+        assert!(!patch_m2.1.contains("markupSyntax"));
     }
 }
 

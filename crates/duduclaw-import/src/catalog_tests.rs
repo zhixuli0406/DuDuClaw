@@ -380,7 +380,7 @@ fn import_refuses_unknown_schema_with_diff() {
     assert!(refusal.differences.contains(&Difference::Missing { object: "index".into(), name: "idx_cron_scoped_actor".into() }));
     assert!(refusal.differences.contains(&Difference::Changed { object: "table".into(), name: "cron_tasks".into(), missing_columns: vec!["scoped_by_user_id".into()] }));
     let message = refusal.to_string();
-    for expected in ["cron_tasks.db", "known catalogs (v1.79.3, v1.80.x, v1.82, v1.89)", "closest (v1.80.x)",
+    for expected in ["cron_tasks.db", "known catalogs (v1.79.3, v1.80.x, v1.82, v1.89, v1.90)", "closest (v1.80.x)",
         "missing index idx_cron_scoped_actor", "changed table cron_tasks (missing column scoped_by_user_id)"] {
         assert!(message.contains(expected), "{message}");
     }
@@ -485,6 +485,29 @@ fn cron_v189_catalog_imports_schedule_without_routed_authority() {
     let conn = Connection::open(current.path()).unwrap();
     conn.execute_batch("DROP TABLE cron_routed_sources_v1;").unwrap();
     assert_eq!(detect(&conn, Store::Cron, None).unwrap().version, SchemaVersion::V180);
+}
+
+#[test]
+fn cron_v190_catalog_imports_schedules_without_queue_state() {
+    let request = request(SourceKind::AuthorityCronSqlite, "cron_tasks");
+    let schedule = "INSERT INTO cron_tasks(id,name,agent_id,cron,task,created_at,updated_at)
+        VALUES('c','Daily','sales','0 9 * * *','report','then','then');";
+    let legacy = store(CRON_V189, schedule);
+    let current = store(CRON_V190, &format!(
+        "{schedule}
+         INSERT INTO cron_run_queue(id,task_id,trigger_source,dedupe_key,status,enqueued_at,
+                                    queue_deadline_at,owner_user_id,delivery_slot_json,updated_at)
+         VALUES('run','c','owner_ask_resume','dedupe','queued',1,2,'PRIVATE-OWNER','PRIVATE-SLOT',1);"
+    ));
+    let expected = extract(&request, source(&legacy), None).unwrap();
+    let actual = extract(&request, source(&current), None).unwrap();
+    assert_eq!(actual.len(), 1);
+    assert_eq!(serde_json::to_value(actual).unwrap(), serde_json::to_value(expected).unwrap());
+
+    Connection::open(current.path()).unwrap()
+        .execute_batch("DROP INDEX idx_cron_queue_dispatch;").unwrap();
+    assert_eq!(extract(&request, source(&current), None).err(), Some(Error::Schema));
+    let _ = take_schema_refusal();
 }
 
 #[test]
@@ -743,7 +766,7 @@ fn migration_v187_chat_link_catalog_matches_auth_migration() {
 
 #[test]
 fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
-    for schema in [include_str!("users-v187.sql"), USERS_V187_SECURITY, USERS_V188] {
+    for schema in [include_str!("users-v187.sql"), USERS_V187_SECURITY, USERS_V188, USERS_V190] {
     assert_eq!(detected(schema,Store::Users,None).version,SchemaVersion::V1793);
     let file=store(schema,"INSERT INTO users(id,email,display_name,password_hash,role,created_at,updated_at)
         VALUES('owner','owner@example.com','Owner','PASSWORD-CANARY','admin','now','now');
@@ -756,19 +779,28 @@ fn migration_v187_users_never_transfer_self_create_or_chat_link_grants() {
         INSERT INTO chat_link_handshakes(id,user_id,channel,code_digest,session_hash,status,expires_at,created_at)
         VALUES('HANDSHAKE-CANARY','owner','telegram',X'0102','SESSION-CANARY','waiting',100,1);
         INSERT INTO chat_link_attempts VALUES(X'0304',1,1,0);");
-    if schema == USERS_V187_SECURITY || schema == USERS_V188 {
+    if [USERS_V187_SECURITY, USERS_V188, USERS_V190].contains(&schema) {
         Connection::open(file.path()).unwrap().execute_batch("INSERT INTO channel_identities
             (user_id,channel,channel_user_id,verified,created_at,proof_id)
             VALUES('owner','telegram','123',1,'now','PROOF-CANARY');").unwrap();
     }
-    if schema == USERS_V188 {
+    if [USERS_V188, USERS_V190].contains(&schema) {
         Connection::open(file.path()).unwrap().execute_batch(
             "INSERT INTO model_tier_caps VALUES('user','owner','TIER-CANARY','owner','now');
              UPDATE model_tier_authority SET incarnation='abcdef0123456789abcdef0123456789' WHERE singleton=1;
              PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
     }
+    if schema == USERS_V190 {
+        Connection::open(file.path()).unwrap().execute_batch(
+            "INSERT INTO api_refresh_families
+                (id,user_id,credential_epoch,current_token_hash,created_at,last_used_at,idle_expires_at,absolute_expires_at)
+             VALUES('FAMILY-CANARY','owner',0,'HASH-CANARY',1,1,100,200);
+             INSERT INTO api_refresh_legacy_upgrades VALUES('LEGACY-CANARY','owner','FAMILY-CANARY',1,100);
+             INSERT INTO api_refresh_role_fences VALUES('owner',1);
+             PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    }
     let proposals=extract(&request(SourceKind::AuthorityUsersSqlite,"users.db"),source(&file),None).unwrap();
-    assert_eq!(proposals.len(), if schema == USERS_V187_SECURITY || schema == USERS_V188 { 2 } else { 1 });
+    assert_eq!(proposals.len(), if [USERS_V187_SECURITY, USERS_V188, USERS_V190].contains(&schema) { 2 } else { 1 });
     assert_eq!(proposals[0].category,C::User);
     assert!(!serde_json::to_string(&proposals).unwrap().contains("CANARY"));
     assert!(!serde_json::to_string(&proposals).unwrap().contains("abcdef0123456789abcdef0123456789"));

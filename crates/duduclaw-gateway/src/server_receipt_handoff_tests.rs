@@ -17,7 +17,7 @@ struct ReceiptSocket {
     route: crate::channel_routes::InboundRoute,
     expiry: chrono::DateTime<chrono::Utc>,
     login_session: String,
-    other_admin: Option<duduclaw_auth::User>,
+    other_admin: Option<MfaSocket>,
 }
 
 impl ReceiptSocket {
@@ -127,6 +127,13 @@ impl ReceiptSocket {
         let socket =
             MfaSocket::connect_credential(Arc::new(home), state, user, json!({"jwt":token}), actor)
                 .await;
+        // Issuing an API session advances the host authority epoch. Both
+        // logins must exist before the receipt grant captures that epoch.
+        let other_admin = if let Some(other) = other_admin {
+            Some(MfaSocket::connect(socket._home.clone(), socket.state.clone(), other).await)
+        } else {
+            None
+        };
         let expiry = chrono::Utc::now() + chrono::Duration::minutes(5);
         let mut result = Self {
             socket,
@@ -341,12 +348,9 @@ async fn receipt_socket_rechecks_remembered_login_after_queue() {
 async fn receipt_socket_other_current_admin_cannot_use_the_granted_principal() {
     let mut fixture = Box::pin(ReceiptSocket::with_other_admin(true)).await;
     fixture.confirmed().await;
-    let mut other = MfaSocket::connect(
-        fixture.socket._home.clone(),
-        fixture.socket.state.clone(),
-        fixture.other_admin.clone().unwrap(),
-    )
-    .await;
+    let mut other = fixture.other_admin.take().unwrap();
+    assert!(other.ctx.is_admin());
+    assert_ne!(other.ctx.user_id, fixture.socket.ctx.user_id);
     let denied = other.rpc(RECEIPT_METHOD, ReceiptSocket::read()).await;
     assert_eq!(denied["ok"], false);
     assert_eq!(denied["error"], "Receipt audit unavailable for this route");

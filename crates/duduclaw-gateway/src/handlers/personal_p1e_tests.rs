@@ -438,6 +438,8 @@ const EMPLOYEE_ARMS: &[(&str, &str)] = &[
     ("cron.resume", "row's employee resolved first (p1g_admin_cron_guard / may_write): owner only; fire-time check"),
     ("cron.remove", "row's employee resolved first (p1g_admin_cron_guard / may_write): owner only"),
     ("cron.templates", "static routine templates; no employee data"),
+    ("cron.queue_status", "Admin-only aggregate cron queue counts and concurrency config; no employee rows"),
+    ("cron.cancel_queued", "Admin-only; queued run's task employee resolved first in p1g_admin_cron_guard: owner only"),
     ("responsibilities.status", "feature configuration only, no rows"),
     ("responsibilities.list", "P1g default deny on agent_id; unscoped Admin rows dropped by owner_agent_id (hidden rows)"),
     ("responsibilities.get", "authorize_responsibility = require_agent_access on its employee (P1g: fails closed)"),

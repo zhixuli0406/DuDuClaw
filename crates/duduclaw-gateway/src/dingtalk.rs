@@ -562,13 +562,21 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>,
     );
     let on_progress = thinking.wrap(on_progress);
     let guarded = group_turn.scope(thinking
-        .scope(crate::channel_routes::guarded(&state.ctx, admission.as_ref(), &app, build_guarded_reply_with_session(
-            &text,
+        .scope(crate::channel_routes::guarded(
             &state.ctx,
-            &session_id,
-            crate::ccr_runtime::reply_principal_for_sender(&sender),
-            Some(on_progress),
-        ))))
+            admission.as_ref(),
+            &app,
+            crate::interactive_activity::human_turn_scope(
+                &state.ctx.home_dir,
+                build_guarded_reply_with_session(
+                    &text,
+                    &state.ctx,
+                    &session_id,
+                    crate::ccr_runtime::reply_principal_for_sender(&sender),
+                    Some(on_progress),
+                ),
+            ),
+        )))
         .await;
     let thinking_footer = thinking.finish().await;
     if guarded.text.trim().is_empty() {

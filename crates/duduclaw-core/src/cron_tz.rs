@@ -183,6 +183,67 @@ pub fn next_run_in_tz(
     }
 }
 
+/// Canonical whole-second UTC occurrence in `(base_anchor, now_sec]` evaluated
+/// in `timezone` (defaulting to UTC).
+///
+/// - Legacy schedules pass `catch_up_horizon = None`: when `last_anchor_utc`
+///   is present, a schedule missed during long sleep or downtime (> 1h) still
+///   catches up once on the latest missed slot (preserving historical
+///   `should_fire_in_tz` semantics); never-run schedules retain the 1-hour
+///   initial window bounded by `created_at_utc`.
+/// - Routed schedules pass `catch_up_horizon = Some(Duration::hours(1))`:
+///   preserves the bounded 1-hour horizon of `routed_due_slot`.
+///
+/// Fails closed (`None`) if `catch_up_horizon` is negative or timestamp
+/// arithmetic overflows.
+pub fn canonical_due_slot(
+    schedule: &Schedule,
+    timezone: Option<chrono_tz::Tz>,
+    last_anchor_utc: Option<DateTime<Utc>>,
+    created_at_utc: DateTime<Utc>,
+    now_utc: DateTime<Utc>,
+    catch_up_horizon: Option<Duration>,
+) -> Option<DateTime<Utc>> {
+    if let Some(horizon) = catch_up_horizon {
+        if horizon < Duration::zero() {
+            return None;
+        }
+    }
+    let now_sec = DateTime::<Utc>::from_timestamp(now_utc.timestamp(), 0)?;
+    let initial_window = now_sec.checked_sub_signed(Duration::hours(1))?;
+    let base_anchor = match (last_anchor_utc, catch_up_horizon) {
+        (last, Some(horizon)) => now_sec
+            .checked_sub_signed(horizon)?
+            .max(last.unwrap_or(created_at_utc))
+            .max(created_at_utc),
+        (Some(last), None) => last.max(created_at_utc),
+        (None, None) => initial_window.max(created_at_utc),
+    };
+    let tz = timezone.unwrap_or(chrono_tz::UTC);
+    let probe = now_sec
+        .checked_add_signed(Duration::seconds(1))?
+        .with_timezone(&tz);
+    schedule
+        .after(&probe)
+        .rev()
+        .map(|slot| slot.with_timezone(&Utc))
+        .find(|slot| *slot <= now_sec)
+        .filter(|slot| *slot > base_anchor)
+}
+
+/// Parse a persisted `created_at` string for [`canonical_due_slot`].
+///
+/// Routed schedules fail closed (`None`) on non-RFC3339 timestamps. Legacy
+/// schedules fall back to `DateTime::UNIX_EPOCH` so early JSONL-migrated rows
+/// or legacy test fixtures remain schedulable.
+pub fn parse_created_at_for_slot(created_at: &str, routed: bool) -> Option<DateTime<Utc>> {
+    match DateTime::parse_from_rfc3339(created_at) {
+        Ok(dt) => Some(dt.with_timezone(&Utc)),
+        Err(_) if !routed => Some(DateTime::UNIX_EPOCH),
+        Err(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,5 +431,146 @@ mod tests {
         // 12:00 UTC = 08:00 EDT → fire.
         let at = Utc.with_ymd_and_hms(2026, 4, 22, 12, 0, 0).unwrap();
         assert!(should_fire_in_tz(&schedule, None, at, Some(tz)));
+    }
+
+    #[test]
+    fn legacy_task_catches_up_once_after_sleep_longer_than_1h() {
+        // 08:00 Asia/Taipei = 00:00 UTC.
+        let schedule = sched("0 8 * * *");
+        let tz = parse_timezone("Asia/Taipei");
+        let created = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+        let yesterday = Utc.with_ymd_and_hms(2026, 4, 21, 0, 0, 0).unwrap();
+
+        // Wake up at 11:30:45 Taipei (03:30:45 UTC), > 3.5h past 08:00.
+        let wake = Utc.with_ymd_and_hms(2026, 4, 22, 3, 30, 45).unwrap();
+        let expected = Utc.with_ymd_and_hms(2026, 4, 22, 0, 0, 0).unwrap();
+        assert_eq!(
+            canonical_due_slot(&schedule, tz, Some(yesterday), created, wake, None),
+            Some(expected)
+        );
+
+        // After recording that catch-up slot as last_anchor, the same instant does not re-fire.
+        assert_eq!(
+            canonical_due_slot(&schedule, tz, Some(expected), created, wake, None),
+            None
+        );
+
+        // Multi-day sleep still coalesces to a single latest missed slot (no storm).
+        let three_days_later = Utc.with_ymd_and_hms(2026, 4, 25, 3, 30, 0).unwrap();
+        let latest_only = Utc.with_ymd_and_hms(2026, 4, 25, 0, 0, 0).unwrap();
+        assert_eq!(
+            canonical_due_slot(&schedule, tz, Some(yesterday), created, three_days_later, None),
+            Some(latest_only)
+        );
+    }
+
+    #[test]
+    fn legacy_task_never_run_keeps_1h_window_and_respects_created_at() {
+        let schedule = sched("0 8 * * *");
+        let tz = parse_timezone("Asia/Taipei");
+
+        // Created at 08:15 Taipei (00:15 UTC) must not back-fire today's 08:00 slot.
+        let created_after_slot = Utc.with_ymd_and_hms(2026, 4, 22, 0, 15, 0).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 4, 22, 0, 30, 0).unwrap();
+        assert_eq!(
+            canonical_due_slot(&schedule, tz, None, created_after_slot, now, None),
+            None
+        );
+
+        // Created before 08:00 and evaluated within 1h -> fires today's 08:00 slot.
+        let created_before_slot = Utc.with_ymd_and_hms(2026, 4, 21, 23, 30, 0).unwrap();
+        let expected = Utc.with_ymd_and_hms(2026, 4, 22, 0, 0, 0).unwrap();
+        assert_eq!(
+            canonical_due_slot(&schedule, tz, None, created_before_slot, now, None),
+            Some(expected)
+        );
+
+        // Never ran and evaluated > 1h past the slot -> stays outside initial 1h window.
+        let after_window = Utc.with_ymd_and_hms(2026, 4, 22, 1, 30, 0).unwrap();
+        assert_eq!(
+            canonical_due_slot(&schedule, tz, None, created_before_slot, after_window, None),
+            None
+        );
+    }
+
+    #[test]
+    fn routed_task_keeps_1h_horizon() {
+        let schedule = sched("0 8 * * *");
+        let tz = parse_timezone("Asia/Taipei");
+        let created = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+        let yesterday = Utc.with_ymd_and_hms(2026, 4, 21, 0, 0, 0).unwrap();
+        let horizon = Some(Duration::hours(1));
+
+        // 08:45 Taipei (00:45 UTC): inside 1h horizon -> fires today's 08:00 slot.
+        let within_horizon = Utc.with_ymd_and_hms(2026, 4, 22, 0, 45, 0).unwrap();
+        let expected = Utc.with_ymd_and_hms(2026, 4, 22, 0, 0, 0).unwrap();
+        assert_eq!(
+            canonical_due_slot(&schedule, tz, Some(yesterday), created, within_horizon, horizon),
+            Some(expected)
+        );
+
+        // 09:30 Taipei (01:30 UTC): outside 1h horizon -> skipped even with last_anchor set.
+        let past_horizon = Utc.with_ymd_and_hms(2026, 4, 22, 1, 30, 0).unwrap();
+        assert_eq!(
+            canonical_due_slot(&schedule, tz, Some(yesterday), created, past_horizon, horizon),
+            None
+        );
+    }
+
+    #[test]
+    fn canonical_due_slot_handles_dst_transitions_and_subseconds() {
+        let schedule = sched("0 8 * * *");
+        let ny = parse_timezone("America/New_York");
+        let created = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+
+        // 2026-03-08 is US spring-forward day (EST UTC-5 -> EDT UTC-4 at 07:00 UTC).
+        // 08:00 EDT is 12:00 UTC (not 13:00 UTC).
+        let prev_est = Utc.with_ymd_and_hms(2026, 3, 7, 13, 0, 0).unwrap();
+        let spring_morning = Utc.with_ymd_and_hms(2026, 3, 8, 12, 0, 0).unwrap();
+        let spring_subsec = spring_morning + Duration::milliseconds(789);
+        assert_eq!(
+            canonical_due_slot(&schedule, ny, Some(prev_est), created, spring_subsec, None),
+            Some(spring_morning)
+        );
+
+        // 2026-11-01 is US fall-back day (EDT UTC-4 -> EST UTC-5 at 06:00 UTC).
+        // 08:00 EST is 13:00 UTC; at 12:30 UTC (07:30 EST) it has not fired yet.
+        let prev_edt = Utc.with_ymd_and_hms(2026, 10, 31, 12, 0, 0).unwrap();
+        let before_est_slot = Utc.with_ymd_and_hms(2026, 11, 1, 12, 30, 0).unwrap();
+        assert_eq!(
+            canonical_due_slot(&schedule, ny, Some(prev_edt), created, before_est_slot, None),
+            None
+        );
+        let at_est_slot = Utc.with_ymd_and_hms(2026, 11, 1, 13, 0, 0).unwrap();
+        assert_eq!(
+            canonical_due_slot(&schedule, ny, Some(prev_edt), created, at_est_slot, None),
+            Some(at_est_slot)
+        );
+    }
+
+    #[test]
+    fn canonical_due_slot_rejects_negative_horizon() {
+        let schedule = sched("*/5 * * * *");
+        let created = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 4, 22, 1, 5, 0).unwrap();
+        assert_eq!(
+            canonical_due_slot(&schedule, None, None, created, now, Some(Duration::seconds(-1))),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_created_at_for_slot_routed_fails_closed_legacy_falls_back_to_epoch() {
+        let valid = "2026-04-22T01:00:00Z";
+        let expected = Utc.with_ymd_and_hms(2026, 4, 22, 1, 0, 0).unwrap();
+        assert_eq!(parse_created_at_for_slot(valid, false), Some(expected));
+        assert_eq!(parse_created_at_for_slot(valid, true), Some(expected));
+
+        // Non-RFC3339 legacy fixture string.
+        assert_eq!(
+            parse_created_at_for_slot("old", false),
+            Some(DateTime::UNIX_EPOCH)
+        );
+        assert_eq!(parse_created_at_for_slot("old", true), None);
     }
 }

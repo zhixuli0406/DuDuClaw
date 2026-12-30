@@ -61,6 +61,11 @@ pub(crate) const CRON_V189: &str = concat!(
     include_str!("cron-v182.sql"),
     include_str!("cron-routed-sources-v189.sql"),
 );
+pub(crate) const CRON_V190: &str = concat!(
+    include_str!("cron-v182.sql"),
+    include_str!("cron-routed-sources-v189.sql"),
+    include_str!("cron-run-queue-v190.sql"),
+);
 pub(crate) const MEMORY_V1793: &str = include_str!("memory-v1793.sql");
 pub(crate) const MEMORY_V180: &str = include_str!("memory-v180.sql");
 pub(crate) const MEMORY_V187: &str = include_str!("memory-v187.sql");
@@ -232,6 +237,12 @@ pub(crate) const USERS_V188: &str = concat!(include_str!("users-v187.sql"),
     "ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;\n",
     include_str!("users-model-tiers-v188.sql"),
     include_str!("users-password-only-step-up-v188.sql"));
+pub(crate) const USERS_V190: &str = concat!(include_str!("users-v187.sql"),
+    include_str!("users-incarnation-v187.sql"),
+    "ALTER TABLE channel_identities ADD COLUMN proof_id TEXT;\n",
+    include_str!("users-model-tiers-v188.sql"),
+    include_str!("users-password-only-step-up-v188.sql"),
+    include_str!("users-api-refresh-v190.sql"));
 pub(crate) const ROUTED_REMINDER_CALLBACK_SCHEMA_V189: &str =
     include_str!("session-routed-reminder-callback-v189.sql");
 pub(crate) const ROUTED_SESSION_SCHEMA_V189: &str = concat!(
@@ -335,9 +346,11 @@ static TASKS: [Catalog; 9] = [Catalog::new(SchemaVersion::V1793, TASKS_V1793), C
     Catalog { version: SchemaVersion::V180, sql: TASKS_V189_UPGRADED, label: "v1.89 upgraded" }];
 // v1.82 adds routing provenance and delivery state, never imported as authority.
 // v1.89 adds routed source bindings and their generation trigger. Neither is read.
-static CRON: [Catalog; 4] = [Catalog::new(SchemaVersion::V1793, CRON_V1793), Catalog::new(SchemaVersion::V180, CRON_V180),
+// v1.90 adds a local execution queue. The schedule reader never reads queue rows.
+static CRON: [Catalog; 5] = [Catalog::new(SchemaVersion::V1793, CRON_V1793), Catalog::new(SchemaVersion::V180, CRON_V180),
     Catalog { version: SchemaVersion::V180, sql: CRON_V182, label: "v1.82" },
-    Catalog { version: SchemaVersion::V180, sql: CRON_V189, label: "v1.89" }];
+    Catalog { version: SchemaVersion::V180, sql: CRON_V189, label: "v1.89" },
+    Catalog { version: SchemaVersion::V180, sql: CRON_V190, label: "v1.90" }];
 // v1.87 adds installation-local display projections and FTS erasure state.
 // These rows are never imported; the content reader retains the v1.80 mapping.
 static MEMORY: [Catalog; 3] = [Catalog::new(SchemaVersion::V1793, MEMORY_V1793), Catalog::new(SchemaVersion::V180, MEMORY_V180),
@@ -373,11 +386,13 @@ static GOOGLECHAT_INBOX: [Catalog; 3] = [
 // be confirmed afresh; attempts, handshakes and policy state are not archived.
 // MFA restore email codes join the exact pin for recognition only; their secrets are never carried.
 // Existing users and bindings still produce only inactive authority proposals.
-static USERS: [Catalog; 4] = [
+// API refresh families, legacy upgrade records, and role fences are recognized only.
+static USERS: [Catalog; 5] = [
     Catalog::new(SchemaVersion::V1793, include_str!("users-v1793.sql")),
     Catalog { version: SchemaVersion::V1793, sql: include_str!("users-v187.sql"), label: "v1.87" },
     Catalog { version: SchemaVersion::V1793, sql: USERS_V187_SECURITY, label: "v1.87 security fixes" },
     Catalog { version: SchemaVersion::V1793, sql: USERS_V188, label: "v1.88" },
+    Catalog { version: SchemaVersion::V1793, sql: USERS_V190, label: "v1.90" },
 ];
 fn catalogs(store: Store) -> &'static [Catalog] {
     match store {

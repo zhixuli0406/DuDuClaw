@@ -153,3 +153,18 @@ it('clears the password when cancelling a dialog', async () => {
   fireEvent.click(screen.getByRole('button', { name: '開啟 Google 登入' }));
   expect(screen.getByLabelText('目前密碼')).toHaveValue('');
 });
+
+it('uses Tauri open_external_url instead of webview navigation on desktop', async () => {
+  const invoke = vi.fn().mockResolvedValue(undefined);
+  (window as unknown as { __TAURI__?: unknown }).__TAURI__ = { core: { invoke } };
+  const assign = vi.fn();
+  vi.stubGlobal('location', { origin: window.location.origin, hash: '', assign });
+  try {
+    mount();
+    await openLink();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_external_url', { url: authorizationUrl }));
+    expect(assign).not.toHaveBeenCalled();
+  } finally {
+    delete (window as unknown as { __TAURI__?: unknown }).__TAURI__;
+  }
+});

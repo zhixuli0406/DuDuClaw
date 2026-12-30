@@ -267,6 +267,7 @@ pub mod github_workspace;
 pub mod google_apps_script;
 pub(crate) mod google_data_consent;
 pub mod google_identity;
+pub mod google_onboarding;
 pub mod drive_watch;
 pub mod google_personal;
 mod google_signin;
@@ -325,9 +326,11 @@ pub mod autopilot_template;
 pub mod autopilot_window;
 mod autopilot_webhook;
 pub mod cep_matcher;
+pub mod cron_config;
 pub mod cron_scheduler;
 pub mod cron_store;
 pub mod cron_templates;
+pub mod interactive_activity;
 pub mod departments;
 pub mod distributor_notice;
 pub mod distributor_brand;
@@ -886,5 +889,7 @@ pub mod meeting_uploads;
 pub mod meeting_links;
 
 mod mcp_start;
+
+pub(crate) mod auth_config;
 
 mod google_authorization_requests;

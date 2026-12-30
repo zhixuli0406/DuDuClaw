@@ -241,6 +241,8 @@ pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
     ("mail", "outbound_ttl_secs", UInt),
     ("webchat", "public_widget", Bool),
     ("webchat", "widget_key", Str),
+    ("webchat", "max_total_connections", UInt),
+    ("webchat", "max_connections_per_user", UInt),
     ("files", "allowed_roots", StrArray),
     ("night", "llm_enabled", Bool),
     ("tick", "enabled", Bool),
@@ -305,6 +307,15 @@ pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
     // RM-173 — range (0..=3650) checked by `session_retention::validate_table`.
     ("sessions", "archive_after_days", UInt),
     ("sessions", "purge_after_days", UInt),
+    // RM-256: persistent cron queue and concurrency settings (ranges match CronConfig).
+    ("cron", "max_concurrent", UInt),
+    ("cron", "max_concurrent_cron", UInt),
+    ("cron", "max_queue_wait_secs", UInt),
+    ("cron", "max_queue_depth", UInt),
+    ("cron", "interactive_priority", Bool),
+    ("cron", "interactive_cron_concurrency", UInt),
+    ("cron", "max_defer_secs", UInt),
+    ("cron", "interactive_cooldown_secs", UInt),
 ];
 
 /// Check every listed key that is present. `text` is the file the table was
@@ -355,11 +366,51 @@ pub(crate) fn check_config_types_with_stored(
         ("agent_files", "review_daily_limit_per_agent", 0, 100000),
         ("agent_files", "checks_per_minute", 1, 1000),
         ("agent_files", "max_pending_per_user", 1, 200),
+        ("cron", "max_concurrent", 1, 64),
+        ("cron", "max_concurrent_cron", 1, 64),
+        ("cron", "max_queue_wait_secs", 60, 86400),
+        ("cron", "max_queue_depth", 10, 2000),
+        ("cron", "interactive_cron_concurrency", 0, 64),
+        ("cron", "max_defer_secs", 30, 3600),
+        ("cron", "interactive_cooldown_secs", 0, 60),
+        ("webchat", "max_total_connections", 10, 10000),
+        ("webchat", "max_connections_per_user", 1, 50),
     ] {
         if unchanged_legacy_limit(section, key) { continue; }
         if let Some(value) = table.get(section).and_then(|v| v.get(key)) {
             if !value.as_integer().is_some_and(|n| (min..=max).contains(&n)) {
                 return Err(format!("[{section}] {key} must be between {min} and {max}"));
+            }
+        }
+    }
+    if let Some(cron_table) = table.get("cron").and_then(|v| v.as_table()) {
+        let effective_max = cron_table
+            .get("max_concurrent")
+            .or_else(|| cron_table.get("max_concurrent_cron"))
+            .and_then(|v| v.as_integer())
+            .unwrap_or(crate::cron_config::DEFAULT_MAX_CONCURRENT as i64);
+        if let Some(ic) = cron_table
+            .get("interactive_cron_concurrency")
+            .and_then(|v| v.as_integer())
+        {
+            if ic > effective_max {
+                return Err(format!(
+                    "[cron] interactive_cron_concurrency ({ic}) cannot exceed max_concurrent ({effective_max})"
+                ));
+            }
+        }
+        let effective_wait = cron_table
+            .get("max_queue_wait_secs")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(crate::cron_config::DEFAULT_MAX_QUEUE_WAIT_SECS as i64);
+        if let Some(defer) = cron_table
+            .get("max_defer_secs")
+            .and_then(|v| v.as_integer())
+        {
+            if defer > effective_wait {
+                return Err(format!(
+                    "[cron] max_defer_secs ({defer}) cannot exceed max_queue_wait_secs ({effective_wait})"
+                ));
             }
         }
     }
@@ -513,6 +564,49 @@ mod tests {
         }
         assert!(check("[runtime]\ndefault_timeout_secs=3601\n").is_err());
         assert!(check("[runtime]\nmax_timeout_secs=600\ndefault_timeout_secs=601\n").is_err());
+    }
+
+    #[test]
+    fn cron_queue_schema_validates_types_ranges_and_cross_field_bounds() {
+        check(
+            "[cron]\nmax_concurrent = 8\nmax_queue_wait_secs = 1800\nmax_queue_depth = 200\n\
+             interactive_priority = true\ninteractive_cron_concurrency = 2\n\
+             max_defer_secs = 300\ninteractive_cooldown_secs = 5\n",
+        )
+        .unwrap();
+        check("[cron]\nmax_concurrent_cron = 4\n").unwrap();
+
+        for bad in [
+            "[cron]\nmax_concurrent = 0\n",
+            "[cron]\nmax_concurrent = 65\n",
+            "[cron]\nmax_concurrent_cron = 0\n",
+            "[cron]\nmax_concurrent_cron = 65\n",
+            "[cron]\nmax_queue_wait_secs = 59\n",
+            "[cron]\nmax_queue_wait_secs = 86401\n",
+            "[cron]\nmax_queue_depth = 9\n",
+            "[cron]\nmax_queue_depth = 2001\n",
+            "[cron]\nmax_defer_secs = 29\n",
+            "[cron]\nmax_defer_secs = 3601\n",
+            "[cron]\ninteractive_cooldown_secs = 61\n",
+            "[cron]\ninteractive_priority = \"yes\"\n",
+            "[cron]\nmax_queue_wait_secs = 120\nmax_defer_secs = 180\n",
+            "[cron]\nmax_concurrent = 2\ninteractive_cron_concurrency = 3\n",
+        ] {
+            assert!(check(bad).is_err(), "expected schema refusal for: {bad}");
+        }
+    }
+
+    #[test]
+    fn webchat_connection_limit_schema_checks_types_and_bounds() {
+        check("[webchat]\nmax_total_connections = 100\nmax_connections_per_user = 5\n").unwrap();
+        check("[webchat]\nmax_total_connections = 10\nmax_connections_per_user = 1\n").unwrap();
+        check("[webchat]\nmax_total_connections = 10000\nmax_connections_per_user = 50\n").unwrap();
+        assert!(check("[webchat]\nmax_total_connections = 9\n").is_err());
+        assert!(check("[webchat]\nmax_total_connections = 10001\n").is_err());
+        assert!(check("[webchat]\nmax_total_connections = \"100\"\n").is_err());
+        assert!(check("[webchat]\nmax_connections_per_user = 0\n").is_err());
+        assert!(check("[webchat]\nmax_connections_per_user = 51\n").is_err());
+        assert!(check("[webchat]\nmax_connections_per_user = \"5\"\n").is_err());
     }
 
 }

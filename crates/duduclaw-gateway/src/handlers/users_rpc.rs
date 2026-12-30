@@ -1066,7 +1066,9 @@ impl MethodHandler {
 
         // Verify the current password (timing-safe inside verify_password).
         let password_required = self.email_setup_state(&db, &user).await.password_required;
-        if password_required && db.verify_password(&user.email, current).is_err() {
+        if password_required && !db.verify_password(&user.email, current).is_ok_and(|verified| {
+            verified.id == ctx.user_id && verified.credential_epoch == ctx.credential_epoch
+        }) {
             let _ = db.log_action(
                 Some(&ctx.user_id),
                 "password.change_failed",
@@ -1081,12 +1083,44 @@ impl MethodHandler {
             return WsFrame::error_response("", "new password must differ from the current one");
         }
 
-        // F6d (Q3): the session user is the account; stamped owner-authenticated.
+        let session = crate::google_personal::session_for(&ctx.user_id).ok();
+        let proof = duduclaw_auth::api_refresh::PasswordChangeProof {
+            expected_epoch: ctx.credential_epoch,
+            expected_session_id: session.as_deref(),
+            expected_iat: crate::google_personal::dashboard_iat(),
+            access_expires_at: crate::mfa::ACCESS_EXPIRY.try_with(|exp| *exp).ok().flatten(),
+            current_password_verified: password_required,
+        };
+        // Only a verified current password earns the F6d owner stamp.
         if let Err(error) = crate::approval::standing_send::lifecycle::invalidate(
             &self.home_dir, "owner", &ctx.user_id, "帳號、憑證或存取權已變更",
         ) { return WsFrame::error_response("", &error); }
-        match db.change_own_password(&ctx.user_id, new_password) {
-            Ok(()) => {
+        let jwt = self.jwt_config.read().await.clone();
+        let now = chrono::Utc::now().timestamp();
+        let outcome = if let Some(jwt) = jwt {
+            let policy = crate::auth_config::load_from_home(&self.home_dir);
+            db.change_own_password_and_issue_api_session(
+                &ctx.user_id,
+                new_password,
+                proof,
+                duduclaw_auth::api_refresh::ApiSessionMeta {
+                    label: "Dashboard",
+                    ip: None,
+                    now,
+                },
+                &policy,
+                |updated, access, sid| {
+                    crate::auth_config::issue_access_with_policy(
+                        &jwt, &policy, updated, access, sid, now, None,
+                    )
+                },
+            )
+            .map(Some)
+        } else {
+            db.change_own_password_without_issuer(&ctx.user_id, new_password, proof, now).map(|()| None)
+        };
+        match outcome {
+            Ok(tokens) => {
                 let _ = db.log_action(
                     Some(&ctx.user_id),
                     if password_required { "password.change" } else { "password.set_local_owner" },
@@ -1094,7 +1128,15 @@ impl MethodHandler {
                     None,
                     None,
                 );
-                WsFrame::ok_response("", json!({"status": "changed"}))
+                let mut payload = json!({"status": "changed"});
+                if let Some(tokens) = tokens {
+                    payload["access_token"] = json!(tokens.access_token);
+                    payload["refresh_token"] = json!(tokens.refresh_token);
+                    payload["session_id"] = json!(tokens.session_id);
+                    payload["idle_expires_at"] = json!(tokens.idle_expires_at);
+                    payload["absolute_expires_at"] = json!(tokens.absolute_expires_at);
+                }
+                WsFrame::ok_response("", payload)
             }
             Err(e) => WsFrame::error_response("", &format!("failed to change password: {e}")),
         }

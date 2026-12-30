@@ -70,9 +70,9 @@ Word count: ~480 EN, well under the 1200 limit.
 
 ### Seed 2 (one-person company angle — invite the indie hacker crowd)
 
-> I'm running this as a solo founder, no funding, no investors. The Apache 2.0
-> core is my honest commitment to customers: if I disappear tomorrow, the
-> NT$1,490/month they're paying me today doesn't trap them in a dead product.
+> The Apache 2.0 core is our commitment to customers: commercial licensing
+> (provided through our authorized distributor) never traps an organization in
+> a closed-source dead end.
 > I wrote up the business reasoning here: https://duduclaw.dudustudio.monster/blog/why-pay-for-apache-2
 
 ---

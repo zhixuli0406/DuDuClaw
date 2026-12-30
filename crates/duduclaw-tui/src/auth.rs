@@ -126,6 +126,8 @@ struct TokenPair {
 #[derive(Deserialize)]
 struct AccessToken {
     access_token: Zeroizing<String>,
+    #[serde(default)]
+    refresh_token: Option<Zeroizing<String>>,
 }
 #[derive(Deserialize)]
 struct TimingClaims {
@@ -171,11 +173,36 @@ fn timing_claims(token: &str, expected_id: &str) -> Result<TimingClaims> {
     }
     Ok(claims)
 }
+const OPAQUE_REFRESH_PREFIX: &str = "ddc_rt_";
+const OPAQUE_REFRESH_MAX_LEN: usize = 168;
+
+fn validate_opaque_refresh_token(token: &str) -> Result<()> {
+    if !token.starts_with(OPAQUE_REFRESH_PREFIX)
+        || token.len() > OPAQUE_REFRESH_MAX_LEN
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(Error::Protocol);
+    }
+    let mut parts = token.split('.');
+    let family = parts.next().filter(|s| s.len() > OPAQUE_REFRESH_PREFIX.len());
+    let generation = parts.next().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    let mac = parts.next().filter(|s| !s.is_empty());
+    if family.is_none() || generation.is_none() || mac.is_none() || parts.next().is_some() {
+        return Err(Error::Protocol);
+    }
+    Ok(())
+}
+
 impl TokenPair {
     fn into_session(self) -> Result<Session> {
         self.user.validate()?;
         let claims = timing_claims(&self.access_token, &self.user.id)?;
-        timing_claims(&self.refresh_token, &self.user.id)?;
+        if self.refresh_token.starts_with(OPAQUE_REFRESH_PREFIX) {
+            validate_opaque_refresh_token(&self.refresh_token)?;
+        } else {
+            // Retain v1.89 legacy refresh JWT compatibility when connecting to older gateways.
+            timing_claims(&self.refresh_token, &self.user.id)?;
+        }
         Ok(Session {
             account: self.user,
             access_token: self.access_token,
@@ -214,11 +241,15 @@ impl RestHttp {
                 .client
                 .post(url)
                 .header("content-type", "application/json")
+                .header("x-duduclaw-client", "tui/1.90")
                 // Transfer ownership without an extra application-side secret copy.
                 // reqwest/HTTP/TLS own this allocation and any wire copies;
                 // their eventual deallocation is not guaranteed to zeroize.
                 .body(std::mem::take(&mut *body)),
-            None => self.client.get(url),
+            None => self
+                .client
+                .get(url)
+                .header("x-duduclaw-client", "tui/1.90"),
         };
         if path == "/api/session/local" {
             if !self.target.is_loopback() {
@@ -450,6 +481,13 @@ impl AuthClient {
                 .await?;
             let access: AccessToken = Self::decode(reply)?;
             let claims = timing_claims(&access.access_token, &session.account.id)?;
+            if let Some(ref next_refresh) = access.refresh_token {
+                if next_refresh.starts_with(OPAQUE_REFRESH_PREFIX) {
+                    validate_opaque_refresh_token(next_refresh)?;
+                } else {
+                    timing_claims(next_refresh, &session.account.id)?;
+                }
+            }
             Ok::<_, Error>((access, claims.exp))
         }
         .await;
@@ -457,7 +495,12 @@ impl AuthClient {
             Ok((access, expires_at)) => {
                 session.access_token = access.access_token;
                 session.expires_at = expires_at;
-                // /api/refresh returns only access_token. Retain the refresh token.
+                // Rotate to the gateway's new refresh token when returned; old
+                // Zeroizing<String> is wiped on drop. Keep the prior token only
+                // when talking to an older gateway that omits refresh_token.
+                if let Some(next_refresh) = access.refresh_token {
+                    session.refresh_token = next_refresh;
+                }
                 Ok(())
             }
             Err(_) => {

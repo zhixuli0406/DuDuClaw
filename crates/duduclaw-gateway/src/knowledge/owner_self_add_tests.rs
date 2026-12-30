@@ -490,7 +490,10 @@ async fn untrusted_preview_is_inert_in_final_provider_payloads() {
                 assert_eq!(payload["reply_markup"], markup);
             }
             "line" => assert_eq!(payload["messages"][0]["quickReply"], markup),
-            "googlechat" => assert_eq!(payload, serde_json::json!({ "text": rendered })),
+            "googlechat" => assert_eq!(payload, serde_json::json!({
+                "text": rendered,
+                "markupSyntax": crate::googlechat::GOOGLE_CHAT_MARKUP_SYNTAX_CHAT,
+            })),
             _ => unreachable!(),
         }
     }

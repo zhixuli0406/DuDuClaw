@@ -15,6 +15,10 @@ fn main() {
     let commands: &[&str] = &[
         "open_main_window",
         "open_external_url",
+        "google_headed_browser_probe",
+        "google_headed_browser_launch",
+        "google_headed_browser_cdp_endpoint",
+        "google_headed_browser_cleanup",
         "pet_list",
         "pet_generate",
         "pet_active_get",

@@ -67,8 +67,12 @@ python/duduclaw/memory_eval/data/longmemeval_v2/full.jsonl
 python/duduclaw/memory_eval/data/longmemeval_v2/*.raw.jsonl
 python/duduclaw/memory_eval/data/personamem_v2/full.jsonl
 python/duduclaw/memory_eval/data/personamem_v2/*.raw.jsonl
-# Broker-client runtime logs (SolPY writes ./log wherever it runs)
+# Local runtime logs
 /log/
+
+# Accidental rustc default output binaries (prevent committing stray executables)
+rust_out
+**/rust_out
 
 # Detached-workspace crates (excluded from the root workspace) build into
 # their own crate-local target dirs; the root /target rule does not reach them.

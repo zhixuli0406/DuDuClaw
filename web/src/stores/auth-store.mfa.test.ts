@@ -50,6 +50,7 @@ it.each(['rejected', 'success'])('ignores a stale refresh %s after the MFA token
   const fetcher = vi.fn().mockReturnValueOnce(pending);
   vi.stubGlobal('fetch', fetcher);
   const refresh = useAuthStore.getState().refresh();
+  await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
   useAuthStore.getState().replaceSessionTokens({ access_token: 'new-access', refresh_token: 'new-refresh' }, 'old-refresh');
   finish(outcome === 'success' ? response({ access_token: 'stale-access' }) :
     { ok: false, status: 401, json: async () => ({ error: 'revoked' }) } as Response);

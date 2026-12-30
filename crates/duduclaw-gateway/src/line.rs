@@ -1313,13 +1313,16 @@ async fn process_line_events(
                     Box::pin(group_turn.scope(crate::computer_use_sessions::attended::verified_channel_message(&session_id, crate::ccr_runtime::reply_principal_for_sender(sender), false, thinking
                     .scope(crate::trigger_route::as_called_turn(
                         called,
-                        build_guarded_reply_for_agent(
-                            &input_text,
-                            &state.ctx,
-                            agent_id,
-                            &session_id,
-                            crate::ccr_runtime::reply_principal_for_sender(sender),
-                            on_progress,
+                        crate::interactive_activity::human_turn_scope(
+                            &state.ctx.home_dir,
+                            build_guarded_reply_for_agent(
+                                &input_text,
+                                &state.ctx,
+                                agent_id,
+                                &session_id,
+                                crate::ccr_runtime::reply_principal_for_sender(sender),
+                                on_progress,
+                            ),
                         ),
                     )))))))
                     .await;

@@ -313,6 +313,7 @@ async fn exact_googlechat_ledger_delivery_is_confirmed_once() {
     assert_eq!(calls[0].2, format!("Bearer tok-{}", f.email));
     assert_eq!(calls[0].3["thread"]["name"], THREAD);
     assert_eq!(calls[0].3["text"], BODY);
+    assert_eq!(calls[0].3["markupSyntax"], crate::googlechat::GOOGLE_CHAT_MARKUP_SYNTAX_CHAT);
     let (request, receipt) = f.receipt();
     assert_eq!(request, original.id.as_str());
     let receipt = receipt.unwrap();

@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use duduclaw_auth::acl::ContextOrigin;
 use duduclaw_auth::{UserContext, UserRole, UserStatus};
@@ -36,6 +38,113 @@ impl GrantAction {
     }
 }
 
+const WARN_THROTTLE_WINDOW: Duration = Duration::from_secs(300);
+const WARN_THROTTLE_MAX_ENTRIES: usize = 256;
+const WARN_KEY_USER_MAX_CHARS: usize = 64;
+const USER_REF_MAX_CHARS: usize = 8;
+
+/// Format a non-PII, log-safe short identifier for diagnostic warnings.
+/// Strips control and bidi characters via `plain_line` and caps at 8 chars.
+fn deidentified_user_ref(user_id: &str) -> String {
+    let cleaned = duduclaw_core::plain_line(user_id, USER_REF_MAX_CHARS);
+    if cleaned.is_empty() {
+        "<empty>".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WarnThrottleEntry {
+    last_emitted: Instant,
+    suppressed: u64,
+}
+
+#[derive(Debug)]
+struct WarnThrottle {
+    window: Duration,
+    max_entries: usize,
+    entries: BTreeMap<(String, &'static str), WarnThrottleEntry>,
+}
+
+impl WarnThrottle {
+    fn new(window: Duration, max_entries: usize) -> Self {
+        Self {
+            window,
+            max_entries,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Record a warning occurrence for `(user_id, reason)`.
+    /// Returns `Some(suppressed)` when a warning should be emitted now, or
+    /// `None` when suppressed within the active window.
+    fn record(&mut self, user_id: &str, reason: &'static str, now: Instant) -> Option<u64> {
+        if self.max_entries == 0 {
+            return Some(0);
+        }
+        let key = (
+            duduclaw_core::truncate_chars(user_id, WARN_KEY_USER_MAX_CHARS),
+            reason,
+        );
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if now.saturating_duration_since(entry.last_emitted) < self.window {
+                entry.suppressed = entry.suppressed.saturating_add(1);
+                return None;
+            }
+            let suppressed = entry.suppressed;
+            entry.last_emitted = now;
+            entry.suppressed = 0;
+            return Some(suppressed);
+        }
+        if self.entries.len() >= self.max_entries {
+            self.entries.retain(|_, entry| {
+                now.saturating_duration_since(entry.last_emitted) < self.window
+            });
+            if self.entries.len() >= self.max_entries {
+                let oldest_key = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_emitted)
+                    .map(|(k, _)| k.clone());
+                if let Some(oldest_key) = oldest_key {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+        self.entries.insert(
+            key,
+            WarnThrottleEntry {
+                last_emitted: now,
+                suppressed: 0,
+            },
+        );
+        Some(0)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+static DENY_WARN_THROTTLE: OnceLock<Mutex<WarnThrottle>> = OnceLock::new();
+
+fn deny_warn_throttle() -> &'static Mutex<WarnThrottle> {
+    DENY_WARN_THROTTLE.get_or_init(|| {
+        Mutex::new(WarnThrottle::new(
+            WARN_THROTTLE_WINDOW,
+            WARN_THROTTLE_MAX_ENTRIES,
+        ))
+    })
+}
+
+enum AccountGrantLoad {
+    Granted(Vec<(String, Vec<GrantGroup>)>),
+    SilentEmpty(&'static str),
+    Denied { reason: &'static str, grant_count: usize },
+}
+
 /// Build again for each RPC; never cache this view on a connection.
 #[derive(Default)]
 pub(crate) struct DeptGrantView {
@@ -50,38 +159,90 @@ pub(crate) struct DeptGrantView {
 impl DeptGrantView {
     pub(crate) async fn load(h: &MethodHandler, ctx: &UserContext) -> Self {
         if ctx.origin != ContextOrigin::DashboardSession
-            || ctx.member_key_id.is_some() || ctx.user_id == "system"
+            || ctx.member_key_id.is_some()
+            || ctx.user_id == "system"
         {
-            return Self::denied("ineligible authentication provenance");
+            return Self::silent_empty("ineligible_authentication_provenance");
         }
         if h.resolve_edition_profile().await.is_personal() {
-            return Self::denied("personal edition");
+            return Self::silent_empty("personal_edition");
         }
         let Some(db) = h.user_db().await else {
-            return Self::denied("user store unavailable");
+            return Self::denied(&ctx.user_id, "user_store_unavailable", 0);
         };
         let user_id = ctx.user_id.clone();
         let epoch = ctx.credential_epoch;
         let result = tokio::task::spawn_blocking(move || {
-            let user = db.get_user(&user_id).map_err(|_| "account read failed")?
-                .ok_or("account missing")?;
-            if user.status != UserStatus::Active || user.role != UserRole::Manager
-                || user.must_change_password
-                || !duduclaw_auth::mfa::credential_epoch_matches(epoch, user.credential_epoch)
-            {
-                return Err("account no longer eligible");
+            let user = match db.get_user(&user_id) {
+                Ok(Some(user)) => user,
+                Ok(None) => {
+                    return AccountGrantLoad::Denied {
+                        reason: "account_missing",
+                        grant_count: 0,
+                    };
+                }
+                Err(_) => {
+                    return AccountGrantLoad::Denied {
+                        reason: "account_read_failed",
+                        grant_count: 0,
+                    };
+                }
+            };
+            let grants = match db.dept_grants_for_user(&user_id) {
+                Ok(grants) => grants,
+                Err(_) => {
+                    return AccountGrantLoad::Denied {
+                        reason: "grant_read_failed",
+                        grant_count: 0,
+                    };
+                }
+            };
+            let grant_count: usize = grants.iter().map(|(_, groups)| groups.len()).sum();
+            if user.role != UserRole::Manager {
+                if grant_count == 0 {
+                    return AccountGrantLoad::SilentEmpty("non_manager_without_grants");
+                }
+                return AccountGrantLoad::Denied {
+                    reason: "non_manager_with_residual_grants",
+                    grant_count,
+                };
             }
-            db.dept_grants_for_user(&user_id).map_err(|_| "grant read failed")
-        }).await;
+            if user.status != UserStatus::Active {
+                return AccountGrantLoad::Denied {
+                    reason: "account_inactive",
+                    grant_count,
+                };
+            }
+            if user.must_change_password {
+                return AccountGrantLoad::Denied {
+                    reason: "must_change_password",
+                    grant_count,
+                };
+            }
+            if !duduclaw_auth::mfa::credential_epoch_matches(epoch, user.credential_epoch) {
+                return AccountGrantLoad::Denied {
+                    reason: "credential_epoch_mismatch",
+                    grant_count,
+                };
+            }
+            if grant_count == 0 {
+                return AccountGrantLoad::SilentEmpty("manager_without_grants");
+            }
+            AccountGrantLoad::Granted(grants)
+        })
+        .await;
         let grants = match result {
-            Ok(Ok(grants)) => grants,
-            Ok(Err(reason)) => return Self::denied(reason),
-            Err(_) => return Self::denied("account read task failed"),
+            Ok(AccountGrantLoad::Granted(grants)) => grants,
+            Ok(AccountGrantLoad::SilentEmpty(reason)) => return Self::silent_empty(reason),
+            Ok(AccountGrantLoad::Denied { reason, grant_count }) => {
+                return Self::denied(&ctx.user_id, reason, grant_count);
+            }
+            Err(_) => return Self::denied(&ctx.user_id, "account_read_task_failed", 0),
         };
-        if grants.is_empty() { return Self::empty(); }
+        let grant_count: usize = grants.iter().map(|(_, groups)| groups.len()).sum();
 
         let Some(mut view) = Self::load_targets(h).await else {
-            return Self::denied("agent targets unavailable");
+            return Self::denied(&ctx.user_id, "agent_targets_unavailable", grant_count);
         };
         view.grants = grants;
         view.ctx = Some(ctx.clone());
@@ -178,9 +339,35 @@ impl DeptGrantView {
         Some(Self { home, default_id, main_agents, loaded_agents, ..Self::default() })
     }
 
-    // Only fixed, non-sensitive reasons reach logs; never include database errors.
-    fn denied(reason: &'static str) -> Self {
-        tracing::warn!(reason, "department grant view denied");
+    fn silent_empty(reason: &'static str) -> Self {
+        tracing::debug!(reason, "department grant view empty");
+        Self::empty()
+    }
+
+    // Only fixed, non-sensitive reasons and de-identified summaries reach logs;
+    // never include email, display names, tokens, or database error text.
+    fn denied(user_id: &str, reason: &'static str, grant_count: usize) -> Self {
+        let suppressed = match deny_warn_throttle().lock() {
+            Ok(mut throttle) => throttle.record(user_id, reason, Instant::now()),
+            Err(poisoned) => poisoned.into_inner().record(user_id, reason, Instant::now()),
+        };
+        let user_ref = deidentified_user_ref(user_id);
+        if let Some(suppressed) = suppressed {
+            tracing::warn!(
+                user_ref = user_ref.as_str(),
+                reason,
+                grant_count,
+                suppressed,
+                "department grant view denied"
+            );
+        } else {
+            tracing::debug!(
+                user_ref = user_ref.as_str(),
+                reason,
+                grant_count,
+                "department grant view denied (throttled)"
+            );
+        }
         Self::empty()
     }
 

@@ -108,7 +108,7 @@
 
 ```
 DUDUCLAW_DELEGATION_SENDER=duduclaw-eng-agent
-DUDUCLAW_HOME=/Users/lizhixu/.duduclaw
+DUDUCLAW_HOME=~/.duduclaw
 DUDUCLAW_API_URL → (未設定)
 DUDUCLAW_API_KEY → (未設定)
 ```

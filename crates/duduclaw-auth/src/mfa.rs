@@ -16,7 +16,7 @@ pub fn credential_epoch_matches(presented: u64, current: u64) -> bool {
 }
 
 pub const TTL: i64 = 300;
-const DENIED: &str = "雙因素驗證失敗或已過期，請重新登入。";
+pub(crate) const DENIED: &str = "\u{96d9}\u{56e0}\u{7d20}\u{9a57}\u{8b49}\u{5931}\u{6557}\u{6216}\u{5df2}\u{904e}\u{671f}\u{ff0c}\u{8acb}\u{91cd}\u{65b0}\u{767b}\u{5165}\u{3002}";
 type Result<T> = std::result::Result<T, String>;
 
 pub trait MfaCipher {
@@ -106,11 +106,12 @@ pub(crate) fn migrate(db: &UserDb, conn: &Connection, enforced: bool) -> Result<
         CREATE TRIGGER mfa_password_epoch AFTER UPDATE OF password_hash ON users
         WHEN OLD.password_hash != NEW.password_hash
         BEGIN
-            UPDATE users SET credential_epoch=CASE WHEN credential_epoch>0 THEN credential_epoch+1 ELSE 0 END WHERE id=NEW.id;
+            UPDATE users SET credential_epoch=credential_epoch+1 WHERE id=NEW.id;
             DELETE FROM mfa_pending WHERE user_id=NEW.id;
             DELETE FROM mfa_challenges WHERE user_id=NEW.id;
             DELETE FROM password_only_dashboard_proofs WHERE user_id=NEW.id;
-            UPDATE auth_meta SET value=value+1 WHERE key='acl_generation';
+            INSERT INTO auth_meta(key,value) VALUES('acl_generation',2)
+                ON CONFLICT(key) DO UPDATE SET value=value+1;
         END;",
     )
     .map_err(|e| e.to_string())?;
@@ -147,7 +148,7 @@ fn credential_migration_needed(conn: &Connection) -> Result<bool> {
 }
 
 // Read under the same immediate transaction as the credential mutation.
-fn policy_enforced(conn: &Connection) -> Result<bool> {
+pub(crate) fn policy_enforced(conn: &Connection) -> Result<bool> {
     read_enforcement(conn)
 }
 
@@ -393,6 +394,11 @@ fn challenge_user(tx: &Connection, token: &str, purpose: &str, now: i64) -> Resu
 }
 
 impl UserDb {
+    /// Read the durable MFA policy without exposing the connection pool.
+    pub fn mfa_policy_enforced(&self) -> Result<bool> {
+        read_enforcement(&self.conn())
+    }
+
     /// Serialize legacy token issuance with enrollment and policy changes.
     /// `epoch` comes from first-factor verification; the issuer must not re-enter UserDb.
     pub fn mfa_issue_if_unenrolled<T>(
@@ -571,6 +577,50 @@ impl UserDb {
         now: i64,
         issue: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], Vec<String>) -> Result<T>,
     ) -> Result<T> {
+        self.mfa_confirm_and_issue_tx(user, enrollment, code, cipher, now, |_tx, account, access, codes| {
+            issue(account, access, codes)
+        })
+    }
+
+    /// Single-transaction TOTP enrollment confirmation that bumps
+    /// `credential_epoch` and mints a fresh stateful API refresh family at the
+    /// new epoch inside the same `BEGIN IMMEDIATE` transaction (RM-255 P1-5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mfa_confirm_and_issue_api(
+        &self,
+        user: &str,
+        enrollment: Option<&str>,
+        code: &str,
+        cipher: &dyn MfaCipher,
+        now: i64,
+        meta: crate::api_refresh::ApiSessionMeta<'_>,
+        policy: &crate::api_refresh::ApiRefreshPolicy,
+        issue_access: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], &str) -> Result<(String, i64)>,
+    ) -> Result<(crate::api_refresh::ApiSessionTokens, Vec<String>)> {
+        self.mfa_confirm_and_issue_tx(user, enrollment, code, cipher, now, |tx, account, access, codes| {
+            let tokens = crate::api_refresh::issue_family_in_tx(
+                tx,
+                &self.api_refresh_key,
+                account,
+                access,
+                meta,
+                policy,
+                issue_access,
+            )?;
+            Ok((tokens, codes))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mfa_confirm_and_issue_tx<T>(
+        &self,
+        user: &str,
+        enrollment: Option<&str>,
+        code: &str,
+        cipher: &dyn MfaCipher,
+        now: i64,
+        issue: impl FnOnce(&Connection, &crate::User, &[(String, crate::AccessLevel)], Vec<String>) -> Result<T>,
+    ) -> Result<T> {
         if enrollment.is_none() { return Err(DENIED.into()); }
         let _authority = self.google_authority_write()?;
         let mut conn = self.conn();
@@ -628,8 +678,9 @@ impl UserDb {
         bump_epoch(&tx, user)?;
         audit(&tx, user, "mfa.enrolled", None)?;
         stamp_self(&tx, since, user)?;
-        let result = issue_mfa_result(&tx, user, codes, issue)?;
+        let result = issue_mfa_result_tx(&tx, user, codes, issue)?;
         tx.commit().map_err(|e| e.to_string())?;
+        self.api_refresh_cache.evict_user(user);
         Ok(result)
     }
     pub fn mfa_verify(
@@ -690,6 +741,50 @@ impl UserDb {
         now: i64,
         issue: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], Vec<String>) -> Result<T>,
     ) -> Result<T> {
+        self.mfa_change_and_issue_tx(user, code, disable, cipher, now, |_tx, account, access, codes| {
+            issue(account, access, codes)
+        })
+    }
+
+    /// Single-transaction TOTP disable or recovery regeneration that mints a
+    /// fresh stateful API refresh family at the updated epoch inside the same
+    /// `BEGIN IMMEDIATE` transaction (RM-255 P1-5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mfa_change_and_issue_api(
+        &self,
+        user: &str,
+        code: &str,
+        disable: bool,
+        cipher: &dyn MfaCipher,
+        now: i64,
+        meta: crate::api_refresh::ApiSessionMeta<'_>,
+        policy: &crate::api_refresh::ApiRefreshPolicy,
+        issue_access: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], &str) -> Result<(String, i64)>,
+    ) -> Result<(crate::api_refresh::ApiSessionTokens, Vec<String>)> {
+        self.mfa_change_and_issue_tx(user, code, disable, cipher, now, |tx, account, access, codes| {
+            let tokens = crate::api_refresh::issue_family_in_tx(
+                tx,
+                &self.api_refresh_key,
+                account,
+                access,
+                meta,
+                policy,
+                issue_access,
+            )?;
+            Ok((tokens, codes))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mfa_change_and_issue_tx<T>(
+        &self,
+        user: &str,
+        code: &str,
+        disable: bool,
+        cipher: &dyn MfaCipher,
+        now: i64,
+        issue: impl FnOnce(&Connection, &crate::User, &[(String, crate::AccessLevel)], Vec<String>) -> Result<T>,
+    ) -> Result<T> {
         let _authority = self.google_authority_write()?;
         let mut conn = self.conn();
         let tx = conn
@@ -728,8 +823,11 @@ impl UserDb {
             None,
         )?;
         stamp_self(&tx, since, user)?;
-        let result = issue_mfa_result(&tx, user, codes, issue)?;
+        let result = issue_mfa_result_tx(&tx, user, codes, issue)?;
         tx.commit().map_err(|e| e.to_string())?;
+        if disable {
+            self.api_refresh_cache.evict_user(user);
+        }
         Ok(result)
     }
     /// Verify-only second-factor step-up (RM-166 N1): the same factor check,
@@ -850,9 +948,20 @@ fn issue_mfa_result<T>(
     codes: Vec<String>,
     issue: impl FnOnce(&crate::User, &[(String, crate::AccessLevel)], Vec<String>) -> Result<T>,
 ) -> Result<T> {
+    issue_mfa_result_tx(tx, user, codes, |_tx, account, bindings, codes| {
+        issue(account, bindings, codes)
+    })
+}
+
+pub(super) fn issue_mfa_result_tx<T>(
+    tx: &Connection,
+    user: &str,
+    codes: Vec<String>,
+    issue: impl FnOnce(&Connection, &crate::User, &[(String, crate::AccessLevel)], Vec<String>) -> Result<T>,
+) -> Result<T> {
     let user = crate::user_row::load_user(tx, user)?.ok_or(DENIED)?;
     let bindings = crate::org::direct_bindings(tx, &user.id)?.into_iter().collect::<Vec<_>>();
-    issue(&user, &bindings, codes)
+    issue(tx, &user, &bindings, codes)
 }
 
 pub(crate) fn bump_epoch(tx: &Connection, user: &str) -> Result<()> {

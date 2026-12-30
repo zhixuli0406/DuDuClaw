@@ -411,12 +411,12 @@ fn mfa_enrollment_proof_is_never_sent_to_a_googlechat_binding() {
 }
 
 #[test]
-fn mfa_never_enrolled_password_change_preserves_epoch_zero_but_cancels_pending() {
+fn mfa_never_enrolled_password_change_increments_epoch_and_cancels_pending() {
     let (_dir,db,id)=setup();
     let token=db.mfa_password_challenge(&id,"password-test","session",3000).unwrap();
     db.mfa_prepare_enrollment(&token,false,3000).unwrap();
     db.update_user(&id,None,None,Some("new-password")).unwrap();
-    assert_eq!(db.get_user(&id).unwrap().unwrap().credential_epoch,0);
+    assert_eq!(db.get_user(&id).unwrap().unwrap().credential_epoch,1);
     assert!(db.mfa_enrollment_user(&token,3000).is_err());
 }
 

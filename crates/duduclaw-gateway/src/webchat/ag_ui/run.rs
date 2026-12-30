@@ -194,7 +194,10 @@ pub(super) async fn execute(
         }
     });
     let caller = format!("webchat:{}:ag-ui", webchat_owner_tag(user));
-    let pipeline = Box::pin(crate::channel_reply::build_guarded_reply_for_agent(text, &state.chat.ctx, agent, sid, &caller, Some(callback)));
+    let pipeline = Box::pin(crate::interactive_activity::human_turn_scope(
+        &state.chat.ctx.home_dir,
+        crate::channel_reply::build_guarded_reply_for_agent(text, &state.chat.ctx, agent, sid, &caller, Some(callback)),
+    ));
     let pipeline = Box::pin(crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL.scope(user.to_string(), pipeline));
     let pipeline = Box::pin(super::super::turns::TURN_ID.scope(turn.to_string(), pipeline));
     // Use the same hidden assistant rows, live commit checks and durable

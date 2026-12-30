@@ -9438,7 +9438,55 @@ export const api = {
           skip_reason?: 'timezone_or_interval' | null;
           last_delivery_status?: string | null;
           last_delivery_reason?: string | null;
+          queue_run_id?: string | null;
+          queue_state?:
+            | 'queued'
+            | 'running'
+            | 'completed'
+            | 'failed'
+            | 'queue_timed_out'
+            | 'cancelled'
+            | 'interrupted_by_restart'
+            | null;
+          queue_status?: string | null;
+          queue_substatus?: string | null;
+          enqueued_at?: string | null;
+          started_at?: string | null;
+          finished_at?: string | null;
+          queue_position?: number | null;
+          deferred_secs?: number | null;
         }>;
+        queue_summary?: {
+          max_concurrent: number;
+          max_concurrent_cron: number;
+          queued_count: number;
+          running_count: number;
+          deferred_count: number;
+          oldest_queued_at?: string | null;
+        } | null;
+      }>,
+    queueStatus: () =>
+      client.call('cron.queue_status') as Promise<{
+        max_concurrent: number;
+        max_concurrent_cron: number;
+        max_queue_wait_secs: number;
+        max_queue_depth: number;
+        max_defer_secs: number;
+        interactive_priority: boolean;
+        interactive_cron_concurrency: number;
+        interactive_cooldown_secs: number;
+        interactive_active_turns: number;
+        interactive_busy: boolean;
+        queued_count: number;
+        running_count: number;
+        deferred_count: number;
+        oldest_queued_at?: string | null;
+      }>,
+    cancelQueued: (runId: string) =>
+      client.call('cron.cancel_queued', { run_id: runId }) as Promise<{
+        success: boolean;
+        cancelled: boolean;
+        run_id: string;
       }>,
     add: (params: { name: string; agent_id: string; cron: string; task?: string }) =>
       client.call('cron.add', params) as Promise<{ zone_note?: string | null }>,
@@ -11150,7 +11198,14 @@ export const api = {
       client.call('users.change_password', {
         current_password: currentPassword,
         new_password: newPassword,
-      }) as Promise<{ status: string }>,
+      }) as Promise<{
+        status: string;
+        access_token?: string;
+        refresh_token?: string;
+        session_id?: string;
+        idle_expires_at?: number;
+        absolute_expires_at?: number;
+      }>,
     auditLog: (params?: { user_id?: string; action?: string; limit?: number }) =>
       client.call('users.audit_log', params ?? {}) as Promise<{ entries: AuditEntry[] }>,
   },

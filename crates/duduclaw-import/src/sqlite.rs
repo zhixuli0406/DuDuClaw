@@ -6,7 +6,8 @@ use duduclaw_isolation::migration::ImportedContent;
 
 /// The channel_settings extension is identical in every known sessions.db version.
 pub(crate) const CHANNEL_SETTINGS_SCHEMA: &str = include_str!("channel-settings-v1793.sql");
-const MAX_SCHEMA_ROWS: usize = 256;
+// The pinned v1.90 users catalog has 257 objects, including implicit indexes.
+const MAX_SCHEMA_ROWS: usize = 288;
 const MAX_QUERY_SECONDS: u64 = 30;
 pub(crate) type SchemaRow = (String, String, String, Option<String>);
 
@@ -221,6 +222,17 @@ mod tests {
         conn.execute_batch(extra).unwrap();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         file
+    }
+    #[test]
+    fn schema_rejects_rows_above_the_object_limit() {
+        let conn = Connection::open_in_memory().unwrap();
+        for index in 0..MAX_SCHEMA_ROWS {
+            conn.execute_batch(&format!("CREATE TABLE fixture_{index}(value INTEGER);"))
+                .unwrap();
+        }
+        assert_eq!(schema(&conn).unwrap().len(), MAX_SCHEMA_ROWS);
+        conn.execute_batch("CREATE TABLE extra_schema_object(value INTEGER);").unwrap();
+        assert_eq!(schema(&conn), Err(Error::Limit));
     }
     #[test]
     fn sessions_imports_only_visible_content() {

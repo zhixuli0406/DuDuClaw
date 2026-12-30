@@ -43,6 +43,8 @@ $('loginBtn').addEventListener('click', async () => {
 
   show('登入中…', true);
   try {
+    const identityKeys = ['gatewayUrl', 'sessionIdentity'];
+    const previous = await chrome.storage.local.get(identityKeys);
     if (!(await isDuduClawGateway(gateway))) {
       show('拒絕傳送密碼：目標不是 DuDuClaw gateway', false);
       return;
@@ -57,12 +59,22 @@ $('loginBtn').addEventListener('click', async () => {
       show('登入失敗：' + (data.error || res.status), false);
       return;
     }
-    await chrome.storage.local.set({
-      gatewayUrl: gateway,
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token || null,
-      gatewayMigrationPending: false,
+    const saved = await navigator.locks.request('duduclaw-chrome-config', async () => {
+      const current = await chrome.storage.local.get(identityKeys);
+      if (identityKeys.some((key) => current[key] !== previous[key])) return false;
+      await chrome.storage.local.set({
+        gatewayUrl: gateway,
+        sessionIdentity: crypto.randomUUID(),
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || null,
+        gatewayMigrationPending: false,
+      });
+      return true;
     });
+    if (!saved) {
+      show('\u767b\u5165\u8a2d\u5b9a\u5df2\u8b8a\u66f4\uff0c\u8acb\u91cd\u65b0\u767b\u5165', false);
+      return;
+    }
     $('password').value = '';
     show('登入成功，可以回側邊欄開始對話了', true);
   } catch (e) {

@@ -97,6 +97,48 @@ describe('<AccountTab> — WP-0 must-change-password recovery', () => {
     await waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(1));
     expect(screen.getByText('Set your password first')).toBeInTheDocument();
   });
+
+  it('reconnects with password-change tokens after the same family refreshes during the RPC', async () => {
+    const family = '11111111-1111-4111-8111-111111111111';
+    const original = `ddc_rt_${family}.0.${'a'.repeat(64)}`;
+    const rotated = `ddc_rt_${family}.1.${'b'.repeat(64)}`;
+    const replacement = `ddc_rt_22222222-2222-4222-8222-222222222222.0.${'c'.repeat(64)}`;
+    let resolveChange!: (result: Awaited<ReturnType<typeof api.users.changePassword>>) => void;
+    const response = new Promise<Awaited<ReturnType<typeof api.users.changePassword>>>((resolve) => {
+      resolveChange = resolve;
+    });
+    vi.spyOn(api.users, 'changePassword').mockReturnValue(response);
+
+    const disconnectSpy = vi.fn();
+    const connectSpy = vi.fn(async (getToken?: () => string | undefined) => {
+      expect(getToken?.()).toBe('jwt-replaced');
+      useConnectionStore.setState({ mustChangePassword: false });
+    });
+    useAuthStore.setState({ isAuthenticated: true, jwt: 'jwt-old', refreshToken: original });
+    useConnectionStore.setState({
+      mustChangePassword: true,
+      connectWithAuth: connectSpy,
+      disconnect: disconnectSpy,
+    });
+
+    const { container } = renderWithProviders(<AccountTab />);
+    await fillAndSubmit(container);
+    expect(api.users.changePassword).toHaveBeenCalledTimes(1);
+
+    useAuthStore.setState({ jwt: 'jwt-rotated', refreshToken: rotated });
+    sessionStorage.setItem('duduclaw-refresh-token', rotated);
+    resolveChange({
+      status: 'changed',
+      access_token: 'jwt-replaced',
+      refresh_token: replacement,
+      session_id: '22222222-2222-4222-8222-222222222222',
+    });
+
+    await waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(1));
+    expect(disconnectSpy).toHaveBeenCalledTimes(1);
+    expect(useAuthStore.getState().refreshToken).toBe(replacement);
+    expect(sessionStorage.getItem('duduclaw-refresh-token')).toBe(replacement);
+  });
 });
 
 describe('<AccountTab> — email change', () => {

@@ -785,7 +785,11 @@ async fn chat_send_uses_fixed_request_id_exact_text_and_reply_or_fail() {
     assert_eq!(io.wire[0].1, "https://chat.googleapis.com/v1/spaces/A/messages");
     assert_eq!(io.wire[0].2, vec![("requestId".into(), "f3059222-a4ae-40f6-a173-f320cfdc8acd".into()),
         ("messageReplyOption".into(), "REPLY_MESSAGE_OR_FAIL".into())]);
-    assert_eq!(io.wire[0].3, Some(json!({"text":"完整 👋\n文字","thread":{"name":"spaces/A/threads/T"}})));
+    assert_eq!(io.wire[0].3, Some(json!({
+        "text": "完整 👋\n文字",
+        "markupSyntax": crate::googlechat::GOOGLE_CHAT_MARKUP_SYNTAX_CHAT,
+        "thread": {"name": "spaces/A/threads/T"},
+    })));
 }
 
 #[tokio::test]

@@ -14,6 +14,84 @@ fn policy() -> Registration {
     }))
     .unwrap()
 }
+
+#[tokio::test]
+async fn handshake_accepts_aws_lc_p521_certificate_over_x25519() {
+    use openssl::{
+        asn1::Asn1Time,
+        bn::BigNum,
+        ec::{EcGroup, EcKey},
+        hash::MessageDigest,
+        nid::Nid,
+        pkey::PKey,
+        x509::{X509, X509NameBuilder, extension::SubjectAlternativeName},
+    };
+    use std::{sync::Arc, time::Duration};
+    use tokio_rustls::{
+        TlsAcceptor,
+        rustls::{ServerConfig, crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer, version},
+    };
+
+    let mut registration = policy();
+    let url = registration.endpoint().unwrap();
+    let host = url.domain().unwrap();
+    // P-521 server authentication is supported by AWS-LC and unavailable in ring.
+    let group = EcGroup::from_curve_name(Nid::SECP521R1).unwrap();
+    let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", host).unwrap();
+    let name = name.build();
+    let mut cert = X509::builder().unwrap();
+    cert.set_version(2).unwrap();
+    let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+    cert.set_serial_number(&serial).unwrap();
+    cert.set_subject_name(&name).unwrap();
+    cert.set_issuer_name(&name).unwrap();
+    cert.set_pubkey(&key).unwrap();
+    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+    let san = SubjectAlternativeName::new()
+        .dns(host)
+        .build(&cert.x509v3_context(None, None))
+        .unwrap();
+    cert.append_extension(san).unwrap();
+    cert.sign(&key, MessageDigest::sha512()).unwrap();
+    let cert = cert.build().to_der().unwrap();
+
+    let Network::Private {
+        ca_der_hex, leaf_sha256, ..
+    } = &mut registration.network else {
+        panic!("expected a private registration");
+    };
+    *ca_der_hex = Some(hex::encode(&cert));
+    *leaf_sha256 = digest(&cert);
+
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![aws_lc_rs::kx_group::X25519];
+    let server = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.into()],
+            PrivatePkcs8KeyDer::from(key.private_key_to_pkcs8().unwrap()).into(),
+        )
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server));
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let selected = selection(&step()).unwrap();
+    let (client, server) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            transport::handshake(selected, registration, url, b"{}".to_vec(), client_io),
+            acceptor.accept(server_io),
+        )
+    })
+    .await
+    .expect("in-memory TLS handshake timed out");
+    assert!(client.is_some(), "managed webhook TLS handshake failed");
+    assert!(server.is_ok(), "server TLS handshake failed");
+}
+
 #[test]
 fn action_cannot_supply_transport_or_bypass_approval() {
     assert!(validate_step(&step()).is_ok());
@@ -142,16 +220,22 @@ fn infrastructure_is_never_approved() {
         "168.63.129.16",
         "100.100.100.200",
         "192.0.2.1",
+        "192.31.196.1",
+        "192.52.193.1",
+        "192.88.99.1",
+        "192.175.48.1",
         "198.18.1.1",
         "224.0.0.1",
         "::",
         "::1",
         "fe80::1",
         "ff02::1",
+        "fd00:ec2::1",
         "fd00:ec2::254",
         "2001:db8::1",
         "64:ff9b::1",
         "::ffff:10.20.30.40",
+        "::ffff:168.63.129.16",
     ] {
         let address = ip.parse().unwrap();
         assert!(
@@ -169,6 +253,24 @@ fn infrastructure_is_never_approved() {
             }
             .approved()
             .is_none()
+        );
+        // Every non-public address refused by the shared classifier must also stay refused here.
+        assert!(!duduclaw_core::net_addr::is_public_ip(&address), "{ip}");
+    }
+}
+
+#[test]
+fn endpoint_preflights_private_ca_der_hex_fail_closed() {
+    for bad_ca in ["", "not-valid-hex", "deadbeef"] {
+        let mut r = policy();
+        r.network = Network::Private {
+            address: IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40)),
+            leaf_sha256: digest(b"synthetic"),
+            ca_der_hex: Some(bad_ca.into()),
+        };
+        assert!(
+            r.endpoint().is_none(),
+            "invalid ca_der_hex {bad_ca:?} must fail endpoint preflight"
         );
     }
 }

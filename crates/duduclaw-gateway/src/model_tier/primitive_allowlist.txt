@@ -36,7 +36,7 @@ duduclaw-auth/avatar.rs::migrate#1|model-transport|Model/owner configuration pub
 duduclaw-auth/avatar.rs::publish_new_avatar_under_as#1|model-transport|Model/owner configuration publication or authorization|26979ae3c514e043|transport:execute=3
 duduclaw-auth/avatar.rs::set_avatar_as_under#1|model-transport|Model/owner configuration publication or authorization|1aeca6340bfe0832|transport:execute=2
 duduclaw-auth/avatar_seats.rs::grant_personal_incarnation#1|model-transport|Model/owner configuration publication or authorization|81fba94318b49d1f|transport:execute=1
-duduclaw-auth/db.rs::new_admitted#1|model-transport|Creates the admitted user database and initializes authority tables|44e01056f233e04d|publication:create_new=1,publication:write=1
+duduclaw-auth/db.rs::new_admitted#1|model-transport|Creates the admitted user database and initializes authority tables|4e64d06cb15ff91a|publication:create_new=1,publication:write=1
 duduclaw-auth/dept_grants.rs::record_dept_grant_use#1|model-transport|Model/HTTP transport candidate; retained for sink review|71a2a258b44ed82f|transport:execute=1
 duduclaw-auth/google_signin.rs::delete_google_signin_attestation#1|model-transport|Model/HTTP transport candidate; retained for sink review|3ceedc8d355574fc|transport:execute=1
 duduclaw-auth/google_signin.rs::delete_google_signin_link#1|model-transport|Model/HTTP transport candidate; retained for sink review|407c143b808bca4a|transport:execute=1
@@ -121,7 +121,7 @@ duduclaw-cli/mcp/computer_use_client.rs::post#1|model-transport|Model/HTTP trans
 duduclaw-cli/mcp/delegation_roles.rs::fetch#1|model-transport|Model/HTTP transport candidate; retained for sink review|37daade2daad40f6|transport:post=1,transport:send=1,transport:status=1
 duduclaw-cli/mcp/dispatch.rs::execute#1|model-transport|Model/HTTP transport candidate; retained for sink review|bf6f2b129bc2702a|transport:execute=1
 duduclaw-cli/mcp/dispatch.rs::handle_tools_call#1|model-transport|Keeps the existing gated tool executor; refuses employee-wide memory in a verified routed run and records run provenance for audited writes|d40c9150ecf866f0|transport:execute=1
-duduclaw-cli/mcp/dispatch.rs::invoke_inner#1|model-transport|Model/HTTP transport candidate; retained for sink review|c56269aac0a50995|transport:execute=2
+duduclaw-cli/mcp/dispatch.rs::invoke_connector_tool#1|model-transport|Model/HTTP transport candidate; retained for sink review|4655bd41cd70fb5b|transport:execute=2
 duduclaw-cli/mcp/google_execute_client.rs::post_body#1|model-transport|Model/HTTP transport candidate; retained for sink review|fd098d876ff59667|transport:post=1,transport:send=1,transport:status=1
 duduclaw-cli/mcp/google_identity_client.rs::execute_dedicated#1|model-transport|Model/HTTP transport candidate; retained for sink review|626de48ecbb2d16d|transport:execute=1
 duduclaw-cli/mcp/google_identity_client.rs::execute_owner#1|model-transport|Model/HTTP transport candidate; retained for sink review|a91d2ab7432f659d|transport:execute=1
@@ -441,7 +441,7 @@ duduclaw-gateway/decision_store/review.rs::request_pilot_review#1|model-transpor
 duduclaw-gateway/device_about.rs::read_timedatectl#1|process|Process launch/wait candidate; retained for sink review|ec37bea813f276c2|transport:output=1
 duduclaw-gateway/device_ops.rs::factory_reset#1|process|Process launch/wait candidate; retained for sink review|dafcfd80ceacd0dd|transport:output=1
 duduclaw-gateway/device_ops.rs::run#1|process|Process launch/wait candidate; retained for sink review|772e8cea1728344e|transport:output=1
-duduclaw-gateway/dingtalk.rs::handle_message#1|model-transport|Authenticates the inbound provider event and exact route before creating the conversation task|8962b6b0d8b9f8f3|transport:spawn=1
+duduclaw-gateway/dingtalk.rs::handle_message#1|model-transport|Authenticates the inbound provider event and exact route before creating the conversation task|17081fb626436638|transport:spawn=1
 duduclaw-gateway/dingtalk.rs::post_webhook#1|model-transport|Model/HTTP transport candidate; retained for sink review|e426a642d4f9ec71|transport:post=1,transport:status=2
 duduclaw-gateway/dingtalk.rs::start_dingtalk_webhook#1|model-transport|Model/HTTP transport candidate; retained for sink review|5fb7bde1621bad7c|transport:post=1
 duduclaw-gateway/direct_api.rs::call_direct_api_inner#1|model-transport|Model/HTTP transport candidate; retained for sink review|8be0a94bd3e5a413|transport:post=1,transport:send=1,transport:status=1
@@ -459,7 +459,7 @@ duduclaw-gateway/discord.rs::discord_thread_probe#1|model-transport|Reads author
 duduclaw-gateway/discord.rs::discord_verified_message_identity#1|model-transport|Model/HTTP transport candidate; retained for sink review|5a87aac3f4ec3f84|transport:send=1
 duduclaw-gateway/discord.rs::edit_interaction_response#1|model-transport|Model/HTTP transport candidate; retained for sink review|3cb74f87a8fed2a2|transport:status=2
 duduclaw-gateway/discord.rs::gateway_loop#1|model-transport|Model/HTTP transport candidate; retained for sink review|f1b2a4d859201656|transport:send=5,transport:status=3
-duduclaw-gateway/discord.rs::handle_message_create#1|model-transport|Model/HTTP transport candidate; retained for sink review|199ea7aef98dbebf|transport:post=1,transport:send=1,transport:status=1
+duduclaw-gateway/discord.rs::handle_message_create#1|model-transport|Model/HTTP transport candidate; retained for sink review|fedc64c1ccbc8361|transport:post=1,transport:send=1,transport:status=1
 duduclaw-gateway/discord.rs::post_discord_transient#1|model-transport|Reviewed security boundary; classification and source pinned in the 75112 receipts|a1f66d2d6222a015|transport:status=1
 duduclaw-gateway/discord.rs::register_slash_commands#1|model-transport|Model/HTTP transport candidate; retained for sink review|ba9f0ffa8c3d3a9d|transport:send=1,transport:status=2
 duduclaw-gateway/discord.rs::send_interaction_response#1|model-transport|Model/HTTP transport candidate; retained for sink review|2f7818bb7af07a6f|transport:post=1,transport:status=2
@@ -603,10 +603,10 @@ duduclaw-gateway/google_workspace.rs::probe_service#1|model-transport|Model/HTTP
 duduclaw-gateway/google_workspace/native_confirmation.rs::request_confirmation#1|model-transport|Model/HTTP transport candidate; retained for sink review|211c156f0de837e5|transport:request=1
 duduclaw-gateway/google_workspace/native_legacy.rs::confirmed_request#1|model-transport|Model/HTTP transport candidate; retained for sink review|337ce5d2c75ca7f3|transport:request=1,transport:send=1,transport:status=1
 duduclaw-gateway/googlechat.rs::get_scoped_token#1|model-transport|Model/HTTP transport candidate; retained for sink review|c73df8e9c670edcc|publication:write=1,transport:post=1,transport:status=2
-duduclaw-gateway/googlechat.rs::handle_message#1|model-transport|Authenticates the Google Chat request and route before queuing the turn|bc27e9ad4c2b48f4|transport:spawn=1
-duduclaw-gateway/googlechat.rs::post_message_json#1|model-transport|Model/HTTP transport candidate; retained for sink review|158145323ad7e151|transport:post=1,transport:status=2
+duduclaw-gateway/googlechat.rs::handle_message#1|model-transport|Authenticates the Google Chat request and route before queuing the turn|53a965403f9b6823|transport:spawn=1
+duduclaw-gateway/googlechat.rs::post_message_json#1|model-transport|Model/HTTP transport candidate; retained for sink review|5437076188c0973b|transport:post=1,transport:status=2
 duduclaw-gateway/googlechat.rs::replace_placeholder#1|model-transport|Model/HTTP transport candidate; retained for sink review|e1dbdae93b3010bd|transport:post=1
-duduclaw-gateway/googlechat.rs::send_ledger_message#1|model-transport|Reviewed security boundary; classification and source pinned in the 75112 receipts|a846ebb816fc9127|transport:post=1,transport:status=1
+duduclaw-gateway/googlechat.rs::send_ledger_message#1|model-transport|Reviewed security boundary; classification and source pinned in the 75112 receipts|faa3a6099a4346d8|transport:post=1,transport:status=1
 duduclaw-gateway/googlechat.rs::start_googlechat_webhook#1|model-transport|Model/HTTP transport candidate; retained for sink review|f90e16bcce873741|transport:post=1
 duduclaw-gateway/googlechat_agents.rs::router#1|model-transport|Model/HTTP transport candidate; retained for sink review|28471e41633c53c4|transport:post=1
 duduclaw-gateway/googlechat_inbox.rs::discard_pending#1|model-transport|Model/HTTP transport candidate; retained for sink review|aa0a01f4c0d08a6f|transport:execute=1
@@ -661,7 +661,7 @@ duduclaw-gateway/handlers/experts_rpc.rs::spawn_confirmed_pack_cli_reporting#1|p
 duduclaw-gateway/handlers/fork_migrate_rpc.rs::run_migrate_cli#1|process|Process launch/wait candidate; retained for sink review|7ec681d68a1602d1|transport:output=1
 duduclaw-gateway/handlers/google_drive_write_rpc.rs::lookup#1|model-transport|Model/HTTP transport candidate; retained for sink review|3f8c795b159de559|transport:send=1
 duduclaw-gateway/handlers/google_identity_rpc.rs::handle_google_delegation_get#1|process|Process launch/wait candidate; retained for sink review|a67ad5cb0f3b3a6f|transport:status=1
-duduclaw-gateway/handlers/google_signin_me_rpc.rs::handle_google_signin_me_rpc#1|model-transport|Model/HTTP transport candidate; retained for sink review|4520f19dc68c56a0|transport:complete=1
+duduclaw-gateway/handlers/google_signin_me_rpc.rs::handle_google_signin_me_rpc#1|model-transport|Model/HTTP transport candidate; retained for sink review|7afce347ef01f4cc|transport:complete=1
 duduclaw-gateway/handlers/isolation_connectors_rpc.rs::route_employees#1|process|Process launch/wait candidate; retained for sink review|8ba0f6eecfcccf3a|transport:status=2
 duduclaw-gateway/handlers/isolation_shared_restore.rs::shared_restore#1|model-transport|Model/HTTP transport candidate; retained for sink review|5f83985bb2f7fdde|transport:request=1
 duduclaw-gateway/handlers/migration_authority_accounts.rs::reload_and_verify#1|process|Process launch/wait candidate; retained for sink review|7b3086b680e3d09c|transport:status=1
@@ -685,7 +685,6 @@ duduclaw-gateway/handlers/self_create_admin_rpc.rs::self_create_admin_get#1|mode
 duduclaw-gateway/handlers/setup_token_rpc.rs::handle_accounts_setup_token_start#1|process|Process launch/wait candidate; retained for sink review|c614b86e6768a950|publication:write=1,transport:status=1
 duduclaw-gateway/handlers/setup_token_rpc.rs::handle_accounts_setup_token_status#1|process|Process launch/wait candidate; retained for sink review|4b5fb1f40e74a157|transport:status=1
 duduclaw-gateway/handlers/skills_custom.rs::handle_skills_custom_submit#1|model-transport|Model/HTTP transport candidate; retained for sink review|6199dbb0652d06d4|transport:request=1
-duduclaw-gateway/handlers/skills_rpc.rs::fetch_remote_text#1|model-transport|Model/HTTP transport candidate; retained for sink review|7c830fe252317447|transport:send=1,transport:status=2
 duduclaw-gateway/handlers/task_json.rs::fetch_telegram_bot_username#1|model-transport|Model/HTTP transport candidate; retained for sink review|761dc6ce3eab6628|transport:send=1
 duduclaw-gateway/handlers/templates_create.rs::create_template_with_skills_inner#1|model-transport|Final staged model configuration checked inside avatar publication transaction|5675bdb6126629d5|publication:create=1,publication:write=6
 duduclaw-gateway/handlers/templates_create.rs::publish_self_create_template#1|model-transport|Model/owner configuration publication or authorization|749fefff681c0725|publication:create=1,publication:write=5
@@ -803,7 +802,7 @@ duduclaw-gateway/model_tier/save/bindings.rs::publish_bindings#1|model-transport
 duduclaw-gateway/model_tier/save/bindings.rs::unbind_inner#1|model-transport|Model/owner configuration publication or authorization|5ca60fd52b615b10|publication:mutate_bindings=1
 duduclaw-gateway/model_tier/save/bindings.rs::write_atomic#1|model-transport|Model/owner configuration publication or authorization|7eeda8522f8ab16d|publication:remove_file=1,publication:rename=1,publication:write=1
 duduclaw-gateway/msteams.rs::get_token_for_account#1|model-transport|Uses the fixed token endpoint and binds the request and cache to the active application and tenant|826098280f51dabf|publication:write=1,transport:post=1,transport:status=2
-duduclaw-gateway/msteams.rs::handle_message#1|model-transport|Verifies the signed Connector destination and current Teams route before processing the activity|30bea1097c01cf7a|transport:spawn=1
+duduclaw-gateway/msteams.rs::handle_message#1|model-transport|Verifies the signed Connector destination and current Teams route before processing the activity|cb0387485c48d0b1|transport:spawn=1
 duduclaw-gateway/msteams.rs::post_activity#1|model-transport|Sends a bearer only to the validated Teams Connector URL using a client that denies redirects|cfb83b74f70029f7|transport:post=1,transport:status=2
 duduclaw-gateway/msteams.rs::start_teams_webhook#1|model-transport|Model/HTTP transport candidate; retained for sink review|e260def97730c3d2|transport:post=1
 duduclaw-gateway/network/portal.rs::probe_one#1|model-transport|Model/HTTP transport candidate; retained for sink review|d97d4cd3af3d7e7a|transport:send=1,transport:status=1
@@ -891,8 +890,8 @@ duduclaw-gateway/runtime_install.rs::start_install#1|process|Process launch/wait
 duduclaw-gateway/runtime_models.rs::pty_capture_model_menu#1|process|Process launch/wait candidate; retained for sink review|adad4711375a2f8c|publication:write_all=3,transport:send=2,transport:spawn=2,transport:spawn_command=1
 duduclaw-gateway/runtime_models.rs::run_probe_with_env#1|process|Process launch/wait candidate; retained for sink review|dff0f510013941be|transport:spawn=1
 duduclaw-gateway/server.rs::handle_first_run_network_status#1|process|Process launch/wait candidate; retained for sink review|2ab2b746df641ea5|transport:status=1
-duduclaw-gateway/server.rs::handle_socket#1|model-transport|Model/HTTP transport candidate; retained for sink review|414b874d41d07ebd|transport:send=31,transport:spawn=4
-duduclaw-gateway/server.rs::start_gateway#1|process|Process launch/wait candidate; retained for sink review|bdcda0c8948c8acf|publication:bind=1,publication:remove_file=2,publication:write=1,transport:post=114,transport:send=4,transport:spawn=58
+duduclaw-gateway/server.rs::handle_socket#1|model-transport|Model/HTTP transport candidate; retained for sink review|13a7796eade5d1c0|transport:send=31,transport:spawn=4
+duduclaw-gateway/server.rs::start_gateway#1|process|Process launch/wait candidate; retained for sink review|ffb0304dd867a63d|publication:bind=1,publication:remove_file=2,publication:write=1,transport:post=116,transport:send=4,transport:spawn=58
 duduclaw-gateway/server/files_snapshot.rs::office_preview#1|process|Process launch/wait candidate; retained for sink review|e526e2b3d7bcd4f2|transport:status=1
 duduclaw-gateway/server_company.rs::upload_route#1|model-transport|Model/HTTP transport candidate; retained for sink review|9b41c39f52f4a2c3|transport:post=1
 duduclaw-gateway/session/routed_takeover.rs::sweep_once#1|model-transport|Reviewed security boundary; classification and source pinned in the 75112 receipts|bedd5f478dd3b370|transport:send=1
@@ -901,7 +900,7 @@ duduclaw-gateway/setup_token_wizard.rs::submit_code#1|process|Process launch/wai
 duduclaw-gateway/setup_token_wizard.rs::validate_captured_token#1|process|Process launch/wait candidate; retained for sink review|e7840e3312626d72|transport:spawn=1
 duduclaw-gateway/setup_token_wizard.rs::wait_for_auth_url#1|process|Process launch/wait candidate; retained for sink review|98c0bfa5daa7f9e3|transport:status=1
 duduclaw-gateway/skill_approval.rs::request_skill_activation#1|model-transport|Model/HTTP transport candidate; retained for sink review|77989337da25c4e6|transport:request=1
-duduclaw-gateway/slack.rs::handle_event#1|model-transport|Model/HTTP transport candidate; retained for sink review|16c1066da6fd812a|transport:post=2
+duduclaw-gateway/slack.rs::handle_event#1|model-transport|Model/HTTP transport candidate; retained for sink review|336b64e769aeaec8|transport:post=2
 duduclaw-gateway/slack.rs::post_message_returning_ts#1|model-transport|Model/HTTP transport candidate; retained for sink review|c575e404e75564c1|transport:post=1,transport:status=1
 duduclaw-gateway/slack.rs::respond_via_response_url#1|model-transport|Model/HTTP transport candidate; retained for sink review|d9ff350c6525b7a0|transport:post=1,transport:send=1
 duduclaw-gateway/slack.rs::run_socket_mode#1|model-transport|Model/HTTP transport candidate; retained for sink review|e3a657136a2ccd8d|transport:post=2,transport:send=5
@@ -927,8 +926,8 @@ duduclaw-gateway/telegram.rs::download_telegram_file#1|model-transport|Model/HTT
 duduclaw-gateway/telegram.rs::edit_progress_message#1|model-transport|Model/HTTP transport candidate; retained for sink review|28f740b749d6b3c5|transport:post=1
 duduclaw-gateway/telegram.rs::get_bot_account_id#1|model-transport|Model/HTTP transport candidate; retained for sink review|5bbcb3d2dcfa4d4d|transport:send=1
 duduclaw-gateway/telegram.rs::get_bot_username#1|model-transport|Model/HTTP transport candidate; retained for sink review|b5fc954cf2fd13b9|transport:send=1
-duduclaw-gateway/telegram.rs::poll_loop#1|model-transport|Model/HTTP transport candidate; retained for sink review|dd920b1bfecacda8|transport:send=2
-duduclaw-gateway/telegram.rs::process_telegram_message#1|model-transport|Model/HTTP transport candidate; retained for sink review|5bdf4f10acb1bca6|transport:post=1
+duduclaw-gateway/telegram.rs::poll_loop#1|model-transport|Model/HTTP transport candidate; retained for sink review|55046eecf9c35909|transport:send=2
+duduclaw-gateway/telegram.rs::process_telegram_message#1|model-transport|Model/HTTP transport candidate; retained for sink review|57569f130fd8a1c2|transport:post=1
 duduclaw-gateway/telegram.rs::register_commands#1|model-transport|Model/HTTP transport candidate; retained for sink review|0bbb531106987460|transport:post=1,transport:send=1
 duduclaw-gateway/telegram.rs::replace_decision_message#1|model-transport|Model/HTTP transport candidate; retained for sink review|c3616803c372fe1c|transport:post=1,transport:send=1,transport:status=1
 duduclaw-gateway/telegram.rs::send_message_once#1|model-transport|Model/HTTP transport candidate; retained for sink review|9bace376d7596e21|transport:post=1,transport:send=1,transport:status=1
@@ -976,18 +975,18 @@ duduclaw-gateway/updater/macos_bundle.rs::run_version_check#1|process|Process la
 duduclaw-gateway/updater/macos_bundle.rs::signature_info#1|process|Process launch/wait candidate; retained for sink review|712d8d794eb1d7db|transport:output=1
 duduclaw-gateway/updater/macos_bundle.rs::verify#1|process|Process launch/wait candidate; retained for sink review|6dcce1baf893b5a5|transport:output=1
 duduclaw-gateway/vendor_budget.rs::gate_runtime#1|model-transport|Credential-aware vendor budget gate for primary dispatch and failover hops|82ffc1858a2b8f4d|transport:status=1
-duduclaw-gateway/web_fetch.rs::fetch_live#1|model-transport|Model/HTTP transport candidate; retained for sink review|00ef72b10b8c82c7|transport:send=1,transport:status=1
+duduclaw-gateway/web_fetch.rs::fetch_live#1|model-transport|Per-hop SSRF-validated, DNS-pinned HTTP fetch (no auto-redirects) shared with remote text vetting|83e16f2dca29be0c|transport:send=1,transport:status=1
 duduclaw-gateway/web_push/mod.rs::process_job#1|model-transport|Web Push delivery after current source, recipient, device and configuration authorization and durable claim|9dbf4cf91ef44189|transport:complete=1,transport:send=1
 duduclaw-gateway/web_push/store.rs::activate#1|model-transport|Publishes proof-bound subscription endpoint and keys to authorize provider delivery|a6614c171568e268|transport:execute=1
 duduclaw-gateway/web_push/store.rs::reserve#1|model-transport|Mints the device cleanup capability used for scoped revocation proof and verification|4b246844321fdb50|transport:execute=2
 duduclaw-gateway/web_push/store.rs::vapid#1|model-transport|Mints and caches ES256 VAPID authorization for the pinned push provider|c51e59956c72897a|transport:execute=2
 duduclaw-gateway/web_push/transport.rs::prepare#1|model-transport|Web Push request construction using allowlisted provider, validated DNS and bounded HTTPS client|1a3fdfdd5698db91|transport:post=1
 duduclaw-gateway/web_push/transport.rs::send#1|model-transport|Web Push provider transfer using the already-prepared, DNS-pinned HTTPS request|9eba9877a963636f|transport:execute=1,transport:status=1
-duduclaw-gateway/webchat.rs::handle_chat_socket#1|model-transport|Model/HTTP transport candidate; retained for sink review|64ac8e3d9eefe2f0|transport:execute=1,transport:send=39,transport:spawn=3
+duduclaw-gateway/webchat.rs::handle_chat_socket#1|model-transport|Model/HTTP transport candidate; retained for sink review|3b613e4693e71e0b|transport:execute=1,transport:send=44,transport:spawn=3
 duduclaw-gateway/webchat/ag_ui.rs::handle#1|model-transport|Model/HTTP transport candidate; retained for sink review|8dea1d8e1ce4e7ed|transport:send=1,transport:spawn=4
 duduclaw-gateway/webchat/ag_ui.rs::router#1|model-transport|Model/HTTP transport candidate; retained for sink review|68f44cdcfc702409|transport:post=1
 duduclaw-gateway/webchat/ag_ui.rs::send_frame#1|model-transport|Model/HTTP transport candidate; retained for sink review|fa676dc18061cd13|transport:send=1
-duduclaw-gateway/webchat/ag_ui/run.rs::execute#1|model-transport|Model/HTTP transport candidate; retained for sink review|483299e721569a23|transport:send=23
+duduclaw-gateway/webchat/ag_ui/run.rs::execute#1|model-transport|Model/HTTP transport candidate; retained for sink review|a644f7d60f005f9c|transport:send=23
 duduclaw-gateway/webchat/ag_ui/run.rs::reject#1|model-transport|Model/HTTP transport candidate; retained for sink review|d136bb330a10382a|transport:send=2
 duduclaw-gateway/webchat/ag_ui/run.rs::replay#1|model-transport|Model/HTTP transport candidate; retained for sink review|bee63d328c65d9af|transport:send=2
 duduclaw-gateway/webchat/ag_ui/run.rs::start#1|model-transport|Model/HTTP transport candidate; retained for sink review|34ce14c3f87ccebf|transport:execute=1
@@ -1003,17 +1002,17 @@ duduclaw-gateway/webchat/turns/outbound.rs::try_timeline#1|model-transport|Model
 duduclaw-gateway/webchat/turns/progress.rs::flush_redaction#1|model-transport|Model/HTTP transport candidate; retained for sink review|4964b33590075ff4|transport:send=1
 duduclaw-gateway/webchat/turns/progress.rs::forward#1|model-transport|Model/HTTP transport candidate; retained for sink review|e0e0dee828011377|transport:send=1
 duduclaw-gateway/webchat/turns/run.rs::notify_destinations#1|model-transport|Model/HTTP transport candidate; retained for sink review|d0c58ea34b636391|transport:send=1
-duduclaw-gateway/webchat/turns/run.rs::run_with_origin#1|model-transport|Model/HTTP transport candidate; retained for sink review|8da443a150797949|transport:send=4
+duduclaw-gateway/webchat/turns/run.rs::run_with_origin#1|model-transport|Model/HTTP transport candidate; retained for sink review|2e5dd17ac306b35e|transport:send=4
 duduclaw-gateway/webchat/turns/run.rs::send_terminal#1|model-transport|Model/HTTP transport candidate; retained for sink review|7e7f376f0f347916|transport:complete=1,transport:send=2
 duduclaw-gateway/webhook_jwt.rs::fetch_jwks#1|model-transport|Model/HTTP transport candidate; retained for sink review|e3a9e2c2cbef8101|transport:send=1,transport:status=2
 duduclaw-gateway/wecom.rs::get_token#1|model-transport|Requests WeCom credentials from the fixed endpoint and scopes the cache to the corporate application|becd4d8cf4eb19f4|publication:write=1
-duduclaw-gateway/wecom.rs::handle_message#1|model-transport|Starts a conversation task only after verified provider identity and route admission|b42cefcd509faf5a|transport:spawn=1
+duduclaw-gateway/wecom.rs::handle_message#1|model-transport|Starts a conversation task only after verified provider identity and route admission|c4878b415644355b|transport:spawn=1
 duduclaw-gateway/wecom.rs::send_photo_via_config#1|model-transport|Model/HTTP transport candidate; retained for sink review|defb49ff27f37022|transport:post=2
 duduclaw-gateway/wecom.rs::send_text_via_config#1|model-transport|Model/HTTP transport candidate; retained for sink review|44027ac907ac72e6|transport:post=1
 duduclaw-gateway/wecom.rs::send_wecom_msg#1|model-transport|Model/HTTP transport candidate; retained for sink review|242ec595c5c0c5c1|transport:post=1
 duduclaw-gateway/wecom.rs::start_wecom_webhook#1|model-transport|Model/HTTP transport candidate; retained for sink review|a6062fdfc4fcc3e1|transport:post=1
 duduclaw-gateway/whatsapp.rs::download_media#1|model-transport|Checks route freshness and restricts bearer downloads to the validated Meta attachment endpoint|60d466f53a7e46ea|transport:send=2,transport:status=4
-duduclaw-gateway/whatsapp.rs::receive_webhook#1|model-transport|Verifies the webhook signature, account and exact route before creating the message task|bf0865c9d1b9f249|transport:spawn=1
+duduclaw-gateway/whatsapp.rs::receive_webhook#1|model-transport|Verifies the webhook signature, account and exact route before creating the message task|7d0fa03008b7ec14|transport:spawn=1
 duduclaw-gateway/whatsapp.rs::send_text_receipt#1|model-transport|Model/HTTP transport candidate; retained for sink review|4e4917f5a1573adc|transport:post=1,transport:send=1,transport:status=2
 duduclaw-gateway/whatsapp.rs::start_whatsapp_webhook#1|model-transport|Mounts the signed webhook only if its no-redirect HTTP client can be initialized|eba908e67b13e187|transport:post=1
 duduclaw-gateway/wiki_ingest.rs::dispatch_quarantine_side_effects#1|model-transport|Model/HTTP transport candidate; retained for sink review|a8643d0c482516cc|transport:request=1
@@ -1123,7 +1122,7 @@ duduclaw-migration/native_stop.rs::terminate_uid#1|process|Raw OS process/syscal
 duduclaw-migration/root_materialization.rs::installed_allocation#1|process|Process launch/wait candidate; retained for sink review|56faf806c69c9ce9|publication:write_all=1,transport:spawn=1
 duduclaw-migration/root_pipeline.rs::platform_call#1|process|Process launch/wait candidate; retained for sink review|0b38612897d8cdbb|publication:write_all=1,transport:spawn=1
 duduclaw-odoo/connector.rs::compatible_fields#1|process|Process launch/wait candidate; retained for sink review|218a87aa6978d96e|transport:status=1
-duduclaw-odoo/connector.rs::raw_execute_kw#1|model-transport|Requires a live connector I/O check and uses the exact authorized protocol|9908e84bf8035539|transport:execute=1
+duduclaw-odoo/connector.rs::raw_execute_kw#1|model-transport|Requires a live connector I/O check and uses the exact authorized protocol|7bcc93fe21ff0272|transport:execute=1
 duduclaw-odoo/livechat/rpc.rs::post_reply#1|model-transport|Model/HTTP transport candidate; retained for sink review|98b8c90cc18bf029|transport:post=2
 duduclaw-odoo/permissions.rs::account_access#1|model-transport|Keeps denied and unknown model access closed through timeout and provider failure|4d62c6ea9a29133d|transport:status=1
 duduclaw-odoo/rpc.rs::jsonrpc_call_classified#1|model-transport|Model/HTTP transport candidate; retained for sink review|73afb31358da66f0|transport:post=1,transport:send=1,transport:status=4
@@ -1314,12 +1313,12 @@ duduclaw-sysd/maint_ssh/fsops.rs::rename_noreplace#1|process|Raw OS process/sysc
 duduclaw-sysd/maint_ssh/host.rs::run#1|process|Process launch/wait candidate; retained for sink review|28e95a43a175b35c|transport:output=1
 duduclaw-sysd/maint_ssh/host.rs::run_lines#1|process|Process launch/wait candidate; retained for sink review|a00d9a1dbb3dccd2|transport:spawn=1
 duduclaw-sysd/server.rs::unit_main_pid#1|process|Process launch/wait candidate; retained for sink review|a6098629bcec7069|transport:output=1
-duduclaw-tui/auth.rs::build_request#1|model-transport|Model/HTTP transport candidate; retained for sink review|211466f52c02980e|transport:post=1
+duduclaw-tui/auth.rs::build_request#1|model-transport|Model/HTTP transport candidate; retained for sink review|aed7b684f89b4e88|transport:post=1
 duduclaw-tui/auth.rs::complete_login#1|model-transport|Model/HTTP transport candidate; retained for sink review|fd34dcf926349b28|transport:post=1
 duduclaw-tui/auth.rs::local_session#1|model-transport|Model/HTTP transport candidate; retained for sink review|7efdeff59acdcbbc|transport:post=1
 duduclaw-tui/auth.rs::login#1|model-transport|Model/HTTP transport candidate; retained for sink review|e07d4df280e0f22e|transport:post=4,transport:request=1
 duduclaw-tui/auth.rs::post#1|model-transport|Model/HTTP transport candidate; retained for sink review|fa16e6ebca4348a2|transport:request=1
-duduclaw-tui/auth.rs::refresh#1|model-transport|Model/HTTP transport candidate; retained for sink review|26a84ba9d1f75af2|transport:post=1
+duduclaw-tui/auth.rs::refresh#1|model-transport|Model/HTTP transport candidate; retained for sink review|b6c28681578d5bff|transport:post=1
 duduclaw-tui/auth.rs::request#1|model-transport|Model/HTTP transport candidate; retained for sink review|f40d3101406b81d7|transport:send=1,transport:status=1
 duduclaw-tui/blocks/autonomy.rs::read#1|model-transport|Model/HTTP transport candidate; retained for sink review|c15a6ade92401d6b|transport:request=1
 duduclaw-tui/blocks/fetch.rs::pane#1|model-transport|Model/HTTP transport candidate; retained for sink review|df57a227986cc10c|transport:request=2
@@ -1373,7 +1372,7 @@ duduclaw-updated/linux/service.rs::start_worker#1|process|Process launch/wait ca
 duduclaw-updated/linux/trust_init.rs::install_slot_a#1|process|Installs the updater in slot A by staged rename and checks the slot receipt|7d1737ee2135b13d|publication:create=1,publication:rename=1
 duduclaw-updated/state.rs::admit#1|process|Process launch/wait candidate; retained for sink review|b399e3fa084343e9|transport:status=1
 duduclaw-gateway/autopilot_webhook/transport.rs::connect_pinned#1|non-model-egress|Absolute DNS set must equal registration before connecting only to pinned numerical peer|84c4486a2dc55a57|egress:connect=1,egress:lookup_host=1
-duduclaw-gateway/autopilot_webhook/transport.rs::handshake#1|non-model-egress|TLS authenticates original name and registration trust on pinned socket before private leaf check|1573b4bba7fc3efb|egress:connect=1,transport:request=1
+duduclaw-gateway/autopilot_webhook/transport.rs::handshake#1|non-model-egress|TLS authenticates original name and registration trust on pinned socket before private leaf check|70082fe3c89c2e45|egress:connect=1,transport:request=1
 duduclaw-gateway/autopilot_webhook/transport.rs::request#1|non-model-egress|Fixed HTTPS POST request built only from approved path and projected JSON|e693074391f7cd50|transport:post=1
 duduclaw-gateway/autopilot_webhook/transport.rs::enqueue#1|non-model-egress|One HTTP enqueue inside rule and account fences before network polling without retry|ac7d7bd56060ab1a|egress:send_request=1,transport:status=3
 duduclaw-gateway/session/scheduled_delivery.rs::send_googlechat_reminder#1|model-transport|Exact routed reminder send with source proof, current pending occurrence, delivery ticket and live transport check|931fa82dceafe314|transport:send=1
