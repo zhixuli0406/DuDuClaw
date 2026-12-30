@@ -138,9 +138,18 @@ pub fn select(hits: &[Hit], top_k: usize, budget: usize) -> Vec<Hit> {
     if !hits.first().is_some_and(passes_threshold) {
         return Vec::new();
     }
+    pack(hits.iter().filter(|hit| passes_threshold(hit)), top_k, budget)
+}
+
+/// Pack passages that already passed the second-stage relevance gate.
+pub fn select_relevant(hits: &[Hit], top_k: usize, budget: usize) -> Vec<Hit> {
+    pack(hits.iter(), top_k, budget)
+}
+
+fn pack<'a>(hits: impl Iterator<Item = &'a Hit>, top_k: usize, budget: usize) -> Vec<Hit> {
     let mut out = Vec::new();
     let mut used = 0usize;
-    for hit in hits.iter().filter(|h| !h.suspect && passes_threshold(h)) {
+    for hit in hits.filter(|hit| !hit.suspect) {
         if out.len() >= top_k {
             break;
         }
@@ -188,6 +197,17 @@ pub struct NumberedPassage<'a> {
 /// ⇒ `<knowledge_passages status="none"/>` (nothing relevant was found).
 pub fn render_block(mode: &str, passages: &[NumberedPassage<'_>]) -> String {
     render_prepared_block(mode, passages).to_string()
+}
+
+/// Fixed, structured prompt guidance for a failed relevance check.
+pub fn render_abstention_block() -> duduclaw_core::prepared_prompt::PreparedPrompt {
+    use duduclaw_core::prepared_prompt::PreparedPrompt;
+    let mut block = PreparedPrompt::literal(
+        "<knowledge_passages status=\"none\" relevance_status=\"no_relevant_data\" abstained=\"true\">",
+    );
+    block.push_literal(crate::relevance::NO_RELEVANT_GUIDANCE);
+    block.push_literal("</knowledge_passages>");
+    block
 }
 
 pub fn render_prepared_block(mode: &str, passages: &[NumberedPassage<'_>]) -> duduclaw_core::prepared_prompt::PreparedPrompt {

@@ -990,6 +990,30 @@ async fn directly_bound_operator_reads_own_full_external_masked_and_hides_other_
 }
 
 #[tokio::test]
+async fn cross_source_wiki_search_applies_relevance_settings_from_disk() {
+    let f = fixture().await;
+    let wiki = duduclaw_memory::WikiStore::new_shared(f.home.path());
+    wiki.ensure_scaffold().unwrap();
+    wiki.write_page("concepts/shaft.md", "---\ntitle: Shaft\n---\nshaft calibration\n").unwrap();
+    let params = json!({"sources":["wiki"],"q":"shaft calibration"});
+    let found = payload(f.handler.handle("search.query", params.clone(), &f.admin).await);
+    assert_eq!(found["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(found["wiki_relevance"]["shared"]["reranked"], true);
+
+    let config = f.home.path().join("config.toml");
+    std::fs::write(&config, "[knowledge.search]\nmin_relevance_score=1.0").unwrap();
+    let rejected = payload(f.handler.handle("search.query", params.clone(), &f.admin).await);
+    assert_eq!(rejected["hits"], json!([]));
+    assert_eq!(rejected["wiki_relevance"]["shared"]["relevance_status"], "no_relevant_data");
+    assert!(rejected["wiki_relevance"]["shared"]["guidance"].is_string());
+
+    std::fs::write(&config, "[knowledge.search]\nmin_relevance_score=1.0\nabstention_enabled=false\nrerank_enabled=false").unwrap();
+    let legacy = payload(f.handler.handle("search.query", params, &f.admin).await);
+    assert_eq!(legacy["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(legacy["wiki_relevance"]["shared"]["reranked"], false);
+}
+
+#[tokio::test]
 async fn bound_search_matches_only_masked_external_text_and_run_routes_hide_identifiers() {
     let f=fixture().await;
     let user=f.db.live_user_context(&f.employee).unwrap().unwrap();

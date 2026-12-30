@@ -355,6 +355,7 @@ fn serve_with(
     let vectors = Vectors {
         embedder: embedder.unwrap_or_else(|| std::sync::Arc::new(duduclaw_knowledge::embed::NoEmbedder)),
         cache: super::embedding::cache(&st.home),
+        settings: duduclaw_knowledge::limits::KnowledgeConfig::from_home(&st.home).search,
     };
     let result = run_op(&conn, &allowed, &request, &mut entry, &vectors, agent);
     if result.is_err() && entry.outcome == "ok" {
@@ -368,6 +369,7 @@ fn serve_with(
 
 /// The vector side of a request: the embedder in effect and the cache.
 struct Vectors {
+    settings: duduclaw_knowledge::relevance::SearchSettings,
     embedder: std::sync::Arc<dyn duduclaw_knowledge::embed::Embedder>,
     cache: std::sync::Arc<duduclaw_knowledge::embed::vector_cache::VectorCache>,
 }
@@ -393,13 +395,15 @@ fn run_op(
                 ));
             }
             let limit = limit.unwrap_or(5).clamp(1, 20) as usize;
-            let r = duduclaw_knowledge::search::search(
+            let r = duduclaw_knowledge::search::search_with_settings(
                 conn,
                 allowed,
                 &query,
                 limit,
                 vectors.embedder.as_ref(),
                 &vectors.cache,
+                vectors.settings,
+                None,
             )?;
             if let Some(reason) = &r.vector_unavailable {
                 super::embedding::warn_keyword_only(reason);
@@ -439,7 +443,7 @@ fn run_op(
                     v
                 })
                 .collect();
-            Ok(json!({
+            let mut response = json!({
                 "ok": true,
                 "no_collections": allowed.is_empty(),
                 "hits": hits,
@@ -448,7 +452,16 @@ fn run_op(
                 "coverage": r.coverage,
                 "scan_capped": r.scan_capped,
                 "collections": collections,
-            }))
+            });
+            if let (Some(result), Value::Object(relevance)) =
+                (response.as_object_mut(), json!(r.relevance))
+            {
+                result.extend(relevance);
+            }
+            if r.relevance.abstained {
+                response["guidance"] = json!(duduclaw_knowledge::relevance::NO_RELEVANT_GUIDANCE);
+            }
+            Ok(response)
         }
         Request::GetPassage {
             chunk_id, context, ..

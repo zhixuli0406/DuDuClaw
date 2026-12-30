@@ -18,6 +18,32 @@ pub(super) fn memory_search_error(agent_id: &str, error: &duduclaw_core::error::
     }
 }
 
+fn rank_wiki(
+    query: &str,
+    hits: Vec<duduclaw_memory::wiki::SearchHit>,
+    settings: duduclaw_knowledge::relevance::SearchSettings,
+) -> (Vec<duduclaw_memory::wiki::SearchHit>, duduclaw_knowledge::relevance::Relevance) {
+    use duduclaw_knowledge::relevance::{Candidate, rank};
+
+    let count = hits.len().min(settings.candidate_limit());
+    let excerpts: Vec<_> = hits.iter().take(count).map(|h| h.relevance_excerpt()).collect();
+    let best = hits.first().map_or(1.0, |h| h.weighted_score.max(f64::EPSILON));
+    let candidates: Vec<_> = hits.iter().take(count).zip(&excerpts).map(|(h, passage)| Candidate {
+        title: &h.title,
+        heading: "",
+        passage,
+        first_stage: (h.weighted_score / best) as f32,
+        cosine: None,
+    }).collect();
+    let ranked = rank(query, &candidates, settings, None);
+    let mut slots: Vec<_> = hits.into_iter().map(Some).collect();
+    let mut ordered: Vec<_> = ranked.indices.into_iter().filter_map(|i| slots[i].take()).collect();
+    if !settings.abstention_enabled {
+        ordered.extend(slots.into_iter().skip(count).flatten());
+    }
+    (ordered, ranked.relevance)
+}
+
 impl MethodHandler {
     // ── I-5: cross-source content search (⌘K backend) ────────
 
@@ -169,36 +195,55 @@ impl MethodHandler {
             }
         }
 
+        let mut wiki_relevance = serde_json::Map::new();
         if wants("wiki") {
+            let settings = duduclaw_knowledge::limits::KnowledgeConfig::from_home(&self.home_dir).search;
+            let wiki_query = duduclaw_core::truncate_chars(query, duduclaw_knowledge::relevance::MAX_QUERY_CHARS);
+            let candidates = if settings.legacy() {
+                per_source_limit
+            } else {
+                per_source_limit.max(settings.candidate_limit())
+            };
+            let mut rank_wiki_hits = |scope: &str, found| {
+                let (ordered, relevance) = rank_wiki(&wiki_query, found, settings);
+                let mut metadata = json!(relevance);
+                if relevance.abstained {
+                    metadata["guidance"] = json!(duduclaw_knowledge::relevance::NO_RELEVANT_GUIDANCE);
+                }
+                wiki_relevance.insert(scope.to_string(), metadata);
+                ordered
+            };
             if let Some(a) = agent_id.filter(|_| !avatar_scope) {
                 let wiki_dir = self.home_dir.join("agents").join(a).join("wiki");
-                if wiki_dir.exists() {
+                let found = if wiki_dir.exists() {
                     let store = duduclaw_memory::WikiStore::new(wiki_dir);
-                    if let Ok(wh) = store.search_display(query, per_source_limit, duduclaw_redaction::token::text_for_display_search) {
-                        hits.extend(crate::search_index::wiki_hits(
-                            crate::search_index::SOURCE_WIKI,
-                            Some(a),
-                            &wh,
-                            per_source_limit,
-                        ));
-                    }
+                    store.search_display(&wiki_query, candidates, duduclaw_redaction::token::text_for_display_search).ok()
+                } else {
+                    Some(Vec::new())
+                };
+                if let Some(wh) = found {
+                    let wh = rank_wiki_hits("personal", wh);
+                    hits.extend(crate::search_index::wiki_hits(
+                        crate::search_index::SOURCE_WIKI, Some(a), &wh, per_source_limit,
+                    ));
                 }
             }
             let shared_dir = self.home_dir.join("shared").join("wiki");
-            if shared_dir.exists() {
+            let found = if shared_dir.exists() {
                 let shared = duduclaw_memory::WikiStore::new_shared(&self.home_dir);
-                if let Ok(wh) = shared.search_display(query, usize::MAX, duduclaw_redaction::token::text_for_display_search) {
-                    let wh: Vec<_> = wh.into_iter()
-                        .filter(|hit| shared_reader.as_ref().is_some_and(|r| r.page_visible(&hit.path)))
-                        .take(per_source_limit)
-                        .collect();
-                    hits.extend(crate::search_index::wiki_hits(
-                        crate::search_index::SOURCE_SHARED_WIKI,
-                        None,
-                        &wh,
-                        per_source_limit,
-                    ));
-                }
+                shared.search_display(&wiki_query, usize::MAX, duduclaw_redaction::token::text_for_display_search).ok()
+            } else {
+                Some(Vec::new())
+            };
+            if let Some(wh) = found {
+                let wh: Vec<_> = wh.into_iter()
+                    .filter(|hit| shared_reader.as_ref().is_some_and(|r| r.page_visible(&hit.path)))
+                    .take(candidates)
+                    .collect();
+                let wh = rank_wiki_hits("shared", wh);
+                hits.extend(crate::search_index::wiki_hits(
+                    crate::search_index::SOURCE_SHARED_WIKI, None, &wh, per_source_limit,
+                ));
             }
         }
 
@@ -232,10 +277,11 @@ impl MethodHandler {
             .iter()
             .map(|h| serde_json::to_value(h).unwrap_or_else(|_| json!({})))
             .collect();
-        WsFrame::ok_response(
-            "",
-            json!({ "query": duduclaw_redaction::token::mask_tokens_for_display(query), "hits": rows, "truncated": truncated }),
-        )
+        let mut response = json!({ "query": duduclaw_redaction::token::mask_tokens_for_display(query), "hits": rows, "truncated": truncated });
+        if !wiki_relevance.is_empty() {
+            response["wiki_relevance"] = Value::Object(wiki_relevance);
+        }
+        WsFrame::ok_response("", response)
     }
 }
 

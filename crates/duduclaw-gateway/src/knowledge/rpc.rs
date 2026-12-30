@@ -416,7 +416,9 @@ fn search(
     let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
     let embedder = embedder.unwrap_or_else(|| Arc::new(duduclaw_knowledge::embed::NoEmbedder));
     let cache = super::embedding::cache(&call.home);
-    let r = duduclaw_knowledge::search::search(conn, &allowed, query, limit, embedder.as_ref(), &cache)?;
+    let r = duduclaw_knowledge::search::search_with_settings(
+        conn, &allowed, query, limit, embedder.as_ref(), &cache, call.cfg.search, None,
+    )?;
     if let Some(reason) = &r.vector_unavailable {
         super::embedding::warn_keyword_only(reason);
     }
@@ -436,7 +438,11 @@ fn search(
         "ok".into()
     };
     log_access(conn, &entry)?;
-    Ok(serde_json::to_value(&r).unwrap_or(Value::Null))
+    let mut value = serde_json::to_value(&r).unwrap_or(Value::Null);
+    if r.relevance.abstained {
+        value["guidance"] = json!(duduclaw_knowledge::relevance::NO_RELEVANT_GUIDANCE);
+    }
+    Ok(value)
 }
 
 fn passage(conn: &Connection, call: &Call) -> KbResult<Value> {

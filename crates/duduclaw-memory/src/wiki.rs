@@ -248,6 +248,16 @@ pub struct SearchHit {
     pub context_lines: Vec<String>,
 }
 
+impl SearchHit {
+    /// The projected context available to a display-search relevance stage.
+    pub fn relevance_excerpt(&self) -> String {
+        self.context_lines.iter().take(3)
+            .map(|line| duduclaw_core::truncate_chars(line, 150))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 fn default_trust() -> f32 {
     0.5
 }
@@ -994,6 +1004,7 @@ impl WikiStore {
             if do_not_inject {
                 continue;
             }
+            let trust = if trust.is_finite() { trust.clamp(0.0, 1.0) } else { default_trust() };
             let source_type = extract_field(&content, "source_type")
                 .and_then(|v| SourceType::from_str(&v).ok())
                 .unwrap_or_else(|| derive_source_type(&rel_str, trust));
@@ -1002,21 +1013,23 @@ impl WikiStore {
 
             let context_lines: Vec<String> = searchable
                 .lines()
-                .filter(|line| {
-                    let ll = line.to_lowercase();
-                    terms.iter().any(|t| ll.contains(t.as_str()))
+                .filter_map(|line| {
+                    let trimmed = line.trim();
+                    let lowered = trimmed.to_lowercase();
+                    let offset = terms.iter().filter_map(|term| lowered.find(term)).min()?;
+                    let start = if project.is_some() {
+                        duduclaw_core::truncate_bytes(&lowered, offset).chars().count().saturating_sub(48)
+                    } else {
+                        0
+                    };
+                    let mut chars = trimmed.chars().skip(start);
+                    let mut excerpt: String = chars.by_ref().take(150).collect();
+                    if chars.next().is_some() {
+                        excerpt = format!("{}...", duduclaw_core::truncate_chars(&excerpt, 147));
+                    }
+                    Some(excerpt)
                 })
                 .take(3)
-                .map(|l| {
-                    let trimmed = l.trim();
-                    // Use char-based truncation to avoid UTF-8 boundary panic
-                    if trimmed.chars().count() > 150 {
-                        let truncated: String = trimmed.chars().take(147).collect();
-                        format!("{truncated}...")
-                    } else {
-                        trimmed.to_string()
-                    }
-                })
                 .collect();
 
             hits.push(SearchHit {
@@ -1032,7 +1045,7 @@ impl WikiStore {
         }
 
         // Sort by weighted_score descending (trust + source_type aware ranking)
-        hits.sort_by(|a, b| b.weighted_score.partial_cmp(&a.weighted_score).unwrap_or(std::cmp::Ordering::Equal));
+        hits.sort_by(|a, b| b.weighted_score.total_cmp(&a.weighted_score).then(a.path.cmp(&b.path)));
         hits.truncate(limit);
         Ok(hits)
     }
@@ -3506,6 +3519,35 @@ This is the body of the page.
         let hits = store.search("python data", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "concepts/python.md");
+    }
+
+    #[test]
+    fn display_relevance_excerpt_is_projected_and_bounded() {
+        let tmp = TempDir::new().unwrap();
+        let store = WikiStore::new_shared(tmp.path());
+        store.ensure_scaffold().unwrap();
+        let long = "\u{5c71}".repeat(200);
+        let page = format!("---\ntitle: Shaft\n---\n{long} shaft private\nshaft two\nshaft three\nshaft four");
+        store.write_page("concepts/shaft.md", &page).unwrap();
+        let hits = store.search_display("shaft", 10, |s| s.replace("private", "[masked]")).unwrap();
+        let excerpt = hits[0].relevance_excerpt();
+        assert!(!excerpt.contains("private"));
+        assert!(excerpt.lines().any(|line| line.contains("shaft [masked]")));
+        assert!(excerpt.lines().count() <= 3);
+        assert!(excerpt.lines().all(|line| line.chars().count() <= 150));
+    }
+
+    #[test]
+    fn wiki_rank_is_finite_and_ties_use_path() {
+        let tmp = TempDir::new().unwrap();
+        let store = WikiStore::new_shared(tmp.path());
+        store.ensure_scaffold().unwrap();
+        for name in ["concepts/z.md", "concepts/a.md"] {
+            store.write_page(name, "---\ntitle: Manual\ntrust: NaN\n---\nshaft tolerances\n").unwrap();
+        }
+        let hits = store.search_display("shaft", 10, str::to_string).unwrap();
+        assert_eq!(hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), vec!["concepts/a.md", "concepts/z.md"]);
+        assert!(hits.iter().all(|h| h.weighted_score.is_finite()));
     }
 
     #[test]

@@ -145,6 +145,12 @@ pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
     ("knowledge", "extract_when_unavailable", OneOf(duduclaw_knowledge::limits::EXTRACT_WHEN_UNAVAILABLE_VALUES)),
     ("knowledge", "auto_retrieve", Bool),
     ("knowledge", "inject_budget_chars_max", UInt),
+    ("knowledge", "search", Table),
+    ("knowledge.search", "rerank_enabled", Bool),
+    ("knowledge.search", "abstention_enabled", Bool),
+    ("knowledge.search", "rerank_candidates", UInt),
+    ("knowledge.search", "min_relevance_score", Float),
+    ("knowledge.search", "reranker", OneOf(duduclaw_knowledge::relevance::BACKENDS)),
     ("knowledge", "embedding", Table),
     ("knowledge.embedding", "provider", OneOf(duduclaw_knowledge::embed::config::PROVIDER_VALUES)),
     ("knowledge.embedding", "local_model", Str),
@@ -417,6 +423,7 @@ pub(crate) fn check_config_types_with_stored(
     crate::runtime_config::idle_policy_from_table(table)?;
     crate::runtime_config::TimeoutPolicy::from_table(table)?;
     duduclaw_core::turn_limits::TurnPolicy::validate(table)?;
+    duduclaw_knowledge::relevance::validate_config(table)?;
     Ok(())
 }
 

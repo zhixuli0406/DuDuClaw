@@ -43,6 +43,7 @@ pub mod locator;
 pub mod normalize;
 pub mod passage;
 pub mod rank;
+pub mod relevance;
 pub mod requester;
 pub mod schema;
 pub mod search;

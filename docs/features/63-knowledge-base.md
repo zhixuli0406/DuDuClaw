@@ -130,6 +130,14 @@ Three ranked lists, each filtered to the collections the caller may read before 
 
 Every result says the mode (`hybrid`, `keyword_only`, `vector_only`), the share of searched passages that have vectors (`coverage`) and, when vectors were not used, why (`vector_unavailable`): no model installed, model files that fail their check, an unsupported platform, a cloud provider without the disclosure acknowledgement, redaction switched off, a missing API key, a cloud error, or every allowed collection being kept off the cloud. Search then runs on keywords only; it never switches to another provider on its own. The gateway also logs the reason (at most once an hour per reason).
 
+### Relevance ranking and empty results
+
+By default, a second, local stage reorders the first 30 candidates using Traditional Chinese bigrams and phrases, exact word coverage, term proximity, titles and section headings, and the fused rank. A passage must have sufficient evidence before search returns it. The search also checks whether weaker matches stand out from the candidate distribution. It evaluates up to 512 characters of the query and 2,000 characters of each passage. The limit of three passages per source applies to the final list.
+
+Document search reports `relevance_status` (`found` or `no_relevant_data`), `abstained`, `reranked`, and, for empty results, `abstention_reason`. MCP passes this status to the employee alongside the existing tool text. The dashboard's cross-source search applies these settings to the Wiki source and returns per-Wiki status in `wiki_relevance`.
+
+The `[knowledge.search]` settings below apply on the next lookup. With `reranker = "external"`, a host can supply optional model scores through the Rust search API. The shipped gateway uses the local lexical scorer. The relevance gate still evaluates local evidence when an external scorer is present.
+
 ### Embedding models
 
 | | multilingual-e5-small (default) | Qwen3-Embedding-0.6B (optional) |
@@ -269,6 +277,13 @@ max_total_bytes = 21474836480     # 20 GB in total
 extract_when_unavailable = "refuse"  # or "run_unsandboxed"
 auto_retrieve = true             # automatic retrieval into replies, for every employee
 inject_budget_chars_max = 12000  # ceiling on passages per reply (500–12000)
+
+[knowledge.search]
+rerank_enabled = true
+rerank_candidates = 30       # 1–50 candidates
+abstention_enabled = true
+min_relevance_score = 0.18   # 0–1
+reranker = "lexical"         # lexical | external (host-provided)
 
 [knowledge.embedding]
 provider = "local"                     # local | openai | gemini | none

@@ -13,7 +13,8 @@ use crate::embed::vector_cache::VectorCache;
 use crate::embed::{EmbedError, Egress, Embedder, is_available, vectors};
 use crate::fts::{like_pattern, plan_query};
 use crate::locator::{Locator, LocatorKind};
-use crate::rank::{cap_per_source, rrf};
+use crate::rank::{K, PER_SOURCE_CAP, cap_per_source, rrf};
+use crate::relevance::{self, AbstentionReason, Candidate, Relevance, Reranker, SearchSettings};
 
 /// Candidates taken from each list before fusion.
 pub const LIST_LIMIT: usize = 50;
@@ -79,6 +80,8 @@ pub struct SearchResponse {
     pub coverage: Option<f32>,
     /// The `LIKE` fallback hit its scan ceiling.
     pub scan_capped: bool,
+    #[serde(flatten)]
+    pub relevance: Relevance,
 }
 
 /// What the vector side contributed to one search.
@@ -307,10 +310,11 @@ fn assemble(
     allowed: &AllowedSet,
     fused: Vec<crate::rank::Fused>,
     vec_scores: &HashMap<i64, f32>,
+    window: Option<usize>,
     limit: usize,
 ) -> KbResult<Vec<Hit>> {
     let mut rows: HashMap<i64, ChunkRow> = HashMap::new();
-    for f in &fused {
+    for f in fused.iter().take(window.unwrap_or(fused.len())) {
         if let Some(row) = load_chunk(conn, f.chunk_id)? {
             // Invariant: nothing outside the allowed set leaves this module.
             if allowed.contains(&row.collection_id) {
@@ -318,8 +322,12 @@ fn assemble(
             }
         }
     }
-    let source_of: HashMap<i64, String> = rows.iter().map(|(id, r)| (*id, r.source_id.clone())).collect();
-    let kept = cap_per_source(fused, &source_of, limit);
+    let kept = if window.is_some() {
+        fused
+    } else {
+        let source_of = rows.iter().map(|(id, r)| (*id, r.source_id.clone())).collect();
+        cap_per_source(fused, &source_of, limit)
+    };
     Ok(kept
         .into_iter()
         .filter_map(|f| {
@@ -338,7 +346,7 @@ fn assemble(
                 fts_rank: rank(0),
                 like_rank: rank(1),
                 vec_rank: rank(2),
-                vec_score: vec_scores.get(&f.chunk_id).copied(),
+                vec_score: vec_scores.get(&f.chunk_id).copied().filter(|s| s.is_finite()),
                 suspect: row.flags & crate::index::FLAG_SUSPECT != 0,
             })
         })
@@ -357,16 +365,17 @@ pub fn vector_only(
 ) -> KbResult<SearchResponse> {
     let limit = limit.clamp(1, MAX_RESULTS);
     if allowed.is_empty() || query.trim().is_empty() {
-        return Ok(SearchResponse { hits: Vec::new(), mode: RetrievalMode::None, vector_unavailable: None, coverage: None, scan_capped: false });
+        return Ok(SearchResponse { hits: Vec::new(), mode: RetrievalMode::None, vector_unavailable: None, coverage: None, scan_capped: false, relevance: Relevance::new(false, Some(AbstentionReason::NoCandidates)) });
     }
     let vec = vector_side(conn, allowed, query, embedder, cache)?;
     if vec.unavailable.is_some() {
-        return Ok(SearchResponse { hits: Vec::new(), mode: RetrievalMode::None, vector_unavailable: vec.unavailable, coverage: None, scan_capped: false });
+        return Ok(SearchResponse { hits: Vec::new(), mode: RetrievalMode::None, vector_unavailable: vec.unavailable, coverage: None, scan_capped: false, relevance: Relevance::new(false, Some(AbstentionReason::NoCandidates)) });
     }
     let scores: HashMap<i64, f32> = vec.hits.iter().copied().collect();
     let ids: Vec<i64> = vec.hits.iter().map(|h| h.0).collect();
-    let hits = assemble(conn, allowed, rrf(&[Vec::new(), Vec::new(), ids]), &scores, limit)?;
-    Ok(SearchResponse { hits, mode: RetrievalMode::VectorOnly, vector_unavailable: None, coverage: vec.coverage, scan_capped: false })
+    let hits = assemble(conn, allowed, rrf(&[Vec::new(), Vec::new(), ids]), &scores, None, limit)?;
+    let relevance = Relevance::new(false, hits.is_empty().then_some(AbstentionReason::NoCandidates));
+    Ok(SearchResponse { hits, mode: RetrievalMode::VectorOnly, vector_unavailable: None, coverage: vec.coverage, scan_capped: false, relevance })
 }
 
 /// Search `allowed` for `query`, returning at most `limit` hits.
@@ -383,8 +392,24 @@ pub fn search(
     embedder: &dyn Embedder,
     cache: &VectorCache,
 ) -> KbResult<SearchResponse> {
+    search_with_settings(conn, allowed, query, limit, embedder, cache, SearchSettings::default(), None)
+}
+
+/// Search with the operator's relevance settings and an optional injected backend.
+#[allow(clippy::too_many_arguments)]
+pub fn search_with_settings(
+    conn: &Connection,
+    allowed: &AllowedSet,
+    query: &str,
+    limit: usize,
+    embedder: &dyn Embedder,
+    cache: &VectorCache,
+    settings: SearchSettings,
+    reranker: Option<&dyn Reranker>,
+) -> KbResult<SearchResponse> {
     let limit = limit.clamp(1, MAX_RESULTS);
-    let plan = plan_query(query);
+    let query = duduclaw_core::truncate_chars(query, relevance::MAX_QUERY_CHARS);
+    let query = query.as_str();
     if allowed.is_empty() || query.trim().is_empty() {
         let reason = (!is_available(embedder)).then(|| unavailable_reason(embedder));
         return Ok(SearchResponse {
@@ -393,8 +418,10 @@ pub fn search(
             vector_unavailable: reason,
             coverage: None,
             scan_capped: false,
+            relevance: Relevance::new(false, Some(AbstentionReason::NoCandidates)),
         });
     }
+    let plan = plan_query(query);
     let vec = vector_side(conn, allowed, query, embedder, cache)?;
     if plan.is_empty() && vec.unavailable.is_some() {
         return Ok(SearchResponse {
@@ -403,6 +430,7 @@ pub fn search(
             vector_unavailable: vec.unavailable,
             coverage: None,
             scan_capped: false,
+            relevance: Relevance::new(false, Some(AbstentionReason::NoCandidates)),
         });
     }
     let fts = match plan.fts_match.as_deref() {
@@ -416,7 +444,28 @@ pub fn search(
     let (like, scan_capped) = like_list(conn, allowed, &like_terms)?;
     let vec_scores: HashMap<i64, f32> = vec.hits.iter().copied().collect();
     let vec_ids: Vec<i64> = vec.hits.iter().map(|h| h.0).collect();
-    let hits = assemble(conn, allowed, rrf(&[fts, like, vec_ids]), &vec_scores, limit)?;
+    let window = settings.abstention_enabled.then(|| settings.candidate_limit());
+    let window = window.or_else(|| settings.rerank_enabled.then_some(3 * LIST_LIMIT));
+    let hits = assemble(conn, allowed, rrf(&[fts, like, vec_ids]), &vec_scores, window, limit)?;
+    let candidates: Vec<_> = hits.iter().map(|h| Candidate {
+        title: &h.title,
+        heading: &h.heading_path,
+        passage: &h.text,
+        first_stage: h.score * (K + 1.0) / 3.0,
+        cosine: h.vec_score,
+    }).collect();
+    let ranked = relevance::rank(query, &candidates, settings, reranker);
+    let mut per_source = HashMap::new();
+    let mut slots: Vec<_> = hits.into_iter().map(Some).collect();
+    let hits = ranked.indices.into_iter().filter_map(|i| {
+        let hit = slots[i].take()?;
+        let count = per_source.entry(hit.source_id.clone()).or_insert(0);
+        if *count >= PER_SOURCE_CAP {
+            return None;
+        }
+        *count += 1;
+        Some(hit)
+    }).take(limit).collect();
     let mode = match (vec.unavailable.is_none(), plan.is_empty()) {
         (true, false) => RetrievalMode::Hybrid,
         (true, true) => RetrievalMode::VectorOnly,
@@ -428,6 +477,7 @@ pub fn search(
         vector_unavailable: vec.unavailable,
         coverage: vec.coverage,
         scan_capped,
+        relevance: ranked.relevance,
     })
 }
 

@@ -111,7 +111,15 @@ fn setup() -> (Connection, String, String) {
         &mut conn,
         &hr.id,
         "員工手冊.pdf",
-        &["新進員工第一年特休為七日。", "加班費依勞基法計算。"],
+        &["\u{65b0}\u{9032}\u{54e1}\u{5de5}\u{7b2c}\u{4e00}\u{5e74}\u{7279}\u{4f11}\u{70ba}\u{4e03}\u{65e5}\u{3002}"],
+    );
+    // Separate the concepts into sources so the toy encoder represents a
+    // paraphrase on the same axis, even when the chunker joins short pages.
+    indexed_source(
+        &mut conn,
+        &hr.id,
+        "payroll.txt",
+        &["\u{52a0}\u{73ed}\u{8cbb}\u{4f9d}\u{52de}\u{57fa}\u{6cd5}\u{8a08}\u{7b97}\u{3002}"],
     );
     indexed_source(
         &mut conn,

@@ -220,7 +220,7 @@ fn unbound_line_sender_only_gets_channel_granted_collections() {
     // Nothing about leave is readable for a stranger: "none" block.
     assert_eq!(
         t.block.as_deref(),
-        Some("<knowledge_passages status=\"none\"/>")
+        Some(inject::render_abstention_block().to_string().as_str())
     );
 }
 
@@ -328,7 +328,7 @@ fn threshold_and_kb_only() {
     );
     assert_eq!(
         t.block.as_deref(),
-        Some("<knowledge_passages status=\"none\"/>")
+        Some(inject::render_abstention_block().to_string().as_str())
     );
     assert!(t.direct_reply.is_none());
     let t = run(

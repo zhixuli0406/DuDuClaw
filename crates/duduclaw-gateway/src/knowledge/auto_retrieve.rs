@@ -108,6 +108,7 @@ fn has_agent_side(
 
 /// The embedder and vector cache a lookup uses.
 struct Vectors<'a> {
+    settings: duduclaw_knowledge::relevance::SearchSettings,
     embedder: &'a dyn duduclaw_knowledge::embed::Embedder,
     cache: &'a duduclaw_knowledge::embed::vector_cache::VectorCache,
 }
@@ -164,10 +165,11 @@ pub(crate) fn prepare_blocking(
     }
     let cache = super::embedding::cache(&input.home);
     let vectors = Vectors {
+        settings: duduclaw_knowledge::limits::KnowledgeConfig::from_home(&input.home).search,
         embedder,
         cache: cache.as_ref(),
     };
-    let picked = search(
+    let (picked, relevance) = search(
         &conn,
         &allowed,
         &input.query,
@@ -181,7 +183,11 @@ pub(crate) fn prepare_blocking(
         if kb_only {
             out.direct_reply = Some(inject::KB_ONLY_NO_MATCH.to_string());
         } else {
-            out.block = Some(inject::render_prepared_block("keyword_only", &[]));
+            out.block = Some(if relevance.abstained {
+                inject::render_abstention_block()
+            } else {
+                inject::render_prepared_block("keyword_only", &[])
+            });
         }
         return Ok(out);
     }
@@ -216,27 +222,31 @@ fn search(
     (global, settings): (&ChannelSettings, &RetrievalSettings),
     vectors: &Vectors<'_>,
     entry: &mut AccessEntry,
-) -> KbResult<Vec<duduclaw_knowledge::search::Hit>> {
+) -> KbResult<(Vec<duduclaw_knowledge::search::Hit>, duduclaw_knowledge::relevance::Relevance)> {
     let query = duduclaw_core::truncate_chars(query.trim(), super::route::MAX_QUERY_CHARS);
     entry.query = Some(query.clone());
     if inject::skip_query(&query) {
         entry.mode = Some("none".into());
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Default::default()));
     }
-    let r = duduclaw_knowledge::search::search(
+    let r = duduclaw_knowledge::search::search_with_settings(
         conn,
         allowed,
         &query,
         settings.top_k.max(1) * 2,
         vectors.embedder,
         vectors.cache,
+        vectors.settings,
+        None,
     )?;
     entry.mode = Some(r.mode.as_str().to_string());
-    Ok(inject::select(
-        &r.hits,
-        settings.top_k,
-        inject::budget(global, settings),
-    ))
+    let budget = inject::budget(global, settings);
+    let picked = if vectors.settings.abstention_enabled {
+        inject::select_relevant(&r.hits, settings.top_k, budget)
+    } else {
+        inject::select(&r.hits, settings.top_k, budget)
+    };
+    Ok((picked, r.relevance))
 }
 
 fn access_entry(input: &TurnInput) -> AccessEntry {
