@@ -1,6 +1,19 @@
 import type { TeamCreationStep } from './team-creation';
 import type { DriveWatchList, DriveWatchSummary } from '@/lib/autopilot-rules';
-import type { OdooAccess, OdooAccessPatch } from './odoo-access';
+import type {
+  OdooAccess,
+  OdooAccessConfig,
+  OdooAccessConfigV2,
+  OdooAccessPatch,
+  OdooAccessPatchV2,
+  OdooAccountingApprovalDisplay,
+  OdooHighRiskActions,
+  OdooHighRiskActionPolicy,
+  OdooModuleCrud,
+  OdooModuleKey,
+  OdooModulePermissions,
+} from './odoo-access';
+import { assertAdminBeforeSend } from './odoo-admin-guard';
 import type { AutopilotRun } from './autopilot-history';
 import type { DeptGrantsMineResult, GrantGroup, MeGrantFields } from './dept-grants-types';
 import type { ProtectedUpdateResult } from '@/lib/protected-update';
@@ -6517,12 +6530,22 @@ export interface OdooAgentAccessSet {
   act_as_requester?: boolean;
   acknowledge_risk: boolean;
 }
+export interface OdooAgentAccessSetV2 extends OdooAgentAccessSet {
+  module_permissions?: Partial<Record<OdooModuleKey, Partial<OdooModuleCrud>>>;
+  read_only_models?: string[];
+  high_risk_actions?: Partial<OdooHighRiskActions>;
+}
 export interface OdooAgentAccessResult {
   success: boolean;
   agent_id: string;
   permission_override: OdooPermissionOverride;
   act_as_requester: boolean;
   hot_reloaded: boolean;
+  module_permissions?: OdooModulePermissions | null;
+  effective_module_permissions?: OdooModulePermissions;
+  read_only_models?: string[];
+  effective_read_only_models?: string[];
+  high_risk_actions?: OdooHighRiskActions;
 }
 
 export interface OdooAgentConfig {
@@ -6546,7 +6569,34 @@ export interface OdooAgentConfig {
   /** Masked placeholder ("***set***") when a key is stored, else absent. */
   api_key?: string;
   password_set: boolean;
+  module_permissions?: OdooModulePermissions | null;
+  effective_module_permissions?: OdooModulePermissions;
+  read_only_models?: string[];
+  effective_read_only_models?: string[];
+  high_risk_actions?: OdooHighRiskActions;
 }
+
+export interface OdooAgentConfigV2 extends OdooAgentConfig {
+  module_permissions: OdooModulePermissions | null;
+  effective_module_permissions: OdooModulePermissions;
+  read_only_models: string[];
+  effective_read_only_models: string[];
+  high_risk_actions: OdooHighRiskActions;
+}
+
+export type {
+  OdooAccess,
+  OdooAccessConfig,
+  OdooAccessConfigV2,
+  OdooAccessPatch,
+  OdooAccessPatchV2,
+  OdooAccountingApprovalDisplay,
+  OdooHighRiskActions,
+  OdooHighRiskActionPolicy,
+  OdooModuleCrud,
+  OdooModuleKey,
+  OdooModulePermissions,
+};
 
 /** Partial update payload for `odoo.agent_config_set`. `api_key`/`password`
  *  are write-only: send a new value to set, `''` to clear, omit to keep.
@@ -9913,7 +9963,10 @@ export const api = {
   },
   odooAccess: {
     get: () => client.call('odoo.access_get', {}) as Promise<OdooAccess>,
-    set: (patch: OdooAccessPatch) => client.call('odoo.access_set', { ...patch }) as Promise<OdooAccess>,
+    set: (patch: OdooAccessPatchV2) => {
+      assertAdminBeforeSend('odoo.access_set');
+      return client.call('odoo.access_set', { ...patch }) as Promise<OdooAccess>;
+    },
   },
   odoo: {
     permissionOptions: () => client.call('odoo.permission_options') as Promise<OdooPermissionOptions>,
@@ -9931,8 +9984,10 @@ export const api = {
         message: string;
       }>,
     /** Per-agent credential override. `configured:false` = inherits global. */
-    agentAccessSet: (params: OdooAgentAccessSet) =>
-      client.call('odoo.agent_access_set', { ...params }) as Promise<OdooAgentAccessResult>,
+    agentAccessSet: (params: OdooAgentAccessSetV2) => {
+      assertAdminBeforeSend('odoo.agent_access_set');
+      return client.call('odoo.agent_access_set', { ...params }) as Promise<OdooAgentAccessResult>;
+    },
     agentConfigGet: (agentId: string) =>
       client.call('odoo.agent_config_get', { agent_id: agentId }) as Promise<OdooAgentConfig>,
     /** api_key/password write-only: new value sets, '' clears, omit keeps. */

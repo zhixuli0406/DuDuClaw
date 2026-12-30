@@ -62,6 +62,7 @@ import {
   type AutopilotActionCard,
 } from './autopilot-action-payload';
 import { AdminAiSettingsView, parseAdminAiSettings } from './AdminAiSettingsView';
+import { OdooAccountingApprovalCard, parseOdooAccountingDisplay } from './OdooAccountingApprovalCard';
 import { visibleEscapes } from '@/lib/visible-escapes';
 
 // ── Local mds-token property primitives (replace the Calm Glass PropertyRow) ──
@@ -655,6 +656,7 @@ function GenericApprovalView({
     : described ? t(`approval.plan.kind.${approval.kind}`) : t('approval.plan.kind.unknown');
   const discoverySpec = approval.kind === 'discovery' ? parseDiscoveryApproval(approval.payload) : null;
   const actionGrant = parseActionGrant(approval.payload);
+  const odooAccountingDisplay = parseOdooAccountingDisplay(approval.payload);
   const reviewLink = approval.kind === 'support_pilot_review'
     ? pilotReviewDeepLink(approval.payload, approval.id) : null;
   // The Decision Lab deep link is admin-only (`RoleGuard minRole="admin"` on
@@ -719,6 +721,8 @@ function GenericApprovalView({
       )}
 
       {actionGrant && <ActionGrantSection grant={actionGrant} expiresAt={expiresAtEpoch} t={t} />}
+
+      {odooAccountingDisplay && <OdooAccountingApprovalCard display={odooAccountingDisplay} />}
 
       {disconnectForget && <DisconnectForgetFacts payload={disconnectPayload} />}
 

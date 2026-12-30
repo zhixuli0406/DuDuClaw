@@ -32,6 +32,8 @@ import { useAvailableModels } from '@/hooks/useAvailableModels';
 import { normalizeActions } from '@/components/odoo/permissions';
 import { OdooPermissionsEditor } from '@/components/odoo/OdooPermissionsEditor';
 import { OdooPermissionSummary } from '@/components/odoo/OdooPermissionSummary';
+import { OdooAgentHighRiskSection } from '@/components/odoo/OdooAgentHighRiskSection';
+import { isCurrentUserAdmin, isPermissionDeniedError } from '@/lib/odoo-admin-guard';
 import { ChipEditor } from '@/components/shared/ChipEditor';
 import { AccountPoolSelect } from '@/components/shared/AccountPoolSelect';
 import { ModelSettingsSection } from '@/components/brain/ModelSettingsSection';
@@ -491,6 +493,8 @@ function EditAgentPageContent() {
   // can_modify_own_soul): the gateway refuses and audits them for anyone
   // else, so the page disables them and never sends them for a non-admin.
   const isAdmin = useAuthStore((st) => st.user?.role === 'admin');
+  const authUserId = useAuthStore((st) => st.user?.id ?? null);
+  const authAttempt = useAuthStore((st) => st.authAttempt);
   const ownsModel = useAuthStore(st => (st.bindings ?? []).some(b => b.agent_name === id && b.access_level === 'owner'));
   const canEditModel = isAdmin || ownsModel;
 
@@ -500,19 +504,47 @@ function EditAgentPageContent() {
   const odooAccessSaving = useRef(false);
   const odooAccessAgent = useRef(agent?.name);
   odooAccessAgent.current = agent?.name;
+  const clearOdooAccessCache = useCallback(() => {
+    odooAccessSaving.current = false;
+    setOdooEffective(null);
+    setOdooAccessPending(null);
+    setOdooAccessBusy(false);
+  }, []);
   useEffect(() => { setOdooAccessPending(null); setOdooAccessError(null); }, [agent?.name]);
+  useEffect(() => {
+    if (!isAdmin) {
+      clearOdooAccessCache();
+      setOdooAccessError(null);
+    } else {
+      setOdooAccessPending(null);
+      setOdooAccessError(null);
+    }
+  }, [isAdmin, authUserId, authAttempt, clearOdooAccessCache]);
   async function saveOdooAccess(patch: NonNullable<typeof odooAccessPending>, acknowledgeRisk: boolean) {
-    if (!isAdmin || !agent || !odooEffective || odooAccessSaving.current) return;
+    if (!isCurrentUserAdmin()) {
+      clearOdooAccessCache();
+      setOdooAccessError(errorText({ code: 'forbidden' }));
+      return;
+    }
+    if (!agent || !odooEffective || odooAccessSaving.current) return;
     const agentId = agent.name;
     odooAccessSaving.current = true;
     setOdooAccessBusy(true);
     setOdooAccessError(null);
     try {
       const result = await api.odoo.agentAccessSet({ agent_id: agentId, ...patch, acknowledge_risk: acknowledgeRisk });
-      if (odooAccessAgent.current !== agentId) return;
+      if (odooAccessAgent.current !== agentId || !isCurrentUserAdmin()) {
+        if (!isCurrentUserAdmin()) clearOdooAccessCache();
+        return;
+      }
       setOdooEffective((current) => current ? { ...current, permission_override: result.permission_override, act_as_requester: result.act_as_requester } : current);
       setOdooAccessPending(null);
     } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        clearOdooAccessCache();
+        setOdooAccessError(settingsRefusal(err, errorText(err)));
+        return;
+      }
       if (odooAccessAgent.current === agentId) setOdooAccessError(settingsRefusal(err, errorText(err)));
     } finally {
       odooAccessSaving.current = false;
@@ -1915,6 +1947,15 @@ function EditAgentPageContent() {
                 auditNote={t(odooAccessPending?.act_as_requester ? 'agents.odoo.access.requesterAudit' : 'agents.odoo.access.loosenAudit')}
                 confirmLabel={t('common.save')} busy={odooAccessBusy} error={odooAccessError}
                 onConfirm={() => { if (odooAccessPending) void saveOdooAccess(odooAccessPending, true); }} />
+              {odooEffective && (
+                <OdooAgentHighRiskSection
+                  agentId={agent.name}
+                  config={odooEffective}
+                  disabled={odooAccessBusy}
+                  onUpdated={(updater) => setOdooEffective((current) => (current ? updater(current) : current))}
+                  onPermissionRevoked={clearOdooAccessCache}
+                />
+              )}
             </>}
             <OdooPermissionsEditor key={agent.name} value={odoo}
               defaultAccount={!odoo.url && !odoo.db && !odoo.username && !odoo.company_ids

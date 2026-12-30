@@ -1,14 +1,28 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useIntl } from 'react-intl';
 import { api } from '@/lib/api';
-import { type OdooAccess, type OdooAccessPatch, REFUSE_ACTIONS, REFUSE_GROUPS, refuseRows, validRefuseRule } from '@/lib/odoo-access';
+import {
+  type OdooAccess,
+  type OdooAccessPatchV2,
+  type OdooModulePermissions,
+  REFUSE_ACTIONS,
+  REFUSE_GROUPS,
+  isAccountingWriteWidening,
+  isModulePermissionsWidening,
+  refuseRows,
+  validRefuseRule,
+} from '@/lib/odoo-access';
+import { isCurrentUserAdmin, isPermissionDeniedError } from '@/lib/odoo-admin-guard';
 import { memberSignin, type OdooMemberCredential } from '@/lib/member-signin';
 import { useUserNames } from '@/lib/use-user-names';
 import { isSettingsConflict, settingsRefusal } from '@/lib/settings-refusal';
 import { formatDateTime } from '@/lib/company-time';
 import { useAgentsStore } from '@/stores/agents-store';
+import { useAuthStore } from '@/stores/auth-store';
 import { Button, Input, SettingsCard, SettingsSection, Switch, useErrorMessage } from '@/components/mds';
 import { ConfirmDialog, RiskConfirmDialog } from '@/components/settings/controls';
+import { OdooModulePermissionsMatrix } from './OdooModulePermissionsMatrix';
+import { OdooReadOnlyModelsPicker } from './OdooReadOnlyModelsPicker';
 
 function useText() {
   const intl = useIntl();
@@ -21,33 +35,130 @@ export function useOdooAccess(enabled: boolean) {
   const [busy, setBusy] = useState(false);
   const saving = useRef(false);
   const [conflict, setConflict] = useState(false);
+  const [revokedNonce, setRevokedNonce] = useState(0);
+  const generationRef = useRef(0);
   const errorText = useErrorMessage();
+
+  const userId = useAuthStore((s) => s.user?.id ?? null);
+  const userRole = useAuthStore((s) => s.user?.role ?? null);
+  const authAttempt = useAuthStore((s) => s.authAttempt);
+
+  const clearAccessCache = useCallback(() => {
+    generationRef.current += 1;
+    saving.current = false;
+    setData(null);
+    setConflict(false);
+    setBusy(false);
+    setRevokedNonce((n) => n + 1);
+  }, []);
+
+  // Immediately clear cached config and cancel pending state on non-admin, logout, or account switch.
+  useEffect(() => {
+    if (!enabled || userRole !== 'admin') {
+      clearAccessCache();
+      setError(null);
+    } else {
+      generationRef.current += 1;
+      setData(null);
+      setConflict(false);
+      setError(null);
+      setRevokedNonce((n) => n + 1);
+    }
+  }, [enabled, userId, userRole, authAttempt, clearAccessCache]);
+
   const load = useCallback(async () => {
+    if (!isCurrentUserAdmin()) {
+      clearAccessCache();
+      return;
+    }
     if (saving.current) return;
-    saving.current = true; setBusy(true); setError(null);
-    try { setData(await api.odooAccess.get()); setConflict(false); }
-    catch (err) { setData(null); setError(settingsRefusal(err, errorText(err))); }
-    finally { saving.current = false; setBusy(false); }
-  }, [errorText]);
-  useEffect(() => { if (enabled) void load(); }, [enabled, load]);
-  const save = async (patch: Partial<OdooAccessPatch>) => {
-    if (saving.current || conflict || !data?.readable || typeof data.hash !== 'string' || !data.hash) return false;
+    const gen = generationRef.current;
     saving.current = true;
     setBusy(true);
     setError(null);
     try {
-      setData(await api.odooAccess.set({ acknowledge_risk: false, dismiss_upgrade_notice: false, ...patch, expected_hash: data.hash }));
+      const res = await api.odooAccess.get();
+      if (generationRef.current !== gen || !isCurrentUserAdmin()) return;
+      setData(res);
+      setConflict(false);
+    } catch (err) {
+      // Permission denial must always clear cache even within the same login session.
+      if (isPermissionDeniedError(err)) {
+        clearAccessCache();
+        setError(settingsRefusal(err, errorText(err)));
+        return;
+      }
+      if (generationRef.current !== gen) return;
+      setData(null);
+      setError(settingsRefusal(err, errorText(err)));
+    } finally {
+      if (generationRef.current === gen) {
+        saving.current = false;
+        setBusy(false);
+      }
+    }
+  }, [clearAccessCache, errorText]);
+
+  useEffect(() => {
+    if (enabled && userRole === 'admin') void load();
+  }, [enabled, userId, userRole, authAttempt, load]);
+
+  const save = async (patch: Partial<OdooAccessPatchV2>) => {
+    if (!isCurrentUserAdmin()) {
+      clearAccessCache();
+      setError(errorText({ code: 'forbidden' }));
+      return false;
+    }
+    if (saving.current || conflict || !data?.readable || typeof data.hash !== 'string' || !data.hash) return false;
+    const gen = generationRef.current;
+    saving.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await api.odooAccess.set({
+        acknowledge_risk: false,
+        dismiss_upgrade_notice: false,
+        ...patch,
+        expected_hash: data.hash,
+      });
+      if (generationRef.current !== gen || !isCurrentUserAdmin()) {
+        clearAccessCache();
+        return false;
+      }
+      setData(updated);
       return true;
     } catch (err) {
+      // Always revoke cached settings and close dialogs on permission denial, even in the same session.
+      if (isPermissionDeniedError(err)) {
+        clearAccessCache();
+        setError(settingsRefusal(err, errorText(err)));
+        return false;
+      }
+      if (generationRef.current !== gen) return false;
       const message = settingsRefusal(err, errorText(err));
       setError(message);
       if (isSettingsConflict(message)) setConflict(true);
       return false;
+    } finally {
+      if (generationRef.current === gen) {
+        saving.current = false;
+        setBusy(false);
+      }
     }
-    finally { saving.current = false; setBusy(false); }
   };
-  const disabled = busy || conflict || !data?.readable || typeof data.hash !== 'string' || !data.hash;
-  return { data, error, busy, disabled, conflict, load, save, clearError: () => setError(null) };
+
+  const disabled = busy || conflict || !data?.readable || typeof data.hash !== 'string' || !data.hash || userRole !== 'admin';
+  return {
+    data,
+    error,
+    busy,
+    disabled,
+    conflict,
+    revokedNonce,
+    load,
+    save,
+    clearError: () => setError(null),
+  };
 }
 type AccessController = ReturnType<typeof useOdooAccess>;
 
@@ -67,7 +178,7 @@ function Card({ title, description, children }: { title: string; description?: s
   return <SettingsSection title={title} description={description}><SettingsCard><div className="space-y-4 p-4">{children}</div></SettingsCard></SettingsSection>;
 }
 
-interface RiskAction { title: string; body: ReactNode; ack: string; confirm: string; patch: Partial<OdooAccessPatch> }
+interface RiskAction { title: string; body: ReactNode; ack: string; confirm: string; patch: Partial<OdooAccessPatchV2> }
 
 export function OdooAccessCards({ access }: { access: AccessController }) {
   const t = useText();
@@ -83,7 +194,16 @@ export function OdooAccessCards({ access }: { access: AccessController }) {
   const config = data?.config;
   const disabled = access.disabled;
   const mode = config?.permission_mode === 'follow_odoo_account' && config.permission_mode_ack ? 'follow_odoo_account' : 'engine';
-  useEffect(() => { if (access.conflict) setRisk(null); }, [access.conflict]);
+
+  // Close any open risk dialog on conflict, logout, account switch, or permission revocation.
+  useEffect(() => {
+    if (access.conflict) setRisk(null);
+  }, [access.conflict]);
+  useEffect(() => {
+    setRisk(null);
+    setPicker(false);
+  }, [access.revokedNonce]);
+
   const ask = (next: RiskAction) => { access.clearError(); setRisk(next); };
   const label = (row: ReturnType<typeof refuseRows>[number]) => {
     if (row.group) return t(`group.${row.group}`);
@@ -98,6 +218,23 @@ export function OdooAccessCards({ access }: { access: AccessController }) {
     <div><h4 className="font-medium text-foreground">{t('retained')}</h4><ul className="list-disc space-y-1 pl-5"><li>{t('keepRefusals')}</li><li>{t('keepAccount')}</li><li>{t('keepApproval')}</li></ul></div>
     <div><h4 className="font-medium text-foreground">{t('affected')}</h4>{data?.follow_mode_impact ? <><p>{t('avatars', { count: data.follow_mode_impact.avatars_with_personal_credentials })}</p><p>{t('requesters', { count: data.follow_mode_impact.agents_acting_as_requester })}</p></> : <p>{t('unknownImpact')}</p>}</div>
   </div>;
+
+  const handleModuleMatrixChange = (next: OdooModulePermissions) => {
+    const prev = config?.module_permissions ?? null;
+    if (isModulePermissionsWidening(prev, next)) {
+      const accountingWiden = isAccountingWriteWidening(prev, next);
+      ask({
+        title: intl.formatMessage({ id: accountingWiden ? 'odooMatrix.widenAccountingTitle' : 'odooMatrix.widenTitle' }),
+        body: intl.formatMessage({ id: accountingWiden ? 'odooMatrix.widenAccountingBody' : 'odooMatrix.widenBody' }),
+        ack: intl.formatMessage({ id: 'odooMatrix.widenAck' }),
+        confirm: intl.formatMessage({ id: 'common.save' }),
+        patch: { module_permissions: next, acknowledge_risk: true },
+      });
+    } else {
+      void access.save({ module_permissions: next, acknowledge_risk: false });
+    }
+  };
+
   return <>
     <fieldset disabled={disabled} className="min-w-0 space-y-6">
       <Card title={t('mode')} description={t('modeDescription')}>
@@ -110,6 +247,40 @@ export function OdooAccessCards({ access }: { access: AccessController }) {
         </label>)}</div>
         {mode === 'follow_odoo_account' && config?.permission_mode_ack && <p className="text-xs text-muted-foreground">{t('lastAck', { name: nameOf(config.permission_mode_ack.by), time: formatDateTime(config.permission_mode_ack.at, { locale: intl.locale }) })}</p>}
       </Card>
+
+      {/* Six-module CRUD matrix */}
+      <Card
+        title={intl.formatMessage({ id: 'odooMatrix.title' })}
+        description={intl.formatMessage({ id: 'odooMatrix.description' })}
+      >
+        <OdooModulePermissionsMatrix
+          value={config?.module_permissions ?? null}
+          alwaysRefuse={config?.always_refuse ?? []}
+          disabled={disabled}
+          onEnableMatrix={(initial) => void access.save({ module_permissions: initial, acknowledge_risk: false })}
+          onChange={handleModuleMatrixChange}
+        />
+      </Card>
+
+      {/* Company-level single-table read-only list */}
+      <Card
+        title={intl.formatMessage({ id: 'odooReadOnly.title' })}
+        description={intl.formatMessage({ id: 'odooReadOnly.description' })}
+      >
+        <OdooReadOnlyModelsPicker
+          value={config?.read_only_models ?? []}
+          disabled={disabled}
+          onAdd={(_model, nextList) => void access.save({ read_only_models: nextList, acknowledge_risk: false })}
+          onRemove={(model, nextList) => ask({
+            title: intl.formatMessage({ id: 'odooReadOnly.removeTitle' }, { model }),
+            body: intl.formatMessage({ id: 'odooReadOnly.removeBody' }, { model }),
+            ack: intl.formatMessage({ id: 'odooReadOnly.removeAck' }),
+            confirm: intl.formatMessage({ id: 'odooAccess.remove' }),
+            patch: { read_only_models: nextList, acknowledge_risk: true },
+          })}
+        />
+      </Card>
+
       <Card title={t('refuse')} description={t('refuseDescription')}>
         <ul className="divide-y divide-border rounded-lg border border-border">{refuseRows(config?.always_refuse ?? []).map(row => <li key={row.key} className="flex items-center justify-between gap-3 p-3 text-sm">
           <span>{label(row)}</span><Button size="sm" variant="outline" onClick={() => ask({ title: t('removeTitle', { label: label(row) }), body: <div className="space-y-2"><p>{data?.risk_text.always_refuse}</p>{row.group && <p>{t(`groupRisk.${row.group}`)}</p>}</div>, ack: t('removeAck'), confirm: t('remove'), patch: { always_refuse: config!.always_refuse.filter(rule => !row.rules.includes(rule)), acknowledge_risk: true } })}>{t('remove')}</Button>

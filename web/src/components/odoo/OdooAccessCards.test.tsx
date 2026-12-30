@@ -3,8 +3,10 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { renderWithProviders } from '@/test/render';
 import { mockWsClient } from '@/test/mocks';
 import { useAgentsStore } from '@/stores/agents-store';
+import { useAuthStore } from '@/stores/auth-store';
 import { OdooAccessCards, OdooAccessNotice, useOdooAccess } from './OdooAccessCards';
-import { REFUSE_GROUPS, validRefuseRule, type OdooAccess, type OdooAccessPatch } from '@/lib/odoo-access';
+import { DEFAULT_MODULE_PERMISSIONS, REFUSE_GROUPS, validOdooModelName, validRefuseRule, type OdooAccess, type OdooAccessPatchV2 } from '@/lib/odoo-access';
+import { api } from '@/lib/api';
 import type { OdooMemberCredential } from '@/lib/member-signin';
 
 const defaultRules = REFUSE_GROUPS.flatMap(group => [...group.rules]);
@@ -34,11 +36,16 @@ beforeEach(() => {
   vi.clearAllMocks();
   unreadable = false;
   enabled = false;
+  useAuthStore.setState({
+    user: { id: 'admin-1', email: 'admin@example.com', display_name: 'Pat Admin', role: 'admin', status: 'active' },
+    isAuthenticated: true,
+    authAttempt: 1,
+  } as never);
   useAgentsStore.setState({ agents: [] });
   credentials = [{ user_id: 'secret-member-id', email: 'mei@example.com', display_name: 'Mei', login: 'mei.odoo', state: 'ok', verified_at: null, last_used_at: null }];
   data = {
     readable: true, hash: 'h1',
-    config: { permission_mode: 'engine', permission_mode_ack: null, company_key_agents: ['secret-agent-id'], company_key_agents_migrated: true, always_refuse: [...defaultRules], attachment_max_mb: 10, upgrade_notice_pending: true },
+    config: { permission_mode: 'engine', permission_mode_ack: null, company_key_agents: ['secret-agent-id'], company_key_agents_migrated: true, always_refuse: [...defaultRules], attachment_max_mb: 10, upgrade_notice_pending: true, module_permissions: null, read_only_models: [] },
     defaults: { always_refuse: [...defaultRules] },
     fixed_refusals: ['Existing attachments', 'Field and access definitions', 'Generate Odoo keys', 'Generic mail', 'Internal framework methods'].map((reason, i) => ({ code: `F${i + 1}`, reason })),
     upgrade_notice_pending: true,
@@ -49,10 +56,10 @@ beforeEach(() => {
   mockWsClient.call.mockImplementation((method: string, params: unknown) => {
     if (method === 'odoo.access_get') return Promise.resolve(unreadable ? { readable: false, message: 'Server settings are malformed' } : structuredClone(data));
     if (method === 'odoo.access_set') {
-      const patch = params as OdooAccessPatch;
+      const patch = params as OdooAccessPatchV2;
       const { expected_hash: _hash, acknowledge_risk: _ack, dismiss_upgrade_notice, ...config } = patch;
       data.hash = 'h2';
-      data.config = { ...data.config, ...config };
+      data.config = { ...data.config, ...config } as typeof data.config;
       if (patch.permission_mode === 'follow_odoo_account') data.config.permission_mode_ack = { by: 'secret-admin-id', at: '2026-11-27T14:03:00Z' };
       if (dismiss_upgrade_notice) data.upgrade_notice_pending = false;
       return Promise.resolve(structuredClone(data));
@@ -164,8 +171,8 @@ describe('Odoo access cards', () => {
     await waitFor(() => expect(screen.getByLabelText('Table or method')).toHaveValue(''));
     fireEvent.change(screen.getByLabelText('Add a default item'), { target: { value: 'groups' } });
     await waitFor(() => expect(calls('odoo.access_set')).toHaveLength(2));
-    expect((calls('odoo.access_set')[1]?.[1] as OdooAccessPatch).always_refuse).toEqual(expect.arrayContaining(['create:res.groups', 'write:res.groups']));
-    expect((calls('odoo.access_set')[1]?.[1] as OdooAccessPatch).acknowledge_risk).toBe(false);
+    expect((calls('odoo.access_set')[1]?.[1] as OdooAccessPatchV2).always_refuse).toEqual(expect.arrayContaining(['create:res.groups', 'write:res.groups']));
+    expect((calls('odoo.access_set')[1]?.[1] as OdooAccessPatchV2).acknowledge_risk).toBe(false);
   });
 
   it('adds a company AI employee with acknowledgement and removes directly', async () => {
@@ -265,4 +272,152 @@ describe('refusal grammar matches the server parser', () => {
   it.each(['execute_import', 'Method_01', '_'])('accepts method %s', target => expect(validRefuseRule('method', target)).toBe(true));
   it.each(['', '*', 'action.run', 'method:name', 'run\n'])('rejects method %s', target => expect(validRefuseRule('method', target)).toBe(false));
   it('rejects unknown verbs', () => expect(validRefuseRule('read', '*')).toBe(false));
+  it.each(['account.move', 'account.move.line', 'res.partner', 'x_custom_01'])('accepts Odoo model %s', model => expect(validOdooModelName(model)).toBe(true));
+  it.each(['', ' account.move', 'Account.Move', 'account..move', '.account', 'account.', 'account.move;DROP', 'account.*', 'account-move'])('rejects Odoo model %s', model => expect(validOdooModelName(model)).toBe(false));
+});
+
+describe('6-module CRUD matrix, read-only models, and Admin RBAC beforeSend guard', () => {
+  it('shows legacy mode when module_permissions is null and enables matrix with safe defaults', async () => {
+    renderWithProviders(<Harness />);
+    await loaded();
+    expect(screen.getByTestId('odoo-module-matrix-legacy')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Enable 6-module matrix' }));
+    await waitFor(() => expect(calls('odoo.access_set')).toHaveLength(1));
+    expect(calls('odoo.access_set')[0]?.[1]).toEqual({
+      expected_hash: 'h1',
+      module_permissions: DEFAULT_MODULE_PERMISSIONS,
+      acknowledge_risk: false,
+      dismiss_upgrade_notice: false,
+    });
+    expect(await screen.findByTestId('odoo-module-matrix')).toBeInTheDocument();
+  });
+
+  it('requires risk confirmation when opening Accounting create/write/unlink and saves directly when tightening', async () => {
+    data.config.module_permissions = structuredClone(DEFAULT_MODULE_PERMISSIONS);
+    renderWithProviders(<Harness />);
+    await loaded();
+    const acctWrite = screen.getByRole('checkbox', { name: 'Accounting - Write' });
+    expect(acctWrite).not.toBeChecked();
+    fireEvent.click(acctWrite);
+    expect(calls('odoo.access_set')).toHaveLength(0);
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText('Confirm granting Accounting write permissions?')).toBeInTheDocument();
+    await confirmRisk('Save');
+    await waitFor(() => expect(calls('odoo.access_set')).toHaveLength(1));
+    expect(calls('odoo.access_set')[0]?.[1]).toMatchObject({
+      expected_hash: 'h1',
+      acknowledge_risk: true,
+      module_permissions: expect.objectContaining({
+        accounting: { read: true, create: false, write: true, unlink: false },
+      }),
+    });
+
+    // Tightening saves immediately without confirmation dialog.
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Accounting - Write' }));
+    await waitFor(() => expect(calls('odoo.access_set')).toHaveLength(2));
+    expect(calls('odoo.access_set')[1]?.[1]).toMatchObject({
+      expected_hash: 'h2',
+      acknowledge_risk: false,
+      module_permissions: expect.objectContaining({
+        accounting: { read: true, create: false, write: false, unlink: false },
+      }),
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('warns when module unlink is enabled while always_refuse still blocks unlink:*', async () => {
+    data.config.module_permissions = {
+      ...structuredClone(DEFAULT_MODULE_PERMISSIONS),
+      sales: { read: true, create: true, write: true, unlink: true },
+    };
+    renderWithProviders(<Harness />);
+    await loaded();
+    expect(screen.getByText(/company Always Refuse list still blocks delete actions/)).toBeInTheDocument();
+  });
+
+  it('validates custom read-only models, adds directly, and confirms before removal', async () => {
+    renderWithProviders(<Harness />);
+    await loaded();
+    expect(screen.getByText(/Single-table read-only takes precedence over module write permissions/)).toBeInTheDocument();
+
+    // Quick-add preset saves directly without risk confirmation.
+    fireEvent.click(screen.getByRole('button', { name: 'account.move' }));
+    await waitFor(() => expect(calls('odoo.access_set')).toHaveLength(1));
+    expect(calls('odoo.access_set')[0]?.[1]).toMatchObject({
+      expected_hash: 'h1',
+      read_only_models: ['account.move'],
+      acknowledge_risk: false,
+    });
+
+    // Invalid custom model is rejected client-side.
+    const input = screen.getByLabelText('Custom Odoo model name');
+    fireEvent.change(input, { target: { value: 'Account.Move;DROP' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add table' }));
+    expect(screen.getByRole('alert')).toHaveTextContent(/valid Odoo model name/);
+    expect(calls('odoo.access_set')).toHaveLength(1);
+
+    // Valid custom model adds directly.
+    fireEvent.change(input, { target: { value: 'account.journal' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add table' }));
+    await waitFor(() => expect(calls('odoo.access_set')).toHaveLength(2));
+    expect(calls('odoo.access_set')[1]?.[1]).toMatchObject({
+      read_only_models: ['account.move', 'account.journal'],
+      acknowledge_risk: false,
+    });
+
+    // Removing a read-only model requires risk confirmation.
+    fireEvent.click(screen.getByRole('button', { name: 'Remove account.move from read-only list' }));
+    expect(calls('odoo.access_set')).toHaveLength(2);
+    await confirmRisk('Remove');
+    await waitFor(() => expect(calls('odoo.access_set')).toHaveLength(3));
+    expect(calls('odoo.access_set')[2]?.[1]).toMatchObject({
+      read_only_models: ['account.journal'],
+      acknowledge_risk: true,
+    });
+  });
+
+  it('blocks odoo.access_set in beforeSend when auth store is no longer admin', () => {
+    useAuthStore.setState({
+      user: { id: 'emp-1', email: 'emp@example.com', display_name: 'Emp', role: 'employee', status: 'active' },
+      isAuthenticated: true,
+    } as never);
+    expect(() =>
+      api.odooAccess.set({ expected_hash: 'h1', acknowledge_risk: false, dismiss_upgrade_notice: true }),
+    ).toThrow();
+    expect(calls('odoo.access_set')).toHaveLength(0);
+  });
+
+  it('clears cache and closes risk dialog when admin is demoted or receives same-session permission denied', async () => {
+    data.config.module_permissions = structuredClone(DEFAULT_MODULE_PERMISSIONS);
+    renderWithProviders(<Harness />);
+    await loaded();
+
+    // Open a risk confirmation dialog.
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Accounting - Write' }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    // Simulate same-session permission denied from server on submit.
+    mockWsClient.call.mockRejectedValueOnce({ code: 'forbidden', message: 'Admin privileges required' });
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('checkbox'));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+
+    // Dialog closes and cached config is cleared even within the same login session.
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.queryByText('Alex AI')).not.toBeInTheDocument();
+  });
+
+  it('clears cache and closes risk dialog immediately on logout or account switch', async () => {
+    data.config.module_permissions = structuredClone(DEFAULT_MODULE_PERMISSIONS);
+    renderWithProviders(<Harness />);
+    await loaded();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Accounting - Write' }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    // Demote / logout in auth store.
+    useAuthStore.setState({ user: null, isAuthenticated: false } as never);
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.queryByText('Alex AI')).not.toBeInTheDocument();
+  });
 });
