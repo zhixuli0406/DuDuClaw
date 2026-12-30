@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { screen } from '@testing-library/react';
 import { renderWithProviders } from '@/test/render';
+import { createIntl } from 'react-intl';
 import { ApprovalDetailPanel } from './ApprovalDetailPanel';
-import { computeLinesTotals, parseOdooAccountingDisplay } from './OdooAccountingApprovalCard';
+import { computeLinesTotals, localizeOdooActionLabel, parseOdooAccountingDisplay } from './OdooAccountingApprovalCard';
 import type { ApprovalItem } from '@/lib/api';
 import en from '@/i18n/en.json';
 import zhTW from '@/i18n/zh-TW.json';
@@ -136,5 +137,32 @@ describe('OdooAccountingApprovalCard & ApprovalDetailPanel integration', () => {
       expect(extractPlaceholders(zhMap[key]), `ICU mismatch in zh-TW for ${key}`).toEqual(enPh);
       expect(extractPlaceholders(jaMap[key]), `ICU mismatch in ja-JP for ${key}`).toEqual(enPh);
     }
+  });
+
+  it('localizes standard backend action_label values across en, zh-TW, and ja-JP and preserves unknown labels (P2-4)', () => {
+    const intlEn = createIntl({ locale: 'en', messages: en });
+    const intlZh = createIntl({ locale: 'zh-TW', messages: zhTW });
+    const intlJa = createIntl({ locale: 'ja-JP', messages: jaJP });
+
+    const cases: Array<[string, string]> = [
+      ['Post', 'approval.odooAccounting.action.post'],
+      ['post', 'approval.odooAccounting.action.post'],
+      ['Reset or cancel', 'approval.odooAccounting.action.unpost'],
+      ['unpost', 'approval.odooAccounting.action.unpost'],
+      ['Confirm', 'approval.odooAccounting.action.confirm'],
+      ['confirm', 'approval.odooAccounting.action.confirm'],
+      ['Register payment', 'approval.odooAccounting.action.register_payment'],
+      ['Reconcile', 'approval.odooAccounting.action.reconcile'],
+      ['Unreconcile', 'approval.odooAccounting.action.unreconcile'],
+    ];
+
+    for (const [raw, key] of cases) {
+      expect(localizeOdooActionLabel(raw, intlEn)).toBe((en as Record<string, string>)[key]);
+      expect(localizeOdooActionLabel(raw, intlZh)).toBe((zhTW as Record<string, string>)[key]);
+      expect(localizeOdooActionLabel(raw, intlJa)).toBe((jaJP as Record<string, string>)[key]);
+    }
+
+    // Unknown custom strings fall back verbatim safely.
+    expect(localizeOdooActionLabel('Custom ERP Step', intlZh)).toBe('Custom ERP Step');
   });
 });

@@ -14680,5 +14680,12 @@
   "approval.odooAccounting.colLabel": "Description",
   "approval.odooAccounting.colDebit": "Debit",
   "approval.odooAccounting.colCredit": "Credit",
-  "approval.odooAccounting.totalsRow": "Total"
+  "approval.odooAccounting.totalsRow": "Total",
+  "approval.odooAccounting.action.post": "Post",
+  "approval.odooAccounting.action.unpost": "Reset or Cancel",
+  "approval.odooAccounting.action.cancel": "Cancel",
+  "approval.odooAccounting.action.confirm": "Confirm",
+  "approval.odooAccounting.action.register_payment": "Register Payment",
+  "approval.odooAccounting.action.reconcile": "Reconcile",
+  "approval.odooAccounting.action.unreconcile": "Unreconcile"
 }

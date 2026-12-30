@@ -248,4 +248,70 @@ describe('OdooAgentHighRiskSection', () => {
     ).toThrow();
     expect(mockWsClient.call).not.toHaveBeenCalled();
   });
+
+  it('requires risk confirmation when raising or clearing cap even when all actions are require_approval (P0-4 alignment)', async () => {
+    const cfg = makeAgentConfig({
+      high_risk_actions: {
+        post: 'require_approval',
+        unpost: 'require_approval',
+        confirm: 'require_approval',
+        auto_approve_max_amount: 100,
+      },
+    });
+    renderWithProviders(<Harness initial={cfg} />);
+
+    const capInput = screen.getByLabelText('Auto-approve maximum amount (base currency)');
+    expect(capInput).toHaveValue('100');
+
+    // Raising cap from 100 to 200 requires confirmation even with no allow_auto action.
+    fireEvent.change(capInput, { target: { value: '200' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(mockWsClient.call).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toHaveTextContent('Increase or remove auto-approve amount cap?');
+    await confirmRisk('Save');
+
+    await waitFor(() =>
+      expect(mockWsClient.call).toHaveBeenCalledWith(
+        'odoo.agent_access_set',
+        expect.objectContaining({
+          acknowledge_risk: true,
+          high_risk_actions: expect.objectContaining({ auto_approve_max_amount: 200 }),
+        }),
+      ),
+    );
+
+    // Clearing cap to blank (unlimited) also requires confirmation.
+    fireEvent.change(screen.getByLabelText('Auto-approve maximum amount (base currency)'), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(screen.getByRole('dialog')).toHaveTextContent('Increase or remove auto-approve amount cap?');
+    await confirmRisk('Save');
+
+    await waitFor(() =>
+      expect(mockWsClient.call).toHaveBeenCalledWith(
+        'odoo.agent_access_set',
+        expect.objectContaining({
+          acknowledge_risk: true,
+          high_risk_actions: expect.objectContaining({ auto_approve_max_amount: null }),
+        }),
+      ),
+    );
+  });
+
+  it('invokes onPermissionRevoked and closes dialog on backend localized admin refusal (P2-2 alignment)', async () => {
+    const onRevoked = vi.fn();
+    renderWithProviders(<Harness initial={makeAgentConfig()} onRevoked={onRevoked} />);
+
+    fireEvent.change(screen.getByLabelText('Post entries'), { target: { value: 'allow_auto' } });
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    const localizedRefusal = '\u8acb\u4ee5\u7ba1\u7406\u54e1\u5e33\u865f\u767b\u5165\u700f\u89bd\u5668\u5f8c\u7ba1\u7406 Odoo \u6b0a\u9650\u3002';
+    mockWsClient.call.mockRejectedValueOnce({ code: '', message: localizedRefusal });
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('checkbox'));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onRevoked).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId('revoked-cleared')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
 });

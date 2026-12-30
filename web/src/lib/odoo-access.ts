@@ -227,16 +227,21 @@ export function intersectModulePermissions(
   return out;
 }
 
-/** Returns true if any create, write, or unlink permission is being granted compared to previous state. */
+/**
+ * Returns true if any CRUD permission (read, create, write, or unlink) is being
+ * granted compared to the previous state. When prev is null, compares against
+ * DEFAULT_MODULE_PERMISSIONS to match backend OdooModulePermissions::default_matrix().
+ */
 export function isModulePermissionsWidening(
   prev: OdooModulePermissions | null | undefined,
   next: OdooModulePermissions,
 ): boolean {
+  const baseline = prev ? normalizeModulePermissions(prev) : DEFAULT_MODULE_PERMISSIONS;
   for (const mod of ODOO_MODULE_KEYS) {
-    const before = prev?.[mod];
+    const before = baseline[mod];
     const after = next[mod];
-    for (const verb of ['create', 'write', 'unlink'] as const) {
-      if (after[verb] && !(before?.[verb] === true)) {
+    for (const verb of ODOO_CRUD_ACTIONS) {
+      if (after[verb] && !before[verb]) {
         return true;
       }
     }
@@ -294,7 +299,7 @@ export function validateAutoApproveMaxAmount(raw: string): { valid: boolean; val
 
 /**
  * Returns true if any high-risk action policy is loosened (e.g. to allow_auto or from deny to require_approval),
- * or if auto_approve_max_amount is raised or removed while at least one action is allow_auto.
+ * or if auto_approve_max_amount is raised or removed (null/0 treated as unlimited), matching backend OdooHighRiskActions::widens.
  */
 export function isHighRiskActionWidening(
   prev: OdooHighRiskActions,
@@ -305,15 +310,12 @@ export function isHighRiskActionWidening(
       return true;
     }
   }
-  const hasAuto = ODOO_HIGH_RISK_ACTION_KEYS.some((key) => next[key] === 'allow_auto');
-  if (hasAuto) {
-    const prevCap = prev.auto_approve_max_amount ?? null;
-    const nextCap = next.auto_approve_max_amount ?? null;
-    const prevHasLimit = prevCap !== null && prevCap > 0;
-    const nextHasLimit = nextCap !== null && nextCap > 0;
-    if (prevHasLimit && !nextHasLimit) return true;
-    if (prevHasLimit && nextHasLimit && nextCap > prevCap) return true;
-  }
+  const prevCap = prev.auto_approve_max_amount ?? null;
+  const nextCap = next.auto_approve_max_amount ?? null;
+  const prevHasLimit = prevCap !== null && prevCap > 0;
+  const nextHasLimit = nextCap !== null && nextCap > 0;
+  if (prevHasLimit && !nextHasLimit) return true;
+  if (prevHasLimit && nextHasLimit && nextCap > prevCap) return true;
   return false;
 }
 

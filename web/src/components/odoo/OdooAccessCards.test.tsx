@@ -420,4 +420,42 @@ describe('6-module CRUD matrix, read-only models, and Admin RBAC beforeSend guar
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(screen.queryByText('Alex AI')).not.toBeInTheDocument();
   });
+
+  it('requires risk confirmation when enabling hr.read (P0-4 alignment)', async () => {
+    data.config.module_permissions = structuredClone(DEFAULT_MODULE_PERMISSIONS);
+    renderWithProviders(<Harness />);
+    await loaded();
+    const hrRead = screen.getByRole('checkbox', { name: 'HR - Read' });
+    expect(hrRead).not.toBeChecked();
+    fireEvent.click(hrRead);
+    expect(calls('odoo.access_set')).toHaveLength(0);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    await confirmRisk('Save');
+    await waitFor(() => expect(calls('odoo.access_set')).toHaveLength(1));
+    expect(calls('odoo.access_set')[0]?.[1]).toMatchObject({
+      expected_hash: 'h1',
+      acknowledge_risk: true,
+      module_permissions: expect.objectContaining({
+        hr: { read: true, create: false, write: false, unlink: false },
+      }),
+    });
+  });
+
+  it('recognizes backend localized admin refusal with empty code and clears cache (P2-2 alignment)', async () => {
+    data.config.module_permissions = structuredClone(DEFAULT_MODULE_PERMISSIONS);
+    renderWithProviders(<Harness />);
+    await loaded();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Accounting - Write' }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    const localizedRefusal = '\u8acb\u4ee5\u7ba1\u7406\u54e1\u5e33\u865f\u767b\u5165\u700f\u89bd\u5668\u5f8c\u7ba1\u7406 Odoo \u6b0a\u9650\u3002';
+    mockWsClient.call.mockRejectedValueOnce({ code: '', message: localizedRefusal });
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('checkbox'));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.queryByText('Alex AI')).not.toBeInTheDocument();
+  });
 });

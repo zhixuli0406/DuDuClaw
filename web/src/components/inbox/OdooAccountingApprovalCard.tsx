@@ -1,4 +1,4 @@
-import { useIntl } from 'react-intl';
+import { useIntl, type IntlShape } from 'react-intl';
 import { AlertTriangle, CheckCircle2, FileSpreadsheet } from 'lucide-react';
 import { Badge } from '@/components/mds';
 import type {
@@ -135,6 +135,26 @@ export function computeLinesTotals(lines: readonly OdooAccountingApprovalLinePre
   };
 }
 
+const STANDARD_ACTION_LABEL_KEYS: Readonly<Record<string, string>> = {
+  post: 'approval.odooAccounting.action.post',
+  unpost: 'approval.odooAccounting.action.unpost',
+  'reset or cancel': 'approval.odooAccounting.action.unpost',
+  reset_or_cancel: 'approval.odooAccounting.action.unpost',
+  cancel: 'approval.odooAccounting.action.cancel',
+  confirm: 'approval.odooAccounting.action.confirm',
+  'register payment': 'approval.odooAccounting.action.register_payment',
+  register_payment: 'approval.odooAccounting.action.register_payment',
+  reconcile: 'approval.odooAccounting.action.reconcile',
+  unreconcile: 'approval.odooAccounting.action.unreconcile',
+};
+
+/** Maps standard backend action codes/labels to localized copy; unknown custom labels pass through unchanged. */
+export function localizeOdooActionLabel(raw: string, intl: IntlShape): string {
+  const normalized = raw.trim().toLowerCase();
+  const key = STANDARD_ACTION_LABEL_KEYS[normalized];
+  return key ? intl.formatMessage({ id: key }) : raw;
+}
+
 /**
  * Structured Odoo accounting preview card for Inbox approvals.
  * Displays document numbers, partner, currency & total amount, write-off details,
@@ -167,7 +187,7 @@ export function OdooAccountingApprovalCard({
           </div>
           {display.action_label && (
             <Badge variant="secondary" data-testid="odoo-accounting-action-label">
-              {display.action_label}
+              {localizeOdooActionLabel(display.action_label, intl)}
             </Badge>
           )}
         </div>

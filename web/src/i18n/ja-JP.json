@@ -14680,5 +14680,12 @@
   "approval.odooAccounting.colLabel": "摘要",
   "approval.odooAccounting.colDebit": "借方",
   "approval.odooAccounting.colCredit": "貸方",
-  "approval.odooAccounting.totalsRow": "合計"
+  "approval.odooAccounting.totalsRow": "合計",
+  "approval.odooAccounting.action.post": "記帳",
+  "approval.odooAccounting.action.unpost": "記帳取消／無効化",
+  "approval.odooAccounting.action.cancel": "無効化",
+  "approval.odooAccounting.action.confirm": "確定",
+  "approval.odooAccounting.action.register_payment": "入出金登録",
+  "approval.odooAccounting.action.reconcile": "銀行消込",
+  "approval.odooAccounting.action.unreconcile": "消込解除"
 }
