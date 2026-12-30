@@ -3,6 +3,12 @@ use std::path::Path;
 use serde_json::Value;
 use duduclaw_odoo::{AgentOdooConfig, OdooConfig, OdooConnector, rpc::{Protocol, json2}};
 use duduclaw_odoo::access_policy::{self as policy, *};
+use duduclaw_odoo::module_policy::{self, HighRiskActionKind, HighRiskActionPolicy};
+
+pub(crate) fn high_risk_action(tool: &str, args: &Value) -> Option<HighRiskActionKind> {
+    let (_, model, method) = operation(tool, Some(args))?;
+    HighRiskActionKind::classify(model?, method?)
+}
 use super::odoo_identity_client::{IdentityKind as DecisionKind, IdentityPermission, OdooIdentity};
 
 const UNREADABLE: &str = "Odoo 權限設定讀不到或格式有誤，請管理員檢查設定後再試。";
@@ -168,8 +174,7 @@ impl ToolPolicy {
         let Some((class, model, method)) = operation(tool, params) else { return false };
         if class != ToolClass::Read && effective_mode(policy::IdentityKind::Personal,
             &self.access, PermissionOverride::Inherit) != EffectiveMode::Follow { return false; }
-        let candidates: Vec<String> = model.map(|m| vec![m.to_owned()]).unwrap_or_else(||
-            (0..=self.access.always_refuse.len()).map(|n| format!("policy_model_{n}")).collect());
+        let candidates = model.map_or_else(|| self.module_candidates(), |m| vec![m.to_owned()]);
         let Some(method) = method else { return false };
         if !transport_allows(protocol, tool, method) { return false; }
         candidates.iter().any(|model| self.common_tool(tool, model, method).is_ok()
@@ -288,6 +293,7 @@ impl ToolPolicy {
     }
 
     fn common_operation(&self, tool: ToolKind, verb: Verb, model: &str, method: &str) -> Result<(), String> {
+        if !valid_policy_model(model) { return Err(DENIED.into()); }
         let op = OdooOp { tool, model, method, verb };
         if let Some(refusal) = fixed_refusal(&op) { return Err(fixed_refusal_message(refusal)); }
         if self.access.always_refuses(&op) {
@@ -296,8 +302,18 @@ impl ToolPolicy {
                 Verb::Unlink => "刪除資料", _ => "執行操作",
             })));
         }
-        self.global.feature_allows_model(model).map_err(|module| format!(
+        if let Err(error) = self.global.feature_allows_model(model).map_err(|module| format!(
             "公司目前沒有開啟這項 Odoo 功能模組（{module}）；Odoo feature_gate: module '{module}' is switched off。"))
+        {
+            return Err(error);
+        }
+        if !self.access.module_allows(&self.agent, &op)
+            || HighRiskActionKind::classify(model, method).is_some_and(|action|
+                self.agent.high_risk_actions.decision(action, None) == HighRiskActionPolicy::Deny)
+        {
+            return Err(DENIED.into());
+        }
+        Ok(())
     }
 
     fn engine_model(&self, tool: &str, model: &str, method: &str) -> bool {
@@ -349,15 +365,23 @@ impl ToolPolicy {
         agent_only.listed_for(tool, params, Some(Protocol::JsonRpc))
     }
 
+    fn module_candidates(&self) -> Vec<String> {
+        let count = self.access.always_refuse.len() + self.access.read_only_models.len()
+            + self.agent.read_only_models.len();
+        let mut candidates: Vec<_> = (0..=count).map(|n| format!("policy_model_{n}")).collect();
+        for family in module_policy::MODEL_FAMILIES {
+            candidates.extend((0..=count).map(|n| format!("{family}.policy_model_{n}")));
+        }
+        candidates
+    }
+
     pub(super) fn listed_for(&self, tool: &str, params: Option<&Value>, protocol: Option<Protocol>) -> bool {
         let Some((class, model, method)) = operation(tool, params) else { return false };
         // Quantify over actual candidates so feature/block gates and the pure
         // predicate cannot authorize two different models independently.
         let mut candidates = self.agent.allowed_models.clone();
         candidates.extend(self.agent.allowed_actions.iter().filter_map(|s| s.split_once(':').map(|(_,m)| m.to_owned())));
-        for n in 0..=self.access.always_refuse.len() {
-            candidates.push(format!("policy_model_{n}"));
-        }
+        candidates.extend(self.module_candidates());
         if let Some(model) = model { candidates = vec![model.to_owned()]; }
         let mut methods: Vec<String> = ["read", "search", "search_read", "search_count", "fields_get", "name_get",
             "name_search", "default_get", "read_group", "create", "copy", "write", "update", "unlink"]

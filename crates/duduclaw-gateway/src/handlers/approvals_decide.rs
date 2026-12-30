@@ -193,6 +193,12 @@ impl MethodHandler {
         // account (bound requests are decided by their bound person only).
         if let Some(rec) = record.as_ref().filter(|r| r.binding.is_none()) {
             let me = duduclaw_core::HumanPrincipal::user(&ctx.user_id).map(|p| p.to_string());
+            if approve && me.is_some() && rec.on_behalf_of == me
+                && crate::approval::owner_confirm::category(&self.home_dir, rec)
+                    == Some(crate::approval::owner_confirm::Category::OdooAccounting)
+            {
+                return WsFrame::error_response("", crate::on_behalf_of::self_approval::REFUSAL);
+            }
             if crate::on_behalf_of::self_approval::refuses(
                 &self.home_dir,
                 rec.on_behalf_of.as_deref(),

@@ -587,7 +587,7 @@ struct OdooAccessGuard<'a> {
     recheck: Box<dyn FnOnce() -> Result<(), String> + Send + 'a>,
 }
 
-/// Dedicated per-employee Odoo adapter. Only these two keys may differ, and
+/// Dedicated per-employee Odoo adapter. Only Odoo permission keys may differ, and
 /// the caller must recheck its live Admin session and audit in the callback.
 pub(crate) async fn commit_odoo_agent_access(
     registry: &Arc<RwLock<AgentRegistry>>,
@@ -618,14 +618,15 @@ pub(crate) fn require_only_odoo_agent_access_edit(before: &str, after: &str) -> 
         }
         if let Some(odoo) = doc.get_mut("odoo") {
             let table = odoo.as_table_like_mut().ok_or("Invalid agent Odoo table")?;
-            table.remove("act_as_requester");
-            table.remove("permission_override");
+            for key in ["act_as_requester", "permission_override", "module_permissions", "read_only_models", "high_risk_actions"] {
+                table.remove(key);
+            }
             if table.is_empty() { doc.remove("odoo"); }
         }
         Ok(doc.to_string())
     }
     if retained(before)? != retained(after)? {
-        return Err("Only odoo.act_as_requester and odoo.permission_override may change".into());
+        return Err("Only Odoo agent permission settings may change".into());
     }
     Ok(())
 }

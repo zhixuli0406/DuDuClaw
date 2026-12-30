@@ -1,7 +1,62 @@
 //! Owner-facing data only; callers must establish live owner eligibility first.
 use std::path::Path;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use crate::approval::{ApprovalRecord, decision_digest_at, owner_confirm};
+
+#[derive(Deserialize, Serialize)]
+struct OdooApprovalField {
+    label: String,
+    value: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OdooApprovalLine {
+    account: String,
+    label: String,
+    debit: String,
+    credit: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OdooAccountingApprovalDisplay {
+    model: String,
+    action_label: String,
+    records: Vec<String>,
+    partner: Option<String>,
+    currency: Option<String>,
+    total_amount: Option<String>,
+    writeoff_account: Option<String>,
+    writeoff_amount: Option<String>,
+    lines_preview: Option<Vec<OdooApprovalLine>>,
+    fields: Vec<OdooApprovalField>,
+}
+
+fn accounting_display(content: &Value, safe: impl Fn(&Value) -> String) -> Option<Value> {
+    let mut card: OdooAccountingApprovalDisplay = serde_json::from_value(content.clone()).ok()?;
+    let clean = |text: &mut String| *text = safe(&json!(text));
+    clean(&mut card.model);
+    clean(&mut card.action_label);
+    card.records.truncate(50);
+    for record in &mut card.records { clean(record); }
+    for value in [&mut card.partner, &mut card.currency, &mut card.total_amount,
+        &mut card.writeoff_account, &mut card.writeoff_amount].into_iter().flatten() {
+        clean(value);
+    }
+    if let Some(lines) = &mut card.lines_preview {
+        lines.truncate(50);
+        for line in lines {
+            for value in [&mut line.account, &mut line.label, &mut line.debit, &mut line.credit] {
+                clean(value);
+            }
+        }
+    }
+    card.fields.truncate(100);
+    for field in &mut card.fields { clean(&mut field.label); clean(&mut field.value); }
+    let mut display = serde_json::to_value(card).ok()?;
+    display.as_object_mut()?.retain(|_, value| !value.is_null());
+    Some(display)
+}
 
 /// Explicit, sanitized projection only. Never serialize execution bindings,
 /// channel identities, source receipts, grants, or the unrestricted payload.
@@ -10,12 +65,14 @@ pub(crate) fn project(home: &Path, rec: &ApprovalRecord) -> Value {
     let safe = |value: &Value| card_field(&crate::approval::masked_approval_value(value));
     let args = &rec.payload["arguments"];
     let mut display = json!({});
-    let is_odoo = matches!(rec.payload["name"].as_str(), Some(
+    let category = owner_confirm::category(home, rec);
+    let accounting = category == Some(owner_confirm::Category::OdooAccounting);
+    let is_odoo = accounting || matches!(rec.payload["name"].as_str(), Some(
         "odoo_create" | "odoo_write" | "odoo_execute" | "odoo_message_send"
         | "odoo_note_post" | "odoo_activity_create" | "odoo_attachment_add"
         | "odoo_crm_create_lead" | "odoo_crm_update_stage" | "odoo_sale_create_quotation"
         | "odoo_sale_confirm"));
-    match owner_confirm::category(home, rec) {
+    match category {
         Some(owner_confirm::Category::MailExternal | owner_confirm::Category::MailInternal) => {
             for key in ["account", "from", "to", "cc", "bcc", "subject"] {
                 if let Some(value) = args.get(key) { display[key] = json!(safe(value)); }
@@ -42,11 +99,13 @@ pub(crate) fn project(home: &Path, rec: &ApprovalRecord) -> Value {
                 for (key, value) in fields { display[key] = json!(safe(value)); }
             }
         }
-        Some(owner_confirm::Category::OdooMessage) => (),
+        Some(owner_confirm::Category::OdooMessage | owner_confirm::Category::OdooAccounting) => (),
         Some(owner_confirm::Category::ExternalApi | owner_confirm::Category::Delete
             | owner_confirm::Category::Purchase) | None => (),
     }
-    if is_odoo {
+    if accounting && let Some(card) = accounting_display(&rec.payload["odoo_display"], safe) {
+        display = card;
+    } else if is_odoo {
         let content = &rec.payload["odoo_display"];
         display["model"] = json!(safe(&json!(content["model"].as_str().unwrap_or("（資料表名稱無法取得）"))));
         display["records"] = json!(content["records"].as_array().into_iter().flatten().take(50)
@@ -89,6 +148,36 @@ mod tests {
             "created_at":chrono::Utc::now().to_rfc3339(), "ttl_seconds":300,
             "decided_at":null, "decided_by":null,
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn odoo_review_is_bound_to_arguments_snapshot_and_single_consumption() {
+        use crate::approval::{ApprovalBroker, ApprovalStatus, ApprovalStore, action_grant::*};
+        let broker = ApprovalBroker::new(std::sync::Arc::new(ApprovalStore::open_in_memory().unwrap()));
+        let tool = "odoo_execute";
+        let mut payload = json!({"name":tool, "arguments":{"model":"account.move","method":"action_post","ids":"[12]"},
+            "odoo_reviewed_state":"reviewed",
+            "odoo_display":{"model":"Journal entry","action_label":"Post","records":["INV/12"],
+                "currency":"TWD","total_amount":"120","fields":[],"lines_preview":[
+                    {"account":"4000","label":"Revenue","debit":"0","credit":"120"}
+                ]}});
+        let grant = ActionGrant::build("alice", tool, &payload);
+        payload[ACTION_GRANT_KEY] = grant.to_json();
+        let id = broker.request("alice", "mcp_call", "Odoo approval", payload.clone(), 60).await.unwrap();
+        broker.decide(&id, true, "dashboard:reviewer").await.unwrap();
+        let rec = broker.get(&id).await.unwrap().unwrap();
+        let home = home();
+        let card = project(home.path(), &rec);
+        assert_eq!(card["display"]["action_label"], "Post");
+        assert_eq!(card["display"]["lines_preview"][0]["credit"], "120");
+        assert!(card.get("odoo_reviewed_state").is_none());
+        payload["arguments"]["ids"] = json!("[13]");
+        let other = ActionGrant::build("alice", tool, &payload);
+        assert!(verify_and_consume_odoo_review(&broker, &id, &other, "reviewed").await.is_err());
+        assert!(verify_and_consume_odoo_review(&broker, &id, &grant, "changed").await.is_err());
+        verify_and_consume_odoo_review(&broker, &id, &grant, "reviewed").await.unwrap();
+        assert_eq!(broker.get(&id).await.unwrap().unwrap().status, ApprovalStatus::Invalidated);
+        assert!(verify_and_consume_odoo_review(&broker, &id, &grant, "reviewed").await.is_err());
     }
 
     fn home() -> tempfile::TempDir {

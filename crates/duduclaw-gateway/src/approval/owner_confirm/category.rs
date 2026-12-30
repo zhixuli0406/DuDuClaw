@@ -10,6 +10,7 @@ pub(crate) enum Category {
     ChatOnBehalf,
     DriveWrite,
     OdooMessage,
+    OdooAccounting,
     ExternalApi,
     Delete,
     Purchase,
@@ -47,6 +48,14 @@ fn internal_address(address: &str, domains: &[String]) -> bool {
 
 pub(crate) fn category_for_payload(payload: &Value, policy: &ConfirmPolicy) -> Option<Category> {
     let tool = payload.get("name")?.as_str()?;
+    if tool == "odoo_execute" {
+        let args = &payload["arguments"];
+        if let (Some(model), Some(method)) = (args["model"].as_str(), args["method"].as_str())
+            && duduclaw_odoo::module_policy::HighRiskActionKind::classify(model, method).is_some()
+        {
+            return Some(Category::OdooAccounting);
+        }
+    }
     let base = category_for_tool(tool)?;
     if base != Category::MailExternal { return Some(base); }
     let args = &payload["arguments"];
@@ -83,6 +92,8 @@ pub(super) fn category_for_tool(tool: &str) -> Option<Category> {
         "mail_send" | "gmail_send_draft" => Category::MailExternal,
         "google_chat_send" => Category::ChatOnBehalf,
         "odoo_message_send" => Category::OdooMessage,
+        "odoo_sale_confirm" | "odoo_account_move_state" | "odoo_account_payment_register"
+        | "odoo_account_reconcile" => Category::OdooAccounting,
         tool if drive_write_policy::action_for_tool(tool).is_some() => Category::DriveWrite,
         tool => match duduclaw_core::effect_of_builtin(tool)? {
             duduclaw_core::ToolEffect::Delete => Category::Delete,

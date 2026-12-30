@@ -3,14 +3,14 @@ use super::*;
 const DASHBOARD_SESSION_ID: &str = "18600000-0000-4000-8000-000000000001";
 
 struct Fixture {
-    home: tempfile::TempDir,
+    home: crate::fs_safe::GatewayTestHome,
     db: Arc<UserDb>,
     handler: MethodHandler,
     admin: UserContext,
     member: UserContext,
 }
 async fn fixture() -> Fixture {
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::fs_safe::gateway_private_test_home();
     std::fs::write(home.path().join("config.toml"), "# retained\n").unwrap();
     let dir = home.path().join("agents/a");
     std::fs::create_dir_all(&dir).unwrap();
@@ -20,8 +20,12 @@ async fn fixture() -> Fixture {
     let member = db.create_user("m@test.invalid", "Member", "password", UserRole::Employee).unwrap();
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
     handler.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"odoo-access-rpc-tests-secret-32-bytes"))).await;
-    Fixture { admin: db.live_user_context(&admin.id).unwrap().unwrap(),
-        member: db.live_user_context(&member.id).unwrap().unwrap(), home, db, handler }
+    let browser = |id: &str| {
+        let mut ctx = db.live_user_context(id).unwrap().unwrap();
+        ctx.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+        ctx
+    };
+    Fixture { admin: browser(&admin.id), member: browser(&member.id), home, db, handler }
 }
 async fn rpc_raw(f: &Fixture, ctx: &UserContext, method: &str, params: Value) -> WsFrame {
     crate::google_personal::DASHBOARD_SESSION.scope(Some((ctx.user_id.clone(), DASHBOARD_SESSION_ID.into())),
@@ -423,9 +427,7 @@ fn dedicated_odoo_commit_cannot_change_unrelated_fields() {
 const AGENT_ACCESS_INITIAL: &str = "# 員工設定\n[agent]\nname = 'access-ai'\ndisplay_name = 'Access AI'\n\n[odoo] # connection stays untouched\nurl = 'https://example.invalid'\ndb = 'demo'\napi_key_enc = 'opaque-secret' # retain bytes\nact_as_requester = false # identity\npermission_override = 'read_only' # restriction\n\n[model]\npreferred = 'keep-me'\n";
 
 async fn agent_fixture() -> Fixture {
-    let mut f = fixture().await;
-    f.admin.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
-    f.member.origin = duduclaw_auth::acl::ContextOrigin::DashboardSession;
+    let f = fixture().await;
     payload(f.handler.handle_agents_create_as(json!({"name":"access-ai"}), Some(&f.admin)).await);
     // Retain the scaffold's required fields: a successful write rescans the
     // registry, which drops configs that cannot deserialize as AgentConfig.
@@ -476,8 +478,10 @@ async fn agent_access_ack_widens_and_preserves_other_bytes() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["details"]["actor_user_id"], f.admin.user_id);
     assert_eq!(events[0]["details"]["agent_id"], "access-ai");
-    assert_eq!(events[0]["details"]["before"], json!({"act_as_requester":false,"permission_override":"read_only"}));
-    assert_eq!(events[0]["details"]["after"], json!({"act_as_requester":true,"permission_override":"engine"}));
+    assert_eq!(events[0]["details"]["before"]["act_as_requester"], false);
+    assert_eq!(events[0]["details"]["before"]["permission_override"], "read_only");
+    assert_eq!(events[0]["details"]["after"]["act_as_requester"], true);
+    assert_eq!(events[0]["details"]["after"]["permission_override"], "engine");
     assert_eq!(events[0]["details"]["acknowledged"], true);
     assert_eq!(events[0]["details"]["phase"], "before_commit");
 }
@@ -737,4 +741,69 @@ async fn odoo_access_hash_requires_fresh_client_snapshot() {
     assert_eq!(saved["config"]["attachment_max_mb"], 5);
     assert_eq!(saved["hash"], super::super::config_commit::content_hash(&raw(&f)));
     assert_ne!(saved["hash"], fresh["hash"]);
+}
+
+#[tokio::test]
+async fn module_permissions_and_high_risk_policy_require_browser_acknowledgement() {
+    let f = agent_fixture().await;
+    let company_patch = json!({"module_permissions":{"accounting":{"read":true,"write":true}},
+        "read_only_models":["account.move.line"]});
+    refused(rpc(&f, &f.admin, "odoo.access_set", company_patch.clone()).await);
+    for mut ctx in [f.member.clone(), f.admin.clone(), f.admin.clone()].into_iter().enumerate()
+        .map(|(i, mut ctx)| {
+            if i == 1 { ctx.member_key_id = Some("member-key".into()); }
+            if i == 2 { ctx.origin = duduclaw_auth::acl::ContextOrigin::AdminToken; }
+            ctx
+        })
+    {
+        refused(rpc(&f, &ctx, "odoo.access_set", company_patch.clone()).await);
+        let mut patch = json!({"agent_id":"access-ai","high_risk_actions":{"post":"allow_auto"},"acknowledge_risk":true});
+        refused(rpc(&f, &ctx, "odoo.agent_access_set", patch.clone()).await);
+        patch["high_risk_actions"] = json!({"post":"deny"});
+        ctx.member_key_id = Some("member-key".into());
+        refused(rpc(&f, &ctx, "odoo.agent_access_set", patch).await);
+    }
+    let mut accepted = company_patch;
+    accepted["acknowledge_risk"] = json!(true);
+    let saved = payload(rpc(&f, &f.admin, "odoo.access_set", accepted).await);
+    assert_eq!(saved["config"]["module_permissions"]["accounting"]["write"], true);
+    assert_eq!(saved["config"]["module_permissions"]["hr"]["read"], false);
+    refused(agent_set(&f, json!({"high_risk_actions":{"post":"allow_auto"}})).await);
+    let saved = payload(agent_set(&f, json!({
+        "read_only_models":["account.move"],
+        "module_permissions":{"accounting":{"read":true,"write":true}},
+        "high_risk_actions":{"post":"allow_auto","auto_approve_max_amount":100.0},
+        "acknowledge_risk":true,
+    })).await);
+    assert_eq!(saved["effective_read_only_models"], json!(["account.move","account.move.line"]));
+    assert_eq!(saved["effective_module_permissions"]["accounting"]["write"], true);
+    assert_eq!(saved["high_risk_actions"]["confirm"], "require_approval");
+    for cap in [json!(-1), json!(101.0), Value::Null] {
+        refused(agent_set(&f, json!({"high_risk_actions":{"auto_approve_max_amount":cap}})).await);
+    }
+    let read = payload(rpc(&f, &f.admin, "odoo.agent_config_get", json!({"agent_id":"access-ai"})).await);
+    assert_eq!(read["high_risk_actions"], saved["high_risk_actions"]);
+    assert_eq!(read["module_permissions"], saved["module_permissions"]);
+    assert_eq!(read["effective_module_permissions"], saved["effective_module_permissions"]);
+    let audit = std::fs::read_to_string(f.home.path().join("security_audit.jsonl")).unwrap();
+    assert!(audit.lines().any(|line| line.contains("odoo_agent_access_changed")
+        && line.contains("before_commit") && line.contains("auto_approve_max_amount")));
+    f.db.update_user(&f.admin.user_id, None, Some(UserRole::Employee), None).unwrap();
+    refused(agent_set(&f, json!({"read_only_models":[],"acknowledge_risk":true})).await);
+    refused(rpc(&f, &f.admin, "odoo.access_set", json!({"read_only_models":[],"acknowledge_risk":true})).await);
+}
+
+#[test]
+fn raw_editor_cannot_widen_module_matrix_or_remove_readonly_models() {
+    use super::super::config_raw_rpc::{refuse_odoo_agent_widening_edit, refuse_odoo_widening_edit};
+    let original = "[odoo_access]\nread_only_models=['account.move']\n[odoo_access.module_permissions.accounting]\nread=true\n";
+    let before = original.parse().unwrap();
+    let mut proposed = original.to_owned();
+    proposed.push_str("write=true\n");
+    assert!(refuse_odoo_widening_edit(&before, &proposed.parse().unwrap()).is_err());
+    assert!(refuse_odoo_widening_edit(&before, &original.replace("['account.move']", "[]").parse().unwrap()).is_err());
+    let employee = "[odoo]\nread_only_models=['account.move.line']\n[odoo.high_risk_actions]\npost='require_approval'\n";
+    let before = employee.parse().unwrap();
+    assert!(refuse_odoo_agent_widening_edit(&before, &employee.replace("require_approval", "allow_auto").parse().unwrap()).is_err());
+    assert!(refuse_odoo_agent_widening_edit(&before, &employee.replace("['account.move.line']", "[]").parse().unwrap()).is_err());
 }

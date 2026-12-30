@@ -38,6 +38,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::OdooConfig;
+use crate::module_policy::{self, OdooHighRiskActions, OdooModulePermissions};
 
 /// Error text when an agent's `[odoo]` settings cannot be read.
 pub const ODOO_UNREADABLE: &str =
@@ -49,7 +50,7 @@ pub const ODOO_UNREADABLE: &str =
 /// absent fields inherit. `profile` defaults to `"default"` so deployments
 /// without overrides work unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AgentOdooConfig {
     /// Audit-log label for this connection. Falls back to `"default"` so
     /// agents without explicit `[odoo].profile` still produce a stable
@@ -102,6 +103,11 @@ pub struct AgentOdooConfig {
     /// enforcement. None inherits global settings; Some([]) explicitly blocks all defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unblock_models: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module_permissions: Option<OdooModulePermissions>,
+    #[serde(deserialize_with = "module_policy::deserialize_read_only_models", skip_serializing_if = "Vec::is_empty")]
+    pub read_only_models: Vec<String>,
+    pub high_risk_actions: OdooHighRiskActions,
 }
 
 #[cfg(test)]
@@ -150,42 +156,15 @@ impl AgentOdooConfig {
             && !self.act_as_requester
             && self.company_ids.is_empty()
             && self.unblock_models.is_none()
+            && self.module_permissions.is_none()
+            && self.read_only_models.is_empty()
+            && self.high_risk_actions == OdooHighRiskActions::default()
     }
 
-    /// Parse from raw `agent.toml` text — looks for the `[odoo]` section.
-    /// Returns `None` when the file is unparseable or the section is absent
-    /// (the common case), and also when the block is present but malformed:
-    /// the gateway logs the failure and falls back to the global config.
-    ///
-    /// **Why this is not `duduclaw_core::agent_toml::AgentTomlSections`.**
-    /// That is the workspace's single typed `agent.toml` parse point, and
-    /// `[odoo]` belongs on it — but `duduclaw-odoo` *depends on*
-    /// `duduclaw-core`, so putting [`AgentOdooConfig`] there would invert the
-    /// dependency. What is portable is the discipline: this is a total,
-    /// section-isolated serde parse (a wrong-typed unrelated section cannot
-    /// make it fail), not a hand-rolled `toml::Value` walk, and it reads the
-    /// text rather than requiring the caller to hand over a parsed table.
+    /// Legacy optional lookup for callers that do not authorize operations.
+    /// Runtime permission gates use the strict `parse_agent_toml` result.
     pub fn from_agent_toml(raw: &str) -> Option<Self> {
-        /// Section-isolating wrapper: only `[odoo]` is described, and it is
-        /// `Option` so an absent **or** malformed block yields `None` without
-        /// disturbing anything else in the file.
-        #[derive(Deserialize)]
-        struct Wrap {
-            #[serde(default)]
-            odoo: Option<AgentOdooConfig>,
-        }
-
-        // `toml::from_str` on the wrapper would still fail if `[odoo]` itself
-        // is malformed, so parse the block through a two-step: the whole file
-        // first (any valid TOML), then the section.
-        let wrap: Wrap = match toml::from_str::<Wrap>(raw) {
-            Ok(w) => w,
-            // Either the file is not valid TOML at all, or `[odoo]` is
-            // malformed — both were `None` before.
-            Err(_) => return None,
-        };
-        let cfg = wrap.odoo?;
-        if cfg.is_empty() { None } else { Some(cfg) }
+        Self::parse_agent_toml(raw).ok().flatten()
     }
 
     /// Strict parse of an already-parsed `agent.toml` table, for every path
@@ -204,7 +183,15 @@ impl AgentOdooConfig {
         {
             return Err("Odoo agent credentials require legacy JSON-RPC".into());
         }
-        let cfg: Self = section.clone().try_into().map_err(|_| ODOO_UNREADABLE.to_string())?;
+        let mut typed = section.as_table().cloned().ok_or(ODOO_UNREADABLE)?;
+        typed.remove("protocol");
+        // Legacy plaintext is resolved by gateway integrations outside this typed policy.
+        for key in ["api_key", "password"] {
+            if typed.remove(key).is_some_and(|value| !value.is_str()) {
+                return Err(ODOO_UNREADABLE.into());
+            }
+        }
+        let cfg: Self = toml::Value::Table(typed).try_into().map_err(|_| ODOO_UNREADABLE.to_string())?;
         Ok(if cfg.is_empty() { None } else { Some(cfg) })
     }
 

@@ -91,12 +91,14 @@ impl Default for OdooConfig {
 /// `res.partner`) and no module switch applies.
 pub fn feature_module_for_model(model: &str) -> Option<&'static str> {
     let model = model.trim();
+    if crate::module_policy::OdooModule::classify(model) == crate::module_policy::OdooModule::Accounting {
+        return Some("accounting");
+    }
     let module = model.split('.').next().unwrap_or("");
     match module {
         "crm" => Some("crm"),
         "sale" => Some("sale"),
         "stock" | "product" => Some("inventory"),
-        "account" => Some("accounting"),
         "project" => Some("project"),
         "hr" => Some("hr"),
         _ => None,

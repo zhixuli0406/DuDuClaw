@@ -422,3 +422,26 @@ The dashboard's Logs page filter chips already cover `wiki` and `tool`;
 - [`crates/duduclaw-identity/`](../../crates/duduclaw-identity) — `IdentityProvider` trait, `WikiCacheIdentityProvider`, `NotionIdentityProvider`, `ChainedProvider`.
 - [`crates/duduclaw-cli/src/odoo_pool.rs`](../../crates/duduclaw-cli/src/odoo_pool.rs) — per-agent connector pool.
 - [`crates/duduclaw-odoo/src/agent_config.rs`](../../crates/duduclaw-odoo/src/agent_config.rs) — `agent.toml [odoo]` parser + `OdooConfigResolver`.
+
+### Odoo module permissions and high-risk operations (RM-251)
+
+Company permissions in `[odoo_access.module_permissions]` are the upper bound for employee
+permissions in `[odoo.module_permissions]`. The six module keys are `purchasing`, `sales`,
+`accounting`, `hr`, `admin_settings`, and `other`. Each enabled matrix has four Boolean
+fields per module: `read`, `create`, `write`, and `unlink`. Missing fields in a supplied
+matrix are disabled. Unknown model names map to `other`. Without a matrix, existing ordinary
+tool grants still apply, and accounting and unknown-model writes require explicit company
+configuration.
+
+The company `[odoo_access].read_only_models` and employee `[odoo].read_only_models` lists
+combine. A model on either list rejects all mutations, including dedicated writeback and
+nested relationship commands. Existing feature switches, fixed refusals, account ACLs and
+record rules also apply.
+
+Set `post`, `unpost` and `confirm` in `[odoo.high_risk_actions]` to `deny`,
+`require_approval` (the default), or `allow_auto`. A positive
+`auto_approve_max_amount` makes larger operations and operations lacking a verified
+company-currency amount require approval. Zero or an omitted amount disables that limit.
+An approval applies once to the exact arguments and verified Odoo records. The employee's
+action rules can impose stricter requirements. Use the browser-admin Odoo permission RPCs
+to widen access and acknowledge the risk. The gateway audits the change before publication.

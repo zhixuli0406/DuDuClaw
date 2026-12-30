@@ -30,6 +30,7 @@ impl CategoryPolicy {
             Category::Delete => self.delete,
             Category::Purchase => self.purchase,
             Category::DriveWrite => None,
+            Category::OdooAccounting => Some(ConfirmMode::Approver),
         }
     }
 
@@ -67,7 +68,7 @@ impl ConfirmPolicy {
 
     pub(crate) fn mode(&self, agent: &str, category: Category) -> ConfirmMode {
         if self.forbid_self_approval || matches!(category,
-            Category::ExternalApi | Category::Delete | Category::Purchase | Category::DriveWrite)
+            Category::ExternalApi | Category::Delete | Category::Purchase | Category::DriveWrite | Category::OdooAccounting)
             || (!self.mail_enabled && matches!(category, Category::MailExternal | Category::MailInternal)) {
             return ConfirmMode::Approver;
         }

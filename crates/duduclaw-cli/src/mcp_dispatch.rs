@@ -2110,26 +2110,45 @@ impl McpDispatcher {
         } else {
             params_owned.clone()
         };
-        // Host-built presentation metadata; executable arguments stay unchanged.
-        if workflow.is_none() {
-            if let Some(payload) = google_approval_payload.as_object_mut() { payload.remove("odoo_display"); }
-        }
-        // Workflow payloads are immutable, exact-bound artifacts. Their card
-        // uses the gateway's neutral fallback rather than changing that proof.
-        if workflow.is_none() {
-            if let Some(display) = crate::mcp::odoo_confirmation_display(
-                &self.home_dir, &self.odoo, gate_agent, tool_name,
-                params_owned.get("arguments").unwrap_or(&Value::Null),
+        // Host-built presentation metadata stays outside executable arguments.
+        let args = params_owned.get("arguments").unwrap_or(&Value::Null);
+        let bound_odoo_review = crate::mcp_isolation::current().is_some()
+            && workflow.is_none() && params_owned.get("egress_guard").is_none()
+            && crate::mcp::odoo_high_risk_action(tool_name, args).is_some();
+        if workflow.is_none() && !bound_odoo_review {
+            if let Some(payload) = google_approval_payload.as_object_mut() {
+                payload.remove("odoo_display");
+                payload.remove("odoo_reviewed_state");
+            }
+            if crate::mcp::odoo_high_risk_action(tool_name, args).is_some() {
+                let review = tokio::time::timeout(std::time::Duration::from_secs(5),
+                    crate::mcp::odoo_high_risk_review(&self.home_dir, &self.odoo, gate_agent, tool_name, args)).await;
+                let Ok(Ok((digest, display, amount))) = review else {
+                    // A separate, bound connector cannot inherit the pool's review.
+                    // Execution still requires a verified review for any human gate.
+                    return crate::mcp::egress_gate::cancel_before_dispatch(private_read.take(),
+                        jsonrpc_error(id, -32003, "Cannot verify the Odoo records for this operation")).await;
+                };
+                google_approval_payload["odoo_reviewed_state"] = serde_json::json!(digest);
+                google_approval_payload["odoo_display"] = display;
+                if let Err(error) = crate::mcp::approval::set_odoo_review(
+                    gate_agent, tool_name, &google_approval_payload, digest, amount,
+                ) {
+                    return crate::mcp::egress_gate::cancel_before_dispatch(private_read.take(),
+                        jsonrpc_error(id, -32003, &error)).await;
+                }
+            } else if let Some(display) = crate::mcp::odoo_confirmation_display(
+                &self.home_dir, &self.odoo, gate_agent, tool_name, args,
             ).await {
                 google_approval_payload["odoo_display"] = display;
             }
         }
         // RM-103 S3: a role member's intrinsic skips this gate's inherited
         // approval lists / action-rule `ask`; an egress-guard ask still runs.
-        if (employee_policy_applies && !intrinsic_exempt)
+        if !bound_odoo_review && ((employee_policy_applies && !intrinsic_exempt)
             || crate::mcp::approval::odoo_requires_approval(tool_name, &params_owned,
                 crate::mcp::approval::OdooApprovalMode::for_tool(&self.home_dir, gate_agent, tool_name))
-            || params_owned.get("egress_guard").is_some()
+            || params_owned.get("egress_guard").is_some())
         {
             // Keyed by the ACTING agent: with the internal key the client_id
             // is `gateway-internal`, whose `agents/gateway-internal/agent.toml`

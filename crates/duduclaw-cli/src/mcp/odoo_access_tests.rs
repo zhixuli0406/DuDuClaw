@@ -292,3 +292,38 @@ fn selected_transport_controls_list_precheck_and_execution() {
         assert!(p.data_preconnect_bound("odoo_crm_create_lead", &write, None, Protocol::JsonRpc).is_ok());
     }
 }
+
+#[test]
+fn module_and_read_only_guards_apply_before_mode_selection_and_to_related_targets() {
+    let mut p = policy();
+    p.access.module_permissions = Some(toml::from_str("[accounting]\nread=true\ncreate=true\nwrite=true").unwrap());
+    let args = json!({"model":"account.move","method":"action_post","ids":"[9]"});
+    for permission in [IdentityPermission::Engine, IdentityPermission::Follow] {
+        let identity = identity(permission);
+        assert!(p.check_call("odoo_execute", &args, Some(&identity)).is_ok());
+        p.access.read_only_models = vec!["account.move".into()];
+        assert!(p.check_call("odoo_execute", &args, Some(&identity)).is_err());
+        assert!(p.check_call("odoo_attachment_add", &json!({"model":"account.move"}), Some(&identity)).is_err());
+        assert!(p.common("account.move", "read").is_ok());
+        p.access.read_only_models.clear();
+    }
+    p.agent.read_only_models = vec!["account.move.line".into()];
+    assert!(p.common("account.move", "write").is_ok());
+    assert!(p.common("account.move.line", "create").is_err());
+    assert!(p.common("account.move.line", "write").is_err());
+    p.access.module_permissions = None;
+    assert!(p.check_call("odoo_execute", &args, Some(&identity(IdentityPermission::Follow))).is_err());
+    assert!(p.common("x_custom_ledger", "write").is_err());
+}
+
+#[test]
+fn execute_high_risk_default_cannot_be_downgraded_by_action_rules() {
+    use super::approval::{OdooApprovalMode, static_gate_flags};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("agent.toml"),
+        "[capabilities]\naction_rules=[{tool='odoo_execute',verdict='allow'}]").unwrap();
+    for method in ["action_post", "button_draft", "button_cancel", "action_confirm"] {
+        let call = json!({"arguments":{"model":"account.move","method":method,"ids":"[9]"}});
+        assert!(static_gate_flags(dir.path(), "odoo_execute", &call, OdooApprovalMode::Engine).0);
+    }
+}

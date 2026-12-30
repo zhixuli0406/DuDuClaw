@@ -11,6 +11,8 @@
 
 ### Security
 
+- **Odoo 權限（RM-251）**：公司與 AI 員工可設定六個模組的查詢、新增、修改及刪除權限，並指定唯讀資料表。過帳、取消過帳和訂單確認預設需要另一位有權限的人核准。核准只適用於該次呼叫，執行前會重新核對 Odoo 紀錄。
+
 - RM-255 rechecks the caller's original session when changing passwords and invalidates older Google sign-in and computer-use viewer credentials after role changes.
 - Dashboard refreshes follow the access token expiry and preserve the latest session across tabs. Chrome and Stream Deck keep refreshed credentials bound to the gateway and account that requested them.
 - Session revocation updates both remembered and API session records. Refresh and logout report storage failures as retryable service errors.

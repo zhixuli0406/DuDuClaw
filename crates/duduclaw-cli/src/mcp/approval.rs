@@ -53,8 +53,13 @@ pub(crate) fn install_approval_required(
 
 /// Local policy can require approval, but only the gateway selects the
 /// execution identity. Unknown policy must never waive the forced gate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OdooApprovalMode { Engine, FollowPossible, Unavailable }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum OdooApprovalMode {
+    Engine,
+    FollowPossible,
+    Unavailable,
+    Configured { follow: bool, actions: duduclaw_odoo::module_policy::OdooHighRiskActions },
+}
 
 impl OdooApprovalMode {
     pub(crate) fn for_tool(home: &Path, agent: &str, tool: &str) -> Self {
@@ -64,35 +69,70 @@ impl OdooApprovalMode {
 
     pub(crate) fn load(home: &Path, agent: &str) -> Self {
         match super::odoo_access::ToolPolicy::load_for_approval(home, agent) {
-            Ok(policy) if crate::mcp_isolation::current().is_none() && policy.approval_may_follow() => Self::FollowPossible,
-            Ok(_) => Self::Engine,
+            Ok(policy) => Self::Configured {
+                follow: crate::mcp_isolation::current().is_none() && policy.approval_may_follow(),
+                actions: policy.agent.high_risk_actions,
+            },
             Err(_) => Self::Unavailable,
         }
     }
 }
 
+fn high_risk_policy(tool: &str, args: &Value, mode: OdooApprovalMode, amount: Option<f64>)
+    -> Option<duduclaw_odoo::module_policy::HighRiskActionPolicy>
+{
+    let kind = super::odoo_access::high_risk_action(tool, args)?;
+    let actions = match mode {
+        OdooApprovalMode::Configured { actions, .. } => actions,
+        _ => Default::default(),
+    };
+    Some(actions.decision(kind, amount))
+}
+
 pub(crate) fn odoo_requires_approval(tool: &str, payload: &Value, mode: OdooApprovalMode) -> bool {
+    use duduclaw_odoo::module_policy::HighRiskActionPolicy;
     let args = payload.get("arguments").unwrap_or(&Value::Null);
     let Some((_, _, method)) = super::odoo_access::operation(tool, Some(args)) else { return false };
+    let follow = matches!(mode, OdooApprovalMode::FollowPossible | OdooApprovalMode::Unavailable
+        | OdooApprovalMode::Configured { follow: true, .. });
+    let amount = ODOO_REVIEW.try_with(|cell| cell.borrow().as_ref().and_then(|review| {
+        let grant = duduclaw_gateway::approval::action_grant::ActionGrant::build(&review.grant.agent_id, tool, payload);
+        (review.grant == grant).then_some(review.amount).flatten()
+    })).ok().flatten();
     tool == "odoo_message_send"
-        || (mode != OdooApprovalMode::Engine
-            && ((tool == "odoo_execute" && method.is_none_or(|m|
-                duduclaw_odoo::access_policy::method_verb(m) != duduclaw_odoo::access_policy::Verb::Read))
-                || method.is_some_and(|m| matches!(m.split_once('_'),
-                    Some(("action" | "button" | "toggle", _))))))
+        || (follow && ((tool == "odoo_execute" && method.is_none_or(|m|
+            duduclaw_odoo::access_policy::method_verb(m) != duduclaw_odoo::access_policy::Verb::Read))
+            || method.is_some_and(|m| matches!(m.split_once('_'), Some(("action" | "button" | "toggle", _))))))
+        || high_risk_policy(tool, args, mode, amount).is_some_and(|policy| policy != HighRiskActionPolicy::AllowAuto)
+}
+
+struct OdooReview {
+    grant: duduclaw_gateway::approval::action_grant::ActionGrant,
+    digest: String,
+    amount: Option<f64>,
+}
+
+pub(crate) fn set_odoo_review(agent: &str, tool: &str, payload: &Value, digest: String, amount: Option<f64>)
+    -> Result<(), String>
+{
+    let grant = duduclaw_gateway::approval::action_grant::ActionGrant::build(agent, tool, payload);
+    ODOO_REVIEW.try_with(|cell| *cell.borrow_mut() = Some(OdooReview { grant, digest, amount }))
+        .map_err(|_| "Missing Odoo approval scope".into())
 }
 
 // Host-only proof, never a JSON flag. Each dispatch starts empty; a consumed
 // exact-call approval may authorize one matching execution in that call only.
 // Message approvals remain pending consumption until the gateway send point.
 tokio::task_local! {
+    static ODOO_REVIEW: std::cell::RefCell<Option<OdooReview>>;
     static MESSAGE_APPROVAL: std::cell::RefCell<Option<String>>;
     static ODOO_APPROVAL: std::cell::RefCell<Option<duduclaw_gateway::approval::action_grant::ActionGrant>>;
 }
 
 pub(crate) async fn with_odoo_approval_call<F: std::future::Future>(future: F) -> F::Output {
     MESSAGE_APPROVAL.scope(std::cell::RefCell::new(None),
-        ODOO_APPROVAL.scope(std::cell::RefCell::new(None), future)).await
+        ODOO_APPROVAL.scope(std::cell::RefCell::new(None),
+            ODOO_REVIEW.scope(std::cell::RefCell::new(None), future))).await
 }
 
 /// Host dispatch metadata, never read from tool arguments.
@@ -119,7 +159,13 @@ pub(super) async fn consume_bound_approval(
         return MESSAGE_APPROVAL.try_with(|cell| *cell.borrow_mut() = Some(id.as_str().to_owned()))
             .map_err(|_| duduclaw_gateway::approval::action_grant::GrantRefusal::NotApproved);
     }
-    duduclaw_gateway::approval::action_grant::verify_and_consume(broker, id, grant).await?;
+    let reviewed = ODOO_REVIEW.try_with(|cell| cell.borrow().as_ref()
+        .filter(|review| review.grant == *grant).map(|review| review.digest.clone())).ok().flatten();
+    if let Some(digest) = reviewed {
+        duduclaw_gateway::approval::action_grant::verify_and_consume_odoo_review(broker, id, grant, &digest).await?;
+    } else {
+        duduclaw_gateway::approval::action_grant::verify_and_consume(broker, id, grant).await?;
+    }
     record_odoo_approval(grant);
     Ok(())
 }
@@ -154,6 +200,67 @@ pub(super) fn require_follow_execution_approval(agent: &str, tool: &str, args: &
     if approved { Ok(()) } else {
         Err("這次 Odoo 操作需要重新取得人工核准，尚未執行。".into())
     }
+}
+
+pub(super) async fn approve_bound_high_risk_call(
+    home: &Path, agent: &str, tool: &str, args: &Value, connector: &duduclaw_odoo::OdooConnector,
+) -> Result<(), String> {
+    if crate::mcp_isolation::current().is_none() {
+        return Err("Missing bound Odoo authority".into());
+    }
+    let policy = super::odoo_access::ToolPolicy::load(home, agent)?;
+    let (digest, display, amount) = tokio::time::timeout(std::time::Duration::from_secs(5),
+        super::odoo::build_high_risk_review(&policy, connector, None, tool, args)).await
+        .map_err(|_| "Odoo review timed out")??;
+    let payload = serde_json::json!({"name":tool, "arguments":args,
+        "odoo_display":display, "odoo_reviewed_state":digest});
+    set_odoo_review(agent, tool, &payload, digest, amount)?;
+    Box::pin(gate_tool_approval_dispatch_workflow(home, agent, tool, payload, None)).await
+}
+
+pub(super) async fn require_high_risk_execution(
+    home: &Path, agent: &str, tool: &str, args: &Value,
+    identity: Option<&super::odoo_identity_client::OdooIdentity>, connector: &duduclaw_odoo::OdooConnector,
+) -> Result<(), String> {
+    use duduclaw_core::ActionVerdict;
+    use duduclaw_odoo::module_policy::HighRiskActionPolicy;
+    let payload = serde_json::json!({"arguments":args});
+    let grant = duduclaw_gateway::approval::action_grant::ActionGrant::build(agent, tool, &payload);
+    let review = ODOO_REVIEW.try_with(|cell| cell.borrow_mut().take()).ok().flatten()
+        .filter(|review| review.grant == grant);
+    let approved = ODOO_APPROVAL.try_with(|cell| cell.borrow_mut().take() == Some(grant)).unwrap_or(false);
+    let cap_amount = review.as_ref().and_then(|review| review.amount);
+    let verify_policy = || -> Result<bool, String> {
+        let policy = super::odoo_access::ToolPolicy::load(home, agent)?;
+        policy.check_connected_call(tool, args, identity, connector)?;
+        let rules = duduclaw_core::agent_toml::load_action_rules(&caller_agent_dir(home, agent));
+        let verdict = crate::mcp_dispatch::action_rule_verdict_for_call(&rules, tool, args);
+        if rules.malformed || verdict == Some(ActionVerdict::Block) {
+            return Err("The current action rules deny this Odoo operation".into());
+        }
+        let kind = super::odoo_access::high_risk_action(tool, args).ok_or("Unknown Odoo operation")?;
+        let risk = policy.agent.high_risk_actions.decision(kind, cap_amount);
+        if risk == HighRiskActionPolicy::Deny {
+            return Err("The current Odoo policy denies this operation".into());
+        }
+        Ok(risk == HighRiskActionPolicy::RequireApproval || verdict == Some(ActionVerdict::Ask)
+            || super::odoo_access::follows(identity))
+    };
+    if verify_policy()? && (!approved || review.is_none()) {
+        return Err("This Odoo operation requires a fresh reviewed approval".into());
+    }
+    super::odoo::high_risk_ids(tool, args)?;
+    if let Some(review) = &review {
+        let policy = super::odoo_access::ToolPolicy::load(home, agent)?;
+        let snapshot = super::odoo::high_risk_snapshot(&policy, connector, identity, tool, args).await?;
+        if review.digest != snapshot.digest {
+            return Err("The reviewed Odoo records or connection changed. Request approval again".into());
+        }
+    }
+    if verify_policy()? && (!approved || review.is_none()) {
+        return Err("Odoo approval policy changed. Request approval again".into());
+    }
+    connector.verify_io()
 }
 
 /// Static ActionGuard classification of one call: `(always, maybe)`.
@@ -405,6 +512,7 @@ pub(crate) async fn run_approval_bound(
     let owner_approval = if grant.is_some()
         && matches!(subject, ApprovalSubject::ToolCall(tool)
             if payload.get("name").and_then(Value::as_str) == Some(tool)
+                && super::odoo_access::high_risk_action(tool, &payload["arguments"]).is_none()
                 && (tool != "mail_send" || payload["egress_guard"].is_object())
                 && broker.owner_confirmation_enabled(agent_id, tool))
     {
@@ -679,6 +787,13 @@ pub(crate) async fn gate_tool_approval_dispatch_workflow(
     // principal always holds Admin, and this agent-autonomous path is exactly
     // what WP5 must gate).
     let odoo_mode = OdooApprovalMode::for_tool(home_dir, agent_id, tool_name);
+    let args = payload.get("arguments").unwrap_or(&Value::Null);
+    let high_risk = super::odoo_access::high_risk_action(tool_name, args).is_some();
+    if high_risk_policy(tool_name, args, odoo_mode, None)
+        == Some(duduclaw_odoo::module_policy::HighRiskActionPolicy::Deny)
+    {
+        return Err("The current Odoo policy denies this operation".into());
+    }
     let forced_odoo = odoo_requires_approval(tool_name, &payload, odoo_mode);
     let (in_always, in_maybe) = static_gate_flags(&agent_dir, tool_name, &payload, odoo_mode);
 
@@ -784,6 +899,9 @@ pub(crate) async fn gate_tool_approval_dispatch_workflow(
     match gate {
         ActionGate::Auto => Ok(()),
         ActionGate::RequireApproval => {
+            if high_risk && (workflow.is_some() || payload["odoo_reviewed_state"].as_str().is_none()) {
+                return Err("A verified Odoo review snapshot is required before approval".into());
+            }
             if let Some(workflow) = workflow {
                 let reason = if egress_ask {
                     "egress_guard"
@@ -850,7 +968,7 @@ pub(crate) async fn gate_tool_approval_dispatch_workflow(
                 payload["reason"] = serde_json::json!("action_rule");
             }
             let grant =
-                (odoo_requires_approval(tool_name, &payload, odoo_mode)
+                (high_risk || odoo_requires_approval(tool_name, &payload, odoo_mode)
                     || duduclaw_gateway::approval::action_grant::binding_applies_for_request(tool_name, ask_rule, egress_ask))
                     .then(|| {
                         duduclaw_gateway::approval::action_grant::ActionGrant::build(

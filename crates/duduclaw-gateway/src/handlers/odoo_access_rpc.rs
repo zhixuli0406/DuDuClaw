@@ -3,6 +3,7 @@ use super::*;
 use duduclaw_odoo::access_policy::{DEFAULT_ALWAYS_REFUSE, FixedRefusal, OdooAccessConfig, PermissionMode, RefuseRule};
 use duduclaw_security::audit::{AuditEvent, Severity, try_append_audit_event};
 use serde::Deserialize;
+use duduclaw_odoo::module_policy::OdooModulePermissions;
 use crate::odoo_access_migration::{Employee, access_employees, employees};
 
 const INVALID: &str = "[odoo_access] 權限設定無效，請管理員修正設定後再試。";
@@ -24,6 +25,8 @@ struct SetAccess {
     company_key_agents: Option<Vec<String>>,
     always_refuse: Option<Vec<String>>,
     attachment_max_mb: Option<u8>,
+    module_permissions: Option<OdooModulePermissions>,
+    read_only_models: Option<Vec<String>>,
     #[serde(default)]
     dismiss_upgrade_notice: bool,
 }
@@ -32,7 +35,8 @@ struct SetAccess {
 struct Empty {}
 
 pub(super) fn fresh(db: &UserDb, ctx: &UserContext, session: &str) -> Result<UserContext, String> {
-    if ctx.member_key_id.is_some() || ctx.user_id == "system" { return Err(LOGIN.into()); }
+    if ctx.origin != duduclaw_auth::acl::ContextOrigin::DashboardSession
+        || ctx.member_key_id.is_some() || ctx.user_id == "system" { return Err(LOGIN.into()); }
     let live = db.live_user_context(&ctx.user_id).map_err(|_| LOGIN.to_owned())?
         .filter(|u| u.credential_epoch == ctx.credential_epoch && !u.must_change_password)
         .ok_or(LOGIN)?;
@@ -54,6 +58,8 @@ fn summary(access: &OdooAccessConfig) -> Value {
         "company_key_agents_migrated":access.company_key_agents_migrated,
         "always_refuse":access.always_refuse,
         "attachment_max_mb":access.attachment_max_mb,
+        "module_permissions":access.module_permissions,
+        "read_only_models":access.read_only_models,
         "upgrade_notice_pending":access.upgrade_notice_pending,
     })
 }
@@ -128,7 +134,19 @@ fn apply(table: &mut toml::Table, args: &SetAccess, actor: &str, rows: &[Employe
     if args.dismiss_upgrade_notice {
         section.insert("upgrade_notice_pending".into(), toml::Value::Boolean(false));
     }
-    OdooAccessConfig::from_table(table).map_err(|_| INVALID.to_owned())
+    if let Some(permissions) = args.module_permissions {
+        section.insert("module_permissions".into(), toml::Value::try_from(permissions).map_err(|_| INVALID)?);
+    }
+    if let Some(models) = &args.read_only_models {
+        section.insert("read_only_models".into(), toml::Value::try_from(models).map_err(|_| INVALID)?);
+    }
+    let after = OdooAccessConfig::from_table(table).map_err(|_| INVALID.to_owned())?;
+    if !args.acknowledge_risk && (OdooModulePermissions::widens(before.module_permissions, after.module_permissions)
+        || before.read_only_models.iter().any(|model| !after.read_only_models.contains(model)))
+    {
+        return Err(REFUSE_RISK.into());
+    }
+    Ok(after)
 }
 
 impl MethodHandler {
@@ -188,7 +206,8 @@ impl MethodHandler {
                                 "odoo_access_changed", "", Severity::Info,
                                 json!({"actor_user_id":actor.user_id,"before":before_summary,"after":after_summary,
                                     "acknowledged":args.acknowledge_risk,"phase":"before_commit"}),
-                            )).map_err(|_| STORE.to_owned())
+                            )).map_err(|_| STORE.to_owned())?;
+                            fresh(&db, &ctx, &session).map(|_| ())
                         },
                     ).map_err(|error| if super::config_commit::is_hash_conflict(&path, &error) {
                         "設定已被其他人變更，請重新整理後再儲存。".to_owned()

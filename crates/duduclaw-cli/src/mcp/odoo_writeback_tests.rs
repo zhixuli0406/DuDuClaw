@@ -571,10 +571,10 @@ async fn execute_and_buttons_force_approval_only_when_follow_is_possible() {
             assert_eq!(odoo_requires_approval("odoo_execute", &payload, mode), expected);
             assert_eq!(static_gate_flags(&home.path().join("agents/bot"), "odoo_execute", &payload, mode).0, expected);
         }
-        for tool in ["odoo_execute", "odoo_sale_confirm"] {
+        for (tool, required) in [("odoo_execute", expected), ("odoo_sale_confirm", true)] {
             let payload = json!({"arguments":{}});
-            assert_eq!(odoo_requires_approval(tool, &payload, mode), expected);
-            assert_eq!(static_gate_flags(&home.path().join("agents/bot"), tool, &payload, mode).0, expected);
+            assert_eq!(odoo_requires_approval(tool, &payload, mode), required);
+            assert_eq!(static_gate_flags(&home.path().join("agents/bot"), tool, &payload, mode).0, required);
         }
         for method in ["read", "search_read", "fields_get", "read_group"] {
             assert!(!odoo_requires_approval("odoo_execute", &json!({"arguments":{"method":method}}), mode));
@@ -584,7 +584,7 @@ async fn execute_and_buttons_force_approval_only_when_follow_is_possible() {
 }
 
 #[tokio::test]
-async fn engine_execute_and_sale_confirm_run_without_forced_approval() {
+async fn engine_execute_preserves_legacy_methods_and_requires_approval_for_sale_confirm() {
     use super::super::approval::{gate_tool_approval_dispatch, with_odoo_approval_call};
     let stub = Stub::start(true).await;
     let home = home(&stub, "personal", false, &[]);
@@ -596,7 +596,6 @@ async fn engine_execute_and_sale_confirm_run_without_forced_approval() {
         ("odoo_execute", json!({"model":"crm.lead","method":"write","ids":"[9]"})),
         ("odoo_execute", json!({"model":"crm.lead","method":"button_custom","ids":"[9]"})),
         ("odoo_execute", json!({"model":"crm.lead","method":"action_custom","ids":"[9]"})),
-        ("odoo_sale_confirm", json!({"order_id":9})),
     ] {
         with_odoo_approval_call(async {
             let payload = json!({"name":tool,"arguments":args});
@@ -606,6 +605,9 @@ async fn engine_execute_and_sale_confirm_run_without_forced_approval() {
             assert_ne!(result["isError"], true, "{tool}: {result}");
         }).await;
     }
+    let confirm = json!({"order_id":9});
+    let result = call(home.path(), "personal", false, "odoo_sale_confirm", &confirm).await;
+    assert_eq!(result["isError"], true);
     assert!(!duduclaw_core::private_sqlite::approvals_db_path(home.path()).exists());
 }
 
@@ -655,7 +657,7 @@ async fn engine_retains_employee_approval_lists_and_action_rules() {
         ] {
             std::fs::write(dir.join("agent.toml"), format!("{raw}\n[capabilities]\n{rule}\n")).unwrap();
             let mode = OdooApprovalMode::load(home.path(), "bot");
-            assert_eq!(static_gate_flags(&dir, tool, &payload, mode).0, expected);
+            assert_eq!(static_gate_flags(&dir, tool, &payload, mode).0, expected || tool == "odoo_sale_confirm");
         }
     }
 }
@@ -798,4 +800,22 @@ async fn attachment_clean_pdf_uploads_original_bytes_to_sales_order() {
     assert_eq!(values["mimetype"], "application/pdf");
     let uploaded = base64::engine::general_purpose::STANDARD.decode(values["datas"].as_str().unwrap()).unwrap();
     assert_eq!(uploaded, original);
+}
+
+#[tokio::test]
+async fn account_execute_never_posts_or_changes_state_without_a_reviewed_grant() {
+    let stub = Stub::start(true).await;
+    let home = home(&stub, "company", false, &[]);
+    let config = home.path().join("config.toml");
+    let raw = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, format!("{raw}\n[odoo_access.module_permissions.accounting]\nread=true\nwrite=true\n")).unwrap();
+    let agent = home.path().join("agents/bot/agent.toml");
+    std::fs::write(agent, "[agent]\nname='bot'\nstatus='active'\n[odoo]\nallowed_models=['account.move']\nallowed_actions=['read','action']\n[capabilities]\naction_rules=[{tool='odoo_execute',verdict='allow'}]\n").unwrap();
+    for method in ["action_post", "button_draft", "button_cancel", "action_confirm"] {
+        let args = json!({"model":"account.move","method":method,"ids":"[9]"});
+        let result = call(home.path(), "company", false, "odoo_execute", &args).await;
+        assert_eq!(result["isError"], true);
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("reviewed approval"));
+        assert!(!stub.requests.lock().unwrap().iter().any(|request| request["params"]["args"][4] == method));
+    }
 }

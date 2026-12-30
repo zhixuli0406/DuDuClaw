@@ -11,6 +11,7 @@ use chrono::DateTime;
 use serde::Deserialize;
 
 use crate::AgentOdooConfig;
+use crate::module_policy::{self, OdooModulePermissions};
 
 pub const DEFAULT_ALWAYS_REFUSE: &[&str] = &[
     "unlink:*",
@@ -57,6 +58,8 @@ pub struct OdooAccessConfig {
     pub upgrade_notice_pending: bool,
     pub always_refuse: Vec<String>,
     pub attachment_max_mb: u8,
+    pub module_permissions: Option<OdooModulePermissions>,
+    pub read_only_models: Vec<String>,
 }
 
 impl Default for OdooAccessConfig {
@@ -69,6 +72,8 @@ impl Default for OdooAccessConfig {
             upgrade_notice_pending: false,
             always_refuse: DEFAULT_ALWAYS_REFUSE.iter().map(|s| (*s).to_owned()).collect(),
             attachment_max_mb: 10,
+            module_permissions: None,
+            read_only_models: Vec::new(),
         }
     }
 }
@@ -85,6 +90,9 @@ struct RawAccessConfig {
     upgrade_notice_pending: bool,
     always_refuse: Vec<String>,
     attachment_max_mb: u8,
+    module_permissions: Option<OdooModulePermissions>,
+    #[serde(deserialize_with = "module_policy::deserialize_read_only_models")]
+    read_only_models: Vec<String>,
 }
 
 impl Default for RawAccessConfig {
@@ -98,6 +106,8 @@ impl Default for RawAccessConfig {
             upgrade_notice_pending: defaults.upgrade_notice_pending,
             always_refuse: defaults.always_refuse,
             attachment_max_mb: defaults.attachment_max_mb,
+            module_permissions: defaults.module_permissions,
+            read_only_models: defaults.read_only_models,
         }
     }
 }
@@ -142,9 +152,25 @@ impl OdooAccessConfig {
             upgrade_notice_pending: raw.upgrade_notice_pending,
             always_refuse: raw.always_refuse,
             attachment_max_mb: raw.attachment_max_mb,
+            module_permissions: raw.module_permissions,
+            read_only_models: raw.read_only_models,
         };
         config.validated_rules()?;
         Ok(config)
+    }
+
+    pub fn effective_read_only_models(&self, agent: &AgentOdooConfig) -> Vec<String> {
+        self.read_only_models.iter().chain(&agent.read_only_models)
+            .cloned().collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    pub fn module_allows(&self, agent: &AgentOdooConfig, op: &OdooOp<'_>) -> bool {
+        if op.verb != Verb::Read && self.read_only_models.iter().chain(&agent.read_only_models)
+            .any(|model| model == op.model)
+        {
+            return false;
+        }
+        module_policy::module_allows(self.module_permissions, agent.module_permissions, op)
     }
 
     fn validated_rules(&self) -> Result<Vec<RefuseRule>, String> {
@@ -527,7 +553,10 @@ pub fn odoo_tool_listable(input: &ListableInput<'_>) -> bool {
     let methods = candidate_methods(input, &rules);
     models.iter().any(|model| methods.iter().any(|method| {
         let Some(op) = input.tool.operation(model, method) else { return false };
-        if fixed_refusal(&op).is_some() || rules.iter().any(|rule| rule.matches(&op)) {
+        if fixed_refusal(&op).is_some() || rules.iter().any(|rule| rule.matches(&op))
+            || !input.access.module_allows(input.agent, &op)
+            || module_policy::HighRiskActionKind::classify(op.model, op.method).is_some_and(|action|
+                input.agent.high_risk_actions.decision(action, None) == module_policy::HighRiskActionPolicy::Deny) {
             return false;
         }
         identities.iter().any(|&(identity, available)| {
@@ -591,6 +620,11 @@ fn candidate_models(input: &ListableInput<'_>, rules: &[RefuseRule]) -> Vec<Stri
         }
     }
     models.insert(fresh_name("policy_model_", &roots));
+    for family in module_policy::MODEL_FAMILIES {
+        let prefix = format!("{family}.policy_model_");
+        let occupied = rules.len() + input.access.read_only_models.len() + input.agent.read_only_models.len();
+        models.extend((0..=occupied).map(|index| format!("{prefix}{index}")));
+    }
     models.into_iter().collect()
 }
 

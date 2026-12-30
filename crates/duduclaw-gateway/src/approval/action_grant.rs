@@ -283,6 +283,20 @@ pub async fn verify_and_consume(
     consume(broker, id, grant, None, |_| Ok(())).await
 }
 
+/// Consume the exact reviewed Odoo request once, with the host snapshot bound.
+pub async fn verify_and_consume_odoo_review(
+    broker: &ApprovalBroker,
+    id: &ApprovalId,
+    grant: &ActionGrant,
+    digest: &str,
+) -> Result<(), GrantRefusal> {
+    let rec = broker.get(id).await.map_err(GrantRefusal::Store)?.ok_or(GrantRefusal::NotApproved)?;
+    if rec.payload["odoo_reviewed_state"].as_str() != Some(digest) {
+        return Err(GrantRefusal::Mismatch);
+    }
+    consume(broker, id, grant, Some(&rec), |_| Ok(())).await
+}
+
 /// A routed ledger claim must retain the reviewed row and validate
 /// the original turn in the existing one-use transaction.
 pub(crate) async fn consume_routed_message(
@@ -377,6 +391,27 @@ async fn consume(
     if rec.action_kind == crate::admin_ai::card::ACTION_KIND {
         let home = broker.home_dir().ok_or(GrantRefusal::Mismatch)?;
         if !crate::admin_ai::decided_by_admin(&home, &rec, &tx) { return Err(GrantRefusal::Mismatch); }
+    }
+    if let Some(home) = broker.home_dir()
+        && super::owner_confirm::category(&home, &rec) == Some(super::owner_confirm::Category::OdooAccounting)
+    {
+        let by = rec.decided_by.as_deref().ok_or(GrantRefusal::Mismatch)?;
+        let chat = by.parse::<super::chat_admin::ledger::DecidedBy>().ok();
+        let uid = if let Some(uid) = by.strip_prefix("dashboard:") { uid }
+            else if let Some(chat) = &chat {
+                if !super::chat_admin::ledger::accepts(&tx, &rec) { return Err(GrantRefusal::Mismatch); }
+                chat.user_id()
+            } else { return Err(GrantRefusal::Mismatch); };
+        let principal = duduclaw_core::HumanPrincipal::user(uid).ok_or(GrantRefusal::Mismatch)?.to_string();
+        let db = crate::decision_notify::open_user_db_read_only(&home)
+            .map_err(GrantRefusal::Store)?.ok_or(GrantRefusal::Mismatch)?;
+        let live = db.live_user_context(uid).map_err(GrantRefusal::Store)?.ok_or(GrantRefusal::Mismatch)?;
+        if rec.on_behalf_of.as_deref() == Some(principal.as_str()) || live.must_change_password
+            || duduclaw_auth::acl::require_role(&live, duduclaw_auth::UserRole::Manager).is_err()
+            || !ActionGrant::build(&rec.agent_id, &grant.tool, &rec.payload).matches_stored(stored)
+        {
+            return Err(GrantRefusal::Mismatch);
+        }
     }
     if rec.payload["drive_write_admin_confirmation"] == true {
         let home = broker.home_dir().ok_or(GrantRefusal::Mismatch)?;

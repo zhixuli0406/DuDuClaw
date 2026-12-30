@@ -363,7 +363,7 @@ duduclaw-cli/mcp_auth_audit.rs::append_detail_line#1|non-security|State/file pub
 duduclaw-cli/mcp_auth_audit.rs::append_or_cut_back#1|non-security|State/file publication; no model or process terminal|ae18b1b51e61e991|publication:write_all=1
 duduclaw-cli/mcp_auth_audit.rs::drain#1|non-security|State/file publication; no model or process terminal|f5ee8a054943d5cb|publication:write=1
 duduclaw-cli/mcp_auth_audit.rs::open_private_append#1|non-security|State/file publication; no model or process terminal|75eeb4bb43b82b52|publication:create=1
-duduclaw-cli/mcp_dispatch.rs::dispatch_admitted_in_approval_scope#1|non-security|State/file publication; no model or process terminal|f5742e2520bf6262|publication:bind=1
+duduclaw-cli/mcp_dispatch.rs::dispatch_admitted_in_approval_scope#1|non-security|State/file publication; no model or process terminal|51c9ea043c4c076c|publication:bind=1
 duduclaw-cli/mcp_fork.rs::handle_fork_run#1|non-security|Rust task/thread scheduling; no model or OS process terminal|7277975a58e102d5|transport:spawn=2
 duduclaw-cli/mcp_fork_exec.rs::append_fork_activity#1|non-security|SQLite execute; database mutation only|d8979c04961e4130|transport:execute=1
 duduclaw-cli/mcp_fork_exec.rs::append_fork_history#1|non-security|State/file publication; no model or process terminal|f78d9115d0fdef15|publication:create=1
@@ -652,7 +652,7 @@ duduclaw-gateway/agent_files/writer.rs::skill_binding#1|non-security|State/file 
 duduclaw-gateway/agent_hook_installer.rs::ensure_agent_hook_settings#1|non-security|State/file publication; no model or process terminal|ab13d9fb9308c76f|publication:rename=1,publication:write=1
 duduclaw-gateway/agent_hook_installer.rs::remove_legacy_data_file_guard_script#1|non-security|State/file publication; no model or process terminal|ecc9160abf9e005e|publication:remove_file=1
 duduclaw-gateway/agent_hook_installer.rs::write_grok_guard_hooks#1|non-security|State/file publication; no model or process terminal|a1615be432276208|publication:remove_file=1,publication:rename=1,publication:write=1
-duduclaw-gateway/approval/action_grant.rs::consume#1|non-security|Reviewed non-security primitive; classification and source pinned in the 75112 receipts|800e32ccb5df9c93|transport:execute=2
+duduclaw-gateway/approval/action_grant.rs::consume#1|non-security|Reviewed non-security primitive; classification and source pinned in the 75112 receipts|418dba7b8edb39b7|transport:execute=2
 duduclaw-gateway/approval/ag_ui.rs::decide_ag_ui_batch#1|non-security|SQLite execute; database mutation only|5d5ccb05e54d493a|transport:execute=1
 duduclaw-gateway/approval/autopilot_consume.rs::consume_autopilot_approval_with#1|non-security|SQLite execute; database mutation only|d7e9d09f02765b69|transport:execute=2
 duduclaw-gateway/approval/binding.rs::consume_approved#1|non-security|SQLite execute; database mutation only|86c7b3326909c149|transport:execute=2
@@ -696,6 +696,7 @@ duduclaw-gateway/approval/operations.rs::prepare_operation#1|non-security|SQLite
 duduclaw-gateway/approval/operations.rs::recover_operations#1|non-security|SQLite execute; database mutation only|3e982d95629c8afd|transport:execute=1
 duduclaw-gateway/approval/operations.rs::resolve_uncertain#1|non-security|SQLite execute; database mutation only|14fd5fe2533f8f10|transport:execute=1
 duduclaw-gateway/approval/operations.rs::settle_operation#1|non-security|SQLite execute; database mutation only|11b5fce7aa60781a|transport:execute=1
+duduclaw-gateway/approval/owner_confirm/card.rs::accounting_display#1|non-security|In-memory approval preview bounds; no process, network, or storage sink|d3c77a714ee14e09|publication:truncate=3
 duduclaw-gateway/approval/owner_confirm/consumer_test_support.rs::install#1|non-security|SQLite execute; database mutation only|71f1568cfb120c8a|transport:execute=2
 duduclaw-gateway/approval/owner_confirm/edit_reply.rs::begin#1|non-security|SQLite execute; database mutation only|555d865b6d244afe|transport:execute=2
 duduclaw-gateway/approval/owner_confirm/edit_reply.rs::submit#1|non-security|SQLite execute; database mutation only|021c334f35fd1904|transport:execute=2

@@ -10,6 +10,7 @@ pub(crate) async fn decided(env: &DecisionEnv, rec: &ApprovalRecord, proof: &Own
     let category = match proof.category() {
         Category::MailExternal => "mail_external", Category::MailInternal => "mail_internal",
         Category::ChatOnBehalf => "chat_on_behalf", Category::DriveWrite => "drive_write",
+        Category::OdooAccounting => "odoo_accounting",
         Category::OdooMessage => "odoo_message", Category::ExternalApi => "external_api",
         Category::Delete => "delete", Category::Purchase => "purchase",
     };

@@ -207,6 +207,21 @@ async fn handle_odoo_tool_with_connector(
     let unblock_models = if let Some(agent) = actor.employee() { odoo.unblock_models(agent).await } else { vec![] };
     if conn_arc.verify_io().is_err() { return mcp_error("Odoo authority revoked"); }
     let conn: &OdooConnector = conn_arc.as_ref();
+    if super::odoo_access::high_risk_action(tool, params).is_some() {
+        let Some(agent) = actor.employee() else { return mcp_error("Employee approval is required"); };
+        if decision.is_none() {
+            if let Err(error) = super::approval::approve_bound_high_risk_call(
+                home_dir, agent, tool, params, conn,
+            ).await {
+                return super::egress_gate::pre_dispatch_error(&error);
+            }
+        }
+        if let Err(error) = super::approval::require_high_risk_execution(
+            home_dir, agent, tool, params, decision.as_ref(), conn,
+        ).await {
+            return super::egress_gate::pre_dispatch_error(&error);
+        }
+    }
     // ── per-call audit attribution (RFC-21 §2 acceptance) ────────────────
     // Surface caller_agent + profile + tool + params summary to
     // tool_calls.jsonl so the audit trail attributes Odoo activity to a
@@ -378,6 +393,9 @@ async fn handle_odoo_tool_with_connector(
                 "partner_id": partner_id,
                 "order_line": [[0, 0, {"product_id": product_id, "product_uom_qty": qty}]],
             });
+            if let Err(error) = policy.common("sale.order.line", "create") {
+                return mcp_error(&error);
+            }
             match conn.create("sale.order", vals).await {
                 Ok(id) => Ok(format!("Quotation created (ID: {id})")),
                 Err(e) => Err(e),
@@ -913,7 +931,8 @@ async fn connect_odoo_pool_inner(
             identity_client::audit_call(home_dir, caller_agent, tool, &error, false, None);
             return Err(error);
         }
-        if let Err(error) = super::approval::require_follow_execution_approval(caller_agent, tool, params, &identity) {
+        if super::odoo_access::high_risk_action(tool, params).is_none()
+            && let Err(error) = super::approval::require_follow_execution_approval(caller_agent, tool, params, &identity) {
             identity_client::audit_call(home_dir, caller_agent, tool, &error, false, None);
             return Err(error);
         }
@@ -1179,6 +1198,164 @@ pub(crate) fn schema_fields_metadata(report: &duduclaw_odoo::connector::SchemaFi
         "truncated": report.truncated,
         "fields": report.fields,
     })
+}
+
+pub(super) fn high_risk_ids(tool: &str, args: &Value) -> Result<Vec<i64>, String> {
+    let ids = match tool {
+        "odoo_sale_confirm" => vec![odoo_positive_integer(args, "order_id")?],
+        "odoo_execute" => serde_json::from_str::<Vec<i64>>(args["ids"].as_str().unwrap_or(""))
+            .map_err(|_| "High-risk Odoo operations require explicit record IDs")?,
+        _ => return Err("Unknown Odoo high-risk operation".into()),
+    };
+    if ids.is_empty() || ids.len() > 50 || ids.iter().any(|id| *id <= 0)
+        || ids.iter().collect::<std::collections::BTreeSet<_>>().len() != ids.len()
+    {
+        return Err("Expected 1 to 50 distinct positive Odoo record IDs".into());
+    }
+    Ok(ids)
+}
+
+pub(super) struct HighRiskSnapshot {
+    pub digest: String,
+    records: Vec<Value>,
+    lines: Vec<Value>,
+}
+
+pub(super) async fn high_risk_snapshot(
+    policy: &super::odoo_access::ToolPolicy, connector: &OdooConnector,
+    identity: Option<&OdooIdentity>, tool: &str, args: &Value,
+) -> Result<HighRiskSnapshot, String> {
+    let (_, Some(model), _) = super::odoo_access::operation(tool, Some(args))
+        .ok_or("Unknown Odoo high-risk operation")? else {
+        return Err("Missing Odoo model".into());
+    };
+    let ids = high_risk_ids(tool, args)?;
+    let fields: &[&str] = match model {
+        "account.move" => &["id", "display_name", "write_date", "state", "amount_total", "amount_total_signed",
+            "partner_id", "currency_id", "company_currency_id", "line_ids"],
+        "sale.order" => &["id", "display_name", "write_date", "state", "amount_total",
+            "partner_id", "currency_id", "order_line"],
+        "account.payment" => &["id", "display_name", "write_date", "state", "amount",
+            "partner_id", "currency_id"],
+        _ => &["id", "display_name", "write_date"],
+    };
+    let records = read_review_rows(policy, connector, identity, model, ids, fields).await?;
+    let mut line_ids = Vec::new();
+    if model == "account.move" {
+        for row in &records {
+            let ids = row["line_ids"].as_array().ok_or("Odoo journal items are unavailable")?;
+            for id in ids {
+                line_ids.push(id.as_i64().filter(|id| *id > 0).ok_or("Invalid Odoo journal item")?);
+            }
+        }
+    }
+    if line_ids.len() > 500 {
+        return Err("Review at most 500 Odoo journal items in one operation".into());
+    }
+    let lines = if line_ids.is_empty() { Vec::new() } else {
+        read_review_rows(policy, connector, identity, "account.move.line", line_ids,
+            &["id", "write_date", "account_id", "name", "debit", "credit"]).await?
+    };
+    let digest = duduclaw_gateway::approval::action_grant::args_digest(
+        &connector.connection_identity(), tool, &serde_json::json!([records, lines]),
+    );
+    Ok(HighRiskSnapshot { digest, records, lines })
+}
+
+async fn read_review_rows(
+    policy: &super::odoo_access::ToolPolicy, connector: &OdooConnector,
+    identity: Option<&OdooIdentity>, model: &str, mut ids: Vec<i64>, fields: &[&str],
+) -> Result<Vec<Value>, String> {
+    policy.check_connected_call("odoo_search", &serde_json::json!({"model":model}), identity, connector)?;
+    ids.sort_unstable();
+    ids.dedup();
+    let data = connector.search_read(model, vec![serde_json::json!(["id", "in", ids])], fields, ids.len()).await?;
+    let mut rows = data.as_array().cloned().ok_or("Invalid Odoo approval snapshot")?;
+    rows.sort_by_key(|row| row["id"].as_i64());
+    if rows.iter().map(|row| row["id"].as_i64()).ne(ids.into_iter().map(Some))
+        || rows.iter().any(|row| fields.iter().any(|field| row.get(*field).is_none())
+            || !row["write_date"].is_string())
+    {
+        return Err("Odoo approval snapshot is incomplete".into());
+    }
+    Ok(rows)
+}
+
+pub(crate) async fn odoo_high_risk_review(
+    home: &Path, pool: &OdooState, agent: &str, tool: &str, args: &Value,
+) -> Result<(String, Value, Option<f64>), String> {
+    if crate::mcp_isolation::current().is_some() {
+        return Err("A bound Odoo review requires the bound connector".into());
+    }
+    let (_, Some(model), _) = super::odoo_access::operation(tool, Some(args))
+        .ok_or("Unknown Odoo high-risk operation")? else {
+        return Err("Missing Odoo model".into());
+    };
+    let read_args = serde_json::json!({"model":model});
+    let (connector, identity) = connect_odoo_pool_checked(home, pool, agent, "odoo_search", &read_args).await?;
+    let policy = super::odoo_access::ToolPolicy::load(home, agent)?;
+    build_high_risk_review(&policy, &connector, Some(&identity), tool, args).await
+}
+
+pub(super) async fn build_high_risk_review(
+    policy: &super::odoo_access::ToolPolicy, connector: &OdooConnector,
+    identity: Option<&OdooIdentity>, tool: &str, args: &Value,
+) -> Result<(String, Value, Option<f64>), String> {
+    use duduclaw_odoo::module_policy::HighRiskActionKind;
+    let kind = super::odoo_access::high_risk_action(tool, args).ok_or("Unknown Odoo high-risk operation")?;
+    let (_, Some(model), _) = super::odoo_access::operation(tool, Some(args))
+        .ok_or("Unknown Odoo high-risk operation")? else {
+        return Err("Missing Odoo model".into());
+    };
+    let read_args = serde_json::json!({"model":model});
+    policy.check_connected_call("odoo_search", &read_args, identity, connector)?;
+    policy.check_connected_call(tool, args, identity, connector)?;
+    let snapshot = high_risk_snapshot(policy, connector, identity, tool, args).await?;
+    let rows = snapshot.records;
+    let records: Vec<_> = rows.iter().filter_map(|row| row["display_name"].as_str())
+        .map(duduclaw_security::audit::mask_sensitive_text).collect();
+    let action = match kind {
+        HighRiskActionKind::Post => "Post",
+        HighRiskActionKind::Unpost => "Reset or cancel",
+        HighRiskActionKind::Confirm => "Confirm",
+    };
+    let fields: Vec<_> = rows.iter().map(|row| serde_json::json!({
+        "label":row["display_name"].as_str().map(duduclaw_security::audit::mask_sensitive_text),
+        "value":row["state"].as_str().unwrap_or(""),
+    })).collect();
+    let mut display = serde_json::json!({
+        "model":model, "action_label":action, "records":records, "fields":fields,
+    });
+    if let [row] = rows.as_slice() {
+        for (key, source) in [("partner", "partner_id"), ("currency", "currency_id")] {
+            if let Some(label) = row[source].get(1).and_then(Value::as_str) {
+                display[key] = serde_json::json!(duduclaw_security::audit::mask_sensitive_text(label));
+            }
+        }
+        if let Some(amount) = row["amount_total"].as_f64().or_else(|| row["amount"].as_f64()) {
+            display["total_amount"] = serde_json::json!(amount.to_string());
+        }
+    }
+    let company_currency = rows.first().and_then(|row| row["company_currency_id"][0].as_i64());
+    let amount = if model == "account.move" && company_currency.is_some() {
+        rows.iter().try_fold(0.0, |sum, row| {
+            if row["company_currency_id"][0].as_i64() != company_currency { return None; }
+            let total = sum + row["amount_total_signed"].as_f64()?.abs();
+            total.is_finite().then_some(total)
+        })
+    } else { None };
+    if !snapshot.lines.is_empty() {
+        display["lines_preview"] = serde_json::json!(snapshot.lines.iter().take(50).map(|row| {
+            let label = |value: &Value| duduclaw_security::audit::mask_sensitive_text(value.as_str().unwrap_or(""));
+            serde_json::json!({
+                "account":label(&row["account_id"][1]),
+                "label":label(&row["name"]),
+                "debit":row["debit"].to_string(),
+                "credit":row["credit"].to_string(),
+            })
+        }).collect::<Vec<_>>());
+    }
+    Ok((snapshot.digest, display, amount))
 }
 
 /// Build display data separately from executable arguments. Never trust a

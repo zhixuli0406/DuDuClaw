@@ -904,6 +904,14 @@ pub(crate) fn refuse_odoo_widening_edit(before: &toml::Table, after: &toml::Tabl
             Some(_) => Err(ODOO_WIDENING_REFUSED.into()),
         }
     }
+    use duduclaw_odoo::{access_policy::OdooAccessConfig, module_policy::OdooModulePermissions};
+    let previous = OdooAccessConfig::from_table(before).map_err(|_| ODOO_WIDENING_REFUSED)?;
+    let next = OdooAccessConfig::from_table(after).map_err(|_| ODOO_WIDENING_REFUSED)?;
+    if OdooModulePermissions::widens(previous.module_permissions, next.module_permissions)
+        || previous.read_only_models.iter().any(|model| !next.read_only_models.contains(model))
+    {
+        return Err(ODOO_WIDENING_REFUSED.into());
+    }
     let old = refusals(before)?;
     let new = refusals(after)?;
     if old.iter().any(|entry| !new.contains(entry)) {
@@ -913,27 +921,14 @@ pub(crate) fn refuse_odoo_widening_edit(before: &toml::Table, after: &toml::Tabl
 }
 
 /// Generic agent raw/profile writers always refuse widening. Only the dedicated
-/// `odoo.agent_access_set` profile adapter can change these two keys after live
+/// `odoo.agent_access_set` profile adapter can widen these permissions after live
 /// Admin verification, risk acknowledgement and write-ahead audit.
 pub(crate) fn refuse_odoo_agent_widening_edit(before: &toml::Table, after: &toml::Table) -> Result<(), String> {
-    use super::config_commit::toml_at;
-    use duduclaw_odoo::access_policy::PermissionOverride;
-    for table in [before, after] {
-        if table.get("odoo").is_some_and(|value| !value.is_table()) {
-            return Err(ODOO_AGENT_WIDENING_REFUSED.into());
-        }
-    }
-    let override_mode = |table: &toml::Table| -> Result<PermissionOverride, String> {
-        let value = toml_at(table, "odoo.permission_override");
-        if value.is_some_and(|value| !value.is_str()) {
-            return Err(ODOO_AGENT_WIDENING_REFUSED.into());
-        }
-        Ok(PermissionOverride::from_config(value.and_then(toml::Value::as_str)))
-    };
-    if (toml_at(after, "odoo.act_as_requester").and_then(toml::Value::as_bool) == Some(true)
-        && toml_at(before, "odoo.act_as_requester").and_then(toml::Value::as_bool) != Some(true))
-        || (override_mode(after)?.restriction_rank() < override_mode(before)?.restriction_rank())
-    {
+    let parse = |table| duduclaw_odoo::AgentOdooConfig::from_table(table)
+        .map(Option::unwrap_or_default).map_err(|_| ODOO_AGENT_WIDENING_REFUSED);
+    let previous = parse(before)?;
+    let next = parse(after)?;
+    if super::odoo_agent_access_rpc::widens(&previous, &next) || previous.high_risk_actions != next.high_risk_actions {
         return Err(ODOO_AGENT_WIDENING_REFUSED.into());
     }
     Ok(())
@@ -943,7 +938,8 @@ pub(crate) fn refuse_odoo_agent_widening_edit(before: &toml::Table, after: &toml
 /// Project only protected keys; nested and dotted spellings share the same guard.
 pub(crate) fn refuse_odoo_widening_params(home: &Path, params: &Value) -> Result<(), String> {
     const KEYS: &[&str] = &["odoo_access.permission_mode", "odoo_access.permission_mode_ack",
-        "odoo_access.always_refuse", "odoo.member_credentials"];
+        "odoo_access.always_refuse", "odoo_access.module_permissions",
+        "odoo_access.read_only_models", "odoo.member_credentials"];
     fn collect<'a>(value: &'a Value, path: &str, edits: &mut Vec<(String, &'a Value)>) {
         let related = |key: &str, prefix: &str| key == prefix
             || key.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.'));

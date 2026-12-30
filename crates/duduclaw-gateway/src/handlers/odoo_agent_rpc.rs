@@ -41,31 +41,33 @@ impl MethodHandler {
             Ok(t) => t,
             Err(e) => return WsFrame::error_response("", &e),
         };
-        let access = match super::odoo_agent_access_rpc::summary(&table) {
-            Ok(access) => access,
-            Err(error) => return WsFrame::error_response("", &error),
-        };
         let override_cfg = match duduclaw_odoo::AgentOdooConfig::from_table(&table) {
             Ok(cfg) => cfg,
             Err(error) => return WsFrame::error_response("", &error),
         };
-        let global = match tokio::fs::read_to_string(self.home_dir.join("config.toml")).await {
+        let (global, company_access) = match tokio::fs::read_to_string(self.home_dir.join("config.toml")).await {
             Ok(raw) => {
                 let parsed: toml::Table = match raw.parse() {
                     Ok(table) => table,
                     Err(_) => return WsFrame::error_response("", "Cannot read saved Odoo settings"),
                 };
-                match parsed.get("odoo") {
+                let company = match duduclaw_odoo::access_policy::OdooAccessConfig::from_table(&parsed) {
+                    Ok(access) => access,
+                    Err(error) => return WsFrame::error_response("", &error),
+                };
+                let global = match parsed.get("odoo") {
                     Some(section) => match section.clone().try_into::<duduclaw_odoo::OdooConfig>() {
                         Ok(config) => config,
                         Err(_) => return WsFrame::error_response("", "Cannot read saved Odoo settings"),
                     },
                     None => duduclaw_odoo::OdooConfig::default(),
-                }
+                };
+                (global, company)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => duduclaw_odoo::OdooConfig::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(_) => return WsFrame::error_response("", "Cannot read saved Odoo settings"),
         };
+        let access = super::odoo_agent_access_rpc::summary(&override_cfg.clone().unwrap_or_default(), &company_access);
         let unblock_inherited = override_cfg.as_ref().and_then(|cfg| cfg.unblock_models.as_ref()).is_none();
         let effective_unblock_models = override_cfg.as_ref().and_then(|cfg| cfg.unblock_models.clone())
             .unwrap_or(global.unblock_models);
@@ -123,6 +125,11 @@ impl MethodHandler {
                 "configured": override_cfg.is_some(),
                 "permission_override": access["permission_override"],
                 "act_as_requester": access["act_as_requester"],
+                "module_permissions": access["module_permissions"],
+                "effective_module_permissions": access["effective_module_permissions"],
+                "read_only_models": access["read_only_models"],
+                "effective_read_only_models": access["effective_read_only_models"],
+                "high_risk_actions": access["high_risk_actions"],
                 "effective_unblock_models": effective_unblock_models,
                 "unblock_inherited": unblock_inherited,
                 "effective_blocked_models": effective_blocked_models,

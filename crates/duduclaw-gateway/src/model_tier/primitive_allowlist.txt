@@ -112,7 +112,7 @@ duduclaw-cli/license.rs::control_request#1|model-transport|Model/HTTP transport 
 duduclaw-cli/mcp/admin_ai_client.rs::fetch#1|model-transport|Model/HTTP transport candidate; retained for sink review|b7784e00d2264b43|transport:post=1,transport:send=1,transport:status=1
 duduclaw-cli/mcp/approval.rs::approve_db_source_grant#1|model-transport|Model/HTTP transport candidate; retained for sink review|1c8a3cbac06cec29|transport:request=1
 duduclaw-cli/mcp/approval.rs::handle_capability_request#1|model-transport|Model/HTTP transport candidate; retained for sink review|946ef16b083f571a|transport:request=1
-duduclaw-cli/mcp/approval.rs::run_approval_bound#1|model-transport|Model/HTTP transport candidate; retained for sink review|6cd7166cc7d7d56b|transport:request=1
+duduclaw-cli/mcp/approval.rs::run_approval_bound#1|model-transport|Model/HTTP transport candidate; retained for sink review|358588c5825f6621|transport:request=1
 duduclaw-cli/mcp/ask_owner.rs::post#1|model-transport|Model/HTTP transport candidate; retained for sink review|6c4b5e140932d352|transport:post=1,transport:send=1,transport:status=1
 duduclaw-cli/mcp/ask_owner.rs::query_turn#1|model-transport|Model/HTTP transport candidate; retained for sink review|3a9e28972cd8ee5a|transport:post=1
 duduclaw-cli/mcp/codrive_mail.rs::handle_mail_send#1|model-transport|Model/HTTP transport candidate; retained for sink review|1981f7a08dcc2367|transport:request=1
@@ -141,7 +141,7 @@ duduclaw-cli/mcp/messaging.rs::handle_send_media#1|model-transport|Model/HTTP tr
 duduclaw-cli/mcp/messaging.rs::handle_web_search#1|model-transport|Model/HTTP transport candidate; retained for sink review|4b579c75bba3df81|transport:send=1
 duduclaw-cli/mcp/messaging.rs::post_message#1|model-transport|Model/HTTP transport candidate; retained for sink review|d03aa3c18957fb72|transport:post=1,transport:send=1,transport:status=1
 duduclaw-cli/mcp/odoo.rs::handle_odoo_connect#1|process|Process launch/wait candidate; retained for sink review|8ee3f3768821fe1b|transport:status=1
-duduclaw-cli/mcp/odoo.rs::handle_odoo_tool_with_connector#1|model-transport|Checks the Odoo tool, actor, operation and current I/O policy before dispatch|829f31329ea2c7c5|publication:create=2,publication:write=1,transport:status=3
+duduclaw-cli/mcp/odoo.rs::handle_odoo_tool_with_connector#1|model-transport|Checks the Odoo tool, actor, operation and current I/O policy before dispatch|ce74698cbf5e28b6|publication:create=2,publication:write=1,transport:status=3
 duduclaw-cli/mcp/odoo_generic_write.rs::handle_actor#1|model-transport|Checks actor grants, model and field policy, and the gateway-selected connection before writes|97e4f0f7f6c1c77f|publication:create=1,publication:write=1
 duduclaw-cli/mcp/odoo_identity_client.rs::post#1|model-transport|Model/HTTP transport candidate; retained for sink review|c22083ac68d37592|transport:post=1,transport:send=1,transport:status=1
 duduclaw-cli/mcp/odoo_identity_client.rs::request_identity#1|model-transport|Model/HTTP transport candidate; retained for sink review|9a2f03761f9d40b6|transport:post=1
@@ -668,7 +668,7 @@ duduclaw-gateway/handlers/migration_authority_accounts.rs::reload_and_verify#1|p
 duduclaw-gateway/handlers/migration_authority_departments.rs::rename_new#1|process|Raw OS process/syscall boundary; explicit primitive review|4185c1196fa51b84|process:syscall:other_or_indirect=1
 duduclaw-gateway/handlers/migration_authority_employee.rs::exchange#2|model-transport|Model/HTTP transport candidate; retained for sink review|71a6f2bb39898458|transport:request=1
 duduclaw-gateway/handlers/model_tiers_rpc.rs::handle_model_tiers_rpc#1|model-transport|Model/HTTP transport candidate; retained for sink review|42c35ce9be340397|transport:execute=1
-duduclaw-gateway/handlers/odoo_agent_access_rpc.rs::set_odoo_agent_access#1|model-transport|Model/HTTP transport candidate; retained for sink review|a88649e6ebff3657|transport:send=1
+duduclaw-gateway/handlers/odoo_agent_access_rpc.rs::set_odoo_agent_access#1|model-transport|Model/HTTP transport candidate; retained for sink review|c32d9d5c41970550|transport:send=1
 duduclaw-gateway/handlers/odoo_agent_rpc.rs::handle_odoo_agent_test#1|model-transport|Restricts connection tests to admins and revalidates the destination before dialing|10b452743992e0b9|transport:status=1
 duduclaw-gateway/handlers/odoo_member_rpc.rs::handle_odoo_member_rpc#1|model-transport|Requires a current member session, method ACL, and confirmation for applicable Odoo RPCs|896539262e5c9aba|transport:status=2
 duduclaw-gateway/handlers/odoo_schema.rs::handle_odoo_test#1|model-transport|Requires admin access and scopes reused credentials to the selected connection|b5253c1245678269|transport:status=1
