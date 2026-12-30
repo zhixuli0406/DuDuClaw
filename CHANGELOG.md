@@ -2,11 +2,52 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 即時對話期間，沒有可執行工作的排程派工會等待下一次檢查。需要人員回覆的排程會在收到回答或送達逾時通知後才排入續跑。
+- Migration can recognize v1.90 cron databases and import schedule definitions. Pending runs and execution state stay with the source installation.
+- Reduce MCP tool dispatch stack usage on debug worker threads.
+- Recognize the v1.90 account database during migration without importing login sessions.
+
+### Security
+
+- RM-255 rechecks the caller's original session when changing passwords and invalidates older Google sign-in and computer-use viewer credentials after role changes.
+- Dashboard refreshes follow the access token expiry and preserve the latest session across tabs. Chrome and Stream Deck keep refreshed credentials bound to the gateway and account that requested them.
+- Session revocation updates both remembered and API session records. Refresh and logout report storage failures as retryable service errors.
+
+## [1.89.1] - 2026-12-28
+
+### Fixed
+
+- **WebChat connection limits (RM-252, #518)**: Make connection limits configurable. Stop automatic reconnects on close code `4029` and retry `1013` with bounded reconnect jitter.
+- **Google Chat formatting (RM-253, #516)**: Send `MARKUP_SYNTAX_CHAT` explicitly in Google Chat REST `spaces.messages.create` and `spaces.messages.patch` payloads that contain text.
+- **Department grant logging (RM-254, #517)**: Suppress routine `dept_grants` warnings for non-managers and emit throttled, de-identified alerts for anomalies.
+- **Desktop release recovery (#519)**: Run `updater-manifest` in `publish_only` mode and prevent the updater manifest from pointing to an older version (F-04).
+
+### Changed
+
+- **CI security audit (#520)**: Temporarily exempt `RUSTSEC-2026-0724` from the CI audit, with a recheck scheduled for 2027-01-11.
+
+### Security
+
+- **Wave 2 compliance (#512)**: Update license and dependency notices and preserve the desktop auto-update opt-out when switching gateways.
+- **Second-Time Rule (#513)**: Add deterministic CI checks for security invariants.
+- **Security audit remediation (#514)**: Revalidate and pin DNS for every web fetch and remote skill import redirect. Recheck department automation permissions against the latest rule editor. Limit unauthenticated Web Push requests and enforce private file permissions. Enforce Odoo company scope, block additional cloud metadata destinations, and validate webhook CA certificates at registration.
+
 ## [1.89.0] - 2026-12-24 - Spend-limit automation and safer messaging and approvals
 
 ### Added
 
 - 公司管理員可將廠商按量支出跨過月上限設為自動化觸發條件。排入工作時會重查權限。
+- **自動化規則新增動作（RM-138、RM-231）**：自動化規則支援建立 Gmail 草稿（寄信一律先產生草稿）、建立內部任務，以及呼叫受管外部網址（Webhook，含憑證管理與欄位白名單投影）。
+- **自動化新增審批與送訊失敗觸發事件（RM-139）**：自動化規則可在審批建立或結案（支援依結案狀態篩選）以及訊息發送失敗時觸發動作，執行前一律重新檢查審批、員工與部門權限。
+- **規則自動暫停期間事件排隊補做（RM-140）**：自動化規則觸發保護暫停期間的新進事件改為持久排隊稍後補做，不再無聲遺失。
+- **自動化部門分層與成員檢視（RM-144）**：授權主管可依部門分層管理自動化規則，同仁可唯讀查看作用於其 AI 員工的規則與已授權提示範本。
+- **網頁版成員通知收件匣與點名通知（RM-196）**：通知可直接指定成員並投遞至持久化的網頁版通知收件匣，不限通訊軟體。
+- **依事件內容指派 AI 員工（RM-197）**：自動化規則可依 Odoo 事件的業務員／負責人動態交由對應成員自己的 AI 員工處理，並納入同意與身分隔離檢核。
+- **瀏覽器與手機推播通知（RM-218）**：新增 Web Push 推播訂閱管理、推播投遞與權限撤銷提示，可在行動裝置與瀏覽器即時接收通知。
+- **管理員逐一放行第三方工具（RM-232）**：管理員可在儀表板逐項設定與放行指定第三方 MCP 工具，儲存後立即同步重載權限狀態。
+- **Odoo 19 新版連線協議（唯讀查詢）**：支援可選啟用 Odoo 19 新版 JSON-2 連線協議進行既有唯讀查詢，並依連線協議與憑證來源隔離存取權限；既有部署維持原有連線方式不變。
 
 ### Fixed
 
@@ -14,9 +55,12 @@
 - 在 Discord 使用已授權的 /new，只會清除目前頻道或討論串的員工對話。
 - Telegram 已綁定的私訊使用目前 AI 員工的專屬對話。切換後，舊員工的歷史仍會保留。
 - 在收件匣核准組織調整時，系統會帶上你剛看過的管理範圍摘要。
+- 組織管理員可以新增沒有主要 AI 的成員，也可清除未綁定 AI 分身成員的主要 AI 設定（RM-246）。
 
 ### Security
 
+- **未綁定帳號與通道直接拒絕，不再交給預設 AI（RM-246）**：通訊軟體的一般來訊須具備已驗證真人與明確的機器人／對話路由，未綁定 AI 的帳號與通道改為直接拒絕並提示原因，不再轉交給預設 AI；升級前可透過路由預覽工具確認與保留變更回執。封存仍被通道路由、共用機器人連結、主機預設、Discord 或 Odoo 設定引用的 AI 員工時，系統會先阻擋並提示解除設定。
+- Telegram 共用機器人會拒絕失效綁定，群組不再沿用個人綁定連結；Discord 拒絕衝突或失效的目標設定；通道僅寄送實際回覆的 AI 員工明確宣告的檔案，附件預檢找不到目標或對話歸屬不符時停止下載（RM-246）。
 - 舊 Telegram 帳本缺少當前路由證明時，系統會停止解析或寫入該筆歷史。
 - 員工設定異常時，已獲准的 WebChat 安全指令仍可處理目前會話的本機狀態。
 - Google Chat 即使開啟帳號辨識，仍須有已驗證的手動綁定。身分資料衝突時會停止處理。
@@ -2370,7 +2414,7 @@
 ## [1.66.1] - 2026-09-29 — hotfix：macOS 26 機器指紋改綁 IOPlatformUUID×舊指紋相容放行
 
 ### Fixed
-- **macOS 26 起一般行程讀不到任何 MAC，機器指紋退化成只綁 hostname**：指紋的硬體分量一直取「第一個非 loopback 介面的 MAC」。macOS 26（Darwin 27）對未授權行程遮蔽**所有**介面的 MAC——2026-09-29 實測：`/sbin/ifconfig`（Apple 簽章）看得到 `en0 = d0:11:e5:db:58:67`，但 binary／`node`／裸 `getifaddrs` 探針拿到的每個介面都是 `02:00:00:00:00:00`——指紋因此塌成「只綁主機名稱」，同 OS 版本的每台 Mac 共用同一個硬體分量。1.66.1 起 **macOS 改以 `IOPlatformUUID` 綁定硬體**（`ioreg -rd1 -c IOPlatformExpertDevice`，一般行程讀得到；絕對路徑、stdout 上限 64 KiB、2 秒逾時，任何失敗退回 MAC 路徑）；**Linux／Windows 的指紋一個位元都沒變**——MAC 分量維持 `mac_address` 的 `Display` 大寫格式，原本第一個介面就有效的主機算出來與 1.66.0 逐位相同。
+- **macOS 26 起一般行程讀不到任何 MAC，機器指紋退化成只綁 hostname**：指紋的硬體分量一直取「第一個非 loopback 介面的 MAC」。macOS 26（Darwin 27）對未授權行程遮蔽**所有**介面的 MAC——2026-09-29 實測：`/sbin/ifconfig`（Apple 簽章）看得到 `en0 = 00:00:5e:00:53:01`（範例 MAC），但 binary／`node`／裸 `getifaddrs` 探針拿到的每個介面都是 `02:00:00:00:00:00`——指紋因此塌成「只綁主機名稱」，同 OS 版本的每台 Mac 共用同一個硬體分量。1.66.1 起 **macOS 改以 `IOPlatformUUID` 綁定硬體**（`ioreg -rd1 -c IOPlatformExpertDevice`，一般行程讀得到；絕對路徑、stdout 上限 64 KiB、2 秒逾時，任何失敗退回 MAC 路徑）；**Linux／Windows 的指紋一個位元都沒變**——MAC 分量維持 `mac_address` 的 `Display` 大寫格式，原本第一個介面就有效的主機算出來與 1.66.0 逐位相同。
 - **升級／換 OS 不再讓既有授權整批失效**：指紋現在附帶一份**相容候選清單**（`[平台 UUID, 過濾後 MAC, 舊碼會取到的原始 MAC（含 `02:00:…` 佔位值）, hostname::00:00:00:00:00:00]`，去重）。以舊指紋簽出的 license 照樣通過驗證，gateway 只在開機留一則 WARN 建議重簽（`duduclaw license rebind`，即控制平面 `/v1/license/rebind`），不降級成 OpenSource。`duduclaw license status` 多一行 `Fingerprint binding: strong | legacy (re-issue recommended)`；`duduclaw license fingerprint` 維持只印強指紋（客戶回報／新簽發用），新增 `--all` 列出本機接受的全部候選（第一行仍是強指紋，腳本照抓第一行）。
 - **MAC 挑選不再盲取第一個**：`select_primary_mac` 跳過全零、跳過 `02:00:00:00:00:00`、跳過 multicast 位址——任一種被選中都會讓指紋失去識別力。
 - **「本機根本沒有硬體身分」從靜默變成明講**：既無平台 UUID 也無可用 MAC 時（容器／受限環境），CLI（`license fingerprint`／`license status`）與 gateway 開機各明確報告一次，不再讓弱綁定被當成強綁定。

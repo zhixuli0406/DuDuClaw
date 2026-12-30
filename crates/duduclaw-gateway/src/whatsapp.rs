@@ -649,13 +649,21 @@ async fn receive_webhook(
                         ("whatsapp".to_owned(), crate::conversation_ledger::quote::account_message_id("whatsapp", &phone_id, &msg.id)),
                         crate::conversation_ledger::quote::with_quoted_message(
                         "whatsapp", &session_id, quote_id.as_deref(), Box::pin(thinking
-                        .scope(crate::channel_routes::guarded(&state.ctx, admission.as_ref(), &phone_id, build_guarded_reply_with_session(
-                            &input_text,
+                        .scope(crate::channel_routes::guarded(
                             &state.ctx,
-                            &session_id,
-                            sender,
-                            Some(on_progress),
-                        ))))))
+                            admission.as_ref(),
+                            &phone_id,
+                            crate::interactive_activity::human_turn_scope(
+                                &state.ctx.home_dir,
+                                build_guarded_reply_with_session(
+                                    &input_text,
+                                    &state.ctx,
+                                    &session_id,
+                                    sender,
+                                    Some(on_progress),
+                                ),
+                            ),
+                        )))))
                         .await;
                     let thinking_footer = thinking.finish().await;
 

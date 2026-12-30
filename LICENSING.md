@@ -39,6 +39,21 @@ DuDuClaw 採用 **Apache License 2.0** 開源授權。
 | `duduclaw-relay` | 雲端 webhook 中繼與區網裝置探索 |
 | `duduclaw-sysd` | 值班機映像的特權系統服務 |
 | `duduclaw-maint-tools` | DuDuClaw OS 維修 SSH 帳號的固定選單與 root 小服務（紀錄篩選、兩個重啟；由 OS 映像建置） |
+| `duduclaw-tui` | 終端控制室（`duduclaw tui`） |
+| `duduclaw-knowledge` | 文件知識庫（集合權限、解析、切塊、檢索與 ACL） |
+| `duduclaw-onnx` | 共用 ONNX Runtime 初始化與本地模型執行環境 |
+| `duduclaw-isolation` | 原生 Linux 員工隔離共用契約與型別 |
+| `duduclaw-api-worker` | 隔離執行緒／工作行程的 API 呼叫介面 |
+| `duduclaw-execution` | 本地與受保護執行後端路由（`ExecutionBackend`） |
+| `duduclaw-spawnd` | 原生 Linux 隔離管理常駐服務（`duduclaw-spawnd`） |
+| `duduclaw-run` | 原生 Linux 隔離啟動跳板程式（`duduclaw-run`） |
+| `duduclaw-egress` | 原生 Linux 隔離出口控制元件 |
+| `duduclaw-parse-worker` | 隔離文件／媒體解析工作行程 |
+| `duduclaw-updated` | 受保護服務更新協調元件 |
+| `duduclaw-isolation-storage` | 隔離員工儲存掛載與配額管理 |
+| `duduclaw-mcp-boundary` | 隔離執行環境的 MCP 邊界代理與能力繫結 |
+| `duduclaw-migration` | 隔離佈局與舊資料遷移工具 |
+| `duduclaw-import` | 隔離資料匯入與歷史封存分類 |
 | `web/` | React 19 Dashboard |
 | `python/` | Python SDK（`pip install duduclaw`） |
 | `npm/` | npm 安裝包裝 |
@@ -92,4 +107,4 @@ Apache 2.0 授權條款本身不限制使用方式。以下是執行檔依授權
 授權相關問題請聯繫：
 
 - GitHub Issues: [DuDuClaw/issues](https://github.com/zhixuli0406/DuDuClaw/issues)
-- Email: louis.li@dudustudio.monster
+- Email: info@dudustudio.monster

@@ -440,4 +440,46 @@ describe('ChannelsPage — Google Chat files', () => {
     expect(screen.queryByText('How to send AI-generated files')).not.toBeInTheDocument();
     expect(mockWsClient.call).not.toHaveBeenCalledWith('config.raw.get', expect.anything());
   });
+  it.each(['employee', 'manager', null] as const)(
+    'does not auto-open Google Chat add dialog via Enterprise handoff query params for non-admin role %s',
+    async (role) => {
+      const originalSearch = window.location.search;
+      window.history.replaceState({}, '', '/manage/channels?channel=googlechat&projectId=corp-shared-482913');
+      try {
+        mockGoogle(defaults, role ?? 'employee');
+        if (role === null) {
+          useAuthStore.setState({ user: null });
+        } else {
+          useAuthStore.setState({
+            user: {
+              id: `${role}-id`,
+              email: `${role}@corp.example`,
+              display_name: role,
+              role,
+              status: 'active',
+            },
+          });
+        }
+        renderWithProviders(<ChannelsPage />);
+        await screen.findByText('googlechat');
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+        expect(screen.queryByTestId('googlechat-shared-project-banner')).not.toBeInTheDocument();
+      } finally {
+        window.history.replaceState({}, '', originalSearch || '/');
+      }
+    },
+  );
+  it('auto-opens Google Chat setup with validated shared Project ID for admin deep link', async () => {
+    const originalSearch = window.location.search;
+    window.history.replaceState({}, '', '/manage/channels?channel=googlechat&projectId=corp-shared-482913');
+    try {
+      mockGoogle(defaults, 'admin');
+      renderWithProviders(<ChannelsPage />);
+      expect(await screen.findByTestId('googlechat-shared-project-banner')).toHaveTextContent(
+        'corp-shared-482913',
+      );
+    } finally {
+      window.history.replaceState({}, '', originalSearch || '/');
+    }
+  });
 });

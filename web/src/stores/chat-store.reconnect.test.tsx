@@ -5,7 +5,15 @@ import { renderWithProviders } from '@/test/render';
 import { WebChatPage } from '@/pages/WebChatPage';
 import { api, type ChatSessionHistory } from '@/lib/api';
 import { toast } from '@/lib/toast';
-import { useChatStore } from './chat-store';
+import {
+  WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE,
+  WEBCHAT_HANDSHAKE_BUSY_CODE,
+  WEBCHAT_LIMIT_CLOSE_CODE,
+  computeReconnectDelay,
+  connectionLimitReasonFromClose,
+  connectionLimitReasonFromCode,
+  useChatStore,
+} from './chat-store';
 import { callableSubject, useCallableAgentsStore } from './callable-agents-store';
 import { useAuthStore } from './auth-store';
 import { useAgentsStore } from './agents-store';
@@ -19,11 +27,14 @@ class Socket {
   sent: Record<string, unknown>[] = [];
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event?: { code?: number; reason?: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   constructor() { Socket.instances.push(this); }
   send(value: string) { this.sent.push(JSON.parse(value)); }
-  close() { this.readyState = 3; this.onclose?.(); }
+  close(code?: number, reason?: string) {
+    this.readyState = 3;
+    this.onclose?.(code === undefined && reason === undefined ? undefined : { code, reason });
+  }
   open() { this.readyState = 1; this.onopen?.(); }
   receive(value: Record<string, unknown>) { this.onmessage?.({ data: JSON.stringify(value) }); }
 }
@@ -52,7 +63,7 @@ beforeEach(() => {
   useAgentsStore.setState({ loaded: true, agents: [{ name: 'sales', display_name: 'Sales', status: 'active', role: 'specialist' }] as never });
   useConversationsStore.setState({ viewOnly: false });
   useChatStore.setState({ sessionId: null, acceptedSessionId: null, ownSessionId: null, selectedAgentId: 'sales', convId: 'view', messages: [], resumedExplicitly: false,
-    isStreaming: false, activeMessageId: null, thinking: null, stepTree: [], steps: [] });
+    isStreaming: false, activeMessageId: null, thinking: null, stepTree: [], steps: [], connectionLimitReason: null });
   Socket.instances = [];
   vi.spyOn(api.chatSessions, 'history').mockResolvedValue(saved);
   useChatStore.getState().connect();
@@ -604,4 +615,158 @@ it('RM-122 continues a completed conversation after reconnect hello changes the 
   expect(screen.getByText('First question')).toBeVisible();
   expect(screen.getByText('First answer')).toBeVisible();
   expect(screen.getByText('Second question')).toBeVisible();
+});
+
+it('RM-252 halts automatic reconnect storms on webchat_global_limit_reached + close 4029 until manual reconnect', () => {
+  renderWithProviders(<WebChatPage />);
+  const countBefore = Socket.instances.length;
+
+  act(() => {
+    current().receive({
+      type: 'error',
+      code: 'webchat_global_limit_reached',
+      message: 'WebChat global connection limit reached. Please close unused tabs or retry later.',
+    });
+    current().close(WEBCHAT_LIMIT_CLOSE_CODE, 'webchat_global_limit_reached');
+  });
+
+  expect(useChatStore.getState().connectionState).toBe('disconnected');
+  expect(useChatStore.getState().reconnectExhausted).toBe(true);
+  expect(useChatStore.getState().connectionLimitReason).toBe('global');
+  expect(useChatStore.getState().messages).toEqual([]);
+  expect(screen.getByText(/Chat connections are at full capacity/)).toBeVisible();
+
+  // Neither backoff timers nor tab/network lifecycle events may trigger a reconnect storm.
+  act(() => {
+    vi.advanceTimersByTime(120_000);
+    visible();
+    window.dispatchEvent(new Event('online'));
+    window.dispatchEvent(new Event('pageshow'));
+    vi.advanceTimersByTime(60_000);
+  });
+  expect(Socket.instances).toHaveLength(countBefore);
+
+  // Clicking the manual Reconnect button performs one explicit retry and recovers cleanly.
+  fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+  expect(Socket.instances).toHaveLength(countBefore + 1);
+  act(() => {
+    current().open();
+    hello(current(), 'webchat:recovered');
+  });
+  expect(useChatStore.getState().connectionState).toBe('connected');
+  expect(useChatStore.getState().reconnectExhausted).toBe(false);
+  expect(useChatStore.getState().connectionLimitReason).toBeNull();
+});
+
+it('RM-252 halts automatic reconnects on webchat_user_limit_reached + close 4029 and renders per-user guidance', () => {
+  renderWithProviders(<WebChatPage />);
+  const countBefore = Socket.instances.length;
+
+  act(() => {
+    current().receive({
+      type: 'error',
+      code: 'webchat_user_limit_reached',
+      message: 'WebChat per-user connection limit reached. Please close other tabs and retry.',
+    });
+    current().close(WEBCHAT_LIMIT_CLOSE_CODE, 'webchat_user_limit_reached');
+  });
+
+  expect(useChatStore.getState().connectionState).toBe('disconnected');
+  expect(useChatStore.getState().reconnectExhausted).toBe(true);
+  expect(useChatStore.getState().connectionLimitReason).toBe('user');
+  expect(screen.getByText(/too many open chat tabs/i)).toBeVisible();
+
+  act(() => {
+    vi.advanceTimersByTime(120_000);
+    visible();
+  });
+  expect(Socket.instances).toHaveLength(countBefore);
+});
+
+it('RM-252 classifies bare close code 4029 without a prior error frame and pauses retries', () => {
+  expect(connectionLimitReasonFromCode('webchat_global_limit_reached')).toBe('global');
+  expect(connectionLimitReasonFromCode('webchat_user_limit_reached')).toBe('user');
+  expect(connectionLimitReasonFromCode('connection_limit')).toBe('user');
+  expect(connectionLimitReasonFromCode('turn_limit')).toBeNull();
+  expect(connectionLimitReasonFromClose({ code: WEBCHAT_LIMIT_CLOSE_CODE })).toBe('global');
+  expect(connectionLimitReasonFromClose({ code: WEBCHAT_LIMIT_CLOSE_CODE, reason: 'webchat_user_limit_reached' })).toBe('user');
+  expect(connectionLimitReasonFromClose({ code: 1006, reason: '' })).toBeNull();
+  expect(connectionLimitReasonFromClose(undefined)).toBeNull();
+
+  const countBefore = Socket.instances.length;
+  current().close(WEBCHAT_LIMIT_CLOSE_CODE, 'webchat_global_limit_reached');
+  expect(useChatStore.getState().connectionState).toBe('disconnected');
+  expect(useChatStore.getState().reconnectExhausted).toBe(true);
+  expect(useChatStore.getState().connectionLimitReason).toBe('global');
+  vi.advanceTimersByTime(120_000);
+  expect(Socket.instances).toHaveLength(countBefore);
+});
+
+it('RM-252 keeps automatic jittered reconnect active on close 1013 webchat_handshake_busy', () => {
+  expect(connectionLimitReasonFromCode(WEBCHAT_HANDSHAKE_BUSY_CODE)).toBeNull();
+  expect(
+    connectionLimitReasonFromClose({
+      code: WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE,
+      reason: WEBCHAT_HANDSHAKE_BUSY_CODE,
+    }),
+  ).toBeNull();
+
+  vi.spyOn(Math, 'random').mockReturnValue(0);
+  const countBefore = Socket.instances.length;
+
+  current().receive({
+    type: 'error',
+    code: WEBCHAT_HANDSHAKE_BUSY_CODE,
+    message: 'WebChat handshake temporarily busy. Retrying shortly.',
+  });
+  current().close(WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE, WEBCHAT_HANDSHAKE_BUSY_CODE);
+
+  expect(useChatStore.getState().connectionLimitReason).toBeNull();
+  expect(useChatStore.getState().reconnectExhausted).toBe(false);
+  expect(useChatStore.getState().connectionState).toBe('reconnecting');
+  expect(useChatStore.getState().messages).toEqual([]);
+
+  // Attempt 0 with random=0 schedules at 500ms (half of 1000ms base delay).
+  vi.advanceTimersByTime(499);
+  expect(Socket.instances).toHaveLength(countBefore);
+  vi.advanceTimersByTime(1);
+  expect(Socket.instances).toHaveLength(countBefore + 1);
+
+  current().open();
+  hello(current(), 'webchat:after-busy');
+  expect(useChatStore.getState().connectionState).toBe('connected');
+  expect(useChatStore.getState().connectionLimitReason).toBeNull();
+  expect(useChatStore.getState().reconnectExhausted).toBe(false);
+});
+
+it('RM-252 applies bounded equal jitter to reconnect backoff delays', () => {
+  expect(computeReconnectDelay(0, 0)).toBe(500);
+  expect(computeReconnectDelay(0, 0.5)).toBe(750);
+  expect(computeReconnectDelay(0, 1)).toBe(1000);
+  expect(computeReconnectDelay(1, 0)).toBe(1000);
+  expect(computeReconnectDelay(1, 1)).toBe(2000);
+  expect(computeReconnectDelay(5, 0)).toBe(15_000);
+  expect(computeReconnectDelay(5, 0.5)).toBe(22_500);
+  expect(computeReconnectDelay(5, 1)).toBe(30_000);
+  expect(computeReconnectDelay(9, 1)).toBe(30_000);
+
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const baseDelay = Math.min(1000 * Math.pow(2, attempt), 30_000);
+    for (const sample of [0, 0.25, 0.5, 0.75, 1]) {
+      const delay = computeReconnectDelay(attempt, sample);
+      expect(delay).toBeGreaterThanOrEqual(Math.round(baseDelay * 0.5));
+      expect(delay).toBeLessThanOrEqual(baseDelay);
+      expect(delay).toBeLessThanOrEqual(30_000);
+    }
+  }
+
+  vi.spyOn(Math, 'random').mockReturnValue(0.5);
+  const countBefore = Socket.instances.length;
+  current().close(WEBCHAT_HANDSHAKE_BUSY_CLOSE_CODE, WEBCHAT_HANDSHAKE_BUSY_CODE);
+  expect(useChatStore.getState().connectionLimitReason).toBeNull();
+  expect(useChatStore.getState().reconnectExhausted).toBe(false);
+  vi.advanceTimersByTime(749);
+  expect(Socket.instances).toHaveLength(countBefore);
+  vi.advanceTimersByTime(1);
+  expect(Socket.instances).toHaveLength(countBefore + 1);
 });

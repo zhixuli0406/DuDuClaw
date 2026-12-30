@@ -92,7 +92,7 @@ interface ContrastCase {
   minRatio: number;
 }
 
-/** All 25 passing WCAG 2.1 sRGB pairs from SPEC.md §2.2 (pair #15 is tested
+/** All 25 passing WCAG 2.1 sRGB pairs from SPEC.md section 2.2 (pair #15 is tested
  *  separately as decorative-only #CC8B2D, making 26 total audited pairs). */
 const WCAG_PASSING_PAIRS: readonly ContrastCase[] = [
   // Light theme (14 passing pairs)

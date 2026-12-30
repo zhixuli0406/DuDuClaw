@@ -600,7 +600,7 @@ async fn self_link_callback_is_cookie_free_and_never_logs_in_or_provisions() {
     let f = Fixture::ready().await;
     let provider = Provider::new().await;
     let user = f.state.user_db.create_user(EMAIL, "Existing", "password123", UserRole::Employee).unwrap();
-    let binding = SessionBinding { user_id: user.id.clone(), session_id: uuid::Uuid::new_v4().to_string(), epoch: user.credential_epoch };
+    let binding = SessionBinding { user_id: user.id.clone(), session_id: uuid::Uuid::new_v4().to_string(), epoch: user.credential_epoch, issued_at: None };
     let url = me::start(&f.state.home_dir, &f.state.user_db, binding.clone(), false, "password123").unwrap();
     let flow = Started { cookie: String::new(), set_cookie: String::new(),
         query: url::Url::parse(&url).unwrap().query_pairs().into_owned().collect() };
@@ -626,7 +626,7 @@ async fn self_link_refuses_google_email_different_from_account() {
     let f = Fixture::ready().await;
     let provider = Provider::new().await;
     let user = f.state.user_db.create_user("existing@example.com", "Existing", "password123", UserRole::Employee).unwrap();
-    let binding = SessionBinding { user_id: user.id.clone(), session_id: uuid::Uuid::new_v4().to_string(), epoch: user.credential_epoch };
+    let binding = SessionBinding { user_id: user.id.clone(), session_id: uuid::Uuid::new_v4().to_string(), epoch: user.credential_epoch, issued_at: None };
     let url = me::start(&f.state.home_dir, &f.state.user_db, binding.clone(), false, "password123").unwrap();
     let flow = Started { cookie: String::new(), set_cookie: String::new(),
         query: url::Url::parse(&url).unwrap().query_pairs().into_owned().collect() };
@@ -647,7 +647,7 @@ async fn self_link_callback_stale_session_makes_no_outbound_request() {
     let f = Fixture::ready().await;
     let provider = Provider::new().await;
     let user = f.state.user_db.create_user("existing@example.com", "Existing", "password123", UserRole::Employee).unwrap();
-    let binding = SessionBinding { user_id: user.id.clone(), session_id: uuid::Uuid::new_v4().to_string(), epoch: user.credential_epoch };
+    let binding = SessionBinding { user_id: user.id.clone(), session_id: uuid::Uuid::new_v4().to_string(), epoch: user.credential_epoch, issued_at: None };
     let url = me::start(&f.state.home_dir, &f.state.user_db, binding, false, "password123").unwrap();
     let flow = Started { cookie: String::new(), set_cookie: String::new(),
         query: url::Url::parse(&url).unwrap().query_pairs().into_owned().collect() };

@@ -2,6 +2,7 @@
 name = "duduclaw-odoo"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 base64 = { workspace = true }

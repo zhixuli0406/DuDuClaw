@@ -13,7 +13,7 @@ impl Fixture {
         let db = Arc::new(UserDb::new(&home.path().join("users.db")).unwrap());
         let user = db.create_user("agui@example.test", "User", "AGUI-test-password-123", role).unwrap();
         let jwt = Arc::new(JwtConfig::new(b"ag-ui-fixture-key-long-enough-for-jwt"));
-        let token = jwt.issue_access_token(&user, &[]).unwrap();
+        let token = crate::auth_config::issue_test_access_token(&db, &jwt, &user, &[]);
         crate::mfa::reload_policy(home.path());
         let chat = Arc::new(WebChatState::new(ctx, jwt, db));
         Self { home, chat, token, user: user.id }

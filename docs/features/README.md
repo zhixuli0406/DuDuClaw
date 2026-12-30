@@ -1,6 +1,6 @@
 # DuDuClaw Feature Highlights
 
-> DuDuClaw v1.62.0 | Last updated: 2026-09-04
+> DuDuClaw v1.89.0 | Last updated: 2026-12-25
 
 This directory contains detailed introductions to DuDuClaw's standout features. Each article explains the design rationale, system behavior, and operational flow — aimed at developers who want to understand *how things work* without diving into source code.
 
@@ -80,13 +80,13 @@ This directory contains detailed introductions to DuDuClaw's standout features. 
 | 76 | [Org chart editing](76-org-chart-editing.md) | Change reporting lines and departments: Admins apply after a before/after check, Managers propose for Admin approval; shared loop/existence/department rules; `org.*` RPCs and the **Adjust position** panel on the org chart page (v1.81.0) |
 | 77 | [Native Linux protected mode (planned for a later release)](77-protected-mode.md) | Not available in the current release. Per-employee accounts and execution environments on native Linux: Personal vs Shared, connectors, retire/restore/adopt/purge, recording gate, host acceptance status |
 | 78 | [Action claim check](78-action-claim-check.md) | Chat replies that say an email was sent, an event or task was created, or a sheet or doc was written are checked against the same conversation's tool records; staff-only notice by default, `[action_claims] mode = "shadow"` to only record |
-
 | 79 | [Administrator AI Settings](79-admin-ai-settings.md) | Bulk everyday settings with confirmation by the proposing administrator in the dashboard |
 | 81 | [AI accounts, model lists and model tiers](81-ai-accounts-and-model-tiers.md) | Accounts grouped by vendor with per-account models, monthly usage and budgets; vendor budgets; Codex on company API keys; account-aware model pickers; Enterprise model tiers and member/department caps (v1.88.0) |
 | 82 | [Company tools](82-company-tools.md) | One list of built-in integrations and third-party tools: enable for the company, assign to AI employees, company or per-member accounts, Tool accounts in My connections, third-party rows in the permission table; replaces Integrations and the marketplace (v1.88.0) |
 | 83 | [Native conversation resume](83-native-session-resume.md) | Codex and Grok employees continue their own CLI session and send only the new turn; admin-only, sandboxed employees only, encrypted records, resend reasons, deletion, old Grok data cleanup (v1.88.0) |
 | 84 | [AI asks you when it is unsure](84-owner-ask.md) | `ask_owner` question cards with 2–4 options and a default, timeout handling, admin settings, home page statistics, `goal_ask` deprecation (v1.88.0) |
 | 85 | [AI replies that appear as they are written](85-answer-streaming.md) | Replies stream in web chat and the Console, earlier text moves into the work process area; supported engines, company and per-employee switches, fallback and safety resets, limits (v1.88.0) |
+| 87 | [Google Account Auto-Setup & Step-Card Guided Onboarding (Planned for v1.90.0)](87-google-auto-setup.md) | Planned for `v1.90.0` (Pre-Release; not available in `v1.89.0`): headed browser `RM-247` onboarding with 3 human checkpoints, Zero-Exposure secret redaction, closed `BrowserFamily` Tauri native launcher (`google_headed_browser_*`), and fail-closed Personal vs. Enterprise handoff |
 ---
 
 ## Companion Articles

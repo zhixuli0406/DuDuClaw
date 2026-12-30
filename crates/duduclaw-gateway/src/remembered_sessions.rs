@@ -81,14 +81,48 @@ pub(super) async fn remember(State(state):State<Arc<AppState>>,ConnectInfo(addr)
     if check_refresh_rate_limit(addr.ip()).is_err() {return reply(StatusCode::TOO_MANY_REQUESTS,json!({"error":"請稍後再試。"}));}
     let now=chrono::Utc::now().timestamp();
     let access=match state.jwt_config.verify_access_token(&body.access_token) {Ok(c)=>c,Err(_)=>return denied()};
-    let refresh=match state.jwt_config.verify_refresh_token(&body.refresh_token) {Ok(c)=>c,Err(_)=>return denied()};
-    if access.sub!=refresh.sub || access.jti.is_none() || access.jti!=refresh.jti || access.credential_epoch!=refresh.credential_epoch
-        || refresh.iat>now.max(0) as u64 || (now.max(0) as u64)-refresh.iat>300
-        || authenticate_jwt(&state,&body.access_token).is_err() || !server_mfa::refresh_allowed(&state,&access.sub).await {return denied();}
+    if access.jti.is_none()
+        || authenticate_jwt(&state,&body.access_token).is_err()
+        || !server_mfa::refresh_allowed(&state,&access.sub).await {return denied();}
     let label=headers.get(header::USER_AGENT).and_then(|v|v.to_str().ok()).unwrap_or("Browser");
     let policy_exempt=state.handler.resolve_edition_profile().await.is_personal();
-    let result=state.user_db.remember_create(&access.sub,access.credential_epoch,access.jti.as_deref().unwrap_or(""),label,Some(&addr.ip().to_string()),365,now,policy_exempt,
-        |user,bindings,session|state.jwt_config.issue_access_token_in_session(user,bindings,Some(session)));
+    let peer_ip = crate::auth_config::trusted_client_ip(addr, &headers).to_string();
+    let session_id = access.jti.as_deref().unwrap_or("");
+    let result = if duduclaw_auth::api_refresh::is_api_refresh_token(&body.refresh_token) {
+        let access_exp = i64::try_from(access.exp).unwrap_or(i64::MAX);
+        state.user_db.api_refresh_exchange_remembered(
+            &body.refresh_token,
+            &access.sub,
+            access.credential_epoch,
+            session_id,
+            access_exp,
+            label,
+            Some(&peer_ip),
+            365,
+            now,
+            policy_exempt,
+            |user, bindings, session| {
+                state.jwt_config.issue_access_token_in_session(user, bindings, Some(session))
+            },
+        )
+    } else {
+        let refresh=match state.jwt_config.verify_refresh_token(&body.refresh_token) {Ok(c)=>c,Err(_)=>return denied()};
+        if access.sub!=refresh.sub || access.jti!=refresh.jti || access.credential_epoch!=refresh.credential_epoch
+            || refresh.iat>now.max(0) as u64 || (now.max(0) as u64)-refresh.iat>300 {return denied();}
+        state.user_db.remember_create(
+            &access.sub,
+            access.credential_epoch,
+            session_id,
+            label,
+            Some(&peer_ip),
+            365,
+            now,
+            policy_exempt,
+            |user, bindings, session| {
+                state.jwt_config.issue_access_token_in_session(user, bindings, Some(session))
+            },
+        )
+    };
     match result {
         Ok((token,secret,expires))=>{
             if let Some(previous)=cookie(&headers) {if state.user_db.remember_logout(&previous).is_err(){return denied();}}
@@ -168,7 +202,7 @@ mod tests {
             state.handler.set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise)).await;
             let user=state.user_db.create_user("target@example.test","Target","test-password",duduclaw_auth::UserRole::Employee).unwrap();
             let now=chrono::Utc::now().timestamp();
-            let ordinary=state.jwt_config.issue_access_token(&user,&[]).unwrap();
+            let ordinary=crate::auth_config::issue_test_access_token(&state.user_db,&state.jwt_config,&user,&[]);
             let (remembered,secret,_)=state.user_db.remember_create(&user.id,0,&uuid::Uuid::new_v4().to_string(),"Browser",None,180,now,false,
                 |user,bindings,session|state.jwt_config.issue_access_token_in_session(user,bindings,Some(session))).unwrap();
             let ordinary_ctx=authenticate_jwt(&state,&ordinary).unwrap();
@@ -207,7 +241,7 @@ mod tests {
         let (_dir,state,admin)=fixture().await;
         state.handler.set_test_edition(Some(duduclaw_core::EditionProfile::Enterprise)).await;
         let user=state.user_db.create_user("employee@example.test","Employee","test-password",duduclaw_auth::UserRole::Employee).unwrap();
-        let token=state.jwt_config.issue_access_token(&user,&[]).unwrap();
+        let token=crate::auth_config::issue_test_access_token(&state.user_db,&state.jwt_config,&user,&[]);
         let employee=authenticate_jwt(&state,&token).unwrap();
         for (method,params) in [("sessions.policy",json!({})),("sessions.policy_update",json!({"days":365})),("users.revoke_sessions",json!({"user_id":admin.id}))] {
             assert!(matches!(state.handler.handle(method,params,&employee).await,WsFrame::Response{ok:false,..}));
@@ -283,7 +317,8 @@ mod tests {
     #[tokio::test]
     async fn remembered_http_rotates_cookie_rejects_reuse_and_revokes_access() {
         let (_dir,state,user)=fixture().await;
-        let (access,refresh_token)=state.jwt_config.issue_session_tokens(&user,&[]).unwrap();
+        let issued=crate::auth_config::issue_test_api_session(&state.user_db,&state.jwt_config,&user,&[]).unwrap();
+        let (access,refresh_token)=(issued.access_token,issued.refresh_token);
         let mut headers=HeaderMap::new();headers.insert("x-duduclaw-csrf",HeaderValue::from_static("1"));headers.insert(header::ORIGIN,HeaderValue::from_static("http://localhost:18889"));
         let peer:SocketAddr="192.0.2.241:12000".parse().unwrap();
         let response=remember(State(state.clone()),ConnectInfo(peer),headers.clone(),Json(RememberBody{access_token:access,refresh_token})).await;
@@ -303,10 +338,11 @@ mod tests {
     #[tokio::test]
     async fn remembered_http_rejects_missing_origin_and_mismatched_login_pair() {
         let (_dir,state,user)=fixture().await;
-        let (access,refresh_token)=state.jwt_config.issue_session_tokens(&user,&[]).unwrap();
+        let issued=crate::auth_config::issue_test_api_session(&state.user_db,&state.jwt_config,&user,&[]).unwrap();
+        let (access,refresh_token)=(issued.access_token,issued.refresh_token);
         let peer:SocketAddr="192.0.2.242:12000".parse().unwrap();
         assert_eq!(remember(State(state.clone()),ConnectInfo(peer),HeaderMap::new(),Json(RememberBody{access_token:access.clone(),refresh_token})).await.status(),StatusCode::FORBIDDEN);
-        let (_,other)=state.jwt_config.issue_session_tokens(&user,&[]).unwrap();
+        let other=crate::auth_config::issue_test_api_session(&state.user_db,&state.jwt_config,&user,&[]).unwrap().refresh_token;
         let mut headers=HeaderMap::new();headers.insert("x-duduclaw-csrf",HeaderValue::from_static("1"));headers.insert(header::ORIGIN,HeaderValue::from_static("http://localhost:18889"));
         assert_eq!(remember(State(state.clone()),ConnectInfo(peer),headers,Json(RememberBody{access_token:access,refresh_token:other})).await.status(),StatusCode::UNAUTHORIZED);
         assert!(state.user_db.remember_devices(&user.id,chrono::Utc::now().timestamp()).unwrap().is_empty());
@@ -357,7 +393,7 @@ mod tests {
         assert!(authorize_file_access(&state,&HeaderMap::new(),Some(&token),None).is_ok());
         state.user_db.remember_revoke(&user.id,Some(&session)).unwrap();
         assert_eq!(authorize_file_access(&state,&HeaderMap::new(),Some(&token),None).unwrap_err().status(),StatusCode::UNAUTHORIZED);
-        let ordinary=state.jwt_config.issue_access_token(&user,&[]).unwrap();
+        let ordinary=crate::auth_config::issue_test_access_token(&state.user_db,&state.jwt_config,&user,&[]);
         assert!(authorize_file_access(&state,&HeaderMap::new(),Some(&ordinary),None).is_ok());
         state.user_db.mfa_operator_reset(&user.email).unwrap();
         assert_eq!(authorize_file_access(&state,&HeaderMap::new(),Some(&ordinary),None).unwrap_err().status(),StatusCode::UNAUTHORIZED);

@@ -40,6 +40,9 @@ fn read_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         prompt: r.get(4)?, prior_attempt: r.get(5)?, ask_id: r.get(6)? })
 }
 const COLUMNS: &str = "id,schedule_id,agent_id,source_json,prompt,prior_attempt,ask_id";
+const RESUME_READY: &str = "state='awaiting_reply' AND EXISTS(SELECT 1 FROM owner_asks
+    WHERE id=owner_ask_schedule_runs.ask_id AND (state IN ('answered_option','answered_text','answered_elsewhere')
+        OR (state='timeout_default' AND owner_ask_schedule_runs.timeout_ready=1)))";
 
 pub(crate) fn current_resume() -> Option<Run> { RESUMING.try_with(Clone::clone).ok() }
 
@@ -149,15 +152,19 @@ pub(crate) fn timeout_notice_delivered(home: &Path, ask_id: &str) -> Result<(), 
     Ok(())
 }
 
+pub(crate) fn ready_to_resume(home: &Path, run: &Run) -> Result<bool, String> {
+    Store::existing(home)?.connection()?.query_row(&format!("SELECT EXISTS(
+        SELECT 1 FROM owner_ask_schedule_runs WHERE id=?1 AND {RESUME_READY})"),
+        [&run.id], |row| row.get(0)).map_err(|e| e.to_string())
+}
+
 pub(crate) fn claim(home: &Path, run: &Run) -> Result<bool, String> {
     if let Some(id) = &run.ask_id {
         if Store::existing(home)?.get(id)?.is_some_and(|a| a.state == State::TimeoutDefault)
             && !super::timeout::continuation_ready(home, id)? { return Ok(false); }
     }
-    let n = Store::existing(home)?.connection()?.execute("UPDATE owner_ask_schedule_runs SET state='claimed'
-        WHERE id=?1 AND state='awaiting_reply' AND EXISTS(SELECT 1 FROM owner_asks
-            WHERE id=owner_ask_schedule_runs.ask_id AND (state IN ('answered_option','answered_text','answered_elsewhere')
-                OR (state='timeout_default' AND owner_ask_schedule_runs.timeout_ready=1)))",
+    let n = Store::existing(home)?.connection()?.execute(&format!("UPDATE owner_ask_schedule_runs
+        SET state='claimed' WHERE id=?1 AND {RESUME_READY}"),
         [&run.id]).map_err(|e| e.to_string())?;
     Ok(n == 1)
 }

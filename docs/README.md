@@ -10,6 +10,8 @@ Release maintainers, native Linux isolation (planned for a later release; not av
 
 Developer implementation notes: [Native Linux isolation](architecture/native-linux-isolation.md) (planned for a later release; not active product behavior in the current release).
 
+Privacy & outbound network endpoints: [Privacy and Outbound Network Endpoints](PRIVACY_AND_NETWORK_ENDPOINTS.md) — OpenSource zero phone-home guarantee, paid control-plane endpoints and cadences, managed MFA email relay, macOS legacy migration `auto_binding_update` opt-out, and desktop updater feed.
+
 ## Dashboard API
 
 - [Member-facing RPC compatibility contract (draft)](api/member-contract.md) — JWT transport and renewal, member methods, key fields and the two-minor-version compatibility promise; distributor inventory pending.
@@ -114,6 +116,7 @@ Detailed introductions to DuDuClaw's standout features, with metaphors and flow 
 | [features/83-native-session-resume.md](features/83-native-session-resume.md) | Codex / Grok native conversation resume — admin-only per-employee switch, sandbox requirement, plaintext-window risk, resend reasons, deletion and retention, old Grok data cleanup; [繁體中文](features/zh-TW/83-native-session-resume.md) / [日本語](features/ja-JP/83-native-session-resume.md) |
 | [features/84-owner-ask.md](features/84-owner-ask.md) | AI asks the owner — `ask_owner` question cards, defaults and timeouts, admin settings, home page statistics, `goal_ask` deprecation; [繁體中文](features/zh-TW/84-owner-ask.md) / [日本語](features/ja-JP/84-owner-ask.md) |
 | [features/85-answer-streaming.md](features/85-answer-streaming.md) | AI replies that appear as they are written — web chat and Console streaming, work process area, engine support (Grok per official format, not live-tested), `[webchat] stream_reply` and per-employee opt-out, fallback and safety resets, `assistant_chunk` / `assistant_stream_reset`; [繁體中文](features/zh-TW/85-answer-streaming.md) / [日本語](features/ja-JP/85-answer-streaming.md) |
+| [features/87-google-auto-setup.md](features/87-google-auto-setup.md) | Google Account Auto-Setup & Step-Card Guided Onboarding (planned for `v1.90.0`; not available in `v1.89.0`) — headed browser `RM-247` setup with 3 human checkpoints, Zero-Exposure JSON capture and dual-side redaction, closed `BrowserFamily` Tauri native launcher (`google_headed_browser_*`, `main`-window-only ACL, Unix `O_NOFOLLOW`), and fail-closed Personal vs. Enterprise handoff; [繁體中文](features/zh-TW/87-google-auto-setup.md) / [日本語](features/ja-JP/87-google-auto-setup.md) |
 | [features/erp-support-matrix.md](features/erp-support-matrix.md) | ERP / CRM support matrix — sales-facing coverage table |
 
 ---
@@ -268,6 +271,7 @@ New: [Add teammates and first login](guides/user-management-and-first-login.md) 
 ```
 docs/                                  # L1 PUBLIC — product & developer documentation
 ├── README.md                          # This index
+├── PRIVACY_AND_NETWORK_ENDPOINTS.md   # Outbound network endpoints & privacy reference
 ├── assets/brand/                      # Brand mark, icons, banner (© Dudu Technology Ltd.; see its README)
 ├── assets/screenshots/                # Dashboard screenshots shown in the READMEs (demo data)
 ├── architecture/                      # System architecture & engine design (+ ja-JP, zh-TW)

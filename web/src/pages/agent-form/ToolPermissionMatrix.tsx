@@ -55,7 +55,7 @@ interface ToolPermissionMatrixProps {
 }
 
 /**
- * Tool permission matrix — one row per catalog tool with a connected 3-state
+ * Tool permission matrix with one row per catalog tool and a connected 3-state
  * segmented control (Allow / Ask / Block). Mapping rules live in
  * `toolPermissionModel.ts` and `thirdPartyPermissionModel.ts`. Edits stay in a
  * local draft until confirmed in the dialog.

@@ -39,3 +39,42 @@ it('does not confirm or expose details when another member opens the link', asyn
   expect(screen.queryByText('alice@example.com')).not.toBeInTheDocument();
   expect(googleAuthorization.confirm).not.toHaveBeenCalled();
 });
+
+it('opens Google authorization through Tauri open_external_url on desktop', async () => {
+  const invoke = vi.fn().mockResolvedValue(undefined);
+  (window as unknown as { __TAURI__?: unknown }).__TAURI__ = { core: { invoke } };
+  vi.mocked(googleAuthorization.confirm).mockResolvedValue({
+    completed: false,
+    authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=ticket1',
+  });
+  try {
+    const user = userEvent.setup();
+    page();
+    await screen.findByText('Google account: alice@example.com');
+    const boxes = screen.getAllByRole('checkbox');
+    await user.click(boxes[0]);
+    await user.click(boxes[1]);
+    await user.click(screen.getByRole('button', { name: 'Confirm and continue' }));
+    expect(invoke).toHaveBeenCalledWith('open_external_url', {
+      url: 'https://accounts.google.com/o/oauth2/v2/auth?state=ticket1',
+    });
+  } finally {
+    delete (window as unknown as { __TAURI__?: unknown }).__TAURI__;
+  }
+});
+
+it('shows popup-blocked fallback when browser blocks opening authorization URL', async () => {
+  vi.spyOn(window, 'open').mockReturnValue(null);
+  vi.mocked(googleAuthorization.confirm).mockResolvedValue({
+    completed: false,
+    authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=ticket2',
+  });
+  const user = userEvent.setup();
+  page();
+  await screen.findByText('Google account: alice@example.com');
+  const boxes = screen.getAllByRole('checkbox');
+  await user.click(boxes[0]);
+  await user.click(boxes[1]);
+  await user.click(screen.getByRole('button', { name: 'Confirm and continue' }));
+  expect(await screen.findByTestId('google-authorization-popup-fallback')).toHaveTextContent(/blocked the new window/i);
+});

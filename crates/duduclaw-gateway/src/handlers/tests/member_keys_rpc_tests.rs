@@ -69,9 +69,9 @@ async fn stolen_access_and_refreshed_access_cannot_create_without_fresh_proof() 
     let f = fixture().await;
     let jwt = JwtConfig::new(b"member-rpc-tests-secret-at-least-32-bytes");
     let user = f.db.get_user(&f.member.user_id).unwrap().unwrap();
-    let (access, refresh) = jwt.issue_session_tokens(&user, &[]).unwrap();
-    let stolen = jwt.verify_refresh_token(&refresh).unwrap();
-    let refreshed = jwt.issue_access_token_in_session(&user, &[], stolen.jti.as_deref()).unwrap();
+    let issued = crate::auth_config::issue_test_api_session(&f.db, &jwt, &user, &[]).unwrap();
+    let access = issued.access_token;
+    let refreshed = jwt.issue_access_token_in_session(&user, &[], Some(&issued.session_id)).unwrap();
     for access in [access, refreshed] {
         let claims = jwt.verify_access_token(&access).unwrap();
         let result = crate::google_personal::DASHBOARD_SESSION.scope(Some((claims.sub, claims.jti.unwrap())),

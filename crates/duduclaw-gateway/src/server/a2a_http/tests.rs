@@ -19,7 +19,7 @@ async fn fixture() -> Fixture {
     let db = Arc::new(UserDb::new(&home.join("users.db")).unwrap());
     let user = db.create_user("a2a@example.invalid", "A2A", "isolated-a2a-test-password", duduclaw_auth::UserRole::Admin).unwrap();
     let jwt = Arc::new(JwtConfig::new(b"a2a-isolated-test-secret-at-least-32-bytes"));
-    let token = jwt.issue_access_token(&user, &[]).unwrap();
+    let token = crate::auth_config::issue_test_access_token(&db, &jwt, &user, &[]);
     let handler = MethodHandler::new(home.clone()).await;
     handler.set_user_db(db.clone(), jwt.clone()).await;
     let (tx, _) = broadcast::channel(4);

@@ -7,6 +7,7 @@ struct Fixture {
     handler: MethodHandler,
     db: Arc<UserDb>,
     owner: UserContext,
+    jwt: Arc<JwtConfig>,
     _home: tempfile::TempDir,
 }
 
@@ -30,7 +31,7 @@ async fn fixture(auto_login_off: bool) -> Fixture {
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
     let db = Arc::new(db);
     let jwt = Arc::new(JwtConfig::new(b"test-secret-at-least-32-bytes-long!!"));
-    handler.set_user_db(db.clone(), jwt).await;
+    handler.set_user_db(db.clone(), jwt.clone()).await;
     let ctx = UserContext {
         origin: duduclaw_auth::acl::ContextOrigin::Other,
         member_key_id: None,
@@ -47,7 +48,19 @@ async fn fixture(auto_login_off: bool) -> Fixture {
         handler,
         db,
         owner: ctx,
+        jwt,
         _home: home,
+    }
+}
+
+impl Fixture {
+    async fn change_owner_password(&self, params: Value) -> WsFrame {
+        use crate::auth_config::{issue_test_api_session, with_test_dashboard_claims};
+        let owner = self.db.get_user(&self.owner.user_id).unwrap().unwrap();
+        let issued = issue_test_api_session(&self.db, &self.jwt, &owner, &[]).unwrap();
+        let claims = self.jwt.verify_access_token(&issued.access_token).unwrap();
+        let ctx = UserContext::from_claims(&claims, owner.must_change_password).unwrap();
+        with_test_dashboard_claims(&claims, self.handler.handle("users.change_password", params, &ctx)).await
     }
 }
 
@@ -239,14 +252,7 @@ fn change_email_is_open_in_personal_and_closed_to_flagged_accounts() {
 #[tokio::test]
 async fn personal_auto_login_owner_sets_password_without_current() {
     let f = fixture(false).await;
-    let frame = f
-        .handler
-        .handle(
-            "users.change_password",
-            json!({"new_password": "chosen-password-1"}),
-            &f.owner,
-        )
-        .await;
+    let frame = f.change_owner_password(json!({"new_password": "chosen-password-1"})).await;
     assert_eq!(ok_payload(&frame)["status"], json!("changed"));
     assert!(f
         .db
@@ -257,28 +263,14 @@ async fn personal_auto_login_owner_sets_password_without_current() {
 #[tokio::test]
 async fn password_change_still_needs_current_password_elsewhere() {
     let f = fixture(true).await;
-    let frame = f
-        .handler
-        .handle(
-            "users.change_password",
-            json!({"new_password": "chosen-password-1"}),
-            &f.owner,
-        )
-        .await;
+    let frame = f.change_owner_password(json!({"new_password": "chosen-password-1"})).await;
     assert!(error_text(&frame).contains("current password is incorrect"));
     assert!(f
         .db
         .verify_password("admin@local", "owner-password-1")
         .is_ok());
 
-    let frame = f
-        .handler
-        .handle(
-            "users.change_password",
-            json!({"current_password": "owner-password-1", "new_password": "chosen-password-1"}),
-            &f.owner,
-        )
-        .await;
+    let frame = f.change_owner_password(json!({"current_password": "owner-password-1", "new_password": "chosen-password-1"})).await;
     assert_eq!(ok_payload(&frame)["status"], json!("changed"));
 }
 
@@ -315,10 +307,7 @@ async fn primary_agent_supports_admin_target_and_uses_live_bindings() {
     ok_payload(&f.handler.handle("users.set_primary_agent", json!({"agent_id": null}), &f.owner).await);
     let me = ok_payload(&f.handler.handle("users.me", json!({}), &f.owner).await);
     assert!(me["user"]["primary_agent_id"].is_null());
-    let mut employee = f.owner.clone();
-    employee.user_id = other.id.clone();
-    employee.email = other.email.clone();
-    employee.role = UserRole::Employee;
+    let employee = f.db.live_user_context(&other.id).unwrap().unwrap();
     ok_payload(&f.handler.handle("users.set_primary_agent", json!({"agent_id": "other-only"}), &employee).await);
     assert_eq!(f.db.primary_agent(&other.id).unwrap().as_deref(), Some("other-only"));
     let refused = f.handler.handle("users.set_primary_agent", json!({"agent_id": "first", "user_id": f.owner.user_id}), &employee).await;
@@ -485,10 +474,7 @@ async fn avatar_rpcs_require_admin_validate_agent_and_expose_both_preferences() 
     f.handler.registry().write().await.scan().await.unwrap();
     let member = f.db.create_user("avatar-member@example.test", "Member", "password123", UserRole::Employee).unwrap();
     f.db.bind_agent(&member.id, "avatar-ai", duduclaw_auth::AccessLevel::Operator).unwrap();
-    let mut employee = f.owner.clone();
-    employee.user_id = member.id.clone();
-    employee.email = member.email.clone();
-    employee.role = UserRole::Employee;
+    let employee = f.db.live_user_context(&member.id).unwrap().unwrap();
     for method in ["users.set_avatar", "users.avatar_conflicts"] {
         let refused = f.handler.handle(method, json!({"user_id": member.id, "agent_id": "avatar-ai"}), &employee).await;
         assert!(matches!(refused, WsFrame::Response { ok: false, .. }));

@@ -357,6 +357,7 @@ async fn chat_send_display_rpc_preserves_raw_approval_digest_and_sent_bytes() {
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["text"].as_str().unwrap().as_bytes(), raw.as_bytes());
+    assert_eq!(sent[0]["markupSyntax"], crate::googlechat::GOOGLE_CHAT_MARKUP_SYNTAX_CHAT);
     assert_eq!(sent[0]["thread"]["name"], "spaces/A/threads/T");
 }
 

@@ -14,6 +14,8 @@ import { useAuthStore } from '@/stores/auth-store';
 import { toast } from '@/lib/toast';
 import { Button, Card, CardContent, CardHeader, CardTitle, ErrorState, Input, Skeleton } from '@/components/mds';
 import { GoogleDataDisclosure } from '@/components/GoogleDataDisclosure';
+import { openExternalUrl } from '@/lib/external-link';
+import { GOOGLE_ACCOUNTS_ORIGIN } from '@/lib/google-onboarding';
 import { DRIVE_FILE_SCOPE, MEET_READ_SCOPE } from '@/lib/meeting/drive';
 
 export function MyConnectionsPage() {
@@ -29,6 +31,8 @@ export function MyConnectionsPage() {
   const [paste,setPaste] = useState(false);
   const [redirectUri,setRedirectUri] = useState('');
   const [url,setUrl] = useState('');
+  const [manualAuthUrl,setManualAuthUrl] = useState<string|null>(null);
+  const [popupBlocked,setPopupBlocked] = useState(false);
   const [confirmed,setConfirmed] = useState<Record<string,boolean>>({});
   const [disconnectConfirmed,setDisconnectConfirmed] = useState(false);
   const [googleDataConfirmed,setGoogleDataConfirmed] = useState(false);
@@ -63,11 +67,25 @@ export function MyConnectionsPage() {
     void run(()=>api.personalGoogle.finish(state));
   },[query,setQuery,run]);
   const connect = async (purpose?: 'meeting' | 'drive_tools' | 'chat_send') => {
-    const popup = window.open('about:blank','_blank');
-    if (popup) popup.opener = null;
     setBusy(true);
-    try { const started = await api.personalGoogle.start(googleDataConfirmed, purpose === 'meeting', purpose === 'drive_tools', purpose === 'chat_send'); setChatSendConfirmed(false); setGoogleDataConfirmed(false); setMeetingConfirmed(false); setDriveToolsConfirmed(false); setRedirectUri(started.redirect_uri); setPaste(started.completion === 'paste'); if (popup) popup.location.replace(started.authorization_url); else window.location.assign(started.authorization_url); }
-    catch(e) { popup?.close(); toast.error(e instanceof Error ? e.message : String(e)); }
+    setManualAuthUrl(null);
+    setPopupBlocked(false);
+    try {
+      const started = await api.personalGoogle.start(googleDataConfirmed, purpose === 'meeting', purpose === 'drive_tools', purpose === 'chat_send');
+      setChatSendConfirmed(false); setGoogleDataConfirmed(false); setMeetingConfirmed(false); setDriveToolsConfirmed(false);
+      setRedirectUri(started.redirect_uri);
+      setPaste(started.completion === 'paste');
+      const opened = await openExternalUrl(started.authorization_url, { allowedOrigins: [GOOGLE_ACCOUNTS_ORIGIN] });
+      if (!opened.opened && !opened.blocked) {
+        toast.error(t('google.onboarding.connect.invalidAuthUrl'));
+        return;
+      }
+      if (opened.blocked) {
+        setManualAuthUrl(opened.url);
+        setPopupBlocked(true);
+      }
+    }
+    catch(e) { toast.error(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
   return <div className="mx-auto max-w-4xl space-y-6 p-6">
@@ -91,6 +109,11 @@ export function MyConnectionsPage() {
         <p className="text-sm">{t('myConnections.services')}: {['gmail','calendar','drive','spreadsheets','documents','presentations','forms','tasks','chat'].filter(service=>status.connection!.local_purposes?.includes(service === 'drive' ? 'drive_tools' : service === 'chat' ? 'chat_read' : 'base') && status.connection!.granted_scopes.some(scope=>service === 'drive' ? ['https://www.googleapis.com/auth/drive.readonly','https://www.googleapis.com/auth/drive'].includes(scope) : scope.includes(service))).map(service=>t(`myConnections.service.${service}`)).join('、') || t('myConnections.noServices')}</p>
       </>}
       {!status.client_configured && <p>{t('myConnections.noClient')}</p>}
+      {status.client_configured && !status.connection && (
+        <p role="status" data-testid="my-connections-company-app-ready" className="rounded-lg border border-brand/30 bg-brand/5 p-3 text-xs text-foreground">
+          {t('myConnections.companyAppReady')}
+        </p>
+      )}
       {!status.integration_enabled && <p className="text-sm text-warning">{t('myConnections.integrationOff')}</p>}
       {status.requires_login && <p className="text-sm text-warning">{t('myConnections.loginAgain')}</p>}
       <p className="text-xs text-muted-foreground">{t('myConnections.testing')}</p>
@@ -123,6 +146,7 @@ export function MyConnectionsPage() {
         <Button variant="outline" disabled={busy||!status.client_configured||status.requires_login||!googleDataConfirmed||!driveToolsConfirmed} onClick={()=>void connect('drive_tools')}>{t('myConnections.driveTools.authorize')}</Button>
       </section>}
       {redirectUri&&<div className="space-y-2"><label htmlFor="google-registered-return">{t('myConnections.registeredReturn')}</label><Input id="google-registered-return" readOnly value={redirectUri}/><Button variant="outline" onClick={()=>void navigator.clipboard.writeText(redirectUri).catch(e=>toast.error(e instanceof Error?e.message:String(e)))}>{t('myConnections.copyReturn')}</Button></div>}
+      {popupBlocked && manualAuthUrl && <div role="status" data-testid="my-connections-popup-fallback" className="space-y-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs"><p className="font-medium text-foreground">{t('google.onboarding.popupBlocked.title')}</p><p className="text-muted-foreground">{t('google.onboarding.popupBlocked.hint')}</p><a href={manualAuthUrl} target="_blank" rel="noopener noreferrer" className="inline-block font-medium text-brand underline">{t('google.onboarding.popupBlocked.openLink')}</a><Button type="button" size="sm" variant="outline" onClick={()=>void navigator.clipboard.writeText(manualAuthUrl).catch(e=>toast.error(e instanceof Error?e.message:String(e)))}>{t('common.copy')}</Button></div>}
       {disconnectNote&&<p className="text-sm text-warning">{disconnectNote}</p>}
       {status.connection && <div className="space-y-2"><label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={disconnectConfirmed} onChange={e=>setDisconnectConfirmed(e.target.checked)}/>{t('myConnections.disconnectConfirm')}</label><Button variant="outline" disabled={busy||!disconnectConfirmed} onClick={()=>void run(async()=>{const result=await api.personalGoogle.disconnect();setDisconnectNote(result.provider_note??'');})}>{t('myConnections.disconnect')}</Button></div>}
       {paste && <div className="space-y-2"><p className="text-sm">{t('myConnections.pasteHint')}</p><label htmlFor="google-return-url">{t('myConnections.returnUrl')}</label><Input id="google-return-url" type="url" value={url} onChange={e=>setUrl(e.target.value)} autoComplete="off"/><Button disabled={busy||!url} onClick={()=>void run(async()=>{await api.personalGoogle.paste(url);setUrl('');setPaste(false);})}>{t('myConnections.finish')}</Button></div>}

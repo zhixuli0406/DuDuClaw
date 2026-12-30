@@ -46,3 +46,12 @@ pub fn session_for(user: &str) -> Result<String, String> {
         .flatten()
         .ok_or_else(|| "請重新登入後再連結個人 Google；目前的登入憑證沒有可確認的工作階段。".into())
 }
+
+tokio::task_local! {
+    /// Issued-at from the same verified dashboard access JWT.
+    pub(crate) static DASHBOARD_IAT: Option<u64>;
+}
+
+pub(crate) fn dashboard_iat() -> Option<u64> {
+    DASHBOARD_IAT.try_with(|iat| *iat).ok().flatten()
+}

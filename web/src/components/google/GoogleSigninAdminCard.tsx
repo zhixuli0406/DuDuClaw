@@ -95,7 +95,7 @@ export function GoogleSigninAdminCard() {
     <span aria-hidden="true">{pass === true ? '✓' : '○'} </span>{label} · {t(pass === null ? 'unknown' : pass ? 'passed' : 'notPassed')}
   </li>;
 
-  return <Card data-testid="google-signin-admin"><CardContent className="space-y-5 py-5">
+  return <Card id="google-signin-admin" data-testid="google-signin-admin"><CardContent className="space-y-5 py-5">
     <div><h2 className="font-medium">{t('title')}</h2><p className="mt-1 text-sm text-muted-foreground">{t('intro')}</p></div>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {(conflict || !status) && <Button variant="outline" disabled={busy} onClick={() => void load()}>{t('reload')}</Button>}

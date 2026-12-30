@@ -567,7 +567,10 @@ pub(crate) fn card_message_payload(
         ] }),
         "discord" => json!({ "content": text, "components": if markup.is_array() { markup } else { json!([markup]) } }),
         "line" => json!({ "to": chat_id, "messages": [{ "type": "text", "text": text, "quickReply": markup }] }),
-        "googlechat" if untrusted => json!({ "text": text }),
+        "googlechat" if untrusted => json!({
+            "text": text,
+            "markupSyntax": crate::googlechat::GOOGLE_CHAT_MARKUP_SYNTAX_CHAT,
+        }),
         _ => return Err("unsupported card channel".into()),
     };
     if untrusted {

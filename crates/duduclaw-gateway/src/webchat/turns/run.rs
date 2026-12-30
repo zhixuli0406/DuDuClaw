@@ -390,31 +390,34 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         sid,
         Some(auth_user.as_str()),
         crate::channel_reply::track_silence(
-            crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL.scope(auth_user.clone(), async {
-                match &effective_agent {
-                    Some(a) => {
-                        crate::channel_reply::build_guarded_reply_for_agent(
-                            &full_content,
-                            &state.ctx,
-                            a,
-                            sid,
-                            &user_id,
-                            Some(on_progress),
-                        )
-                        .await
+            crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL.scope(
+                auth_user.clone(),
+                crate::interactive_activity::human_turn_scope(&state.ctx.home_dir, async {
+                    match &effective_agent {
+                        Some(a) => {
+                            crate::channel_reply::build_guarded_reply_for_agent(
+                                &full_content,
+                                &state.ctx,
+                                a,
+                                sid,
+                                &user_id,
+                                Some(on_progress),
+                            )
+                            .await
+                        }
+                        None => {
+                            crate::channel_reply::build_guarded_reply_with_session(
+                                &full_content,
+                                &state.ctx,
+                                sid,
+                                &user_id,
+                                Some(on_progress),
+                            )
+                            .await
+                        }
                     }
-                    None => {
-                        crate::channel_reply::build_guarded_reply_with_session(
-                            &full_content,
-                            &state.ctx,
-                            sid,
-                            &user_id,
-                            Some(on_progress),
-                        )
-                        .await
-                    }
-                }
-            }),
+                }),
+            ),
         ),
     );
     #[cfg(target_os = "linux")]

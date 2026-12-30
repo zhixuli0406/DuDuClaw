@@ -5,7 +5,7 @@ fn identity(auth_time: Option<i64>) -> oidc::VerifiedIdToken {
     oidc::VerifiedIdToken { sub: "123".into(), email: "member@example.test".into(), hd: "example.test".into(), name: "Member".into(), auth_time }
 }
 fn binding() -> SessionBinding {
-    SessionBinding { user_id: uuid::Uuid::new_v4().to_string(), session_id: uuid::Uuid::new_v4().to_string(), epoch: 0 }
+    SessionBinding { user_id: uuid::Uuid::new_v4().to_string(), session_id: uuid::Uuid::new_v4().to_string(), epoch: 0, issued_at: None }
 }
 fn fixture() -> (tempfile::TempDir, UserDb, SessionBinding) {
     let home = crate::fs_safe::private_test_home().unwrap();
@@ -94,23 +94,23 @@ fn reauth_grant_single_use_and_session_bound() {
     let ticket = add_ticket(home.path(), &b, true, Some(1000));
     complete(home.path(), &db, &b, &ticket, true, 1000).unwrap();
     for other in [SessionBinding { session_id: "other".into(), ..b.clone() }, SessionBinding { epoch: b.epoch+1, ..b.clone() }] {
-        assert!(!take_grant(home.path(), &other));
+        assert!(take_grant(home.path(), &other).is_none());
     }
-    assert!(!take_grant(&home.path().join("different-home"), &b));
+    assert!(take_grant(&home.path().join("different-home"), &b).is_none());
     let token = challenge(home.path(), &db, &b.user_id, &b.session_id, b.epoch, "", 1000, false).unwrap();
     db.mfa_check_session(&token, &b.user_id, &b.session_id, 1000).unwrap();
     assert!(challenge(home.path(), &db, &b.user_id, &b.session_id, b.epoch, "", 1000, false).is_err());
     assert!(complete(home.path(), &db, &b, &ticket, true, 1000).is_err());
     put_grant(home.path(), &b).unwrap();
-    GRANTS.lock().unwrap().insert(grant_key(home.path(), &b), Instant::now()-GRANT_TTL);
-    assert!(!take_grant(home.path(), &b));
+    GRANTS.lock().unwrap().insert(grant_key(home.path(), &b), Grant { created_at: Instant::now()-GRANT_TTL, issued_at: b.issued_at });
+    assert!(take_grant(home.path(), &b).is_none());
 }
 #[test]
 fn password_account_cannot_use_grant() {
     let (home, db, b) = fixture();
     put_grant(home.path(), &b).unwrap();
     assert!(challenge(home.path(), &db, &b.user_id, &b.session_id, b.epoch, "", 1000, false).is_err());
-    assert!(take_grant(home.path(), &b));
+    assert!(take_grant(home.path(), &b).is_some());
 }
 
 #[test]
@@ -120,13 +120,13 @@ fn reauth_completion_refuses_untrusted_identity_without_grant() {
     for auth_time in [None, Some(699), Some(1061)] {
         let ticket = add_ticket(home.path(), &b, true, auth_time);
         assert_eq!(complete(home.path(), &db, &b, &ticket, true, 1000), Err("signin_reauth_unavailable"));
-        assert!(!take_grant(home.path(), &b));
+        assert!(take_grant(home.path(), &b).is_none());
     }
     rusqlite::Connection::open(home.path().join("users.db")).unwrap()
         .execute("UPDATE google_signin_links SET google_sub='456' WHERE user_id=?1", [&b.user_id]).unwrap();
     let ticket = add_ticket(home.path(), &b, true, Some(1000));
     assert_eq!(complete(home.path(), &db, &b, &ticket, true, 1000), Err("signin_reauth_sub_mismatch"));
-    assert!(!take_grant(home.path(), &b));
+    assert!(take_grant(home.path(), &b).is_none());
 }
 
 #[test]
@@ -156,4 +156,23 @@ fn link_csrf_other_users_google_refused() {
     assert_eq!(complete(home.path(), &db, &b, &value, false, 1000), Err("signin_link_email_mismatch"));
     assert!(db.google_signin_link_for_user(&b.user_id).unwrap().is_none());
     assert_eq!(complete(home.path(), &db, &b, &value, false, 1000), Err("signin_session_expired"));
+}
+
+#[test]
+fn legacy_google_link_ticket_keeps_original_iat_at_role_fence() {
+    let (home, db, mut binding) = fixture();
+    let fence = chrono::Utc::now().timestamp() - 2;
+    let conn = rusqlite::Connection::open(home.path().join("users.db")).unwrap();
+    conn.execute("UPDATE auth_meta SET value = ?1 WHERE key = 'api_refresh_cutover_at'", [fence + 10]).unwrap();
+    conn.execute("INSERT INTO api_refresh_role_fences(user_id, role_changed_at) VALUES(?1, ?2)",
+        rusqlite::params![binding.user_id, fence]).unwrap();
+    drop(conn);
+
+    binding.issued_at = Some(fence as u64);
+    assert!(live_user(&db, &binding).is_err());
+    let ticket = add_ticket(home.path(), &binding, false, None);
+    binding.issued_at = Some((fence + 1) as u64);
+    assert!(live_user(&db, &binding).is_ok());
+    assert_eq!(complete(home.path(), &db, &binding, &ticket, false, fence + 2),
+        Err("signin_session_expired"));
 }

@@ -42,7 +42,7 @@ impl MethodHandler {
                 let rules: Vec<Value> = rows.iter().filter(|r| editor.is_some() || !has_webhook(r)).map(|r| {
                     let mut rule = autopilot_rule_to_json(r);
                     rule["creator_access_lost"] = json!(display.display_creator_access_lost(
-                        r.created_by_user_id.as_deref(), r.owner_department.as_deref()));
+                        crate::autopilot_approval::task_owner(r), r.owner_department.as_deref()));
                     rule
                 }).collect();
                 WsFrame::ok_response("", json!({ "rules": rules, "webhook_destinations": destinations }))

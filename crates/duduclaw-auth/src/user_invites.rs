@@ -188,10 +188,8 @@ impl UserDb {
             params![user_id, password_hash, Utc::now().to_rfc3339()],
         ).map_err(|_| "invitation storage unavailable")?;
         if changed != 1 { return Ok(None); }
-        // The existing password trigger increments nonzero epochs and clears
-        // outstanding MFA challenges. Also retire legacy epoch-zero tokens.
-        tx.execute("UPDATE users SET credential_epoch=1 WHERE id=?1 AND credential_epoch=0", [&user_id])
-            .map_err(|_| "invitation storage unavailable")?;
+        // The unconditional `mfa_password_epoch` trigger on `users.password_hash`
+        // increments `credential_epoch` (including 0 -> 1) and clears challenges.
         bump_acl_generation(&tx).map_err(|_| "invitation storage unavailable")?;
         tx.execute("INSERT OR IGNORE INTO user_onboarding(user_id) VALUES(?1)", [&user_id])
             .map_err(|_| "invitation storage unavailable")?;

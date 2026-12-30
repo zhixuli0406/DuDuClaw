@@ -44,7 +44,7 @@
 }
 
 /* ==========================================================================
-   DuDuClaw Console Token Layer — Theme-DevSec-DuDuClaw (v1.89+ Enterprise)
+   DuDuClaw Console Token Layer - Theme-DevSec-DuDuClaw (v1.89+ Enterprise)
    --------------------------------------------------------------------------
    WCAG 2.1 sRGB verified pairs (>= 4.5:1 text, >= 3.0:1 interactive borders)
    aligned with the 4-layer surface hierarchy:
@@ -85,7 +85,7 @@
   --status-allow-bg: #EBF6F3;
   --status-allow-border: #8DC6BA;
 
-  --status-ask-ink: #8A5A10;   /* Light-mode Amber text — NEVER #CC8B2D */
+  --status-ask-ink: #8A5A10;   /* Light-mode Amber text. NEVER #CC8B2D. */
   --status-ask-bg: #FDF6EA;
   --status-ask-border: #D9B375;
 
@@ -99,10 +99,10 @@
   --logo-face: #F5F4F0;
 
   /* 6. Strict Console Type Scale (zero sub-12px micro-text; body >= 14px) */
-  --fs-title: 1.25rem;  /* 20px — view header H1 */
-  --fs-sub: 0.9375rem;  /* 15px — section / drawer headings */
-  --fs-body: 0.875rem;  /* 14px — primary table, row & drawer body */
-  --fs-meta: 0.8125rem; /* 13px — metadata, column headers, ledger labels */
+  --fs-title: 1.25rem;  /* 20px for view header H1 */
+  --fs-sub: 0.9375rem;  /* 15px for section and drawer headings */
+  --fs-body: 0.875rem;  /* 14px for primary table, row and drawer body */
+  --fs-meta: 0.8125rem; /* 13px for metadata, column headers and ledger labels */
 
   /* 7. Radius, Shadow & Named-Property Motion */
   --radius: 0.625rem; /* 10px base radius for Tailwind calc scale */
@@ -294,7 +294,7 @@
   --sidebar-border: var(--rule);
   --sidebar-ring: var(--focus-ring);
 
-  /* Charts — inverted brightness for dark surfaces */
+  /* Chart colors use inverted brightness for dark surfaces. */
   --chart-1: #BED4EB;
   --chart-2: oklch(0.72 0.06 252);
   --chart-3: oklch(0.58 0.07 252);
@@ -406,7 +406,7 @@
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
 
-  /* Radius scale — calc-derived from --radius (10px) */
+  /* Radius scale derived from --radius (10px). */
   --radius-sm: calc(var(--radius) * 0.6);
   --radius-md: calc(var(--radius) * 0.8);
   --radius-lg: var(--radius);
@@ -415,7 +415,7 @@
   --radius-3xl: calc(var(--radius) * 2.2);
   --radius-4xl: calc(var(--radius) * 2.6);
 
-  /* Typography — Uncut Sans primary, self-hosted Inter Variable offline fallback,
+  /* Typography uses Uncut Sans first, self-hosted Inter Variable offline,
      zh-TW system CJK stack; mono intentionally omits CJK fallback. */
   --font-sans: "Uncut Sans", "Inter Variable", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
   --font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
@@ -478,7 +478,7 @@
   transition-timing-function: var(--ease-out);
 }
 
-/* Scrollbar — token-coloured, 6px, transparent track */
+/* Token-colored scrollbar with a 6px width and a transparent track. */
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--mds-scrollbar-thumb); border-radius: 9999px; }

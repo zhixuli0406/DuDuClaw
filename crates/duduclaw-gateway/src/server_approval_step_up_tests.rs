@@ -24,7 +24,7 @@ impl HttpFixture {
         let user_db = service.env.users.clone().unwrap();
         let jwt_config = Arc::new(JwtConfig::new(b"approval-step-up-http-test-secret!!"));
         let user = user_db.get_user(&service.user).unwrap().unwrap();
-        let token = jwt_config.issue_access_token(&user, &[]).unwrap();
+        let token = crate::auth_config::issue_test_access_token(&user_db, &jwt_config, &user, &[]);
         let home = service.env.home.clone();
         let handler = MethodHandler::new(home.clone()).await;
         handler.set_user_db(user_db.clone(), jwt_config.clone()).await;
@@ -89,7 +89,7 @@ async fn get_expired_shape_and_unknown_ticket_privacy() {
     f.state.user_db.update_user(&f.service.user, None, Some(duduclaw_auth::UserRole::Employee), None).unwrap();
     let demoted = f.state.user_db.get_user(&f.service.user).unwrap().unwrap();
     assert!(demoted.credential_epoch > f.state.jwt_config.verify_access_token(&f.token).unwrap().credential_epoch);
-    let fresh = f.state.jwt_config.issue_access_token(&demoted, &[]).unwrap();
+    let fresh = crate::auth_config::issue_test_access_token(&f.state.user_db, &f.state.jwt_config, &demoted, &[]);
     // Revoked credentials fail authentication; a fresh non-admin login fails
     // authorization. Neither caller can distinguish an expired ticket from an unknown one.
     for (token, status, code) in [(&f.token, StatusCode::UNAUTHORIZED, "unauthenticated"),

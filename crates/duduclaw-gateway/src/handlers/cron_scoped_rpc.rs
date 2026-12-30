@@ -219,10 +219,15 @@ impl MethodHandler {
                     self.handle_cron_run_now_as(params, Some(ctx)).await
                 },
                 "cron.templates" => self.handle_cron_templates().await,
+                "cron.queue_status" => self.handle_cron_queue_status().await,
+                "cron.cancel_queued" => self.handle_cron_cancel_queued(params).await,
                 _ => WsFrame::error_response("", PERMISSION_DENIED),
             };
         }
         if method == "cron.templates" { return self.handle_cron_templates().await; }
+        if matches!(method, "cron.queue_status" | "cron.cancel_queued") {
+            return WsFrame::error_response("", PERMISSION_DENIED);
+        }
         let view = DeptGrantView::load(self, ctx).await;
         let store = match self.cron_store().await { Ok(s) => s, Err(f) => return f };
         if method == "cron.list" {
@@ -230,6 +235,11 @@ impl MethodHandler {
                 Ok(rows) => rows,
                 Err(_) => return WsFrame::error_response("", "Automation data unavailable"),
             };
+            let now_unix = Utc::now().timestamp();
+            let queue_summary = store
+                .active_queue_summary(now_unix)
+                .await
+                .unwrap_or_default();
             let mut tasks = Vec::new();
             let mut display = crate::dept_grants::DisplayCreatorAccessCache::load(self).await;
             for row in rows.into_iter().filter(|r| may_read(ctx, &view, r)) {
@@ -263,6 +273,17 @@ impl MethodHandler {
                 value["can_trial"] = json!(can_run && self.cron_mail_trial_available(&row, Some(&ctx.user_id)));
                 value["creator_access_lost"] = json!(display.display_creator_access_lost(
                     row.created_by_user_id.as_deref(), &row.agent_id));
+                let active_snap = queue_summary.per_task.get(&row.id);
+                let latest_run = if active_snap.is_none() {
+                    store
+                        .list_runs_for_task(&row.id, 1)
+                        .await
+                        .ok()
+                        .and_then(|mut v| v.pop())
+                } else {
+                    None
+                };
+                Self::attach_queue_fields(&mut value, active_snap, latest_run.as_ref());
                 tasks.push(value);
             }
             return WsFrame::ok_response("", json!({ "tasks": tasks }));

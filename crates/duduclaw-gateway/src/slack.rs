@@ -1252,22 +1252,25 @@ async fn handle_event(
     let thread_quote = if drop_files { None } else {
         slack_thread_quote(payload, bot_token, bot_user_id, quote_team_id, &session_id).await
     };
-    let model_reply = crate::approval::scope_trusted_reply(target, async {
-        if let Some(agent) = agent_name {
-            build_guarded_reply_for_agent(
-                &input_text,
-                ctx,
-                agent,
-                &session_id,
-                user,
-                Some(on_progress),
-            )
-            .await
-        } else {
-            build_guarded_reply_with_session(&input_text, ctx, &session_id, user, Some(on_progress))
+    let model_reply = crate::approval::scope_trusted_reply(
+        target,
+        crate::interactive_activity::human_turn_scope(&ctx.home_dir, async {
+            if let Some(agent) = agent_name {
+                build_guarded_reply_for_agent(
+                    &input_text,
+                    ctx,
+                    agent,
+                    &session_id,
+                    user,
+                    Some(on_progress),
+                )
                 .await
-        }
-    });
+            } else {
+                build_guarded_reply_with_session(&input_text, ctx, &session_id, user, Some(on_progress))
+                    .await
+            }
+        }),
+    );
     let guarded = crate::channel_routes::guarded(
         ctx, admission.as_ref(), decision_account.map_or("", |account| &account.account_id), model_reply,
     );
@@ -1478,8 +1481,14 @@ async fn handle_slash_command_envelope(
                 respond_via_response_url(http, response_url, "ephemeral", crate::channel_routes::SETUP_NOTICE).await;
                 return;
             };
-            let guarded = crate::channel_routes::guarded(ctx, Some(&admission), account.map_or("", |account| &account.account_id),
-                build_guarded_reply_for_agent(&text, ctx, admission.agent(), &session_id, user_id, None)
+            let guarded = crate::channel_routes::guarded(
+                ctx,
+                Some(&admission),
+                account.map_or("", |account| &account.account_id),
+                crate::interactive_activity::human_turn_scope(
+                    &ctx.home_dir,
+                    build_guarded_reply_for_agent(&text, ctx, admission.agent(), &session_id, user_id, None),
+                ),
             ).await;
             let reply = &guarded.text;
             if reply.trim().is_empty() {

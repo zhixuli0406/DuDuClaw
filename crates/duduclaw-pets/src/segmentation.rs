@@ -107,23 +107,30 @@ pub struct ModelSpec {
 
 /// BiRefNet-general-lite spec.
 ///
-/// SHA-256 pinned 2026-07-28 from the live upstream URL (224,005,088 bytes);
-/// a fresh download and the operator's existing `~/.duduclaw/models/` copy
-/// produced the identical digest.
+/// Upstream model: `ZhengPeng7/BiRefNet` converted to ONNX by
+/// `onnx-community/BiRefNet_lite` (License: MIT). Weights are downloaded on
+/// demand only and are never redistributed in the DuDuClaw binary.
+///
+/// Pinned to immutable HuggingFace commit `de15b22ba131738a16dff04aab8bdf8dc32e3ac1`
+/// (verified 2026-12-25: `onnx/model.onnx`, 224,005,088 bytes, LFS SHA-256
+/// `5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333`).
 pub const BIREFNET_LITE: ModelSpec = ModelSpec {
     variant: ModelVariant::Birefnet,
     filename: "birefnet-general-lite.onnx",
-    url: "https://huggingface.co/onnx-community/BiRefNet_lite/resolve/main/onnx/model.onnx",
+    url: "https://huggingface.co/onnx-community/BiRefNet_lite/resolve/de15b22ba131738a16dff04aab8bdf8dc32e3ac1/onnx/model.onnx",
     expected_sha256: "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333",
     input_size: 1024,
 };
 
 /// silueta spec (rembg release artifact).
 ///
+/// Upstream model: U^2-Net `silueta` hosted by `danielgatis/rembg` release tag
+/// `v0.0.0` (License: Apache-2.0). Weights are downloaded on demand only and
+/// are never redistributed in the DuDuClaw binary.
+///
 /// SHA-256 pinned 2026-07-28 from the live upstream URL (44,173,029 bytes);
-/// a fresh download and the operator's existing `~/.duduclaw/models/` copy
-/// produced the identical digest. The rembg `v0.0.0` release tag is the
-/// project's stable model-hosting release, not a moving branch.
+/// the rembg `v0.0.0` release tag is the project's immutable model-hosting
+/// release, not a moving branch.
 pub const SILUETA: ModelSpec = ModelSpec {
     variant: ModelVariant::Silueta,
     filename: "silueta.onnx",

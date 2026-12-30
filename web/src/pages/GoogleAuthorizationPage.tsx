@@ -4,6 +4,7 @@ import { Link, useLocation } from 'react-router';
 import { Button, Card, CardContent, CardHeader, CardTitle, Skeleton } from '@/components/mds';
 import { ActorAvatar } from '@/components/mds';
 import { GoogleDataDisclosure } from '@/components/GoogleDataDisclosure';
+import { openExternalUrl } from '@/lib/external-link';
 import { googleAuthorization, type GoogleAuthorizationPreview } from '@/lib/google-authorization';
 
 export function GoogleAuthorizationPage() {
@@ -17,6 +18,8 @@ export function GoogleAuthorizationPage() {
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
   const [error, setError] = useState(false);
+  const [manualAuthUrl, setManualAuthUrl] = useState<string | null>(null);
+  const [popupBlocked, setPopupBlocked] = useState(false);
   useEffect(() => {
     // Keep the ticket only in component memory after the normal login guard.
     window.history.replaceState(window.history.state, '', window.location.pathname);
@@ -37,7 +40,12 @@ export function GoogleAuthorizationPage() {
         const url = new URL(result.authorization_url);
         if (url.origin !== 'https://accounts.google.com' || url.pathname !== '/o/oauth2/v2/auth'
           || url.username || url.password || url.hash) throw new Error('invalid authorization destination');
-        window.location.assign(url.href);
+        const opened = await openExternalUrl(url.href, { allowedOrigins: ['https://accounts.google.com'] });
+        if (!opened.opened && !opened.blocked) throw new Error('invalid authorization destination');
+        if (opened.blocked) {
+          setManualAuthUrl(opened.url);
+          setPopupBlocked(true);
+        }
       } else setError(true);
     } catch { setError(true); }
     finally { setBusy(false); }
@@ -60,6 +68,15 @@ export function GoogleAuthorizationPage() {
               <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={shared} onChange={e => setShared(e.target.checked)} />{t('googleAuthorization.shared')}</label>
               <p className="text-sm text-muted-foreground">{t('googleAuthorization.noSend')}</p>
               <Button disabled={busy || !confirmed || !shared} onClick={() => void confirm()}>{t('googleAuthorization.confirm')}</Button>
+              {popupBlocked && manualAuthUrl && (
+                <div role="status" data-testid="google-authorization-popup-fallback" className="space-y-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs">
+                  <p className="font-medium text-foreground">{t('google.onboarding.popupBlocked.title')}</p>
+                  <p className="text-muted-foreground">{t('google.onboarding.popupBlocked.hint')}</p>
+                  <a href={manualAuthUrl} target="_blank" rel="noopener noreferrer" className="inline-block font-medium text-brand underline">
+                    {t('google.onboarding.popupBlocked.openLink')}
+                  </a>
+                </div>
+              )}
             </CardContent>
           </Card>}
     <Link to="/me/connections" className="text-sm underline">{t('myConnections.title')}</Link>

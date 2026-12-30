@@ -4,11 +4,15 @@ use duduclaw_auth::User;
 
 const GRANT_TTL: Duration = Duration::from_secs(300);
 const MAX_GRANTS: usize = 256;
-static GRANTS: LazyLock<Mutex<HashMap<(PathBuf, String, String, u64), Instant>>> = LazyLock::new(Default::default);
+struct Grant {
+    created_at: Instant,
+    issued_at: Option<u64>,
+}
+static GRANTS: LazyLock<Mutex<HashMap<(PathBuf, String, String, u64), Grant>>> = LazyLock::new(Default::default);
 
 pub(crate) fn live_user(db: &UserDb, binding: &SessionBinding) -> Result<User, &'static str> {
     if binding.session_id.is_empty() { return Err("signin_dashboard_required"); }
-    if !db.remember_session_valid(Some(&binding.session_id), &binding.user_id, chrono::Utc::now().timestamp())
+    if !db.remember_session_valid_for_token(Some(&binding.session_id), &binding.user_id, binding.issued_at, chrono::Utc::now().timestamp())
         .map_err(|_| "signin_storage_unavailable")? { return Err("signin_session_expired"); }
     db.get_user(&binding.user_id).map_err(|_| "signin_storage_unavailable")?
         .filter(|u| u.status == UserStatus::Active && u.credential_epoch == binding.epoch && !u.must_change_password)
@@ -85,12 +89,19 @@ fn reauth_identity(link_sub: &str, token: &oidc::VerifiedIdToken, now: i64) -> R
     if !oidc::reauth_fresh(token, now) { return Err("signin_reauth_unavailable"); }
     Ok(())
 }
-fn claim_ticket(home: &Path, binding: &SessionBinding, value: &str, reauth: bool) -> Result<(oidc::VerifiedIdToken, Option<i64>), &'static str> {
+fn claim_ticket(home: &Path, binding: &SessionBinding, value: &str, reauth: bool) -> Result<(oidc::VerifiedIdToken, Option<i64>, SessionBinding), &'static str> {
     let ticket = take_ticket(value).ok_or("signin_session_expired")?;
-    let expected = if reauth { Purpose::Reauth(binding.clone()) } else { Purpose::Link(binding.clone()) };
-    if ticket.home != home || ticket.purpose != expected { return Err("signin_session_expired"); }
+    let original = match ticket.purpose {
+        Purpose::Link(original) if !reauth => original,
+        Purpose::Reauth(original) if reauth => original,
+        _ => return Err("signin_session_expired"),
+    };
+    if ticket.home != home || original.user_id != binding.user_id
+        || original.session_id != binding.session_id || original.epoch != binding.epoch {
+        return Err("signin_session_expired");
+    }
     match ticket.result {
-        LoginResult::Identity(identity) => Ok((identity, ticket.credential_revision)),
+        LoginResult::Identity(identity) => Ok((identity, ticket.credential_revision, original)),
         LoginResult::Code("personal_account") => Err("signin_personal_account"),
         LoginResult::Code("domain_not_allowed") => Err("signin_domain_not_allowed"),
         _ => Err("signin_session_expired"),
@@ -99,7 +110,8 @@ fn claim_ticket(home: &Path, binding: &SessionBinding, value: &str, reauth: bool
 
 /// The caller holds the personal Google grant lease during link completion.
 pub(crate) fn complete(home: &Path, db: &UserDb, binding: &SessionBinding, value: &str, reauth: bool, now: i64) -> Result<(), &'static str> {
-    let (identity, revision) = claim_ticket(home, binding, value, reauth)?;
+    let (identity, revision, original) = claim_ticket(home, binding, value, reauth)?;
+    live_user(db, &original)?;
     live_user(db, binding)?;
     let config = configuration(home)?;
     if !config.settings.allowed_hd.contains(&identity.hd) { return Err("signin_domain_not_allowed"); }
@@ -120,24 +132,27 @@ fn grant_key(home: &Path, b: &SessionBinding) -> (PathBuf, String, String, u64) 
 }
 fn put_grant(home: &Path, b: &SessionBinding) -> Result<(), &'static str> {
     let mut map = GRANTS.lock().map_err(|_| "signin_unavailable")?;
-    map.retain(|_, at| at.elapsed() < GRANT_TTL);
+    map.retain(|_, grant| grant.created_at.elapsed() < GRANT_TTL);
     let key = grant_key(home, b);
     if map.len() >= MAX_GRANTS && !map.contains_key(&key) { return Err("signin_rate_limited"); }
-    map.insert(key, Instant::now());
+    map.insert(key, Grant { created_at: Instant::now(), issued_at: b.issued_at });
     Ok(())
 }
-fn take_grant(home: &Path, b: &SessionBinding) -> bool {
+fn take_grant(home: &Path, b: &SessionBinding) -> Option<Grant> {
     GRANTS.lock().ok().and_then(|mut map| map.remove(&grant_key(home, b)))
-        .is_some_and(|at| at.elapsed() < GRANT_TTL)
+        .filter(|grant| grant.created_at.elapsed() < GRANT_TTL)
 }
 
 /// Consume a passwordless step-up grant without creating an MFA challenge.
 pub(crate) fn consume_grant(home: &Path, db: &UserDb, user: &str, session: &str, epoch: u64) -> Result<(), String> {
-    let binding = SessionBinding { user_id: user.into(), session_id: session.into(), epoch };
-    live_user(db, &binding).map_err(|_| "登入憑證已失效，請重新登入。")?;
-    if db.has_local_password(user)? || db.google_signin_link_for_user(user)?.is_none() || !take_grant(home, &binding) {
-        return Err("請先用公司 Google 帳號重新驗證身分；無法驗證時，請管理員重設兩步驟驗證。".into());
+    let binding = SessionBinding { user_id: user.into(), session_id: session.into(), epoch, issued_at: None };
+    let required = "\u{8acb}\u{5148}\u{7528}\u{516c}\u{53f8} Google \u{5e33}\u{865f}\u{91cd}\u{65b0}\u{9a57}\u{8b49}\u{8eab}\u{5206}\u{ff1b}\u{7121}\u{6cd5}\u{9a57}\u{8b49}\u{6642}\u{ff0c}\u{8acb}\u{7ba1}\u{7406}\u{54e1}\u{91cd}\u{8a2d}\u{5169}\u{6b65}\u{9a5f}\u{9a57}\u{8b49}\u{3002}";
+    if db.has_local_password(user)? || db.google_signin_link_for_user(user)?.is_none() {
+        return Err(required.into());
     }
+    let grant = take_grant(home, &binding).ok_or(required)?;
+    live_user(db, &SessionBinding { issued_at: grant.issued_at, ..binding })
+        .map_err(|_| "\u{767b}\u{5165}\u{6191}\u{8b49}\u{5df2}\u{5931}\u{6548}\u{ff0c}\u{8acb}\u{91cd}\u{65b0}\u{767b}\u{5165}\u{3002}".to_string())?;
     Ok(())
 }
 
@@ -159,11 +174,7 @@ pub(crate) fn retry(home: &Path, db: &UserDb, user: &str, session: &str, epoch: 
         let account = db.get_user(user)?.ok_or("無法讀取帳號資料。")?;
         db.verify_password(&account.email, password)?;
     } else {
-        let binding = SessionBinding { user_id: user.into(), session_id: session.into(), epoch };
-        live_user(db, &binding).map_err(|_| "登入憑證已失效，請重新登入。")?;
-        if db.google_signin_link_for_user(user)?.is_none() || !take_grant(home, &binding) {
-            return Err("請先用公司 Google 帳號重新驗證身分。".into());
-        }
+        consume_grant(home, db, user, session, epoch)?;
     }
     db.mfa_check_session(token, user, session, now)
 }

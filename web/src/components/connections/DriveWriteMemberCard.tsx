@@ -4,6 +4,7 @@ import { api, type PersonalGoogleStatus } from '@/lib/api';
 import { Button, Card, CardContent, CardHeader, CardTitle, useErrorMessage } from '@/components/mds';
 import { ConfirmDialog } from '@/components/settings/controls';
 import { GoogleDataDisclosure } from '@/components/GoogleDataDisclosure';
+import { isTauriDesktop, openExternalUrl } from '@/lib/external-link';
 import { settingsRefusal } from '@/lib/settings-refusal';
 
 type ConnectResult = Awaited<ReturnType<typeof api.personalGoogle.writeConnectStart>>;
@@ -32,7 +33,8 @@ export function DriveWriteMemberCard({ status, onRefresh, onStarted }: {
 
   const connect = async () => {
     if (busy || !googleData || !write || unreadable) return;
-    const popup = window.open('about:blank', '_blank');
+    const desktop = isTauriDesktop();
+    const popup = desktop ? null : window.open('about:blank', '_blank');
     if (popup) popup.opener = null;
     setBusy(true);
     setError('');
@@ -47,7 +49,9 @@ export function DriveWriteMemberCard({ status, onRefresh, onStarted }: {
       onStarted(started);
       setGoogleData(false);
       setWrite(false);
-      if (popup) popup.location.replace(url.href);
+      if (desktop) {
+        await openExternalUrl(url.href, { allowedOrigins: ['https://accounts.google.com'] });
+      } else if (popup) popup.location.replace(url.href);
       else window.location.assign(url.href);
     } catch (err) {
       popup?.close();
