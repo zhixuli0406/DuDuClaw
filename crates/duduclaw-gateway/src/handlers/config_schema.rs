@@ -472,6 +472,26 @@ mod tests {
     }
 
     #[test]
+    fn knowledge_search_schema_validates_types_and_ranges() {
+        check(
+            "[knowledge.search]\nmin_relevance_score = 0.18\nrerank_candidates = 30\n\
+             rerank_enabled = true\nabstention_enabled = false\nreranker = 'lexical'\n",
+        ).unwrap();
+        for (key, values) in [
+            ("min_relevance_score", &["nan", "inf", "-inf", "-0.01", "1.01", "'0.18'", "true"][..]),
+            ("rerank_candidates", &["-1", "0", "51", "1.5", "'30'"][..]),
+            ("rerank_enabled", &["1", "'true'"][..]),
+            ("abstention_enabled", &["1", "'true'"][..]),
+            ("reranker", &["'unknown'", "1"][..]),
+        ] {
+            for value in values {
+                let error = check(&format!("[knowledge.search]\n{key} = {value}\n")).unwrap_err();
+                assert!(error.contains("[knowledge.search]") && error.contains(key), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn skill_ttl_schema_requires_integer_in_range() {
         for value in ["1", "30"] {
             check(&format!("[approval]\nskill_ttl_days = {value}\n")).unwrap();

@@ -103,33 +103,51 @@ fn is_latin_part(c: char) -> bool {
 /// Split a query into terms after NFKC + lower-casing. Joiners are kept only
 /// between two Latin characters (`a-1234` stays one term, `-x` does not).
 pub fn query_terms(query: &str) -> Vec<Term> {
-    let norm = match_form(query);
-    let chars: Vec<char> = norm.chars().collect();
+    term_spans(&match_form(query))
+        .into_iter()
+        .map(|(_, term)| term)
+        .collect()
+}
+
+/// Latin words and their byte positions in text already normalized by
+/// [`match_form`]. Uses the same token boundaries as query planning.
+pub(crate) fn latin_word_offsets(text: &str) -> impl Iterator<Item = (String, usize)> {
+    term_spans(text)
+        .into_iter()
+        .filter_map(|(start, term)| match term {
+            Term::Latin(word) => Some((word, start)),
+            Term::Cjk(_) => None,
+        })
+}
+
+fn term_spans(text: &str) -> Vec<(usize, Term)> {
+    let mut chars = text.char_indices().peekable();
     let mut terms = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    while let Some((start, c)) = chars.next() {
         if is_cjk(c) && !CJK_PARTICLES.contains(&c) {
-            let start = i;
-            while i < chars.len() && is_cjk(chars[i]) && !CJK_PARTICLES.contains(&chars[i]) {
-                i += 1;
+            let mut run = c.to_string();
+            while let Some((_, ch)) =
+                chars.next_if(|&(_, ch)| is_cjk(ch) && !CJK_PARTICLES.contains(&ch))
+            {
+                run.push(ch);
             }
-            terms.push(Term::Cjk(chars[start..i].iter().collect()));
+            terms.push((start, Term::Cjk(run)));
         } else if is_latin_part(c) {
-            let start = i;
-            while i < chars.len() {
-                let ch = chars[i];
-                let joiner = matches!(ch, '-' | '_' | '.' | '/')
-                    && i + 1 < chars.len()
-                    && is_latin_part(chars[i + 1]);
-                if !is_latin_part(ch) && !joiner {
+            let mut word = c.to_string();
+            while let Some(&(_, ch)) = chars.peek() {
+                if !is_latin_part(ch)
+                    && !(matches!(ch, '-' | '_' | '.' | '/')
+                        && chars
+                            .clone()
+                            .nth(1)
+                            .is_some_and(|(_, next)| is_latin_part(next)))
+                {
                     break;
                 }
-                i += 1;
+                word.push(ch);
+                chars.next();
             }
-            terms.push(Term::Latin(chars[start..i].iter().collect()));
-        } else {
-            i += 1;
+            terms.push((start, Term::Latin(word)));
         }
     }
     terms
@@ -166,6 +184,21 @@ mod tests {
                 Term::Latin("a-1234".into()),
                 Term::Cjk("規定".into()),
                 Term::Latin("x".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn latin_offsets_preserve_joiners_and_normalized_byte_positions() {
+        let text = match_form("\u{8ef8} A-1234 oil x/oil oil.");
+        let words: Vec<_> = latin_word_offsets(&text).collect();
+        assert_eq!(
+            words,
+            [
+                (String::from("a-1234"), 4),
+                (String::from("oil"), 11),
+                (String::from("x/oil"), 15),
+                (String::from("oil"), 21),
             ]
         );
     }

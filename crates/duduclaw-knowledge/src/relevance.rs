@@ -1,10 +1,10 @@
 //! Bounded second-stage ranking over already-authorized candidates.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::normalize::{Term, match_form, query_terms};
+use crate::normalize::{Term, latin_word_offsets, match_form, query_terms};
 
 pub const DEFAULT_CANDIDATES: usize = 30;
 pub const MAX_CANDIDATES: usize = 50;
@@ -18,6 +18,7 @@ const VECTOR_MEDIAN_GAP: f32 = 0.05;
 const LEXICAL_PEAK_GAP: f32 = 0.08;
 const QUERY_FOCUS_BONUS: f32 = 0.12;
 const PROXIMITY_BYTES: usize = 96;
+const INLINE_SECTION_LABEL_LIMIT: usize = 6;
 const CORROBORATING_SCORE_RATIO: f32 = 0.75;
 pub const BACKENDS: &[&str] = &["lexical", "external"];
 pub const NO_RELEVANT_GUIDANCE: &str = "Report that the knowledge base has no relevant data. Do not use unrelated passages to construct an answer.";
@@ -276,35 +277,38 @@ fn candidate_evidence(
     let heading = match_form(candidate.heading);
     let passage = match_form(candidate.passage);
     let mut label_words = HashSet::new();
-    let mut body_words = HashSet::new();
+    let mut body_words = HashMap::new();
     if features.iter().any(|(_, kind)| *kind == Feature::Word) {
-        for word in query_terms(&title).into_iter().chain(query_terms(&heading)) {
-            if let Term::Latin(word) = word {
-                label_words.insert(word);
-            }
-        }
-        for word in query_terms(&passage) {
-            if let Term::Latin(word) = word {
-                body_words.insert(word);
-            }
+        label_words.extend(
+            latin_word_offsets(&title)
+                .chain(latin_word_offsets(&heading))
+                .map(|(word, _)| word),
+        );
+        for (word, start) in latin_word_offsets(&passage) {
+            body_words.entry(word).or_insert(start);
         }
     }
+    let section = heading.rsplit(" > ").next().unwrap_or(&heading);
+    let inline_sections: Vec<_> = passage
+        .lines()
+        .filter_map(|line| line.trim().split_once(':').map(|(label, _)| label.trim()))
+        .filter(|label| {
+            label.chars().count() <= INLINE_SECTION_LABEL_LIMIT
+                && label.chars().all(crate::normalize::is_cjk)
+        })
+        .collect();
+    let mut section_matched = false;
     let mut matched = 0;
     let mut labels = 0;
     let mut terms: usize = 0;
     let mut longest = 0;
     let mut head_matched = false;
+    let mut head_anchored = false;
     let mut locations = Vec::new();
     let mut cjk_locations = Vec::new();
     for (index, (text, kind)) in features.iter().enumerate() {
         let (label, body) = if *kind == Feature::Word {
-            (
-                label_words.contains(text),
-                body_words
-                    .contains(text)
-                    .then(|| passage.find(text))
-                    .flatten(),
-            )
+            (label_words.contains(text), body_words.get(text).copied())
         } else {
             (
                 title.contains(text) || heading.contains(text),
@@ -321,7 +325,20 @@ fn candidate_evidence(
         labels += usize::from(label);
         let term_matched = label || body.is_some();
         matched += usize::from(term_matched);
-        head_matched |= index == 0 && *kind == Feature::Bigram && term_matched;
+        let section_match = *kind == Feature::Bigram
+            && (section.contains(text)
+                || inline_sections.iter().any(|label| label.starts_with(text)));
+        section_matched |= section_match;
+        if index == 0 && *kind == Feature::Bigram && term_matched {
+            head_matched = true;
+            let snippet = passage.trim();
+            let bare_heading = title.is_empty()
+                && heading.is_empty()
+                && snippet.starts_with(text)
+                && snippet.chars().count() <= 24
+                && snippet.chars().all(crate::normalize::is_cjk);
+            head_anchored = label || bare_heading || section_match;
+        }
         locations.extend(body);
         if *kind == Feature::Bigram {
             cjk_locations.extend(body);
@@ -339,7 +356,13 @@ fn candidate_evidence(
         .windows(2)
         .any(|w| (6..=PROXIMITY_BYTES).contains(&(w[1] - w[0])));
     let coverage = matched as f32 / terms.max(1) as f32;
-    let label_coverage = labels as f32 / terms.max(1) as f32;
+    // An explicit local section label identifies what this passage is
+    // about. Count it in the raw structure signal for every candidate.
+    let label_coverage = if section_matched {
+        1.0
+    } else {
+        labels as f32 / terms.max(1) as f32
+    };
     let phrase = longest as f32 / 5.0;
     let proximity = near as f32 / terms.saturating_sub(1).max(1) as f32;
     let lexical = 0.57 * coverage + 0.27 * phrase + 0.08 * label_coverage + 0.08 * proximity;
@@ -353,7 +376,10 @@ fn candidate_evidence(
         .map_or(0.0, |s| 0.42 + 0.5 * (s - VECTOR_CONFIDENCE_FLOOR));
     Evidence {
         confidence: lexical.max(semantic_score),
-        focused_terms: (head_matched && terms > 2) || clustered_topic,
+        // One interior occurrence of the leading bigram is not a topic
+        // anchor. A lone term needs a structural position in the passage.
+        focused_terms: (head_matched && terms > 2 && (matched >= 2 || head_anchored))
+            || clustered_topic,
         coverage,
         matched_terms: matched,
         phrase_chars: longest,
@@ -441,7 +467,7 @@ pub fn rank(
         e.focused_terms
             && e.coverage >= 0.12
             && focused_score >= floor
-            && focused_score >= background + LEXICAL_PEAK_GAP
+            && e.confidence >= background + LEXICAL_PEAK_GAP
     };
     let found = found_primary || evidence.iter().any(focused);
     let reason = if settings.abstention_enabled && !found {
@@ -599,6 +625,60 @@ mod tests {
     }
 
     #[test]
+    fn equally_weak_leading_cjk_anchors_do_not_establish_a_peak() {
+        let query = "\u{8ef8}\u{627f}\u{7570}\u{97f3}\u{600e}\u{9ebc}\u{6392}\u{67e5}";
+        let hits = [
+            candidate("\u{8ef8}\u{627f} manual"),
+            candidate("\u{8ef8}\u{627f} overview"),
+            candidate("\u{8ef8}\u{627f} index"),
+        ];
+        let ranked = default_rank(query, &hits);
+        assert_eq!(
+            ranked.relevance.relevance_status,
+            RelevanceStatus::NoRelevantData
+        );
+        assert!(ranked.indices.is_empty());
+    }
+
+    #[test]
+    fn isolated_interior_leading_bigram_is_not_an_anchor() {
+        let query = "\u{53ef}\u{4ee5}\u{63a8}\u{85a6}\u{96fb}\u{5f71}\u{55ce}";
+        let hit = candidate(
+            "Policy: \u{9605}\u{8b80}\u{8005}\u{53ef}\u{4ee5}\u{67e5}\u{95b1}\u{6587}\u{4ef6}",
+        );
+        let ranked = default_rank(query, &[hit]);
+        assert_eq!(
+            ranked.relevance.relevance_status,
+            RelevanceStatus::NoRelevantData
+        );
+        assert!(ranked.indices.is_empty());
+    }
+
+    #[test]
+    fn a_leading_bigram_in_prose_is_not_a_document_heading() {
+        let query = "\u{53ef}\u{4ee5}\u{63a8}\u{85a6}\u{96fb}\u{5f71}\u{55ce}";
+        let hit = Candidate {
+            title: "Handbook",
+            ..candidate("\u{53ef}\u{4ee5}\u{9605}\u{8b80}\u{6587}\u{4ef6}\u{3002}")
+        };
+        let ranked = default_rank(query, &[hit]);
+        assert_eq!(
+            ranked.relevance.relevance_status,
+            RelevanceStatus::NoRelevantData
+        );
+        assert!(ranked.indices.is_empty());
+    }
+
+    #[test]
+    fn section_label_supplies_raw_evidence_over_an_incidental_match() {
+        let query = "\u{8ef8}\u{627f}\u{7570}\u{97f3}\u{600e}\u{9ebc}\u{6e2c}\u{6eab}";
+        let incidental = candidate("Maintenance mentions \u{6e2c}\u{6eab} once");
+        let section = candidate("\u{8ef8}\u{627f}\u{6aa2}\u{4fee}: service procedure");
+        let ranked = default_rank(query, &[incidental, section]);
+        assert_eq!(ranked.indices, vec![1]);
+    }
+
+    #[test]
     fn local_cjk_cluster_can_anchor_a_query_with_generic_opening() {
         let topic = "\u{8ef8}\u{627f} \u{6e2c}\u{6eab}";
         let query = format!(
@@ -646,6 +726,15 @@ mod tests {
                 .relevance
                 .abstained
         );
+    }
+
+    #[test]
+    fn latin_proximity_uses_the_whole_word_position() {
+        let padding = "spacer ".repeat(20);
+        let near = format!("boiler {padding} oil pressure");
+        let far = format!("oil {padding} pressure");
+        let hits = [candidate(&far), candidate(&near)];
+        assert_eq!(default_rank("oil pressure", &hits).indices, vec![1, 0]);
     }
 
     #[test]
