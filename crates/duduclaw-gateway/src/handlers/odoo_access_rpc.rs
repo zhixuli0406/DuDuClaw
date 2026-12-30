@@ -34,6 +34,18 @@ struct SetAccess {
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
+pub(super) fn access_error_response(error: &str) -> WsFrame {
+    if error == LOGIN {
+        return WsFrame::Response {
+            id: String::new(),
+            ok: false,
+            payload: None,
+            error: Some(json!({"code":"browser_admin_required","message":LOGIN})),
+        };
+    }
+    WsFrame::error_response("", error)
+}
+
 pub(super) fn fresh(db: &UserDb, ctx: &UserContext, session: &str) -> Result<UserContext, String> {
     if ctx.origin != duduclaw_auth::acl::ContextOrigin::DashboardSession
         || ctx.member_key_id.is_some() || ctx.user_id == "system" { return Err(LOGIN.into()); }
@@ -151,11 +163,11 @@ fn apply(table: &mut toml::Table, args: &SetAccess, actor: &str, rows: &[Employe
 
 impl MethodHandler {
     pub(crate) async fn handle_odoo_access_rpc(&self, method: &str, params: Value, ctx: &UserContext) -> WsFrame {
-        if ctx.member_key_id.is_some() || ctx.user_id == "system" { return WsFrame::error_response("", LOGIN); }
+        if ctx.member_key_id.is_some() || ctx.user_id == "system" { return access_error_response(LOGIN); }
         let session = match crate::google_personal::session_for(&ctx.user_id) {
-            Ok(session) => session, Err(_) => return WsFrame::error_response("", LOGIN),
+            Ok(session) => session, Err(_) => return access_error_response(LOGIN),
         };
-        let Some(db) = self.user_db.read().await.clone() else { return WsFrame::error_response("", LOGIN); };
+        let Some(db) = self.user_db.read().await.clone() else { return access_error_response(LOGIN); };
         let home = self.home_dir.clone();
         let ctx = ctx.clone();
         let method = method.to_owned();
@@ -209,7 +221,9 @@ impl MethodHandler {
                             )).map_err(|_| STORE.to_owned())?;
                             fresh(&db, &ctx, &session).map(|_| ())
                         },
-                    ).map_err(|error| if super::config_commit::is_hash_conflict(&path, &error) {
+                    ).map_err(|error| if error == LOGIN {
+                        error
+                    } else if super::config_commit::is_hash_conflict(&path, &error) {
                         "設定已被其他人變更，請重新整理後再儲存。".to_owned()
                     } else { STORE.to_owned() })?;
                     Ok(response(&after, &rows, follow_mode_impact(&db, &rows), &hash))
@@ -219,7 +233,7 @@ impl MethodHandler {
         }).await;
         match result {
             Ok(Ok(value)) => WsFrame::ok_response("", value),
-            Ok(Err(error)) => WsFrame::error_response("", &error),
+            Ok(Err(error)) => access_error_response(&error),
             Err(_) => WsFrame::error_response("", STORE),
         }
     }

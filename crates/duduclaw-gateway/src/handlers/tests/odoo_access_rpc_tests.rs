@@ -50,6 +50,15 @@ fn payload(frame: WsFrame) -> Value {
     }
 }
 fn refused(frame: WsFrame) { assert!(matches!(frame, WsFrame::Response { ok: false, .. })); }
+fn assert_browser_admin_error(frame: WsFrame) {
+    match frame {
+        WsFrame::Response { ok: false, error: Some(error), .. } => {
+            assert_eq!(error["code"], "browser_admin_required");
+            assert_eq!(error["message"], LOGIN);
+        }
+        other => panic!("expected browser Admin refusal, got {other:?}"),
+    }
+}
 fn assert_empty_impact(result: &Value) {
     assert_eq!(result["follow_mode_impact"], json!({
         "avatars_with_personal_credentials":0,"agents_acting_as_requester":0,
@@ -91,7 +100,7 @@ async fn admin_browser_only_and_live_authority() {
         refused(f.handler.handle_odoo_access_rpc(method, json!({}), &f.admin).await);
     }
     f.db.update_user(&f.admin.user_id, None, Some(UserRole::Employee), None).unwrap();
-    refused(rpc(&f, &f.admin, "odoo.access_set", json!({"attachment_max_mb":5})).await);
+    assert_browser_admin_error(rpc(&f, &f.admin, "odoo.access_set", json!({"attachment_max_mb":5})).await);
     assert_eq!(raw(&f), "# retained\n");
 }
 
@@ -521,7 +530,7 @@ async fn agent_access_refuses_owners_keys_ai_and_stale_identity() {
     stale.credential_epoch += 1;
     refused(rpc(&f, &stale, "odoo.agent_access_set", params.clone()).await);
     f.db.update_user(&f.admin.user_id, None, Some(UserRole::Employee), None).unwrap();
-    refused(rpc(&f, &f.admin, "odoo.agent_access_set", params).await);
+    assert_browser_admin_error(rpc(&f, &f.admin, "odoo.agent_access_set", params).await);
     assert_eq!(agent_raw(&f), initial);
 }
 

@@ -1,5 +1,6 @@
 //! Browser-only per-employee Odoo consent, separate from connection secrets.
 use super::*;
+use super::odoo_access_rpc::access_error_response;
 use duduclaw_odoo::{AgentOdooConfig, access_policy::OdooAccessConfig};
 use duduclaw_odoo::module_policy::{HighRiskActionPolicy, OdooHighRiskActions, OdooModulePermissions, deserialize_amount_cap};
 use duduclaw_security::audit::{AuditEvent, Severity, try_append_audit_event};
@@ -93,7 +94,7 @@ impl MethodHandler {
         let result = self.set_odoo_agent_access(params, ctx).await;
         match result {
             Ok(value) => WsFrame::ok_response("", value),
-            Err(error) => WsFrame::error_response("", &error),
+            Err(error) => access_error_response(&error),
         }
     }
 

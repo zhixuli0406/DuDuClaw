@@ -227,10 +227,17 @@ pub enum HighRiskActionKind {
 
 impl HighRiskActionKind {
     pub fn classify(model: &str, method: &str) -> Option<Self> {
+        let module = OdooModule::classify(model);
         match method {
-            "action_post" if OdooModule::classify(model) == OdooModule::Accounting => {
-                Some(Self::Post)
+            "action_post" if module == OdooModule::Accounting => Some(Self::Post),
+            "action_draft" | "action_cancel"
+                if module == OdooModule::Accounting
+                    || matches!(model, "sale.order" | "purchase.order") =>
+            {
+                Some(Self::Unpost)
             }
+            "action_validate" if module == OdooModule::Accounting => Some(Self::Confirm),
+            "button_confirm" if module == OdooModule::Purchasing => Some(Self::Confirm),
             "button_draft"
             | "button_cancel"
             | "remove_move_reconcile"
@@ -466,8 +473,27 @@ mod tests {
             ("account.move", "button_draft", Unpost),
             ("account.move", "button_cancel", Unpost),
             ("sale.order", "action_confirm", Confirm),
+            ("account.payment", "action_draft", Unpost),
+            ("account.payment", "action_cancel", Unpost),
+            ("sale.order", "action_cancel", Unpost),
+            ("purchase.order", "action_draft", Unpost),
+            ("purchase.order", "action_cancel", Unpost),
+            ("account.payment", "action_validate", Confirm),
+            ("purchase.order", "button_confirm", Confirm),
         ] {
             assert_eq!(HighRiskActionKind::classify(model, method), Some(kind));
+            assert_eq!(default.decision(kind, None), RequireApproval);
+        }
+        for method in [
+            "action_draft",
+            "action_cancel",
+            "action_validate",
+            "button_confirm",
+        ] {
+            assert_eq!(
+                HighRiskActionKind::classify("x_custom.record", method),
+                None
+            );
         }
     }
 }

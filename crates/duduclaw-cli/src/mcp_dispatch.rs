@@ -2112,6 +2112,10 @@ impl McpDispatcher {
         };
         // Host-built presentation metadata stays outside executable arguments.
         let args = params_owned.get("arguments").unwrap_or(&Value::Null);
+        if let Err(message) = crate::mcp::approval::reject_denied_odoo_action(&self.home_dir, gate_agent, tool_name, args) {
+            return crate::mcp::egress_gate::cancel_before_dispatch(private_read.take(),
+                jsonrpc_error(id, -32003, &message)).await;
+        }
         let bound_odoo_review = crate::mcp_isolation::current().is_some()
             && workflow.is_none() && params_owned.get("egress_guard").is_none()
             && crate::mcp::odoo_high_risk_action(tool_name, args).is_some();

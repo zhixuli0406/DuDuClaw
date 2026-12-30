@@ -1,16 +1,17 @@
 use super::*;
+use duduclaw_auth::acl::ContextOrigin;
 
 const DASHBOARD_SESSION_ID: &str = "18600000-0000-4000-8000-000000000001";
 
 struct Fixture {
-    home: tempfile::TempDir,
+    home: crate::fs_safe::GatewayTestHome,
     db: Arc<UserDb>,
     handler: MethodHandler,
     admin: UserContext,
     member: UserContext,
 }
 async fn fixture() -> Fixture {
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::fs_safe::gateway_private_test_home();
     std::fs::write(home.path().join("config.toml"), "# retained\n").unwrap();
     let dir = home.path().join("agents/a");
     std::fs::create_dir_all(&dir).unwrap();
@@ -20,8 +21,12 @@ async fn fixture() -> Fixture {
     let member = db.create_user("m@test.invalid", "Member", "password", UserRole::Employee).unwrap();
     let handler = MethodHandler::new(home.path().to_path_buf()).await;
     handler.set_user_db(db.clone(), Arc::new(JwtConfig::new(b"member-policy-rpc-tests-secret-32-bytes"))).await;
-    Fixture { admin: db.live_user_context(&admin.id).unwrap().unwrap(),
-        member: db.live_user_context(&member.id).unwrap().unwrap(), home, db, handler }
+    let browser = |id: &str| {
+        let mut ctx = db.live_user_context(id).unwrap().unwrap();
+        ctx.origin = ContextOrigin::DashboardSession;
+        ctx
+    };
+    Fixture { admin: browser(&admin.id), member: browser(&member.id), home, db, handler }
 }
 async fn rpc(f: &Fixture, ctx: &UserContext, method: &str, params: Value) -> WsFrame {
     crate::google_personal::DASHBOARD_SESSION.scope(Some((ctx.user_id.clone(), DASHBOARD_SESSION_ID.into())),
@@ -42,6 +47,16 @@ async fn policy_requires_live_admin_browser_session() {
     let f = fixture().await;
     for method in ["member_keys.policy_get", "member_keys.policy_set"] {
         refused(rpc(&f, &f.member, method, json!({})).await);
+        for origin in [ContextOrigin::Other, ContextOrigin::AdminToken] {
+            let mut ctx = f.admin.clone();
+            ctx.origin = origin;
+            let params = if method == "member_keys.policy_set" {
+                json!({"allow_conversation_content":true,"acknowledge_risk":true})
+            } else {
+                json!({})
+            };
+            refused(rpc(&f, &ctx, method, params).await);
+        }
         let mut key = f.admin.clone();
         key.member_key_id = Some("member-key".into());
         refused(rpc(&f, &key, method, json!({})).await);

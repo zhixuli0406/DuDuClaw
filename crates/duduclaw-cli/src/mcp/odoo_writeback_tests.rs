@@ -808,14 +808,42 @@ async fn account_execute_never_posts_or_changes_state_without_a_reviewed_grant()
     let home = home(&stub, "company", false, &[]);
     let config = home.path().join("config.toml");
     let raw = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(config, format!("{raw}\n[odoo_access.module_permissions.accounting]\nread=true\nwrite=true\n")).unwrap();
+    std::fs::write(config, format!("{raw}\n[odoo_access.module_permissions.accounting]\nread=true\nwrite=true\n[odoo_access.module_permissions.purchasing]\nread=true\nwrite=true\n[odoo_access.module_permissions.sales]\nread=true\nwrite=true\n")).unwrap();
     let agent = home.path().join("agents/bot/agent.toml");
-    std::fs::write(agent, "[agent]\nname='bot'\nstatus='active'\n[odoo]\nallowed_models=['account.move']\nallowed_actions=['read','action']\n[capabilities]\naction_rules=[{tool='odoo_execute',verdict='allow'}]\n").unwrap();
-    for method in ["action_post", "button_draft", "button_cancel", "action_confirm"] {
-        let args = json!({"model":"account.move","method":method,"ids":"[9]"});
+    let initial = "[agent]\nname='bot'\nstatus='active'\n[odoo]\nallowed_models=['account.move','account.payment','purchase.order','sale.order']\nallowed_actions=['read','action']\n";
+    let rules = "[capabilities]\naction_rules=[{tool='odoo_execute',verdict='allow'}]\n";
+    std::fs::write(&agent, format!("{initial}{rules}")).unwrap();
+    let blocked = call(home.path(), "company", false, "odoo_execute",
+        &json!({"model":"account.move","method":"action_post","ids":"[9]"})).await;
+    assert_eq!(blocked["isError"], true);
+    assert!(blocked["content"][0]["text"].as_str().unwrap().contains("block list gate"));
+    std::fs::write(agent, format!("{initial}unblock_models=['account.move','account.payment']\n{rules}")).unwrap();
+    for (model, method) in [
+        ("account.move", "action_post"), ("account.move", "button_draft"),
+        ("account.move", "button_cancel"), ("account.move", "action_confirm"),
+        ("account.payment", "action_draft"), ("account.payment", "action_cancel"),
+        ("account.payment", "action_validate"), ("purchase.order", "button_confirm"),
+        ("sale.order", "action_cancel"),
+    ] {
+        let args = json!({"model":model,"method":method,"ids":"[9]"});
         let result = call(home.path(), "company", false, "odoo_execute", &args).await;
         assert_eq!(result["isError"], true);
         assert!(result["content"][0]["text"].as_str().unwrap().contains("reviewed approval"));
         assert!(!stub.requests.lock().unwrap().iter().any(|request| request["params"]["args"][4] == method));
     }
+}
+
+#[tokio::test]
+async fn denied_financial_action_is_rejected_by_the_dispatch_precheck_without_odoo_io() {
+    let stub = Stub::start(true).await;
+    let home = home(&stub, "company", false, &[]);
+    let agent = home.path().join("agents/bot/agent.toml");
+    let initial = std::fs::read_to_string(&agent).unwrap();
+    std::fs::write(agent, format!("{initial}\n[odoo.high_risk_actions]\nconfirm='deny'\n")).unwrap();
+    let result = super::super::approval::reject_denied_odoo_action(
+        home.path(), "bot", "odoo_execute",
+        &json!({"model":"account.payment","method":"action_validate","ids":"[9]"}),
+    );
+    assert_eq!(result.unwrap_err(), "The current Odoo policy denies this operation");
+    assert!(stub.requests.lock().unwrap().is_empty());
 }

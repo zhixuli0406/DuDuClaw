@@ -402,11 +402,11 @@ async fn consume(
                 if !super::chat_admin::ledger::accepts(&tx, &rec) { return Err(GrantRefusal::Mismatch); }
                 chat.user_id()
             } else { return Err(GrantRefusal::Mismatch); };
-        let principal = duduclaw_core::HumanPrincipal::user(uid).ok_or(GrantRefusal::Mismatch)?.to_string();
         let db = crate::decision_notify::open_user_db_read_only(&home)
             .map_err(GrantRefusal::Store)?.ok_or(GrantRefusal::Mismatch)?;
         let live = db.live_user_context(uid).map_err(GrantRefusal::Store)?.ok_or(GrantRefusal::Mismatch)?;
-        if rec.on_behalf_of.as_deref() == Some(principal.as_str()) || live.must_change_password
+        if crate::on_behalf_of::self_approval::accounting_refuses(&home, &db, rec.on_behalf_of.as_deref(), uid)
+            || live.must_change_password
             || duduclaw_auth::acl::require_role(&live, duduclaw_auth::UserRole::Manager).is_err()
             || !ActionGrant::build(&rec.agent_id, &grant.tool, &rec.payload).matches_stored(stored)
         {

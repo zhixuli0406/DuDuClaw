@@ -188,17 +188,23 @@ impl MethodHandler {
                 }
             }
         }
-        // `[approval] forbid_self_approval`: a request raised while an
-        // employee worked for this account is not approved by the same
-        // account (bound requests are decided by their bound person only).
-        if let Some(rec) = record.as_ref().filter(|r| r.binding.is_none()) {
-            let me = duduclaw_core::HumanPrincipal::user(&ctx.user_id).map(|p| p.to_string());
-            if approve && me.is_some() && rec.on_behalf_of == me
-                && crate::approval::owner_confirm::category(&self.home_dir, rec)
-                    == Some(crate::approval::owner_confirm::Category::OdooAccounting)
-            {
+        if approve && let Some(rec) = record.as_ref()
+            && crate::approval::owner_confirm::category(&self.home_dir, rec)
+                == Some(crate::approval::owner_confirm::Category::OdooAccounting)
+        {
+            let refused = crate::decision_notify::open_user_db_read_only(&self.home_dir)
+                .ok().flatten().is_none_or(|db| {
+                    crate::on_behalf_of::self_approval::accounting_refuses(
+                        &self.home_dir, &db, rec.on_behalf_of.as_deref(), &ctx.user_id,
+                    )
+                });
+            if refused {
                 return WsFrame::error_response("", crate::on_behalf_of::self_approval::REFUSAL);
             }
+        }
+        // The configurable rule still applies to other unbound approvals.
+        if let Some(rec) = record.as_ref().filter(|r| r.binding.is_none()) {
+            let me = duduclaw_core::HumanPrincipal::user(&ctx.user_id).map(|p| p.to_string());
             if crate::on_behalf_of::self_approval::refuses(
                 &self.home_dir,
                 rec.on_behalf_of.as_deref(),

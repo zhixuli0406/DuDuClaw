@@ -1233,7 +1233,7 @@ pub(super) async fn high_risk_snapshot(
     let fields: &[&str] = match model {
         "account.move" => &["id", "display_name", "write_date", "state", "amount_total", "amount_total_signed",
             "partner_id", "currency_id", "company_currency_id", "line_ids"],
-        "sale.order" => &["id", "display_name", "write_date", "state", "amount_total",
+        "sale.order" | "purchase.order" => &["id", "display_name", "write_date", "state", "amount_total",
             "partner_id", "currency_id", "order_line"],
         "account.payment" => &["id", "display_name", "write_date", "state", "amount",
             "partner_id", "currency_id"],
@@ -1301,7 +1301,6 @@ pub(super) async fn build_high_risk_review(
     policy: &super::odoo_access::ToolPolicy, connector: &OdooConnector,
     identity: Option<&OdooIdentity>, tool: &str, args: &Value,
 ) -> Result<(String, Value, Option<f64>), String> {
-    use duduclaw_odoo::module_policy::HighRiskActionKind;
     let kind = super::odoo_access::high_risk_action(tool, args).ok_or("Unknown Odoo high-risk operation")?;
     let (_, Some(model), _) = super::odoo_access::operation(tool, Some(args))
         .ok_or("Unknown Odoo high-risk operation")? else {
@@ -1312,30 +1311,7 @@ pub(super) async fn build_high_risk_review(
     policy.check_connected_call(tool, args, identity, connector)?;
     let snapshot = high_risk_snapshot(policy, connector, identity, tool, args).await?;
     let rows = snapshot.records;
-    let records: Vec<_> = rows.iter().filter_map(|row| row["display_name"].as_str())
-        .map(duduclaw_security::audit::mask_sensitive_text).collect();
-    let action = match kind {
-        HighRiskActionKind::Post => "Post",
-        HighRiskActionKind::Unpost => "Reset or cancel",
-        HighRiskActionKind::Confirm => "Confirm",
-    };
-    let fields: Vec<_> = rows.iter().map(|row| serde_json::json!({
-        "label":row["display_name"].as_str().map(duduclaw_security::audit::mask_sensitive_text),
-        "value":row["state"].as_str().unwrap_or(""),
-    })).collect();
-    let mut display = serde_json::json!({
-        "model":model, "action_label":action, "records":records, "fields":fields,
-    });
-    if let [row] = rows.as_slice() {
-        for (key, source) in [("partner", "partner_id"), ("currency", "currency_id")] {
-            if let Some(label) = row[source].get(1).and_then(Value::as_str) {
-                display[key] = serde_json::json!(duduclaw_security::audit::mask_sensitive_text(label));
-            }
-        }
-        if let Some(amount) = row["amount_total"].as_f64().or_else(|| row["amount"].as_f64()) {
-            display["total_amount"] = serde_json::json!(amount.to_string());
-        }
-    }
+    let mut display = high_risk_review_display(model, kind, &rows);
     let company_currency = rows.first().and_then(|row| row["company_currency_id"][0].as_i64());
     let amount = if model == "account.move" && company_currency.is_some() {
         rows.iter().try_fold(0.0, |sum, row| {
@@ -1356,6 +1332,81 @@ pub(super) async fn build_high_risk_review(
         }).collect::<Vec<_>>());
     }
     Ok((snapshot.digest, display, amount))
+}
+
+fn high_risk_review_display(
+    model: &str, kind: duduclaw_odoo::module_policy::HighRiskActionKind, rows: &[Value],
+) -> Value {
+    use duduclaw_odoo::module_policy::HighRiskActionKind;
+    let records: Vec<_> = rows.iter().map(|row| {
+        row["display_name"].as_str().filter(|name| !name.trim().is_empty())
+            .map(duduclaw_security::audit::mask_sensitive_text)
+            .unwrap_or_else(|| format!("#{}", row["id"]))
+    }).collect();
+    // The approval card renders its action label verbatim.
+    let action = match kind {
+        HighRiskActionKind::Post => "\u{904E}\u{5E33}",
+        HighRiskActionKind::Unpost => "\u{9000}\u{56DE}\u{8349}\u{7A3F} / \u{4F5C}\u{5EE2}",
+        HighRiskActionKind::Confirm => "\u{78BA}\u{8A8D}",
+    };
+    let fields: Vec<_> = rows.iter().zip(&records).map(|(row, label)| serde_json::json!({
+        "label":label, "value":row["state"].as_str().unwrap_or(""),
+    })).collect();
+    let mut display = serde_json::json!({
+        "model":model, "action_label":action, "records":records, "fields":fields,
+    });
+    if let [row] = rows
+        && let Some(partner) = row["partner_id"].get(1).and_then(Value::as_str)
+    {
+        display["partner"] = serde_json::json!(duduclaw_security::audit::mask_sensitive_text(partner));
+    }
+    if let Some(first) = rows.first() {
+        let currency_id = first["currency_id"][0].as_i64().filter(|id| *id > 0);
+        let currency_label = first["currency_id"][1].as_str().filter(|label| !label.trim().is_empty());
+        let same_currency = currency_id.is_some()
+            && rows.iter().all(|row| row["currency_id"][0].as_i64() == currency_id);
+        if same_currency && let Some(label) = currency_label {
+            display["currency"] = serde_json::json!(duduclaw_security::audit::mask_sensitive_text(label));
+        }
+        if rows.len() == 1 || (same_currency && currency_label.is_some()) {
+            let total = rows.iter().try_fold(0.0, |sum, row| {
+                let amount = row["amount_total"].as_f64().or_else(|| row["amount"].as_f64())?;
+                let total = sum + amount;
+                total.is_finite().then_some(total)
+            });
+            if let Some(total) = total {
+                display["total_amount"] = serde_json::json!(total.to_string());
+            }
+        }
+    }
+    display
+}
+
+#[cfg(test)]
+mod high_risk_review_tests {
+    use super::*;
+    use duduclaw_odoo::module_policy::HighRiskActionKind;
+
+    #[test]
+    fn financial_display_has_string_labels_and_totals_only_compatible_currencies() {
+        let mut rows = [
+            serde_json::json!({"id":9,"display_name":false,"state":"draft","currency_id":[1,"TWD"],"amount":120}),
+            serde_json::json!({"id":10,"display_name":"PAY/10","state":"draft","currency_id":[1,"TWD"],"amount":30}),
+        ];
+        let card = high_risk_review_display("account.payment", HighRiskActionKind::Confirm, &rows);
+        assert_eq!(card["records"], serde_json::json!(["#9","PAY/10"]));
+        assert_eq!(card["fields"][0]["label"], "#9");
+        assert_eq!(card["currency"], "TWD");
+        assert_eq!(card["total_amount"], "150");
+        rows[1]["amount"] = Value::Null;
+        let incomplete = high_risk_review_display("account.payment", HighRiskActionKind::Confirm, &rows);
+        assert!(incomplete.get("total_amount").is_none());
+        rows[1]["amount"] = serde_json::json!(30);
+        rows[1]["currency_id"] = serde_json::json!([2,"USD"]);
+        let mixed = high_risk_review_display("account.payment", HighRiskActionKind::Confirm, &rows);
+        assert!(mixed.get("currency").is_none());
+        assert!(mixed.get("total_amount").is_none());
+    }
 }
 
 /// Build display data separately from executable arguments. Never trust a

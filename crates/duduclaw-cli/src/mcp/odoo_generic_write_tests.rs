@@ -93,7 +93,11 @@ async fn mock_odoo_error(error_class: &'static str, fault_text: Option<&'static 
                         "version" => serde_json::json!({"server_version":"19.0"}),
                         _ if orm == "create" => serde_json::json!(42),
                         _ if orm == "write" => serde_json::json!(true),
-                        _ if orm == "fields_get" => serde_json::json!({"id":{"type":"integer"},"name":{"type":"char"}}),
+                        _ if orm == "fields_get" => serde_json::json!({
+                            "id":{"type":"integer"}, "name":{"type":"char"},
+                            "invoice_line_ids":{"type":"one2many","relation":"account.move.line"},
+                            "tag_ids":{"type":"many2many","relation":"account.analytic.tag"},
+                        }),
                         _ => serde_json::json!([]),
                     };
                     serde_json::json!({"jsonrpc":"2.0","id":1,"result":result})
@@ -1106,4 +1110,34 @@ async fn rm141_tools_list_uses_same_policy_for_personal_and_read_only() {
         let result = handle_odoo_tool(tool, &serde_json::json!({}), home.path(), &pool(), "agnes").await;
         assert!(text_of(&result).contains("權限設定讀不到或格式有誤"), "{tool}: {result}");
     }
+}
+
+#[tokio::test]
+async fn follow_checks_live_relations_for_every_value_shape_before_writes() {
+    let (url, calls, server) = mock_odoo().await;
+    let home = follow_home(&url, Some("read_only_models=['account.move.line','account.analytic.tag']"), "[]");
+    let config = home.path().join("config.toml");
+    let original = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, format!("{original}\n[odoo_access.module_permissions.accounting]\nread=true\ncreate=true\nwrite=true\n")).unwrap();
+    let pool = pool();
+    for field in ["invoice_line_ids", "tag_ids"] {
+        for value in [serde_json::json!([]), serde_json::json!(false), Value::Null, serde_json::json!([10, 11]),
+            serde_json::json!([[0, 0, {"name":"new"}]]), serde_json::json!([[1, 10, {"name":"changed"}]]),
+            serde_json::json!([[4, 10]])]
+        {
+            calls.lock().unwrap().clear();
+            let params = serde_json::json!({"model":"account.move","ids":[1],"values":{(field):value}});
+            let result = personal_call("follow", "odoo_write", params, home.path(), &pool).await;
+            assert_eq!(result["isError"], true, "{field}: {result}");
+            let methods = calls.lock().unwrap();
+            assert!(methods.iter().any(|method| method == "fields_get"), "{result}");
+            assert!(!methods.iter().any(|method| method == "write"), "{methods:?}");
+        }
+    }
+    let result = personal_call("follow", "odoo_write",
+        serde_json::json!({"model":"account.move","ids":[1],"values":{"name":"Update"}}),
+        home.path(), &pool).await;
+    assert_ne!(result["isError"], true, "{result}");
+    assert!(calls.lock().unwrap().iter().any(|method| method == "write"));
+    server.abort();
 }

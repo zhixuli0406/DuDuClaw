@@ -298,6 +298,9 @@ fn module_and_read_only_guards_apply_before_mode_selection_and_to_related_target
     let mut p = policy();
     p.access.module_permissions = Some(toml::from_str("[accounting]\nread=true\ncreate=true\nwrite=true").unwrap());
     let args = json!({"model":"account.move","method":"action_post","ids":"[9]"});
+    assert!(p.check_call("odoo_execute", &args, Some(&identity(IdentityPermission::Engine))).is_err());
+    assert!(duduclaw_odoo::check_blocklist("account.move", duduclaw_odoo::AccessKind::Mutate, &[]).is_err());
+    p.agent.unblock_models = Some(vec!["account.move".into()]);
     for permission in [IdentityPermission::Engine, IdentityPermission::Follow] {
         let identity = identity(permission);
         assert!(p.check_call("odoo_execute", &args, Some(&identity)).is_ok());
@@ -322,8 +325,15 @@ fn execute_high_risk_default_cannot_be_downgraded_by_action_rules() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("agent.toml"),
         "[capabilities]\naction_rules=[{tool='odoo_execute',verdict='allow'}]").unwrap();
-    for method in ["action_post", "button_draft", "button_cancel", "action_confirm"] {
-        let call = json!({"arguments":{"model":"account.move","method":method,"ids":"[9]"}});
+    for (model, method) in [
+        ("account.move", "action_post"), ("account.move", "button_draft"),
+        ("account.move", "button_cancel"), ("account.move", "action_confirm"),
+        ("account.payment", "action_draft"), ("account.payment", "action_cancel"),
+        ("account.payment", "action_validate"), ("purchase.order", "button_confirm"),
+        ("purchase.order", "action_cancel"), ("sale.order", "action_cancel"),
+    ] {
+        let call = json!({"arguments":{"model":model,"method":method,"ids":"[9]"}});
+
         assert!(static_gate_flags(dir.path(), "odoo_execute", &call, OdooApprovalMode::Engine).0);
     }
 }

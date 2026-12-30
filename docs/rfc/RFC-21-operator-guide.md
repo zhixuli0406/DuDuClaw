@@ -445,3 +445,8 @@ company-currency amount require approval. Zero or an omitted amount disables tha
 An approval applies once to the exact arguments and verified Odoo records. The employee's
 action rules can impose stricter requirements. Use the browser-admin Odoo permission RPCs
 to widen access and acknowledge the risk. The gateway audits the change before publication.
+
+Payment reset, cancellation and validation, sales order reset and cancellation, and purchase
+order reset, cancellation and confirmation use the same high-risk policy through
+`odoo_execute`. Follow mode checks live field metadata before processing relationship writes.
+Accounting approval previews show the batch total when all records share a currency.

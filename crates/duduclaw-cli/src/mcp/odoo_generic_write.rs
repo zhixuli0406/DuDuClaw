@@ -476,20 +476,7 @@ fn positive_id(value: Option<&Value>) -> bool {
     value.and_then(Value::as_i64).is_some_and(|id| id > 0)
 }
 
-/// An x2many value, judged by the field type: only a non-empty list of
-/// commands 0 / 1 / 4 passes; `false` / `null` (clear), an empty list and a
-/// plain id list (replace) are refused. Nested values are checked against
-/// the related model's snapshot.
-fn check_x2many_value(
-    snapshot: &duduclaw_odoo::schema::SchemaSnapshot,
-    field: &duduclaw_odoo::schema::ScannedField,
-    value: &Value,
-    at: &str,
-    depth: usize,
-    authorize: &mut RelatedAuthorizer<'_>,
-) -> std::result::Result<(), String> {
-    let kind = field.ttype.as_str();
-    let one2many = kind == "one2many";
+fn x2many_items<'a>(kind: &str, value: &'a Value, at: &str) -> Result<&'a [Value], String> {
     let items = match value {
         Value::Array(items) if !items.is_empty() => items,
         Value::Array(_) => {
@@ -517,6 +504,24 @@ fn check_x2many_value(
              name) and is refused; use [4, id] commands to link records. {UNAVAILABLE_SUFFIX}"
         ));
     }
+    Ok(items)
+}
+
+/// An x2many value, judged by the field type: only a non-empty list of
+/// commands 0 / 1 / 4 passes; `false` / `null` (clear), an empty list and a
+/// plain id list (replace) are refused. Nested values are checked against
+/// the related model's snapshot.
+fn check_x2many_value(
+    snapshot: &duduclaw_odoo::schema::SchemaSnapshot,
+    field: &duduclaw_odoo::schema::ScannedField,
+    value: &Value,
+    at: &str,
+    depth: usize,
+    authorize: &mut RelatedAuthorizer<'_>,
+) -> std::result::Result<(), String> {
+    let kind = field.ttype.as_str();
+    let one2many = kind == "one2many";
+    let items = x2many_items(kind, value, at)?;
     let Some(related) = field.relation.as_deref() else {
         return Err(format!(
             "{at}: the related table of this {kind} field is not in the scanned schema (it may be blocked or switched \
@@ -909,35 +914,44 @@ pub(super) async fn handle_actor(
     }
 }
 
-/// Follow mode does not consult snapshot field/ACL restrictions. For command
-/// arrays, fetch only current relation metadata to enforce the unconditional
-/// refusal policy on the actual target of each nested create/write/link.
+/// Resolve every submitted field against live metadata before Follow writes,
+/// so scalar and empty values cannot hide a relational mutation.
 async fn check_follow_relations(
     policy: &super::odoo_access::ToolPolicy,
     conn: &duduclaw_odoo::OdooConnector,
     model: &str,
     values: &serde_json::Map<String, Value>,
 ) -> std::result::Result<(), String> {
-    let mut pending = vec![(model.to_owned(), values.clone())];
-    while let Some((model, values)) = pending.pop() {
-        let commands: Vec<_> = values.iter().filter(|(_, value)|
-            value.as_array().is_some_and(|items| items.iter().any(Value::is_array))).collect();
-        if commands.is_empty() { continue; }
+    let mut pending = vec![(model.to_owned(), values, 0)];
+    while let Some((model, values, depth)) = pending.pop() {
+        if values.is_empty() { continue; }
         policy.common(&model, "fields_get")?;
-        let names: Vec<_> = commands.iter().map(|(name, _)| name.as_str()).collect();
+        let names: Vec<_> = values.keys().map(String::as_str).collect();
         let fields = conn.execute_kw(&model, "fields_get", vec![serde_json::json!(names)],
             serde_json::json!({"attributes":["type","relation"]})).await?;
-        for (name, value) in commands {
+        for (name, value) in values {
             let field = &fields[name];
             let kind = field["type"].as_str().ok_or("Odoo 無法確認關聯欄位，這次操作尚未執行。")?;
             if !matches!(kind, "one2many" | "many2many") { continue; }
             let related = field["relation"].as_str().ok_or("Odoo 無法確認關聯資料表，這次操作尚未執行。")?;
-            for command in value.as_array().into_iter().flatten() {
-                let code = command.get(0).and_then(Value::as_i64);
-                let method = match code { Some(0) => "create", Some(1 | 4) => "write", _ => return Err("不允許這種關聯資料修改。".into()) };
-                policy.common(related, method)?;
-                if let Some(nested) = command.get(2).and_then(Value::as_object) {
-                    pending.push((related.to_owned(), nested.clone()));
+            let at = format!("values.{name}");
+            for command in x2many_items(kind, value, &at)? {
+                match command.get(0).and_then(Value::as_i64) {
+                    Some(code @ (0 | 1)) => {
+                        let shape_ok = command.as_array().is_some_and(|items| items.len() == 3)
+                            && (code == 0 || positive_id(command.get(1)));
+                        let nested = command.get(2).and_then(Value::as_object).filter(|_| shape_ok)
+                            .ok_or_else(|| unrecognised_command(&at))?;
+                        policy.common(related, if code == 0 { "create" } else { "write" })?;
+                        if depth + 1 > GENERIC_WRITE_MAX_DEPTH {
+                            return Err(depth_refused(&at));
+                        }
+                        pending.push((related.to_owned(), nested, depth + 1));
+                    }
+                    Some(4) if command.as_array().is_some_and(|items| (2..=3).contains(&items.len()))
+                        && positive_id(command.get(1)) => policy.common(related, "write")?,
+                    Some(code @ (2 | 3 | 5 | 6)) => return Err(removal_refused(&at, code)),
+                    _ => return Err(unrecognised_command(&at)),
                 }
             }
         }

@@ -47,12 +47,26 @@ fn category_table_exact_action_and_tool_pairs() {
         ("sheets_add_note", DriveWrite), ("drive_move_file", DriveWrite), ("drive_trash_file", DriveWrite),
         ("agent_remove", Delete), ("delete_cron_task", Delete), ("cancel_reminder", Delete),
         ("shared_wiki_delete", Delete), ("memory_invalidate_by_origin", Delete),
-        ("calendar_delete_event", Delete), ("odoo_sale_confirm", Purchase),
+        ("calendar_delete_event", Delete), ("odoo_sale_confirm", OdooAccounting),
+        ("odoo_account_move_state", OdooAccounting), ("odoo_account_payment_register", OdooAccounting),
+        ("odoo_account_reconcile", OdooAccounting),
     ] {
         for kind in ["bound_action", "mcp_call"] {
             let mut rec = record(tool);
             rec.action_kind = kind.into();
             assert_eq!(category(f.home.path(), &rec), Some(expected), "{kind}/{tool}");
+        }
+    }
+    for kind in ["bound_action", "mcp_call"] {
+        for (model, method) in [
+            ("account.move", "action_post"), ("account.payment", "action_draft"),
+            ("account.payment", "action_cancel"), ("account.payment", "action_validate"),
+            ("sale.order", "action_cancel"), ("purchase.order", "button_confirm"),
+        ] {
+            let mut rec = record("odoo_execute");
+            rec.action_kind = kind.into();
+            rec.payload["arguments"] = json!({"model":model,"method":method});
+            assert_eq!(category(f.home.path(), &rec), Some(OdooAccounting), "{kind}/{model}/{method}");
         }
     }
     for tool in ["", "unknown", "mail_send_extra", "gmail_send_draft.evil", "MAIL_SEND",
