@@ -430,14 +430,15 @@ fn get_lists_builtin_and_custom_data_sources() {
 
     let odoo = &listed[0];
     assert_eq!(odoo["builtin"], true);
-    assert_eq!(odoo["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(odoo["tools"].as_array().unwrap().len(), 15);
     // Odoo mixes per-tool tables and aliases — the simple form reports
     // nothing it cannot prove rather than inventing a summary.
     assert_eq!(odoo["table"], Value::Null);
     assert_eq!(odoo["table_arg"], Value::Null);
     assert_eq!(odoo["table_result"], Value::Null);
     assert_eq!(odoo["free_form_names"], false);
-    assert_eq!(odoo["record_paths"], json!(["$[*]", "$"]));
+    assert_eq!(odoo["record_paths"], json!(["$[*]", "$", "$.move", "$.lines[*]",
+        "$.attachments[*]", "$.payments[*]", "$.records[*]"]));
 
     let db = &listed[1];
     assert_eq!(db["builtin"], true);

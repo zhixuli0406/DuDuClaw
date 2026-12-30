@@ -25,6 +25,10 @@ pub const PERSON_TOOLS: &[PersonTool] = &[
     PersonTool { name: "odoo_inventory_check", scope: "odoo:read", executes_in: PersonToolHost::McpWithPersonalOdoo },
     PersonTool { name: "odoo_invoice_list", scope: "odoo:read", executes_in: PersonToolHost::McpWithPersonalOdoo },
     PersonTool { name: "odoo_payment_status", scope: "odoo:read", executes_in: PersonToolHost::McpWithPersonalOdoo },
+    PersonTool { name: "odoo_account_move_get", scope: "odoo:read", executes_in: PersonToolHost::McpWithPersonalOdoo },
+    PersonTool { name: "odoo_account_bank_statements", scope: "odoo:read", executes_in: PersonToolHost::McpWithPersonalOdoo },
+    PersonTool { name: "odoo_account_master_read", scope: "odoo:read", executes_in: PersonToolHost::McpWithPersonalOdoo },
+    PersonTool { name: "odoo_account_report", scope: "odoo:read", executes_in: PersonToolHost::McpWithPersonalOdoo },
     PersonTool { name: "odoo_partner_search", scope: "odoo:read", executes_in: PersonToolHost::McpWithPersonalOdoo },
     PersonTool { name: "odoo_schema_overview", scope: "odoo:read", executes_in: PersonToolHost::McpWithPersonalOdoo },
     PersonTool { name: "odoo_schema_fields", scope: "odoo:read", executes_in: PersonToolHost::McpWithPersonalOdoo },
@@ -51,7 +55,7 @@ mod tests {
 
     #[test]
     fn person_tools_are_exact_gateway_reads() {
-        assert_eq!(PERSON_TOOLS.len(), 17);
+        assert_eq!(PERSON_TOOLS.len(), 21);
         for (name, scope) in [("my_tasks_list", "tasks:read"), ("my_agents_status", "agents:status")] {
             let tool = person_tool(name).unwrap();
             assert_eq!(tool.scope, scope);
@@ -77,7 +81,7 @@ mod tests {
 
     #[test]
     fn mcp_person_odoo_contract_is_closed() {
-        let reads = &["odoo_search", "odoo_crm_leads", "odoo_sale_orders", "odoo_inventory_products", "odoo_inventory_check", "odoo_invoice_list", "odoo_payment_status", "odoo_partner_search", "odoo_schema_overview", "odoo_schema_fields", "odoo_status"];
+        let reads = &["odoo_search", "odoo_crm_leads", "odoo_sale_orders", "odoo_inventory_products", "odoo_inventory_check", "odoo_invoice_list", "odoo_payment_status", "odoo_partner_search", "odoo_schema_overview", "odoo_schema_fields", "odoo_status", "odoo_account_move_get", "odoo_account_bank_statements", "odoo_account_master_read", "odoo_account_report"];
         let writes = &["odoo_create", "odoo_write", "odoo_activity_create", "odoo_note_post"];
         for (names, scope) in [(reads.as_slice(), "odoo:read"), (writes.as_slice(), "odoo:write")] {
             for name in names {

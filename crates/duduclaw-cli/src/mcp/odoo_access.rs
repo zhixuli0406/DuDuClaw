@@ -1,11 +1,13 @@
 //! RM-141 MCP policy adapter. Local availability never selects a runtime mode.
 use std::path::Path;
 use serde_json::Value;
+use super::odoo_accounting;
 use duduclaw_odoo::{AgentOdooConfig, OdooConfig, OdooConnector, rpc::{Protocol, json2}};
 use duduclaw_odoo::access_policy::{self as policy, *};
 use duduclaw_odoo::module_policy::{self, HighRiskActionKind, HighRiskActionPolicy};
 
 pub(crate) fn high_risk_action(tool: &str, args: &Value) -> Option<HighRiskActionKind> {
+    if odoo_accounting::operation(tool, None).is_some() { return odoo_accounting::risk(tool, args); }
     let (_, model, method) = operation(tool, Some(args))?;
     HighRiskActionKind::classify(model?, method?)
 }
@@ -89,13 +91,16 @@ pub(super) fn operation<'a>(tool: &str, params: Option<&'a Value>) -> Option<(To
         "odoo_invoice_list" | "odoo_payment_status" => (ToolClass::Read, Some("account.move"), Some("search_read")),
         "odoo_partner_search" => (ToolClass::Read, Some("res.partner"), Some("search_read")),
         "odoo_report" => (ToolClass::Execute, Some("ir.actions.report"), Some("render_qweb_pdf")),
-        _ => return None,
+        _ => return odoo_accounting::operation(tool, params),
     })
 }
 
-fn transport_allows(protocol: Option<Protocol>, tool: &str, method: &str) -> bool {
+fn transport_allows(protocol: Option<Protocol>, tool: &str, model: Option<&str>, method: &str) -> bool {
     protocol == Some(Protocol::JsonRpc) || matches!(tool, "odoo_connect" | "odoo_status")
         || (method != "has_access" && json2::supports_method(method))
+        || tool == "odoo_attachment_add" && method == "create"
+        || odoo_accounting::operation(tool, None).is_some()
+            && model.is_some_and(|model| json2::supports_accounting_method(model, method))
 }
 
 fn legacy_agent_candidate(global: &OdooConfig, agent: &AgentOdooConfig) -> bool {
@@ -167,6 +172,12 @@ impl ToolPolicy {
     }
 
     fn person_listed_for(&self, tool: &str, params: Option<&Value>, protocol: Option<Protocol>) -> bool {
+        if params.is_none() {
+            let candidates = odoo_accounting::listing_inputs(tool);
+            if !candidates.is_empty() {
+                return candidates.iter().any(|args| self.person_listed_for(tool, Some(args), protocol));
+            }
+        }
         use duduclaw_core::mcp_person_tools::{person_tool, PersonToolHost};
         if !person_tool(tool).is_some_and(|t| t.executes_in == PersonToolHost::McpWithPersonalOdoo) {
             return false;
@@ -176,9 +187,10 @@ impl ToolPolicy {
             &self.access, PermissionOverride::Inherit) != EffectiveMode::Follow { return false; }
         let candidates = model.map_or_else(|| self.module_candidates(), |m| vec![m.to_owned()]);
         let Some(method) = method else { return false };
-        if !transport_allows(protocol, tool, method) { return false; }
+        if !transport_allows(protocol, tool, model, method) { return false; }
         candidates.iter().any(|model| self.common_tool(tool, model, method).is_ok()
             && (method != "search_read" || self.common(model, "fields_get").is_ok()))
+            && self.accounting_dependencies_allowed(tool, params.unwrap_or(&Value::Null), false, false)
             && self.auxiliary(tool).iter().all(|(m, v)|
                 self.common(m, v).is_ok() && self.common(m, "fields_get").is_ok())
     }
@@ -194,7 +206,7 @@ impl ToolPolicy {
         if decision.permission == IdentityPermission::ReadOnly && class != ToolClass::Read {
             return Err("目前是唯讀模式，只能查詢 Odoo 資料，不能新增或修改。".into());
         }
-        if method.is_some_and(|method| !transport_allows(decision.protocol, tool, method)) {
+        if method.is_some_and(|method| !transport_allows(decision.protocol, tool, model, method)) {
             return Err(json2::READ_ONLY.into());
         }
         if let (Some(model), Some(method)) = (model, method) {
@@ -213,10 +225,19 @@ impl ToolPolicy {
     /// the pure policy sees the actual RPC method (search_read/action_confirm).
     fn predicate_agent(&self, tool: &str) -> AgentOdooConfig {
         let mut agent = self.agent.clone();
+        if odoo_accounting::operation(tool, None).is_some_and(|(class, _, _)| class == ToolClass::Execute) {
+            let aliases: Vec<_> = agent.allowed_actions.iter().filter_map(|token| {
+                let (verb, model) = token.split_once(':').map_or((token.as_str(), None), |(verb, model)| (verb, Some(model)));
+                (verb == "execute").then(|| model.map_or_else(|| "action".to_owned(), |model| format!("action:{model}")))
+            }).collect();
+            agent.allowed_actions.extend(aliases);
+        }
         let alias = match tool {
             "odoo_search" | "odoo_crm_leads" | "odoo_sale_orders" | "odoo_inventory_products"
             | "odoo_inventory_check" | "odoo_invoice_list" | "odoo_payment_status" => Some(("search", "read")),
             "odoo_sale_confirm" => Some(("execute", "action")),
+            _ if odoo_accounting::operation(tool, None).is_some_and(|(class, _, _)| class == ToolClass::Read)
+                => Some(("search", "read")),
             _ => None,
         };
         if let Some((from, to)) = alias {
@@ -275,6 +296,10 @@ impl ToolPolicy {
     }
 
     fn common_tool(&self, tool: &str, model: &str, method: &str) -> Result<(), String> {
+        let accounting = odoo_accounting::operation(tool, None).is_some();
+        if accounting && !self.global.features_accounting {
+            return Err("The Odoo accounting feature is switched off".into());
+        }
         let (kind, verb) = match tool {
             "odoo_activity_create" => (ToolKind::Activity, Verb::Activity),
             "odoo_note_post" => (ToolKind::Note, Verb::Note),
@@ -283,6 +308,9 @@ impl ToolPolicy {
             _ => (ToolKind::Generic, method_verb(method)),
         };
         self.common_operation(kind, verb, model, method)?;
+        if accounting && method == "read" {
+            self.common(model, "fields_get")?;
+        }
         // The dedicated tools read the target before writing. This read is
         // intrinsic to the dedicated grant, but still obeys fixed/company gates.
         if matches!(kind, ToolKind::Activity | ToolKind::Note | ToolKind::Message | ToolKind::Attachment) {
@@ -321,7 +349,9 @@ impl ToolPolicy {
         if let Some(verb) = super::odoo_generic_write::generic_write_verb(tool) {
             return super::odoo_generic_write::generic_write_model_gate(Some(&self.agent), &self.global, unblock, verb, model).is_ok();
         }
-        if matches!(tool, "odoo_search" | "odoo_execute" | "odoo_schema_fields" | "odoo_schema_overview"
+        let accounting = odoo_accounting::operation(tool, None).is_some();
+        if accounting && !self.agent.permits(odoo_accounting::engine_verb(method), model) { return false; }
+        if accounting || matches!(tool, "odoo_search" | "odoo_execute" | "odoo_schema_fields" | "odoo_schema_overview"
             | "odoo_activity_create" | "odoo_note_post" | "odoo_message_send" | "odoo_attachment_add") {
             let kind = if method_verb(method) == Verb::Read { duduclaw_odoo::AccessKind::Read } else { duduclaw_odoo::AccessKind::Mutate };
             if duduclaw_odoo::check_blocklist(model, kind, unblock).is_err() { return false; }
@@ -376,6 +406,12 @@ impl ToolPolicy {
     }
 
     pub(super) fn listed_for(&self, tool: &str, params: Option<&Value>, protocol: Option<Protocol>) -> bool {
+        if params.is_none() {
+            let candidates = odoo_accounting::listing_inputs(tool);
+            if !candidates.is_empty() {
+                return candidates.iter().any(|args| self.listed_for(tool, Some(args), protocol));
+            }
+        }
         let Some((class, model, method)) = operation(tool, params) else { return false };
         // Quantify over actual candidates so feature/block gates and the pure
         // predicate cannot authorize two different models independently.
@@ -392,15 +428,33 @@ impl ToolPolicy {
         }
         if let Some(method) = method { methods = vec![method.to_owned()]; }
         let allowed = candidates.iter().any(|model| methods.iter().any(|method| {
-            transport_allows(protocol, tool, method)
+            transport_allows(protocol, tool, Some(model), method)
                 && self.common_tool(tool, model, method).is_ok()
                 && (method != "search_read" || self.common(model, "fields_get").is_ok())
                 && self.pure(tool, class, Some(model), Some(method), false)
                 && (self.prospective_follow() || self.engine_model(tool, model, method))
         }));
-        allowed && self.auxiliary(tool).iter().all(|(model, method)| {
+        allowed && self.accounting_dependencies_allowed(tool, params.unwrap_or(&Value::Null),
+            !self.prospective_follow(), false) && self.auxiliary(tool).iter().all(|(model, method)| {
             self.common(model, method).is_ok() && self.common(model, "fields_get").is_ok()
                 && self.pure("odoo_search", ToolClass::Read, Some(model), Some(method), false)
+        })
+    }
+
+    fn accounting_dependencies_allowed(&self, tool: &str, args: &Value, engine: bool, actual: bool) -> bool {
+        if odoo_accounting::operation(tool, None).is_none() { return true; }
+        if odoo_accounting::risk(tool, args).is_some_and(|kind|
+            self.agent.high_risk_actions.decision(kind, None) == HighRiskActionPolicy::Deny) {
+            return false;
+        }
+        odoo_accounting::dependencies(tool, args).into_iter().all(|(model, method)| {
+            let read = method_verb(method) == Verb::Read;
+            let (policy_tool, class) = if read { ("odoo_search", ToolClass::Read) }
+                else { (tool, ToolClass::Execute) };
+            self.common(model, method).is_ok()
+                && (!read || self.common(model, "fields_get").is_ok())
+                && (!engine || (self.engine_model(policy_tool, model, method)
+                    && self.pure(policy_tool, class, Some(model), Some(method), actual)))
         })
     }
 
@@ -428,6 +482,7 @@ impl ToolPolicy {
 
     fn data_preconnect_mode(&self, tool: &str, params: &Value,
         registered: Option<AgentOdooConfig>, isolation: bool, protocol: Option<Protocol>) -> Result<(), String> {
+        odoo_accounting::validate(tool, params)?;
         let mut local = self.clone();
         if let Some(agent) = registered {
             local.identities.has_agent_credential &= legacy_agent_candidate(&local.global, &agent);
@@ -528,7 +583,7 @@ impl ToolPolicy {
             if method == "search_read" { self.common(model, "fields_get")?; }
         }
         let permission = decision.map_or(IdentityPermission::Engine, |d| d.permission);
-        if method.is_some_and(|method| !transport_allows(protocol, tool, method)) {
+        if method.is_some_and(|method| !transport_allows(protocol, tool, model, method)) {
             return Err(json2::READ_ONLY.into());
         }
         if permission == IdentityPermission::ReadOnly && class != ToolClass::Read {
@@ -557,6 +612,10 @@ impl ToolPolicy {
             }
         }
         self.precheck(tool, params, protocol)?;
+        if !self.accounting_dependencies_allowed(tool, params, permission == IdentityPermission::Engine
+            || permission == IdentityPermission::ReadOnly && !follows(decision), true) {
+            return Err(DENIED.into());
+        }
         if permission == IdentityPermission::ReadOnly {
             let mut access = self.access.clone();
             access.company_key_agents.clear();

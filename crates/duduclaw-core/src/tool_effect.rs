@@ -175,6 +175,10 @@ pub fn effect_of_builtin(tool_name: &str) -> Option<ToolEffect> {
         | "notion_status" | "odoo_connect" | "odoo_crm_leads" | "odoo_inventory_check"
         | "odoo_inventory_products" | "odoo_invoice_list" | "odoo_partner_search"
         | "odoo_payment_status" | "odoo_report" | "odoo_sale_orders" | "odoo_schema_fields"
+        | "odoo_account_move_get"
+        | "odoo_account_bank_statements"
+        | "odoo_account_master_read"
+        | "odoo_account_report"
         | "odoo_schema_overview" | "odoo_search" | "odoo_status" | "os_audio_get" | "os_backup_list"
         | "os_boot_assessment" | "os_calendar_today" | "os_check_update" | "os_device_status"
         | "os_display_get" | "os_frontmost" | "os_network_info"
@@ -207,7 +211,10 @@ pub fn effect_of_builtin(tool_name: &str) -> Option<ToolEffect> {
         }
 
         // ── purchase ────────────────────────────────────────────────────
-        "odoo_sale_confirm" => Purchase,
+        "odoo_sale_confirm"
+        | "odoo_account_payment_register"
+        | "odoo_account_reconcile"
+        | "odoo_account_move_state" => Purchase,
 
         // ── delete ──────────────────────────────────────────────────────
         "agent_remove" | "delete_cron_task" | "cancel_reminder" | "shared_wiki_delete"
@@ -223,6 +230,10 @@ pub fn effect_of_builtin(tool_name: &str) -> Option<ToolEffect> {
         | "memory_alias_add" | "memory_store" | "merge_or_select" | "notion_page_append"
         | "odoo_crm_create_lead" | "odoo_crm_update_stage" | "odoo_sale_create_quotation"
         | "odoo_create" | "odoo_write" | "odoo_activity_create" | "odoo_note_post" | "odoo_attachment_add"
+        | "odoo_account_move_draft_create"
+        | "odoo_account_move_draft_update"
+        | "odoo_account_payment_create_draft"
+        | "odoo_account_journal_entry_create"
         | "office_script" | "os_audio_set" | "os_backup_create" | "os_display_set" | "os_open"
         | "pause_cron_task" | "plan_update_step" | "responsibility_followup" | "run_cron_task"
         | "sheets_append" | "skill_bank_feedback" | "skill_extract"
@@ -284,6 +295,17 @@ pub fn reads_private(tool_name: &str) -> Option<bool> {
         | "notion_status" | "odoo_connect" | "odoo_crm_leads" | "odoo_execute"
         | "odoo_inventory_check" | "odoo_inventory_products" | "odoo_invoice_list"
         | "odoo_partner_search" | "odoo_payment_status" | "odoo_report" | "odoo_sale_confirm"
+        | "odoo_account_move_get"
+        | "odoo_account_move_draft_create"
+        | "odoo_account_move_draft_update"
+        | "odoo_account_payment_register"
+        | "odoo_account_payment_create_draft"
+        | "odoo_account_bank_statements"
+        | "odoo_account_reconcile"
+        | "odoo_account_journal_entry_create"
+        | "odoo_account_move_state"
+        | "odoo_account_master_read"
+        | "odoo_account_report"
         | "odoo_sale_orders" | "odoo_schema_fields" | "odoo_schema_overview" | "odoo_search"
         | "odoo_status"
         | "office_script" | "os_audio_get" | "os_backup_list" | "os_boot_assessment"
@@ -401,6 +423,17 @@ pub const EGRESS_CAPABLE_READS: &[&str] = &[
     "odoo_invoice_list",
     "odoo_partner_search",
     "odoo_payment_status",
+    "odoo_account_move_get",
+    "odoo_account_move_draft_create",
+    "odoo_account_move_draft_update",
+    "odoo_account_payment_register",
+    "odoo_account_payment_create_draft",
+    "odoo_account_bank_statements",
+    "odoo_account_reconcile",
+    "odoo_account_journal_entry_create",
+    "odoo_account_move_state",
+    "odoo_account_master_read",
+    "odoo_account_report",
     "odoo_report",
     "odoo_sale_confirm",
     "odoo_sale_create_quotation",
@@ -1118,7 +1151,7 @@ mod tests {
         assert_eq!(effect_of_builtin("goal_ask"), Some(ToolEffect::Draft));
         assert_eq!(reads_private("goal_ask"), Some(false));
         // The integration registry already includes goal_ask; do not register it twice.
-        assert_eq!(crate::mcp_tool_defs::tools().count(), 288);
+        assert_eq!(crate::mcp_tool_defs::tools().count(), 299);
         assert_eq!(crate::mcp_tool_defs::tools().filter(|tool| tool.name == "goal_ask").count(), 1);
         assert!(ProcessLane::Explore.permits(ToolEffect::Draft));
         assert!(!ProcessLane::Invalid.permits(ToolEffect::Draft));

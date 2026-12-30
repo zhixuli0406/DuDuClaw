@@ -9,6 +9,139 @@ use super::{ParamDef, ToolDef};
 
 pub(super) const TOOLS: &[ToolDef] = &[
     ToolDef {
+        name: "odoo_account_move_get",
+        description: "Read an accounting move, journal items and attachment metadata",
+        params: &[
+            ParamDef { name: "move_id", description: "Move id", required: true },
+        ],
+    },
+    ToolDef {
+        name: "odoo_account_move_draft_create",
+        description: "Create a draft invoice, bill or refund",
+        params: &[
+            ParamDef { name: "move_type", description: "out_invoice, in_invoice, out_refund or in_refund", required: true },
+            ParamDef { name: "partner_id", description: "Partner id", required: true },
+            ParamDef { name: "lines", description: "Array of invoice or journal line objects", required: true },
+            ParamDef { name: "reversed_entry_id", description: "Reversed entry id", required: false },
+            ParamDef { name: "idempotency_key", description: "Stable unique operation key containing letters, digits, hyphens or underscores", required: false },
+            ParamDef { name: "invoice_date", description: "Invoice date", required: false },
+            ParamDef { name: "invoice_date_due", description: "Invoice date due", required: false },
+            ParamDef { name: "ref", description: "Ref", required: false },
+            ParamDef { name: "narration", description: "Narration", required: false },
+            ParamDef { name: "currency_id", description: "Currency id", required: false },
+            ParamDef { name: "journal_id", description: "Journal id", required: false },
+            ParamDef { name: "invoice_payment_term_id", description: "Invoice payment term id", required: false },
+        ],
+    },
+    ToolDef {
+        name: "odoo_account_move_draft_update",
+        description: "Update a draft invoice, bill or refund",
+        params: &[
+            ParamDef { name: "move_id", description: "Move id", required: true },
+            ParamDef { name: "invoice_date", description: "Invoice date", required: false },
+            ParamDef { name: "invoice_date_due", description: "Invoice date due", required: false },
+            ParamDef { name: "ref", description: "Ref", required: false },
+            ParamDef { name: "narration", description: "Narration", required: false },
+            ParamDef { name: "currency_id", description: "Currency id", required: false },
+            ParamDef { name: "journal_id", description: "Journal id", required: false },
+            ParamDef { name: "invoice_payment_term_id", description: "Invoice payment term id", required: false },
+            ParamDef { name: "invoice_line_ids", description: "Controlled ORM commands: [0,0,values], [1,id,values], or [2,id,0]", required: false },
+        ],
+    },
+    ToolDef {
+        name: "odoo_account_payment_register",
+        description: "Register payment on posted moves with reviewed approval",
+        params: &[
+            ParamDef { name: "move_ids", description: "Move ids", required: true },
+            ParamDef { name: "journal_id", description: "Journal id", required: true },
+            ParamDef { name: "amount", description: "Amount", required: true },
+            ParamDef { name: "idempotency_key", description: "Stable unique operation key containing letters, digits, hyphens or underscores", required: true },
+            ParamDef { name: "date", description: "Date", required: false },
+            ParamDef { name: "payment_difference_handling", description: "open (default) or reconcile (requires a write-off account and label)", required: false },
+            ParamDef { name: "writeoff_account_id", description: "Writeoff account id", required: false },
+            ParamDef { name: "writeoff_label", description: "Writeoff label", required: false },
+        ],
+    },
+    ToolDef {
+        name: "odoo_account_payment_create_draft",
+        description: "Create a draft prepayment",
+        params: &[
+            ParamDef { name: "payment_type", description: "inbound or outbound", required: true },
+            ParamDef { name: "partner_type", description: "customer or supplier", required: true },
+            ParamDef { name: "partner_id", description: "Partner id", required: true },
+            ParamDef { name: "journal_id", description: "Journal id", required: true },
+            ParamDef { name: "amount", description: "Amount", required: true },
+            ParamDef { name: "date", description: "Date", required: true },
+            ParamDef { name: "currency_id", description: "Currency id", required: false },
+            ParamDef { name: "memo", description: "Memo", required: false },
+        ],
+    },
+    ToolDef {
+        name: "odoo_account_bank_statements",
+        description: "Read Community bank statement lines",
+        params: &[
+            ParamDef { name: "journal_id", description: "Journal id", required: false },
+            ParamDef { name: "date_from", description: "Date from", required: false },
+            ParamDef { name: "date_to", description: "Date to", required: false },
+            ParamDef { name: "is_reconciled", description: "Is reconciled", required: false },
+            ParamDef { name: "limit", description: "Limit", required: false },
+        ],
+    },
+    ToolDef {
+        name: "odoo_account_reconcile",
+        description: "Assign, reconcile or remove reconciliation with reviewed approval",
+        params: &[
+            ParamDef { name: "mode", description: "assign_outstanding, reconcile_lines or unreconcile", required: true },
+            ParamDef { name: "move_id", description: "Move id", required: false },
+            ParamDef { name: "outstanding_line_id", description: "Outstanding line id", required: false },
+            ParamDef { name: "move_line_ids", description: "Move line ids", required: false },
+            ParamDef { name: "partial_reconcile_id", description: "Partial reconcile id", required: false },
+        ],
+    },
+    ToolDef {
+        name: "odoo_account_journal_entry_create",
+        description: "Create a balanced draft journal entry",
+        params: &[
+            ParamDef { name: "journal_id", description: "Journal id", required: true },
+            ParamDef { name: "date", description: "Date", required: true },
+            ParamDef { name: "lines", description: "Array of invoice or journal line objects", required: true },
+            ParamDef { name: "ref", description: "Ref", required: false },
+            ParamDef { name: "narration", description: "Narration", required: false },
+        ],
+    },
+    ToolDef {
+        name: "odoo_account_move_state",
+        description: "Post, reset, cancel or confirm accounting records with reviewed approval",
+        params: &[
+            ParamDef { name: "model", description: "account.move or account.payment", required: true },
+            ParamDef { name: "ids", description: "Ids", required: true },
+            ParamDef { name: "action", description: "post, unpost, cancel or confirm", required: true },
+        ],
+    },
+    ToolDef {
+        name: "odoo_account_master_read",
+        description: "Read accounts, taxes, analytic accounts, currency rates or journals",
+        params: &[
+            ParamDef { name: "resource", description: "accounts, taxes, analytic_accounts, currency_rates or journals", required: true },
+            ParamDef { name: "query", description: "Query", required: false },
+            ParamDef { name: "active", description: "Active", required: false },
+            ParamDef { name: "currency_id", description: "Currency id", required: false },
+            ParamDef { name: "date_from", description: "Date from", required: false },
+            ParamDef { name: "date_to", description: "Date to", required: false },
+            ParamDef { name: "limit", description: "Limit", required: false },
+        ],
+    },
+    ToolDef {
+        name: "odoo_account_report",
+        description: "Calculate a Community financial report in company currency",
+        params: &[
+            ParamDef { name: "report_type", description: "aged_receivable, aged_payable, trial_balance, profit_and_loss or balance_sheet", required: true },
+            ParamDef { name: "company_id", description: "Positive reporting company ID; required without a single configured company", required: false },
+            ParamDef { name: "date_from", description: "Date from", required: false },
+            ParamDef { name: "date_to", description: "Date to", required: false },
+        ],
+    },
+    ToolDef {
         name: "odoo_connect",
         description: "Connect to Odoo ERP and authenticate. Must be called before using other odoo_* tools.",
         params: &[],
@@ -161,6 +294,7 @@ pub(super) const TOOLS: &[ToolDef] = &[
         name: "odoo_invoice_list",
         description: "List invoices from Odoo (draft/posted/paid)",
         params: &[
+            ParamDef { name: "move_types", description: "Optional array of invoice, bill, refund or entry types", required: false },
             ParamDef {
                 name: "status",
                 description: "Filter: draft/posted/paid",

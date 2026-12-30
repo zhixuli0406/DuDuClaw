@@ -150,6 +150,41 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("odoo_inventory_check", "product_id", "integer"),
     ("odoo_invoice_list", "limit", "integer"),
     ("odoo_payment_status", "invoice_id", "integer"),
+    ("odoo_account_move_get", "move_id", "integer"),
+    ("odoo_account_move_draft_create", "partner_id", "integer"),
+    ("odoo_account_move_draft_create", "lines", "array"),
+    ("odoo_account_move_draft_create", "reversed_entry_id", "integer"),
+    ("odoo_account_move_draft_create", "currency_id", "integer"),
+    ("odoo_account_move_draft_create", "journal_id", "integer"),
+    ("odoo_account_move_draft_create", "invoice_payment_term_id", "integer"),
+    ("odoo_account_move_draft_update", "move_id", "integer"),
+    ("odoo_account_move_draft_update", "currency_id", "integer"),
+    ("odoo_account_move_draft_update", "journal_id", "integer"),
+    ("odoo_account_move_draft_update", "invoice_payment_term_id", "integer"),
+    ("odoo_account_move_draft_update", "invoice_line_ids", "array"),
+    ("odoo_account_payment_register", "move_ids", "array"),
+    ("odoo_account_payment_register", "journal_id", "integer"),
+    ("odoo_account_payment_register", "amount", "number"),
+    ("odoo_account_payment_register", "writeoff_account_id", "integer"),
+    ("odoo_account_payment_create_draft", "partner_id", "integer"),
+    ("odoo_account_payment_create_draft", "journal_id", "integer"),
+    ("odoo_account_payment_create_draft", "amount", "number"),
+    ("odoo_account_payment_create_draft", "currency_id", "integer"),
+    ("odoo_account_bank_statements", "journal_id", "integer"),
+    ("odoo_account_bank_statements", "is_reconciled", "boolean"),
+    ("odoo_account_bank_statements", "limit", "integer"),
+    ("odoo_account_reconcile", "move_id", "integer"),
+    ("odoo_account_reconcile", "outstanding_line_id", "integer"),
+    ("odoo_account_reconcile", "move_line_ids", "array"),
+    ("odoo_account_reconcile", "partial_reconcile_id", "integer"),
+    ("odoo_account_journal_entry_create", "journal_id", "integer"),
+    ("odoo_account_journal_entry_create", "lines", "array"),
+    ("odoo_account_move_state", "ids", "array"),
+    ("odoo_account_master_read", "active", "boolean"),
+    ("odoo_account_master_read", "currency_id", "integer"),
+    ("odoo_account_master_read", "limit", "integer"),
+    ("odoo_account_report", "company_id", "integer"),
+    ("odoo_invoice_list", "move_types", "array"),
     ("odoo_search", "limit", "integer"),
     ("odoo_report", "record_id", "integer"),
     ("odoo_partner_search", "limit", "integer"),
@@ -220,7 +255,14 @@ pub fn build_tool_schema(tool: &ToolDef) -> Value {
         let mut prop = serde_json::json!({ "type": ty, "description": param.description });
         if ty == "array" {
             // Record-id lists are integers; every other array holds strings.
-            let item = if (tool.name, param.name) == ("odoo_write", "ids") { "integer" } else { "string" };
+            let item = match (tool.name, param.name) {
+                ("odoo_write" | "odoo_account_move_state", "ids")
+                | ("odoo_account_payment_register", "move_ids")
+                | ("odoo_account_reconcile", "move_line_ids") => "integer",
+                ("odoo_account_move_draft_create" | "odoo_account_journal_entry_create", "lines") => "object",
+                ("odoo_account_move_draft_update", "invoice_line_ids") => "array",
+                _ => "string",
+            };
             prop["items"] = serde_json::json!({ "type": item });
         }
         properties.insert(param.name.to_string(), prop);

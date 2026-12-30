@@ -31,7 +31,7 @@ pub fn intentional_refusal(name: &str) -> Option<Refusal> {
     if duduclaw_core::google_identity::is_drive_write_tool(name) { return Some(DriveWriteUnavailable); }
     if duduclaw_mcp_boundary::fork_policy::deferred(name) { return Some(ForkNextRelease); }
     Some(match name {
-        // Odoo tools also serve employees; only these gateway tools are person-only.
+        // Odoo accounting is dispatched by the bound connector like other employee ERP tools.
         "my_agents_status" | "my_tasks_list" => PersonalKeyRequired,
         "os_notify" | "os_watch_status" | "os_open" | "os_frontmost" | "os_spotlight_search" |
         "os_calendar_today" | "os_device_status" | "os_system_status" | "os_check_update" |

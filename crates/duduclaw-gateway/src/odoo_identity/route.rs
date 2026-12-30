@@ -62,6 +62,10 @@ fn read_tool(tool: &str) -> bool {
     matches!(tool, "odoo_search" | "odoo_read" | "odoo_status" | "odoo_crm_leads"
         | "odoo_sale_orders" | "odoo_inventory_products" | "odoo_inventory_check"
         | "odoo_invoice_list" | "odoo_payment_status" | "odoo_report"
+        | "odoo_account_move_get"
+        | "odoo_account_bank_statements"
+        | "odoo_account_master_read"
+        | "odoo_account_report"
         | "odoo_partner_search" | "odoo_schema_overview" | "odoo_schema_fields")
 }
 
@@ -77,7 +81,14 @@ fn person_write(tool: &str) -> Result<bool, Refusal> {
 fn employee_tool(tool: &str) -> bool {
     read_tool(tool) || person_write(tool).is_ok() || matches!(tool, "odoo_connect" | "odoo_execute"
         | "odoo_crm_create_lead" | "odoo_crm_update_stage" | "odoo_sale_create_quotation"
-        | "odoo_sale_confirm" | "odoo_message_send" | "odoo_attachment_add")
+        | "odoo_sale_confirm" | "odoo_message_send" | "odoo_attachment_add"
+        | "odoo_account_move_draft_create"
+        | "odoo_account_move_draft_update"
+        | "odoo_account_payment_create_draft"
+        | "odoo_account_journal_entry_create"
+        | "odoo_account_payment_register"
+        | "odoo_account_reconcile"
+        | "odoo_account_move_state")
 }
 
 fn audit_tool(body: &[u8]) -> String {

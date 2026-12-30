@@ -29,7 +29,7 @@ use crate::vault::VaultStore;
 /// Fixed native read-only query tools. Never accept aliases, prefixes or globs.
 pub const USER_SUPPLIED_RESTORE_TOOLS: &[&str] = &[
     "db_select", "db_query", "odoo_search", "odoo_partner_search",
-    "odoo_crm_leads", "odoo_sale_orders", "odoo_invoice_list",
+    "odoo_crm_leads", "odoo_sale_orders", "odoo_invoice_list", "odoo_account_master_read",
 ];
 
 pub fn is_real_conversation(session_id: Option<&str>) -> bool {

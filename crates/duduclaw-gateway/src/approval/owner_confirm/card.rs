@@ -70,6 +70,10 @@ pub(crate) fn project(home: &Path, rec: &ApprovalRecord) -> Value {
     let is_odoo = accounting || matches!(rec.payload["name"].as_str(), Some(
         "odoo_create" | "odoo_write" | "odoo_execute" | "odoo_message_send"
         | "odoo_note_post" | "odoo_activity_create" | "odoo_attachment_add"
+        | "odoo_account_move_draft_create"
+        | "odoo_account_move_draft_update"
+        | "odoo_account_payment_create_draft"
+        | "odoo_account_journal_entry_create"
         | "odoo_crm_create_lead" | "odoo_crm_update_stage" | "odoo_sale_create_quotation"
         | "odoo_sale_confirm"));
     match category {
@@ -180,8 +184,25 @@ mod tests {
         assert!(verify_and_consume_odoo_review(&broker, &id, &grant, "reviewed").await.is_err());
     }
 
-    fn home() -> tempfile::TempDir {
-        let home = tempfile::tempdir().unwrap();
+    #[test]
+    fn accounting_payment_card_projects_only_reviewed_display_fields() {
+        let home = home();
+        let mut record = record("odoo_account_payment_register",
+            json!({"move_ids":[12],"amount":120,"idempotency_key":"fixture-key"}));
+        record.payload["odoo_display"] = json!({
+            "model":"Invoice payment", "action_label":"register_payment", "records":["INV/12"],
+            "currency":"TWD", "total_amount":"120", "writeoff_account":"Bank fees",
+            "writeoff_amount":"10", "fields":[]
+        });
+        let card = project(home.path(), &record);
+        assert_eq!(card["display"]["action_label"], "register_payment");
+        assert_eq!(card["display"]["writeoff_account"], "Bank fees");
+        assert_eq!(card["display"]["writeoff_amount"], "10");
+        assert!(card["display"].get("idempotency_key").is_none());
+    }
+
+    fn home() -> crate::fs_safe::GatewayTestHome {
+        let home = crate::fs_safe::gateway_private_test_home();
         std::fs::write(home.path().join("config.toml"), "").unwrap();
         home
     }

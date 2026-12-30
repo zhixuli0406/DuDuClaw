@@ -149,7 +149,7 @@ async fn handle_odoo_tool_with_connector(
         return Box::pin(super::odoo_generic_write::handle_actor(tool, params, home_dir, odoo, actor, bound)).await;
     }
 
-    if !matches!(tool,
+    if super::odoo_accounting::operation(tool, Some(params)).is_none() && !matches!(tool,
         "odoo_schema_overview" | "odoo_schema_fields" | "odoo_crm_leads" | "odoo_crm_create_lead"
         | "odoo_crm_update_stage" | "odoo_sale_orders" | "odoo_sale_create_quotation" | "odoo_sale_confirm"
         | "odoo_inventory_products" | "odoo_inventory_check" | "odoo_invoice_list" | "odoo_payment_status"
@@ -207,6 +207,7 @@ async fn handle_odoo_tool_with_connector(
     let unblock_models = if let Some(agent) = actor.employee() { odoo.unblock_models(agent).await } else { vec![] };
     if conn_arc.verify_io().is_err() { return mcp_error("Odoo authority revoked"); }
     let conn: &OdooConnector = conn_arc.as_ref();
+    let mut verified_review = None;
     if super::odoo_access::high_risk_action(tool, params).is_some() {
         let Some(agent) = actor.employee() else { return mcp_error("Employee approval is required"); };
         if decision.is_none() {
@@ -216,11 +217,12 @@ async fn handle_odoo_tool_with_connector(
                 return super::egress_gate::pre_dispatch_error(&error);
             }
         }
-        if let Err(error) = super::approval::require_high_risk_execution(
+        verified_review = match super::approval::require_high_risk_execution(
             home_dir, agent, tool, params, decision.as_ref(), conn,
         ).await {
-            return super::egress_gate::pre_dispatch_error(&error);
-        }
+            Ok(digest) => digest,
+            Err(error) => return super::egress_gate::pre_dispatch_error(&error),
+        };
     }
     // ── per-call audit attribution (RFC-21 §2 acceptance) ────────────────
     // Surface caller_agent + profile + tool + params summary to
@@ -233,6 +235,17 @@ async fn handle_odoo_tool_with_connector(
     // global). Empty ⇒ the built-in security block list is fully in force.
     duduclaw_odoo::rpc::with_personal_access_errors(follow, async {
     let result: std::result::Result<String, String> = match tool {
+        _ if super::odoo_accounting::operation(tool, Some(params)).is_some() => {
+            let recheck = || {
+                let review = verified_review.as_ref().ok_or("Missing host accounting review")?;
+                super::approval::recheck_odoo_execution_policy(home_dir, caller_agent, tool, params,
+                    decision.as_ref(), conn, review)
+            };
+            super::odoo_accounting::handle(tool, params, conn, home_dir,
+                verified_review.as_ref().map(|review| review.digest.as_str()), recheck,
+                |method| policy.common(duduclaw_odoo::models::accounting::LINE, method).is_ok(),
+            ).await.map(|value| value.to_string())
+        }
         "odoo_schema_overview" => {
             let profile = conn.schema_profile(&_audit_profile);
             if conn.verify_io().is_err() { return mcp_error("Odoo authority revoked"); }
@@ -485,11 +498,15 @@ async fn handle_odoo_tool_with_connector(
                 Ok(value) => value,
                 Err(error) => return mcp_error(&error),
             };
-            let mut domain = vec![serde_json::json!([
-                "move_type",
-                "in",
-                ["out_invoice", "in_invoice"]
-            ])];
+            let move_types = if let Some(types) = params.get("move_types") {
+                let Some(types) = types.as_array().filter(|types| (1..=5).contains(&types.len())
+                    && types.iter().all(|kind| kind.as_str().is_some_and(|kind|
+                        kind == "entry" || accounting::INVOICE_TYPES.contains(&kind)))) else {
+                    return mcp_error("Unsupported invoice move_types");
+                };
+                serde_json::json!(types)
+            } else { serde_json::json!(["out_invoice", "in_invoice"]) };
+            let mut domain = vec![serde_json::json!(["move_type", "in", move_types])];
             if !status.is_empty() {
                 match status {
                     "paid" => domain.push(serde_json::json!(["payment_state", "=", "paid"])),
@@ -721,6 +738,9 @@ async fn handle_odoo_tool_with_connector(
 /// reaches Odoo. Returns `None` for `odoo_status` / `odoo_connect` (those
 /// need no model permission).
 pub(crate) fn classify_odoo_call(tool: &str, params: &Value) -> Option<(&'static str, String)> {
+    if let Some((_, Some(model), Some(method))) = super::odoo_accounting::operation(tool, Some(params)) {
+        return Some((super::odoo_accounting::engine_verb(method), model.to_owned()));
+    }
     match tool {
         "odoo_activity_create" | "odoo_note_post" | "odoo_message_send" | "odoo_attachment_add" => {
             let model = params.get("model").and_then(Value::as_str)?;
@@ -806,7 +826,7 @@ pub(crate) fn method_denial_message(method: &str) -> String {
 pub(crate) fn odoo_method_to_verb(method: &str) -> &'static str {
     match method {
         "read" | "search" | "search_read" | "search_count" | "fields_get" | "name_get"
-        | "name_search" | "default_get" | "read_group" => "read",
+        | "name_search" | "default_get" | "read_group" | "formatted_read_group" => "read",
         "create" | "copy" => "create",
         "write" | "update" => "write",
         "unlink" => "unlink",
@@ -1201,6 +1221,9 @@ pub(crate) fn schema_fields_metadata(report: &duduclaw_odoo::connector::SchemaFi
 }
 
 pub(super) fn high_risk_ids(tool: &str, args: &Value) -> Result<Vec<i64>, String> {
+    if super::odoo_accounting::operation(tool, Some(args)).is_some() {
+        return duduclaw_odoo::models::accounting_ops::review_ids(tool, args);
+    }
     let ids = match tool {
         "odoo_sale_confirm" => vec![odoo_positive_integer(args, "order_id")?],
         "odoo_execute" => serde_json::from_str::<Vec<i64>>(args["ids"].as_str().unwrap_or(""))
@@ -1219,6 +1242,7 @@ pub(super) struct HighRiskSnapshot {
     pub digest: String,
     records: Vec<Value>,
     lines: Vec<Value>,
+    extra: Value,
 }
 
 pub(super) async fn high_risk_snapshot(
@@ -1229,6 +1253,12 @@ pub(super) async fn high_risk_snapshot(
         .ok_or("Unknown Odoo high-risk operation")? else {
         return Err("Missing Odoo model".into());
     };
+    if super::odoo_accounting::operation(tool, Some(args)).is_some() {
+        policy.check_connected_call(tool, args, identity, connector)?;
+        let review = duduclaw_odoo::models::accounting_ops::review(connector, tool, args).await?;
+        let digest = review.digest(connector, tool, args);
+        return Ok(HighRiskSnapshot { digest, records:review.records, lines:review.lines, extra:review.extra });
+    }
     let ids = high_risk_ids(tool, args)?;
     let fields: &[&str] = match model {
         "account.move" => &["id", "display_name", "write_date", "state", "amount_total", "amount_total_signed",
@@ -1259,7 +1289,7 @@ pub(super) async fn high_risk_snapshot(
     let digest = duduclaw_gateway::approval::action_grant::args_digest(
         &connector.connection_identity(), tool, &serde_json::json!([records, lines]),
     );
-    Ok(HighRiskSnapshot { digest, records, lines })
+    Ok(HighRiskSnapshot { digest, records, lines, extra:Value::Null })
 }
 
 async fn read_review_rows(
@@ -1287,12 +1317,16 @@ pub(crate) async fn odoo_high_risk_review(
     if crate::mcp_isolation::current().is_some() {
         return Err("A bound Odoo review requires the bound connector".into());
     }
+    super::odoo_accounting::validate(tool, args)?;
     let (_, Some(model), _) = super::odoo_access::operation(tool, Some(args))
         .ok_or("Unknown Odoo high-risk operation")? else {
         return Err("Missing Odoo model".into());
     };
     let read_args = serde_json::json!({"model":model});
-    let (connector, identity) = connect_odoo_pool_checked(home, pool, agent, "odoo_search", &read_args).await?;
+    let (selected_tool, selected_args) = if super::odoo_accounting::operation(tool, Some(args)).is_some() {
+        (tool, args)
+    } else { ("odoo_search", &read_args) };
+    let (connector, identity) = connect_odoo_pool_checked(home, pool, agent, selected_tool, selected_args).await?;
     let policy = super::odoo_access::ToolPolicy::load(home, agent)?;
     build_high_risk_review(&policy, &connector, Some(&identity), tool, args).await
 }
@@ -1307,21 +1341,71 @@ pub(super) async fn build_high_risk_review(
         return Err("Missing Odoo model".into());
     };
     let read_args = serde_json::json!({"model":model});
-    policy.check_connected_call("odoo_search", &read_args, identity, connector)?;
+    if super::odoo_accounting::operation(tool, Some(args)).is_none() {
+        policy.check_connected_call("odoo_search", &read_args, identity, connector)?;
+    }
     policy.check_connected_call(tool, args, identity, connector)?;
     let snapshot = high_risk_snapshot(policy, connector, identity, tool, args).await?;
     let rows = snapshot.records;
     let mut display = high_risk_review_display(model, kind, &rows);
     let company_currency = rows.first().and_then(|row| row["company_currency_id"][0].as_i64());
-    let amount = if model == "account.move" && company_currency.is_some() {
+    let amount = if tool == "odoo_account_payment_register" {
+        if rows.first().is_some_and(|row| row["currency_id"][0] == row["company_currency_id"][0]) {
+            args["amount"].as_f64()
+        } else { None }
+    } else if tool == "odoo_account_move_state" && model == "account.move" && company_currency.is_some()
+        && rows.iter().all(|row| row["company_currency_id"][0].as_i64() == company_currency)
+    {
+        snapshot.lines.iter().try_fold(0.0, |sum, line| {
+            let total = sum + line["debit"].as_f64()?.abs();
+            total.is_finite().then_some(total)
+        })
+    } else if model == "account.move" && company_currency.is_some() && tool != "odoo_account_reconcile" {
         rows.iter().try_fold(0.0, |sum, row| {
             if row["company_currency_id"][0].as_i64() != company_currency { return None; }
             let total = sum + row["amount_total_signed"].as_f64()?.abs();
             total.is_finite().then_some(total)
         })
+    } else if model == "account.payment" && company_currency.is_some() {
+        rows.iter().try_fold(0.0, |sum, row| {
+            if row["company_currency_id"][0].as_i64() != company_currency
+                || row["currency_id"][0].as_i64() != company_currency { return None; }
+            let total = sum + row["amount"].as_f64()?.abs();
+            total.is_finite().then_some(total)
+        })
     } else { None };
+    match tool {
+        "odoo_account_move_state" => display["action_label"] = args["action"].clone(),
+        "odoo_account_payment_register" => {
+            display["action_label"] = serde_json::json!("register_payment");
+            display["total_amount"] = serde_json::json!(args["amount"].to_string());
+            if let Some(account) = snapshot.extra["writeoff"][0]["display_name"].as_str() {
+                display["writeoff_account"] = serde_json::json!(duduclaw_security::audit::mask_sensitive_text(account));
+                display["writeoff_amount"] = serde_json::json!(snapshot.extra["writeoff_amount"].to_string());
+            }
+        }
+        "odoo_account_reconcile" => {
+            display["action_label"] = serde_json::json!(
+                if args["mode"] == "unreconcile" { "unreconcile" } else { "reconcile" });
+            if let Some(value) = snapshot.extra[0]["amount"].as_f64() {
+                display["total_amount"] = serde_json::json!(value.to_string());
+                display.as_object_mut().map(|card| card.remove("currency"));
+            } else if model == "account.move.line" && args["mode"] == "reconcile_lines"
+                && display["currency"].is_string()
+            {
+                let total = rows.iter().try_fold((0.0_f64, 0.0_f64), |(debit, credit), row| {
+                    let residual = row["amount_residual_currency"].as_f64()?;
+                    Some((debit + residual.max(0.0), credit - residual.min(0.0)))
+                });
+                if let Some((debit, credit)) = total {
+                    display["total_amount"] = serde_json::json!(debit.min(credit).to_string());
+                }
+            }
+        }
+        _ => {}
+    }
     if !snapshot.lines.is_empty() {
-        display["lines_preview"] = serde_json::json!(snapshot.lines.iter().take(50).map(|row| {
+        display["lines_preview"] = serde_json::json!(snapshot.lines.iter().take(10).map(|row| {
             let label = |value: &Value| duduclaw_security::audit::mask_sensitive_text(value.as_str().unwrap_or(""));
             serde_json::json!({
                 "account":label(&row["account_id"][1]),
@@ -1343,11 +1427,10 @@ fn high_risk_review_display(
             .map(duduclaw_security::audit::mask_sensitive_text)
             .unwrap_or_else(|| format!("#{}", row["id"]))
     }).collect();
-    // The approval card renders its action label verbatim.
     let action = match kind {
-        HighRiskActionKind::Post => "\u{904E}\u{5E33}",
-        HighRiskActionKind::Unpost => "\u{9000}\u{56DE}\u{8349}\u{7A3F} / \u{4F5C}\u{5EE2}",
-        HighRiskActionKind::Confirm => "\u{78BA}\u{8A8D}",
+        HighRiskActionKind::Post => "post",
+        HighRiskActionKind::Unpost => "reset_or_cancel",
+        HighRiskActionKind::Confirm => "confirm",
     };
     let fields: Vec<_> = rows.iter().zip(&records).map(|(row, label)| serde_json::json!({
         "label":label, "value":row["state"].as_str().unwrap_or(""),

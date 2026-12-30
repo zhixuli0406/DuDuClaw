@@ -34,8 +34,9 @@ use duduclaw_mcp_boundary::tool_policy::{self as policy_table, ResourceKind};
 /// The reviewed catalog size (same pin as `isolated_round4_*`). A new tool
 /// must be given a policy, a boundary route and a G1 review before this moves.
 // Includes RM-194 admin settings, nine RM-131 Drive writes and the four RM-141 Odoo write-back tools.
+// RM-251 adds eleven Odoo accounting tools with exact connector routes.
 // ask_owner uses the own Employee grant and the signed live-turn route.
-const CATALOG_TOOLS: usize = 288;
+const CATALOG_TOOLS: usize = 299;
 const SHARED_LABEL: &str = "team";
 const PERSONAL_LABEL: &str = "alice-personal";
 const SHARED_EMPLOYEE: EmployeeId = EmployeeId([0x21; 16]);

@@ -333,6 +333,17 @@ The matrix is checked for unique tool names, complete policy inventory, and exac
 | `odoo_inventory_check` | Resource → bound Odoo provider; original approval/business gates; live RPC checks; installed at production boot (F1) |
 | `odoo_invoice_list` | Resource → bound Odoo provider; original approval/business gates; live RPC checks; installed at production boot (F1) |
 | `odoo_payment_status` | Resource → bound Odoo provider; original approval/business gates; live RPC checks; installed at production boot (F1) |
+| `odoo_account_move_get` | Resource → bound Odoo provider; accounting model policy and Community ORM controls |
+| `odoo_account_move_draft_create` | Resource → bound Odoo provider; accounting model policy and Community ORM controls |
+| `odoo_account_move_draft_update` | Resource → bound Odoo provider; accounting model policy and Community ORM controls |
+| `odoo_account_payment_register` | Resource → bound Odoo provider; accounting model policy and single-use reviewed approval |
+| `odoo_account_payment_create_draft` | Resource → bound Odoo provider; accounting model policy and Community ORM controls |
+| `odoo_account_bank_statements` | Resource → bound Odoo provider; accounting model policy and Community ORM controls |
+| `odoo_account_reconcile` | Resource → bound Odoo provider; accounting model policy and single-use reviewed approval |
+| `odoo_account_journal_entry_create` | Resource → bound Odoo provider; accounting model policy and Community ORM controls |
+| `odoo_account_move_state` | Resource → bound Odoo provider; accounting model policy and single-use reviewed approval |
+| `odoo_account_master_read` | Resource → bound Odoo provider; accounting model policy and Community ORM controls |
+| `odoo_account_report` | Resource → bound Odoo provider; accounting model policy and Community ORM controls |
 | `odoo_search` | Resource → bound Odoo provider; original approval/business gates; live RPC checks; installed at production boot (F1) |
 | `odoo_execute` | Resource → bound Odoo provider; original approval/business gates; live RPC checks; installed at production boot (F1) |
 | `odoo_report` | Resource → bound Odoo provider; original approval/business gates; live RPC checks; installed at production boot (F1) |

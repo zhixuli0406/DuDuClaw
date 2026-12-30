@@ -92,6 +92,7 @@ pub(super) fn category_for_tool(tool: &str) -> Option<Category> {
         "mail_send" | "gmail_send_draft" => Category::MailExternal,
         "google_chat_send" => Category::ChatOnBehalf,
         "odoo_message_send" => Category::OdooMessage,
+        // Accounting workflows share the approver-only confirmation category.
         "odoo_sale_confirm" | "odoo_account_move_state" | "odoo_account_payment_register"
         | "odoo_account_reconcile" => Category::OdooAccounting,
         tool if drive_write_policy::action_for_tool(tool).is_some() => Category::DriveWrite,

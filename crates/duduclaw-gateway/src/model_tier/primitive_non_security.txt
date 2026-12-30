@@ -337,6 +337,7 @@ duduclaw-cli/mcp/delegation.rs::with_live_delegation_write#1|non-security|State/
 duduclaw-cli/mcp/delegation_roles.rs::load_blocking#1|non-security|Rust task/thread scheduling; no model or OS process terminal|b8e93d0b201973ed|transport:spawn=1
 duduclaw-cli/mcp/jsonrpc.rs::write_response#1|non-security|State/file publication; no model or process terminal|28ce950fdb0f35d8|publication:write_all=1
 duduclaw-cli/mcp/memory_tools.rs::handle_memory_search_by_layer_in#1|non-security|State/file publication; no model or process terminal|789df14166b19a3b|publication:truncate=1
+duduclaw-cli/mcp/odoo_accounting.rs::reserve_payment#1|non-security|Local private SQLite payment idempotency claims use a single immediate transaction|6801ed590d6a1e9b|transport:execute=3
 duduclaw-cli/mcp/spawn.rs::spawn_agent_with_ctx_and_upstream#1|non-security|State/file publication; no model or process terminal|eb96becf633f33be|publication:create=1
 duduclaw-cli/mcp/spawn.rs::spawn_ephemeral_with_ctx_and_upstream#1|non-security|State/file publication; no model or process terminal|a004b32ae8893800|publication:create=1
 duduclaw-cli/mcp/task_board_tests/mod.rs::create_test_agent_in_dept#1|non-security|State/file publication; no model or process terminal|79ca1edd0ea0fc7f|publication:write=1
@@ -2542,6 +2543,7 @@ duduclaw-odoo/connector.rs::introspect_schema#1|non-security|State/file publicat
 duduclaw-odoo/events.rs::write_event_to_bus#1|non-security|State/file publication; no model or process terminal|fdf383cd92d6356a|publication:create=1
 duduclaw-odoo/livechat/rpc.rs::heartbeat_mail#1|non-security|State/file publication; no model or process terminal|1b92910db33e55f9|publication:create=1,publication:write=1
 duduclaw-odoo/livechat/rpc.rs::set_offline#1|non-security|State/file publication; no model or process terminal|612ed642fa3b7896|publication:write=1
+duduclaw-odoo/models/accounting_reports.rs::totals#1|non-security|Reads cached connector version metadata to choose a read-only aggregate signature|69b374bc925a068e|transport:status=1
 duduclaw-odoo/schema.rs::atomic_json#1|non-security|State/file publication; no model or process terminal|5abbe61656f37fa9|publication:create_new=1,publication:remove_file=1,publication:rename=1,publication:write=1,publication:write_all=1
 duduclaw-odoo/schema.rs::open_scan_lock#1|non-security|State/file publication; no model or process terminal|f5627fdf859be8cd|publication:create=1,publication:write=1
 duduclaw-odoo/schema.rs::prioritize_models#1|non-security|State/file publication; no model or process terminal|88c46acbdf419065|publication:truncate=1

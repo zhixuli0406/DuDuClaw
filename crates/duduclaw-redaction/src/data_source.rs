@@ -114,7 +114,7 @@ pub struct DataSource {
     pub label: String,
     /// `true` for the shipped sources — not definable or removable.
     pub builtin: bool,
-    /// One binding per tool.
+    /// One or more result bindings per tool.
     pub bindings: Vec<ToolBinding>,
 }
 
@@ -611,8 +611,42 @@ fn odoo_source() -> DataSource {
                 // Odoo models and fields are identifiers.
                 free_form_names: false,
             })
+            .chain(accounting_bindings())
             .collect(),
     }
+}
+
+fn accounting_bindings() -> impl Iterator<Item = ToolBinding> {
+    let fixed = [
+        ("odoo_account_move_get", "account.move", "$.move", &[][..]),
+        ("odoo_account_move_get", "account.move.line", "$.lines[*]", &[][..]),
+        ("odoo_account_move_get", "ir.attachment", "$.attachments[*]", &[][..]),
+        ("odoo_account_bank_statements", "account.bank.statement.line", "$[*]", &[][..]),
+        ("odoo_account_report", "account.move.line", "$.lines[*]", &[
+            ("account_id", "account_id"), ("debit", "debit"), ("credit", "credit"),
+            ("balance", "balance"), ("partner_id", "partner"),
+        ][..]),
+        ("odoo_account_report", "account.account", "$.lines[*]", &[
+            ("id", "account_id"), ("name", "name"), ("code", "code"), ("account_type", "account_type"),
+        ][..]),
+        ("odoo_account_report", "res.partner", "$.lines[*]", &[("name", "partner")][..]),
+        ("odoo_account_payment_create_draft", "account.payment", "$", &[("id", "payment_id"), ("state", "state"), ("move_id", "move_id")][..]),
+        ("odoo_account_payment_register", "account.payment", "$", &[("id", "payment_id"), ("state", "state"), ("move_id", "move_id")][..]),
+        ("odoo_account_payment_register", "account.payment", "$.payments[*]", &[("id", "payment_id"), ("state", "state"), ("move_id", "move_id")][..]),
+    ];
+    fixed.into_iter().map(|(tool, table, path, aliases)| ToolBinding {
+        tool: tool.into(),
+        table: TableSource::Fixed(table.into()),
+        record_paths: vec![path.into()],
+        key_alias: aliases.iter().map(|(key, alias)| ((*key).into(), (*alias).into())).collect(),
+        free_form_names: false,
+    }).chain(std::iter::once(ToolBinding {
+        tool: "odoo_account_master_read".into(),
+        table: TableSource::FromResult("/model".into()),
+        record_paths: vec!["$.records[*]".into()],
+        key_alias: vec![],
+        free_form_names: false,
+    }))
 }
 
 // ── Built-in: DuDuClaw's own SQL connector ─────────────────────────────────
@@ -783,7 +817,7 @@ mod tests {
     #[test]
     fn builtin_odoo_matches_the_shipped_tool_table() {
         let odoo = odoo_source();
-        let tools: Vec<&str> = odoo.bindings.iter().map(|b| b.tool.as_str()).collect();
+        let tools: Vec<&str> = odoo.bindings.iter().take(ODOO_TOOLS.len()).map(|b| b.tool.as_str()).collect();
         assert_eq!(
             tools,
             [
@@ -798,7 +832,7 @@ mod tests {
                 "odoo_payment_status",
             ]
         );
-        for b in &odoo.bindings {
+        for b in odoo.bindings.iter().take(ODOO_TOOLS.len()) {
             assert_eq!(b.record_paths, vec!["$[*]".to_string(), "$".to_string()]);
         }
         // The two dynamic-model tools read `arguments.model`.
@@ -944,8 +978,9 @@ mod tests {
         assert!(odoo.table.is_none());
         assert!(odoo.table_arg.is_none());
         assert!(odoo.key_alias.is_empty());
-        assert_eq!(odoo.tools.len(), 9);
-        assert_eq!(odoo.record_paths, vec!["$[*]".to_string(), "$".to_string()]);
+        assert_eq!(odoo.tools.len(), 15);
+        assert_eq!(odoo.record_paths, ["$[*]", "$", "$.move", "$.lines[*]",
+            "$.attachments[*]", "$.payments[*]", "$.records[*]"]);
 
         // A single-binding built-in renders exactly.
         let db = duduclaw_db_source().simple_form();

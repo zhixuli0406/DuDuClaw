@@ -226,7 +226,7 @@ impl Verb {
 pub fn method_verb(method: &str) -> Verb {
     match method {
         "read" | "search" | "search_read" | "search_count" | "fields_get" | "name_get"
-        | "name_search" | "default_get" | "read_group" => Verb::Read,
+        | "name_search" | "default_get" | "read_group" | "formatted_read_group" => Verb::Read,
         "create" | "copy" => Verb::Create,
         "write" | "update" => Verb::Write,
         "unlink" => Verb::Unlink,

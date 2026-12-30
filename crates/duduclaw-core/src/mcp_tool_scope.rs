@@ -283,6 +283,10 @@ pub fn tool_requires_scope(tool_name: &str) -> Option<Scope> {
         | "odoo_inventory_check"
         | "odoo_invoice_list"
         | "odoo_payment_status"
+        | "odoo_account_move_get"
+        | "odoo_account_bank_statements"
+        | "odoo_account_master_read"
+        | "odoo_account_report"
         | "odoo_partner_search"
         | "odoo_schema_fields"
         | "odoo_schema_overview"
@@ -299,11 +303,18 @@ pub fn tool_requires_scope(tool_name: &str) -> Option<Scope> {
         | "odoo_crm_update_stage"
         | "odoo_sale_create_quotation"
         | "odoo_create"
+        | "odoo_account_move_draft_create"
+        | "odoo_account_move_draft_update"
+        | "odoo_account_payment_create_draft"
+        | "odoo_account_journal_entry_create"
         | "odoo_write" | "odoo_activity_create" | "odoo_note_post"
         | "odoo_message_send" | "odoo_attachment_add" => Some(Scope::OdooWrite),
         // Execute class: workflow buttons + generic execute_kw + report
         // generation. These can fire arbitrary Odoo-side actions.
-        "odoo_sale_confirm" | "odoo_execute" | "odoo_report" => Some(Scope::OdooExecute),
+        "odoo_sale_confirm" | "odoo_execute" | "odoo_report"
+        | "odoo_account_payment_register"
+        | "odoo_account_reconcile"
+        | "odoo_account_move_state" => Some(Scope::OdooExecute),
         // WP-D §13.7: read-only SQL connector. One read scope for all four
         // tools — the connector has no write surface at all, so splitting a
         // `db:write` out would describe something that does not exist. The

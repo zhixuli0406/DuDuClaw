@@ -587,6 +587,17 @@ pub fn provider_for_tool(tool: &str) -> Option<&'static str> {
         "odoo_connect" | "odoo_status" | "odoo_crm_leads" | "odoo_crm_create_lead" | "odoo_crm_update_stage" |
         "odoo_sale_orders" | "odoo_sale_create_quotation" | "odoo_sale_confirm" | "odoo_inventory_products" |
         "odoo_inventory_check" | "odoo_invoice_list" | "odoo_payment_status" | "odoo_search" | "odoo_execute" |
+        "odoo_account_move_get" |
+        "odoo_account_move_draft_create" |
+        "odoo_account_move_draft_update" |
+        "odoo_account_payment_register" |
+        "odoo_account_payment_create_draft" |
+        "odoo_account_bank_statements" |
+        "odoo_account_reconcile" |
+        "odoo_account_journal_entry_create" |
+        "odoo_account_move_state" |
+        "odoo_account_master_read" |
+        "odoo_account_report" |
         "odoo_report" | "odoo_partner_search" | "odoo_schema_overview" | "odoo_schema_fields" |
         "odoo_create" | "odoo_write" | "odoo_activity_create" | "odoo_note_post" |
         "odoo_message_send" | "odoo_attachment_add" => "odoo",

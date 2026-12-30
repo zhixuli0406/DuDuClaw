@@ -921,6 +921,32 @@ used, the reason (no model installed, cloud provider not acknowledged, redaction
 cloud error, …); `knowledge_list_collections` also reports each collection's vector
 coverage. Vectors only ever rank passages inside the collections the call may read.
 
+### Odoo Community accounting
+
+Odoo 18 uses the configured legacy JSON-RPC transport. Odoo 19 can use JSON-2 with a bearer API key and the login that owns it. A JSON-2 call reports its own transport, authorization or method error. Draft edits, payment operations and reconciliation require explicit accounting module grants. Engine mode also checks model and action grants and sensitive-model unblocks. Journal preflight reads the target journal and its company lock dates. Move detail reads journal items and attachment metadata, which have their own read gates.
+
+| Tool | Scope | Main arguments |
+|---|---|---|
+| `odoo_account_move_get` | `odoo:read` | `move_id` |
+| `odoo_account_move_draft_create` | `odoo:write` | `move_type`, `partner_id`, `lines`, optional `journal_id`, `reversed_entry_id`, `idempotency_key` |
+| `odoo_account_move_draft_update` | `odoo:write` | `move_id`, optional invoice dates, reference, narration, currency, journal, payment term and `invoice_line_ids` |
+| `odoo_account_journal_entry_create` | `odoo:write` | `journal_id`, `date`, `lines`, optional `ref` and `narration` |
+| `odoo_account_payment_create_draft` | `odoo:write` | `payment_type`, `partner_type`, `partner_id`, `journal_id`, `date`, `amount`, optional `currency_id` and `memo` |
+| `odoo_account_payment_register` | `odoo:execute` | `move_ids`, `journal_id`, `amount`, `idempotency_key`, optional date and payment difference handling |
+| `odoo_account_move_state` | `odoo:execute` | `model` (`account.move` or `account.payment`), `ids`, `action` (`post`, `unpost`, `cancel`, `confirm`) |
+| `odoo_account_bank_statements` | `odoo:read` | Optional `journal_id`, `date_from`, `date_to`, `is_reconciled` and `limit` |
+| `odoo_account_reconcile` | `odoo:execute` | `mode` (`assign_outstanding`, `reconcile_lines`, `unreconcile`) and the record IDs for that mode |
+| `odoo_account_master_read` | `odoo:read` | `resource` (`accounts`, `taxes`, `analytic_accounts`, `currency_rates`, `journals`) and supported filters |
+| `odoo_account_report` | `odoo:read` | `report_type`, `company_id` (optional when the connector has one company), `date_to`; trial balance and profit and loss also accept `date_from` |
+
+- Invoice line objects require `quantity`, `price_unit` and a `product_id` or `account_id`. They can carry `name`, `discount`, `tax_ids` and `analytic_distribution`. Update commands are `[0,0,values]`, `[1,line_id,values]` and `[2,line_id,0]` and are subject to the corresponding journal-item grants.
+- Journal items require `account_id`, `debit` and `credit`, with one positive side per item and exactly equal totals at a six-decimal scale. Optional fields include `name`, `partner_id`, `currency_id` and `analytic_distribution`. A distribution maps analytic account IDs to positive percentages, with at most 100% per plan.
+- Payment registration with `payment_difference_handling: "reconcile"` requires `writeoff_account_id` and `writeoff_label`. A payment can have a null `move_id`. DuDuClaw persists payment claims on the host and checks Odoo for matching payments before recording another. Inspect Odoo after an uncertain response before opening a different payment attempt.
+- Reconciliation assignment takes `move_id` and `outstanding_line_id`. Reconciling open items takes `move_line_ids`. Removing reconciliation takes either `move_line_ids`, or `move_id` and `partial_reconcile_id`. Resetting or cancelling a reconciled record requires removing its reconciliation first.
+- Posting, resetting, cancelling, confirming, registering payment and reconciliation use the employee high-risk policy. Required approvals bind exact arguments and the live Odoo snapshot. The host rechecks the snapshot before sending the action. The four accounting read tools can also be granted to person keys. Payment and reconciliation stay in the employee tool set.
+- `aged_receivable` and `aged_payable` use the cutoff date and partial reconciliations through that date. `trial_balance` and `balance_sheet` report `balanced` and `imbalance`. `profit_and_loss` reports revenue, expenses and net income. Reports use posted company-currency amounts, stop at 20,000 source rows and return a truncation indicator if that ceiling is exceeded.
+- `odoo_invoice_list` accepts optional `move_types` to include refunds or journal entries. Its default still lists customer invoices and vendor bills. Use `odoo_attachment_add` for a validated local PDF. Move details return attachment metadata only.
+
 ### `odoo_schema_overview` — saved Odoo structure
 
 The employee model/action and sensitive-model restrictions below describe Engine mode. Follow uses the selected personal Odoo account while retaining feature switches and common refusals.
@@ -936,7 +962,7 @@ Odoo personal identities use the gateway's verified URL, database and SHA-256 se
 
 Person-key Odoo listing and dispatch both load the local Odoo access policy. Invalid policy hides and refuses these tools. Personal writes require `follow_odoo_account` with a valid administrator acknowledgement; gateway-hosted person tools retain scope-only listing.
 
-Generic mutations of `ir.model`, any `ir.model.*` model, `ir.rule`, and any `mail.*` model are refused in every mode. Engine mode preserves v1.85 approval behavior for `odoo_execute` and button actions, including `odoo_sale_confirm`: employee approval lists, action rules and effect classes still apply, with no additional forced approval. Follow-Odoo-account mode requires human approval for every non-read `odoo_execute` call and every `action_*`, `button_*` or `toggle_*` action, including `odoo_sale_confirm`. Follower messages (`odoo_message_send`) always require approval in every mode. These forced approvals cannot be waived by an `allow` rule; they bind the exact tool and arguments and are single-use.
+Generic mutations of `ir.model`, any `ir.model.*` model, `ir.rule`, and any `mail.*` model are refused in every mode. Engine mode applies employee approval lists, action rules and effect classes. High-risk Odoo operations also apply the configured employee policy, including when invoked through `odoo_execute`. Follow-Odoo-account mode requires human approval for every non-read `odoo_execute` call and every `action_*`, `button_*` or `toggle_*` action, including `odoo_sale_confirm`. Follower messages (`odoo_message_send`) always require approval in every mode. These forced approvals cannot be waived by an `allow` rule; they bind the exact tool and arguments and are single-use.
 
 Follow-mode and person-key audits retain result metadata only: model, method, record/ID counts and byte length; no result hashes. This also applies in every mode to `ir.config_parameter`, `res.users.apikeys` and its dot descendants, `ir.mail_server`, `fetchmail.server`, `payment.provider`, `res.users`, `ir.attachment`, and models with an exact dot- or underscore-delimited segment of `token`, `tokens`, `secret`, `secrets`, `key`, `keys`, `password`, `passwords`, `credential`, `credentials`, `apikey` or `apikeys`. Result bodies and upstream error text are omitted from these audit rows.
 
@@ -1132,7 +1158,7 @@ Personal member keys expose only the following tools, intersected with the key's
 | --- | --- |
 | `tasks:read` | `my_tasks_list {status?, limit?}`: authorized tasks, default limit 50, range 1–200; `truncated` reports bounded or omitted results. |
 | `agents:status` | `my_agents_status {}`: visible employee IDs, names, status and `can_call`. |
-| `odoo:read` | `odoo_search`, `odoo_crm_leads`, `odoo_sale_orders`, `odoo_inventory_products`, `odoo_inventory_check`, `odoo_invoice_list`, `odoo_payment_status`, `odoo_partner_search`, `odoo_schema_overview`, `odoo_schema_fields`, `odoo_status`. |
+| `odoo:read` | `odoo_search`, `odoo_crm_leads`, `odoo_sale_orders`, `odoo_inventory_products`, `odoo_inventory_check`, `odoo_invoice_list`, `odoo_payment_status`, `odoo_partner_search`, `odoo_schema_overview`, `odoo_schema_fields`, `odoo_status`, `odoo_account_move_get`, `odoo_account_bank_statements`, `odoo_account_master_read`, `odoo_account_report`. |
 | `odoo:write` | `odoo_create`, `odoo_write`, `odoo_activity_create`, `odoo_note_post`. Requires acknowledged `follow_odoo_account`. |
 
 These calls use the holder's current authority. Odoo uses only their own connected account, never an employee or company credential. `odoo_execute`, `odoo_report`, `odoo_connect`, `odoo_message_send`, `odoo_attachment_add` and dedicated CRM/sales mutations are outside the person-key subset. The two `my_*` tools are person-only and are not employee tools.
@@ -1164,7 +1190,7 @@ Default `always_refuse`: `unlink:*`, `create:ir.*`, `write:ir.*`, `execute:ir.*`
 | F4 | Mutations of `mail` and every `mail.*` descendant; generic calls to `message_post`, `message_notify`, `message_subscribe`, `send_mail`, or `action_send_mail`. Use the dedicated note/message tools. |
 | F5 | Methods starting with `_`, plus `init` and `uninstall_hook`. |
 
-Engine mode preserves v1.85 approval behavior for `odoo_execute` and button actions, including `odoo_sale_confirm`: employee approval lists, action rules and effect classes still apply, with no additional forced approval. Follow-Odoo-account mode requires human approval for every non-read `odoo_execute` call and every `action_*`, `button_*` or `toggle_*` action, including `odoo_sale_confirm`. Follower messages (`odoo_message_send`) always require approval in every mode. These forced approvals cannot be waived by an `allow` rule; they bind the exact tool and arguments and are single-use. Other writes retain their normal approval and outgoing-data gates. Admins manage policy through audited `odoo.access_get/set`; widening Follow/company-account/refusal-list settings requires `acknowledge_risk`.
+Engine mode applies employee approval lists, action rules and effect classes. High-risk Odoo operations also apply the configured employee policy, including when invoked through `odoo_execute`. Follow-Odoo-account mode requires human approval for every non-read `odoo_execute` call and every `action_*`, `button_*` or `toggle_*` action, including `odoo_sale_confirm`. Follower messages (`odoo_message_send`) always require approval in every mode. These forced approvals cannot be waived by an `allow` rule; they bind the exact tool and arguments and are single-use. Other writes retain their normal approval and outgoing-data gates. Admins manage policy through audited `odoo.access_get/set`; widening Follow/company-account/refusal-list settings requires `acknowledge_risk`.
 
 Per-employee changes use the admin browser RPC `odoo.agent_access_set {agent_id, permission_override?, act_as_requester?, acknowledge_risk?}`: only `inherit`, `engine`, and `read_only` are accepted; enabling requester identity or loosening an override requires `acknowledge_risk=true`. It edits only those two fields, rechecks the live admin session, and audits before writing; an audit failure blocks the change. `odoo.agent_config_get` returns both fields. Raw/profile writers still refuse widening. The controls are in **employee editor → Integrations → Odoo**.
 

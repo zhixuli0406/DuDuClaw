@@ -218,6 +218,7 @@ mod memory_tools;
 mod messaging;
 mod notion_github;
 mod odoo;
+mod odoo_accounting;
 mod odoo_access;
 pub(crate) use odoo_access::{high_risk_action as odoo_high_risk_action, odoo_bound_preconnect};
 mod odoo_actor;

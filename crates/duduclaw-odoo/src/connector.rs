@@ -567,7 +567,7 @@ impl OdooConnector {
             "public": false,
         });
         let result = self.raw_execute_kw("ir.attachment", "create", vec![values], json!({})).await?;
-        result.as_i64().filter(|id| *id > 0)
+        result.as_i64().or_else(|| result.as_array().filter(|rows| rows.len() == 1)?.first()?.as_i64()).filter(|id| *id > 0)
             .ok_or_else(|| "Odoo returned an invalid attachment ID; check the record before retrying".into())
     }
 
@@ -629,7 +629,7 @@ impl OdooConnector {
         Ok(cache.get(model).expect("metadata inserted").clone())
     }
 
-    async fn compatible_fields(&self, model: &str, requested: &[String]) -> Result<Vec<String>, String> {
+    pub(crate) async fn compatible_fields(&self, model: &str, requested: &[String]) -> Result<Vec<String>, String> {
         let available = self.available_fields(model).await?;
         let mut selected = Vec::new();
         for field in requested {
@@ -713,6 +713,11 @@ impl OdooConnector {
             let credential_hash = format!("{:x}", Sha256::digest(self.credential.as_bytes()));
             json!([self.url, self.db, self.uid, self.company_ids, credential_hash, self.access_unblocks, self.access_connection_options]).to_string()
         }
+    }
+
+    /// Scope accounting retries to the destination, including across key rotation.
+    pub fn accounting_destination(&self) -> String {
+        rpc::json2::server_fingerprint(self.url.trim_end_matches('/'), &self.db, false)
     }
 
     /// Convenience: search_read with domain, fields, limit.
@@ -1016,6 +1021,88 @@ pub(crate) fn mocked_connector(responses: Vec<Result<Value, String>>) -> OdooCon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accounting_write_transport_uses_only_the_selected_protocol() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stopped = std::sync::Arc::new(AtomicBool::new(false));
+        let control = stopped.clone();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            while !control.load(Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(e) => panic!("mock accept failed: {e}"),
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let path = first.split_whitespace().nth(1).unwrap().to_owned();
+                let mut size = 0;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; size];
+                reader.read_exact(&mut bytes).unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let (status, response) = match (path.as_str(), requests.len()) {
+                    ("/json/2/account.move/create", 0) => ("404 Not Found", "{}"),
+                    ("/json/2/account.move/action_post", 1) => ("422 Unprocessable Content", "{}"),
+                    ("/json/2/account.move/create", 2) => ("200 OK", "[42]"),
+                    ("/json/2/account.move/write", 3) => ("200 OK", "true"),
+                    ("/jsonrpc", 4) => ("200 OK", r#"{"jsonrpc":"2.0","result":[43]}"#),
+                    _ => ("500 Unexpected", "{}"),
+                };
+                requests.push((path, body));
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()).unwrap();
+            }
+            requests
+        });
+        let mut conn = mocked_connector(vec![]);
+        conn.mock_rpc = None;
+        conn.json2 = true;
+        conn.url = format!("http://{address}");
+        conn.http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let values = json!({"move_type":"entry","state":"draft"});
+        let create_error = conn.create("account.move", values.clone()).await;
+        let action_error = conn.execute_kw("account.move", "action_post", vec![json!([42])], json!({})).await;
+        let created = conn.create("account.move", values.clone()).await;
+        let updated = conn.write("account.move", &[42], json!({"ref":"fixture"})).await;
+        conn.json2 = false;
+        let legacy = conn.create("account.move", values.clone()).await;
+        stopped.store(true, Ordering::Release);
+        let requests = server.join().unwrap();
+        assert!(create_error.unwrap_err().contains("404"));
+        assert!(action_error.unwrap_err().contains("422"));
+        assert_eq!(created.unwrap(), 42);
+        assert!(updated.unwrap());
+        assert_eq!(legacy.unwrap(), 43);
+        assert_eq!(requests[..4], [
+            ("/json/2/account.move/create".to_owned(), json!({"vals_list":[values]})),
+            ("/json/2/account.move/action_post".to_owned(), json!({"ids":[42]})),
+            ("/json/2/account.move/create".to_owned(), json!({"vals_list":[values]})),
+            ("/json/2/account.move/write".to_owned(), json!({"ids":[42],"vals":{"ref":"fixture"}})),
+        ]);
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[4].0, "/jsonrpc");
+        assert_eq!(requests[4].1["params"]["args"][3], "account.move");
+        assert_eq!(requests[4].1["params"]["args"][4], "create");
+    }
 
     #[tokio::test]
     async fn attachment_create_has_closed_private_values_and_encodes_bytes() {

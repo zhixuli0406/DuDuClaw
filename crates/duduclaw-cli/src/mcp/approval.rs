@@ -229,39 +229,68 @@ pub(super) async fn approve_bound_high_risk_call(
     Box::pin(gate_tool_approval_dispatch_workflow(home, agent, tool, payload, None)).await
 }
 
+pub(super) struct VerifiedOdooExecution {
+    pub digest: String,
+    approved: bool,
+    amount: Option<f64>,
+}
+
+pub(super) fn recheck_odoo_execution_policy(
+    home: &Path, agent: &str, tool: &str, args: &Value,
+    identity: Option<&super::odoo_identity_client::OdooIdentity>, connector: &duduclaw_odoo::OdooConnector,
+    review: &VerifiedOdooExecution,
+) -> Result<(), String> {
+    if odoo_execution_requires_approval(home, agent, tool, args, identity, connector, review.amount)?
+        && !review.approved
+    {
+        return Err("Odoo approval policy changed. Request approval again".into());
+    }
+    connector.verify_io()
+}
+
+fn odoo_execution_requires_approval(
+    home: &Path, agent: &str, tool: &str, args: &Value,
+    identity: Option<&super::odoo_identity_client::OdooIdentity>, connector: &duduclaw_odoo::OdooConnector,
+    cap_amount: Option<f64>,
+) -> Result<bool, String> {
+    use duduclaw_core::ActionVerdict;
+    use duduclaw_odoo::module_policy::HighRiskActionPolicy;
+    let policy = super::odoo_access::ToolPolicy::load(home, agent)?;
+    policy.check_connected_call(tool, args, identity, connector)?;
+    let rules = duduclaw_core::agent_toml::load_action_rules(&caller_agent_dir(home, agent));
+    let verdict = crate::mcp_dispatch::action_rule_verdict_for_call(&rules, tool, args);
+    if rules.malformed || verdict == Some(ActionVerdict::Block) {
+        return Err("The current action rules deny this Odoo operation".into());
+    }
+    let kind = super::odoo_access::high_risk_action(tool, args).ok_or("Unknown Odoo operation")?;
+    let risk = policy.agent.high_risk_actions.decision(kind, cap_amount);
+    if risk == HighRiskActionPolicy::Deny {
+        return Err("The current Odoo policy denies this operation".into());
+    }
+    Ok(risk == HighRiskActionPolicy::RequireApproval || verdict == Some(ActionVerdict::Ask)
+        || super::odoo_access::follows(identity))
+}
+
 pub(super) async fn require_high_risk_execution(
     home: &Path, agent: &str, tool: &str, args: &Value,
     identity: Option<&super::odoo_identity_client::OdooIdentity>, connector: &duduclaw_odoo::OdooConnector,
-) -> Result<(), String> {
-    use duduclaw_core::ActionVerdict;
-    use duduclaw_odoo::module_policy::HighRiskActionPolicy;
+) -> Result<Option<VerifiedOdooExecution>, String> {
     let payload = serde_json::json!({"arguments":args});
     let grant = duduclaw_gateway::approval::action_grant::ActionGrant::build(agent, tool, &payload);
     let review = ODOO_REVIEW.try_with(|cell| cell.borrow_mut().take()).ok().flatten()
         .filter(|review| review.grant == grant);
     let approved = ODOO_APPROVAL.try_with(|cell| cell.borrow_mut().take() == Some(grant)).unwrap_or(false);
     let cap_amount = review.as_ref().and_then(|review| review.amount);
-    let verify_policy = || -> Result<bool, String> {
-        let policy = super::odoo_access::ToolPolicy::load(home, agent)?;
-        policy.check_connected_call(tool, args, identity, connector)?;
-        let rules = duduclaw_core::agent_toml::load_action_rules(&caller_agent_dir(home, agent));
-        let verdict = crate::mcp_dispatch::action_rule_verdict_for_call(&rules, tool, args);
-        if rules.malformed || verdict == Some(ActionVerdict::Block) {
-            return Err("The current action rules deny this Odoo operation".into());
-        }
-        let kind = super::odoo_access::high_risk_action(tool, args).ok_or("Unknown Odoo operation")?;
-        let risk = policy.agent.high_risk_actions.decision(kind, cap_amount);
-        if risk == HighRiskActionPolicy::Deny {
-            return Err("The current Odoo policy denies this operation".into());
-        }
-        Ok(risk == HighRiskActionPolicy::RequireApproval || verdict == Some(ActionVerdict::Ask)
-            || super::odoo_access::follows(identity))
-    };
+    let verify_policy = || odoo_execution_requires_approval(home, agent, tool, args, identity, connector, cap_amount);
     if verify_policy()? && (!approved || review.is_none()) {
         return Err("This Odoo operation requires a fresh reviewed approval".into());
     }
     super::odoo::high_risk_ids(tool, args)?;
-    if let Some(review) = &review {
+    let dedicated = super::odoo_accounting::risk(tool, args).is_some();
+    if dedicated && review.is_none() {
+        return Err("A verified accounting snapshot is required before execution".into());
+    }
+    if !dedicated && let Some(review) = &review {
         let policy = super::odoo_access::ToolPolicy::load(home, agent)?;
         let snapshot = super::odoo::high_risk_snapshot(&policy, connector, identity, tool, args).await?;
         if review.digest != snapshot.digest {
@@ -271,7 +300,8 @@ pub(super) async fn require_high_risk_execution(
     if verify_policy()? && (!approved || review.is_none()) {
         return Err("Odoo approval policy changed. Request approval again".into());
     }
-    connector.verify_io()
+    connector.verify_io()?;
+    Ok(review.map(|review| VerifiedOdooExecution { digest:review.digest, approved, amount:review.amount }))
 }
 
 /// Static ActionGuard classification of one call: `(always, maybe)`.

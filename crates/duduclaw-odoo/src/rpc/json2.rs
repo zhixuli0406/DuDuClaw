@@ -1,4 +1,4 @@
-//! Odoo 19 JSON-2 read transport. Callers still own account and model policy.
+//! Odoo 19 JSON-2 transport. Callers still own account and model policy.
 
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::{Value, json};
@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use super::{PERSONAL_ACCESS_ERROR_PREFIX, PERSONAL_ACCESS_ERRORS, RpcFailure, read_json};
 
 pub const PROTOCOL: &str = "json2";
-pub const READ_ONLY: &str = "Odoo JSON-2 currently supports read-only queries and metadata";
+pub const READ_ONLY: &str = "Odoo JSON-2 does not support this method for the selected tool";
 pub const AUTH_DENIED: &str = "Odoo JSON-2 authentication denied (HTTP 401)";
 pub const ACL_DENIED: &str = "Odoo JSON-2 access denied (HTTP 403)";
 pub const LOGIN_MISMATCH: &str = "Odoo JSON-2 key does not belong to the configured login";
@@ -104,7 +104,7 @@ pub fn supports_method(method: &str) -> bool {
 }
 
 fn parameters(signature: &Signature, args: Vec<Value>, kwargs: Value) -> Result<Value, String> {
-    let invalid = "Invalid arguments for Odoo JSON-2 read method";
+    let invalid = "Invalid arguments for Odoo JSON-2 method";
     let mut body = match kwargs {
         Value::Object(body) => body,
         _ => return Err(invalid.into()),
@@ -130,6 +130,36 @@ fn parameters(signature: &Signature, args: Vec<Value>, kwargs: Value) -> Result<
         return Err(invalid.into());
     }
     Ok(Value::Object(body))
+}
+
+fn accounting_signature(model: &str, method: &str) -> Option<Signature> {
+    let (positional, optional, accepts): (&[_], &[_], fn(&Value) -> bool) = match (model, method) {
+        ("account.move" | "account.payment" | "account.payment.register" | "ir.attachment", "create") =>
+            (&["vals_list"], &[], |v| v.as_i64().is_some_and(|id| id > 0) || ids(v)),
+        ("account.move", "write") => (&["ids", "vals"], &[], Value::is_boolean),
+        ("account.move" | "account.payment", "action_post" | "action_confirm" | "action_validate")
+        | ("account.move", "button_draft" | "button_cancel")
+        | ("account.payment", "action_draft" | "action_cancel")
+        | ("account.payment.register", "action_create_payments")
+        | ("account.move.line", "reconcile" | "remove_move_reconcile") =>
+            (&["ids"], &[], action_result),
+        ("account.move", "js_assign_outstanding_line") => (&["ids", "line_id"], &[], action_result),
+        ("account.move", "js_remove_outstanding_partial") => (&["ids", "partial_id"], &[], action_result),
+        ("account.move.line", "read_group") =>
+            (&["domain", "fields", "groupby"], &["offset", "limit", "orderby", "lazy"], Value::is_array),
+        ("account.move.line", "formatted_read_group") =>
+            (&["domain", "groupby", "aggregates"], &["having", "offset", "limit", "order"], Value::is_array),
+        _ => return None,
+    };
+    Some(Signature { positional, optional, accepts })
+}
+
+fn action_result(value: &Value) -> bool {
+    value.is_null() || value.is_boolean() || value.is_object() || value.is_array()
+}
+
+pub fn supports_accounting_method(model: &str, method: &str) -> bool {
+    accounting_signature(model, method).is_some()
 }
 
 fn failure(message: impl Into<String>) -> RpcFailure {
@@ -272,8 +302,18 @@ pub(crate) async fn execute(
     args: Vec<Value>,
     kwargs: Value,
 ) -> Result<Value, String> {
-    let signature = signature(method).ok_or(READ_ONLY)?;
-    let body = parameters(&signature, args, kwargs)?;
+    let signature = signature(method).or_else(|| accounting_signature(model, method)).ok_or(READ_ONLY)?;
+    let mut body = parameters(&signature, args, kwargs)?;
+    if method == "create" && body["vals_list"].is_object() {
+        body["vals_list"] = json!([body["vals_list"].take()]);
+    }
+    if method == "create" && !body["vals_list"].as_array()
+        .is_some_and(|rows| !rows.is_empty() && rows.iter().all(Value::is_object)) {
+        return Err("Expected Odoo JSON-2 create values".into());
+    }
+    if method == "write" && !body["vals"].is_object() {
+        return Err("Expected Odoo JSON-2 write values".into());
+    }
     let result = post(http, url, db, key, model, method, body)
         .await
         .map_err(|err| err.message)?;

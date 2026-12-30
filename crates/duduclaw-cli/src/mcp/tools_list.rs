@@ -1097,6 +1097,8 @@ async fn visible_tools_with_owner_ask(
         .filter(|t| allow_responsibilities || !super::RESPONSIBILITY_TOOLS.contains(&t.name))
         .filter(|t| t.name != "odoo_attachment_add"
             || super::odoo_attachment::verified_employee(home_dir, effective_agent))
+        // Shared ERP policy enumerates the financial tools' concrete operations,
+        // including resource and workflow variants that depend on arguments.
         .filter(|t| !t.name.starts_with("odoo_")
             || odoo_policy.as_ref().is_some_and(|policy| policy.listed_for_context(t.name)))
         // O7: PORTICO scoped tools without an active grant.
