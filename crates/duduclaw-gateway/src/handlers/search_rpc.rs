@@ -98,6 +98,7 @@ impl MethodHandler {
                     .collect()
             });
         let wants = |s: &str| wanted.as_ref().is_none_or(|w| w.iter().any(|x| x == s));
+        let wiki_only = matches!(wanted.as_deref(), Some([source]) if source == "wiki");
 
         let mut hits: Vec<crate::search_index::SearchHit> = Vec::new();
 
@@ -195,7 +196,7 @@ impl MethodHandler {
             }
         }
 
-        let mut wiki_relevance = serde_json::Map::new();
+        let mut wiki_relevance = Vec::new();
         if wants("wiki") {
             let settings = duduclaw_knowledge::limits::KnowledgeConfig::from_home(&self.home_dir).search;
             let wiki_query = duduclaw_core::truncate_chars(query, duduclaw_knowledge::relevance::MAX_QUERY_CHARS);
@@ -204,13 +205,14 @@ impl MethodHandler {
             } else {
                 per_source_limit.max(settings.candidate_limit())
             };
-            let mut rank_wiki_hits = |scope: &str, found| {
-                let (ordered, relevance) = rank_wiki(&wiki_query, found, settings);
-                let mut metadata = json!(relevance);
-                if relevance.abstained {
-                    metadata["guidance"] = json!(duduclaw_knowledge::relevance::NO_RELEVANT_GUIDANCE);
+            let mut rank_wiki_hits = |source: &'static str, scope: &'static str, found: Vec<_>| {
+                // Record evidence only after projection and access filtering.
+                // An empty candidate set says nothing about the scope.
+                if found.is_empty() {
+                    return found;
                 }
-                wiki_relevance.insert(scope.to_string(), metadata);
+                let (ordered, relevance) = rank_wiki(&wiki_query, found, settings);
+                wiki_relevance.push((source, scope, relevance));
                 ordered
             };
             if let Some(a) = agent_id.filter(|_| !avatar_scope) {
@@ -222,7 +224,7 @@ impl MethodHandler {
                     Some(Vec::new())
                 };
                 if let Some(wh) = found {
-                    let wh = rank_wiki_hits("personal", wh);
+                    let wh = rank_wiki_hits(crate::search_index::SOURCE_WIKI, "personal", wh);
                     hits.extend(crate::search_index::wiki_hits(
                         crate::search_index::SOURCE_WIKI, Some(a), &wh, per_source_limit,
                     ));
@@ -240,7 +242,7 @@ impl MethodHandler {
                     .filter(|hit| shared_reader.as_ref().is_some_and(|r| r.page_visible(&hit.path)))
                     .take(candidates)
                     .collect();
-                let wh = rank_wiki_hits("shared", wh);
+                let wh = rank_wiki_hits(crate::search_index::SOURCE_SHARED_WIKI, "shared", wh);
                 hits.extend(crate::search_index::wiki_hits(
                     crate::search_index::SOURCE_SHARED_WIKI, None, &wh, per_source_limit,
                 ));
@@ -273,6 +275,27 @@ impl MethodHandler {
             return WsFrame::error_response("", "permission denied");
         }
         let (hits, truncated) = crate::search_index::merge_and_cap(hits);
+        // Cross-source metadata may describe only scopes visible in the final
+        // hits. A dedicated Wiki search can also explain why readable
+        // candidates were rejected by the relevance gate.
+        let wiki_relevance: serde_json::Map<String, Value> = wiki_relevance
+            .into_iter()
+            .filter_map(|(source, scope, relevance)| {
+                let visible = if relevance.abstained {
+                    wiki_only
+                } else {
+                    hits.iter().any(|hit| hit.source == source)
+                };
+                if !visible {
+                    return None;
+                }
+                let mut metadata = json!(relevance);
+                if relevance.abstained {
+                    metadata["guidance"] = json!(duduclaw_knowledge::relevance::NO_RELEVANT_GUIDANCE);
+                }
+                Some((scope.to_string(), metadata))
+            })
+            .collect();
         let rows: Vec<Value> = hits
             .iter()
             .map(|h| serde_json::to_value(h).unwrap_or_else(|_| json!({})))

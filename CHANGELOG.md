@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- Cross-source search preserves the same empty result shape for missing and inaccessible Wiki matches.
+
 - Knowledge search rejects flat clusters of weak matches and measures proximity from complete word boundaries.
 
 - 即時對話期間，沒有可執行工作的排程派工會等待下一次檢查。需要人員回覆的排程會在收到回答或送達逾時通知後才排入續跑。
