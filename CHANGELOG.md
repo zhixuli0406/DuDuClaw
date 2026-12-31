@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- RM-258 allows quoted Bash literals such as JSON arrays and objects in the employee file guard while retaining checks on protected paths and active shell expansion.
+- RM-258 allows quoted Bash literals such as JSON arrays and objects in the employee file guard while retaining checks on protected paths and active shell expansion. The guard checks backtick substitutions, nested shell options, assignment suffixes, and symlink targets, and accepts ordinary timestamps and URLs as data on Windows.
 
 - 即時對話期間，沒有可執行工作的排程派工會等待下一次檢查。需要人員回覆的排程會在收到回答或送達逾時通知後才排入續跑。
 - Migration can recognize v1.90 cron databases and import schedule definitions. Pending runs and execution state stay with the source installation.

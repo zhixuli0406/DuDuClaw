@@ -877,15 +877,17 @@ pub fn check_bash_protected_write(command: &str, home: &Path, caller: &HookCalle
     check_bash_protected_write_in(command, home, caller, None)
 }
 
-/// Find literal nested shell text in a command already split into words.
-pub(crate) fn private_read_shell_payload(words: &[String]) -> Option<String> {
-    let parsed = bash_cmd::command_and_args(words)?;
-    let name = parsed.cmd.split_once('.').map_or(parsed.cmd.as_str(), |(stem, _)| stem);
-    let shell = match name {
-        "ash" | "fish" | "ksh" => "sh",
-        _ => name,
+/// Find literal nested shell text, or report a launcher we cannot inspect.
+pub(crate) fn private_read_shell_payload(words: &[String]) -> Result<Option<String>, ()> {
+    let Some(parsed) = bash_cmd::command_and_args(words) else {
+        return Ok(None);
     };
-    operator_cmd::shell_payload(shell, parsed.args)
+    if parsed.strict {
+        // Launcher options such as env -S use a different splitting grammar.
+        return Err(());
+    }
+    let name = parsed.cmd.split_once('.').map_or(parsed.cmd.as_str(), |(stem, _)| stem);
+    Ok(operator_cmd::shell_payload(name, parsed.args))
 }
 
 /// [`check_bash_protected_write`] with the shell's `cwd` from the hook

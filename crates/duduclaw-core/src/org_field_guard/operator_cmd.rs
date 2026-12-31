@@ -107,7 +107,8 @@ pub(super) fn shell_payload(cmd: &str, args: &[String]) -> Option<String> {
     if cmd == "eval" {
         return (!args.is_empty()).then(|| args.join(" "));
     }
-    if !matches!(cmd, "bash" | "sh" | "zsh" | "dash") {
+    let posix_shell = matches!(cmd, "ash" | "bash" | "dash" | "ksh" | "sh" | "zsh");
+    if !posix_shell && cmd != "fish" {
         return None;
     }
     let mut args = args.iter();
@@ -118,14 +119,23 @@ pub(super) fn shell_payload(cmd: &str, args: &[String]) -> Option<String> {
         if arg == "--" {
             return if command_mode { args.next().cloned() } else { None };
         }
-        if arg == "-" || !arg.starts_with('-') {
+        if cmd == "fish" {
+            if arg == "--command" {
+                return args.next().cloned();
+            }
+            if let Some(payload) = arg.strip_prefix("--command=") {
+                return Some(payload.to_owned());
+            }
+        }
+        let plus_option = posix_shell && arg.starts_with('+') && arg.len() > 1;
+        if !plus_option && (arg == "-" || !arg.starts_with('-')) {
             return command_mode.then(|| arg.clone());
         }
         let short_flags = (!arg.starts_with("--")).then(|| &arg[1..]);
-        if short_flags.is_some_and(|flags| flags.contains('c')) {
+        if !plus_option && short_flags.is_some_and(|flags| flags.contains('c')) {
             command_mode = true;
         }
-        // -o/-O consume the next word even inside a short-flag cluster.
+        // The short flags -o/-O and +o/+O consume an option name.
         if short_flags.is_some_and(|flags| flags.contains(['o', 'O']))
             || matches!(arg.as_str(), "--rcfile" | "--init-file")
         {
