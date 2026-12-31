@@ -209,6 +209,12 @@ pub(super) fn command_and_args(words: &[String]) -> Option<Parsed<'_>> {
                 return Some(p);
             }
             i = skip_prefix_options(&name, words, i + 1, &mut p);
+            if name == "env" {
+                // env accepts names that the shell's assignment syntax rejects.
+                while words.get(i).and_then(|word| word.split_once('=')).is_some_and(|(key, _)| !key.is_empty()) {
+                    i += 1;
+                }
+            }
             continue;
         }
         p.cmd = name;

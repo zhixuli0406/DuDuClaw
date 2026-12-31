@@ -22,6 +22,7 @@ struct WordText {
     // Keep the pre-unescape spelling for Windows-style path checks.
     spelling: String,
     last_expansion: Option<usize>,
+    has_ansi_c: bool,
 }
 
 impl WordText {
@@ -129,6 +130,7 @@ fn lex(command: &str) -> Result<Vec<Segment>, ()> {
                 chars.next();
                 let word = word.get_or_insert_with(LexedWord::default);
                 word.whole.mark_expansion();
+                word.whole.has_ansi_c = true;
                 quote = QuoteState::AnsiC;
             }
             (QuoteState::Unquoted, '\'' | '"') => {
@@ -243,7 +245,7 @@ impl ReadPaths<'_> {
                 .into_iter()
                 .map(|word| word.whole.text)
                 .collect();
-            if let Some(payload) = crate::org_field_guard::private_read_shell_payload(&argv)
+            for payload in crate::org_field_guard::private_read_shell_payloads(&argv)
                 .map_err(|()| (self.unresolved)(self.home))?
             {
                 self.inspect(&payload, depth + 1)?;
@@ -263,15 +265,26 @@ impl ReadPaths<'_> {
             .is_some_and(|offset| offset >= text_start);
         let text = &word.text[text_start..];
         let spelling = &word.spelling[spelling_start..];
-        self.inspect_text(text, active)?;
-        if spelling != text {
-            self.inspect_text(spelling, active)?;
+        // ANSI-C checks need the spelling before shell escapes were removed.
+        let (first, second) = if word.has_ansi_c {
+            (spelling, text)
+        } else {
+            (text, spelling)
+        };
+        self.inspect_text(first, active, word.has_ansi_c)?;
+        if first != second {
+            self.inspect_text(second, active, word.has_ansi_c)?;
         }
         Ok(())
     }
 
-    fn inspect_text(&self, text: &str, active: bool) -> Result<(), GuardDecision> {
-        self.inspect_path(text, active)?;
+    fn inspect_text(
+        &self,
+        text: &str,
+        active: bool,
+        has_ansi_c: bool,
+    ) -> Result<(), GuardDecision> {
+        self.inspect_path(text, active, has_ansi_c)?;
         // Keep quoted spaces for the complete path above. Also inspect path
         // fragments in embedded scripts, without splitting quoted equals signs.
         for fragment in text.split(|c: char| {
@@ -283,7 +296,7 @@ impl ReadPaths<'_> {
                     || fragment.contains("$DUDUCLAW_HOME")
                     || fragment.eq_ignore_ascii_case("redaction"))
             {
-                self.inspect_path(fragment, active)?;
+                self.inspect_path(fragment, active, has_ansi_c)?;
             }
         }
         Ok(())
@@ -301,7 +314,12 @@ impl ReadPaths<'_> {
             .any(|root| strip_prefix_ci(path, root).is_some())
     }
 
-    fn inspect_path(&self, text: &str, active: bool) -> Result<(), GuardDecision> {
+    fn inspect_path(
+        &self,
+        text: &str,
+        active: bool,
+        has_ansi_c: bool,
+    ) -> Result<(), GuardDecision> {
         let starts_backtick = text.starts_with('`');
         let text = text.trim_start_matches('`');
         let genuine_root = text.starts_with('/') || windows_absolute_spelling(text);
@@ -319,13 +337,15 @@ impl ReadPaths<'_> {
         } else {
             &norm_text
         });
-        if active
-            && (starts_backtick || !genuine_root)
-            && let Some(cwd) = self.cwd
-            && (self.in_home(cwd) || self.real_cwd.is_some_and(|real| self.in_home(real)))
+        let cwd_in_home = self.cwd.is_some_and(|cwd| self.in_home(cwd))
+            || self.real_cwd.is_some_and(|real| self.in_home(real));
+        if (has_ansi_c && (cwd_in_home || text.contains('\\')))
+            || (active && cwd_in_home && (starts_backtick || !genuine_root))
         {
             return Err(GuardDecision::BlockedCredentialRead {
-                attempted_path: cwd.join(literal),
+                attempted_path: self
+                    .cwd
+                    .map_or_else(|| literal.to_path_buf(), |cwd| cwd.join(literal)),
             });
         }
         if text.is_empty() {
@@ -341,6 +361,7 @@ impl ReadPaths<'_> {
         .into_iter()
         .find_map(|prefix| {
             norm_text
+                .trim_start_matches('/')
                 .strip_prefix(prefix)
                 .filter(|tail| tail.is_empty() || tail.starts_with('/'))
         });
@@ -480,6 +501,48 @@ mod tests {
     }
 
     #[test]
+    fn ansi_c_blocks_root_prefixed_words_and_opaque_escapes() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        for command in [
+            r"cat $'/tmp/\x61.txt'",
+            r"cat $'C:/tmp/\x61.txt'",
+            r"cat $'C:\tmp\x61.txt'",
+        ] {
+            assert_blocked(command, home.path(), Some(home.path()));
+            assert_blocked(command, home.path(), Some(outside.path()));
+            assert_blocked(command, home.path(), None);
+        }
+        assert_blocked("cat $'/tmp/plain.txt'", home.path(), Some(home.path()));
+        for command in [r#"echo '{"items":[1,2]}'"#, r#"echo "{\"items\":[1,2]}""#] {
+            assert!(
+                check_bash_private_read_in(command, home.path(), Some(home.path())).is_allowed()
+            );
+        }
+    }
+
+    #[test]
+    fn slash_prefixed_home_aliases_are_checked_from_outside_home() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        for command in [
+            "cat /$DUDUCLAW_HOME/redaction/vault.db",
+            "cat //${DUDUCLAW_HOME}/redaction/vault.db",
+            "cat /$HOME/.duduclaw/redaction/vault.db",
+        ] {
+            assert_blocked(command, home.path(), Some(outside.path()));
+        }
+        assert!(
+            check_bash_private_read_in(
+                "cat '/$DUDUCLAW_HOME_backup/a'",
+                home.path(),
+                Some(outside.path())
+            )
+            .is_allowed()
+        );
+    }
+
+    #[test]
     fn backticks_mark_inner_words_and_fail_closed_when_unpaired() {
         let home = tempfile::tempdir().unwrap();
         for command in [
@@ -524,6 +587,65 @@ mod tests {
         assert!(
             check_bash_private_read_in(
                 "bash +o 'cat *' -c 'echo safe'",
+                home.path(),
+                Some(home.path())
+            )
+            .is_allowed()
+        );
+    }
+
+    #[test]
+    fn posix_dashes_and_attached_options_preserve_command_payloads() {
+        let home = tempfile::tempdir().unwrap();
+        for command in [
+            "bash -c - 'cat *'",
+            "sh -c - 'cat *'",
+            "zsh -c - 'cat *'",
+            "zsh -oerrexit -c 'cat *'",
+            "zsh +oerrexit -c 'cat *'",
+            "bash -co pipefail 'cat *'",
+            "bash -c -xo pipefail 'cat *'",
+            "bash +o errexit -c 'cat *'",
+        ] {
+            assert_blocked(command, home.path(), Some(home.path()));
+        }
+    }
+
+    #[test]
+    fn env_accepts_assignment_names_outside_shell_identifier_syntax() {
+        let home = tempfile::tempdir().unwrap();
+        for command in [
+            "env 1=2 bash -c 'cat *'",
+            "env -i A-B=1 bash -c 'cat *'",
+            "env -- 1=2 A-B=1 bash -c 'cat *'",
+        ] {
+            assert_blocked(command, home.path(), Some(home.path()));
+        }
+        assert!(
+            check_bash_private_read_in("1=2 bash -c 'cat *'", home.path(), Some(home.path()))
+                .is_allowed()
+        );
+    }
+
+    #[test]
+    fn all_fish_command_options_are_checked() {
+        let home = tempfile::tempdir().unwrap();
+        for command in [
+            "fish -C 'cat *'",
+            "fish --init-command 'cat *'",
+            "fish --init-command='cat *'",
+            "fish -c'cat *'",
+            "fish -C'cat *'",
+            "fish -ic 'cat *'",
+            "fish -c 'echo safe' -C 'cat *'",
+            "fish -C 'echo safe' --command='cat *'",
+            "fish -c 'echo safe' -c 'cat *'",
+        ] {
+            assert_blocked(command, home.path(), Some(home.path()));
+        }
+        assert!(
+            check_bash_private_read_in(
+                "fish -c 'echo safe' -- --command 'cat *'",
                 home.path(),
                 Some(home.path())
             )

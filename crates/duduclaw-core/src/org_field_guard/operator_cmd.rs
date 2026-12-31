@@ -101,48 +101,81 @@ pub fn bash_invokes_operator_command(
 const MAX_SHELL_REPARSE_DEPTH: usize = 2;
 const MAX_PRINT_REPARSE_BYTES: usize = 64 * 1024;
 
-/// Only known shell command text is re-parsed, never Python/Node strings.
-/// `eval` joins its arguments with spaces before interpreting them.
-pub(super) fn shell_payload(cmd: &str, args: &[String]) -> Option<String> {
-    if cmd == "eval" {
-        return (!args.is_empty()).then(|| args.join(" "));
+/// Re-parse command text from recognized shell options and `eval`.
+pub(super) fn shell_payloads(cmd: &str, args: &[String]) -> Vec<String> {
+    match cmd {
+        "eval" if !args.is_empty() => vec![args.join(" ")],
+        "fish" => fish_payloads(args),
+        "ash" | "bash" | "dash" | "ksh" | "sh" | "zsh" => {
+            posix_shell_payload(args).into_iter().cloned().collect()
+        }
+        _ => Vec::new(),
     }
-    let posix_shell = matches!(cmd, "ash" | "bash" | "dash" | "ksh" | "sh" | "zsh");
-    if !posix_shell && cmd != "fish" {
-        return None;
-    }
+}
+
+fn posix_shell_payload(args: &[String]) -> Option<&String> {
     let mut args = args.iter();
     let mut command_mode = false;
     while let Some(arg) = args.next() {
-        // Before -c, a script path or -- ends this scan. After -c, --
-        // ends options and the following word is the command string.
-        if arg == "--" {
-            return if command_mode { args.next().cloned() } else { None };
+        if matches!(arg.as_str(), "--" | "-") {
+            return if command_mode { args.next() } else { None };
         }
-        if cmd == "fish" {
-            if arg == "--command" {
-                return args.next().cloned();
-            }
-            if let Some(payload) = arg.strip_prefix("--command=") {
-                return Some(payload.to_owned());
-            }
-        }
-        let plus_option = posix_shell && arg.starts_with('+') && arg.len() > 1;
-        if !plus_option && (arg == "-" || !arg.starts_with('-')) {
-            return command_mode.then(|| arg.clone());
+        let plus_option = arg.starts_with('+') && arg.len() > 1;
+        if !plus_option && !arg.starts_with('-') {
+            return command_mode.then_some(arg);
         }
         let short_flags = (!arg.starts_with("--")).then(|| &arg[1..]);
-        if !plus_option && short_flags.is_some_and(|flags| flags.contains('c')) {
+        if !plus_option
+            && short_flags.and_then(|flags| flags.split(['o', 'O']).next())
+                .is_some_and(|flags| flags.contains('c'))
+        {
             command_mode = true;
         }
-        // The short flags -o/-O and +o/+O consume an option name.
-        if short_flags.is_some_and(|flags| flags.contains(['o', 'O']))
+        // An option name may be attached to -o/-O or +o/+O.
+        if short_flags.is_some_and(|flags| flags.ends_with(['o', 'O']))
             || matches!(arg.as_str(), "--rcfile" | "--init-file")
         {
             args.next();
         }
     }
     None
+}
+
+fn fish_payloads(args: &[String]) -> Vec<String> {
+    let mut payloads = Vec::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with("--") {
+            let (flag, attached) = arg.split_once('=')
+                .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+            match flag {
+                "--command" | "--init-command" => {
+                    payloads.extend(attached.or_else(|| args.next()).map(str::to_owned));
+                }
+                "--debug" | "--debug-output" | "--profile" | "--profile-startup" | "--features"
+                    if attached.is_none() =>
+                {
+                    args.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let Some(flags) = arg.strip_prefix('-') else { continue };
+        // The first short option that takes a value ends the flag cluster.
+        let mut flags = flags.chars();
+        let Some(flag) = flags.find(|c| matches!(c, 'c' | 'C' | 'd' | 'o' | 'p' | 'f'))
+        else { continue };
+        let attached = flags.as_str();
+        let value = if attached.is_empty() { args.next() } else { Some(attached) };
+        if matches!(flag, 'c' | 'C') {
+            payloads.extend(value.map(str::to_owned));
+        }
+    }
+    payloads
 }
 
 fn bash_invokes_operator_command_at_depth(
@@ -190,9 +223,11 @@ fn bash_invokes_operator_command_at_depth(
                     }
                 }
             }
-            if let Some(payload) = parsed.and_then(|p| shell_payload(&p.cmd, p.args)) {
-                if let Some(name) = bash_invokes_operator_command_at_depth(&payload, protected, depth + 1) {
-                    return Some(name);
+            if let Some(p) = parsed {
+                for payload in shell_payloads(&p.cmd, p.args) {
+                    if let Some(name) = bash_invokes_operator_command_at_depth(&payload, protected, depth + 1) {
+                        return Some(name);
+                    }
                 }
             }
         }
@@ -338,6 +373,41 @@ mod bash_operator_tests {
                 ), "{cmd:?}: {caller:?}");
             }
             assert!(bash_operator_command_decision(cmd, &HookCaller::Absent, protected).is_none());
+        }
+    }
+
+    #[test]
+    fn operator_checks_posix_terminators_env_assignments_and_fish_payloads() {
+        for command in [
+            "bash -c - 'duduclaw channel-ingress list'",
+            "sh -c - 'duduclaw channel-ingress list'",
+            "zsh -c - 'duduclaw channel-ingress list'",
+            "zsh -oerrexit -c 'duduclaw channel-ingress list'",
+            "zsh +oerrexit -c 'duduclaw channel-ingress list'",
+            "env 1=2 bash -c 'duduclaw channel-ingress list'",
+            "env A-B=1 bash -c 'duduclaw channel-ingress list'",
+            "fish -C 'duduclaw channel-ingress list'",
+            "fish --init-command 'duduclaw channel-ingress list'",
+            "fish --init-command='duduclaw channel-ingress list'",
+            "fish -c'duduclaw channel-ingress list'",
+            "fish -C'duduclaw channel-ingress list'",
+            "fish -c 'echo safe' -C 'duduclaw channel-ingress list'",
+            "fish --init-command= -c 'duduclaw channel-ingress list'",
+            "fish -dc -C 'duduclaw channel-ingress list'",
+            "fish --debug-output '-C' -c 'duduclaw channel-ingress list'",
+        ] {
+            assert_eq!(
+                bash_invokes_operator_command(command, INGRESS),
+                Some("duduclaw channel-ingress"),
+                "{command:?}"
+            );
+        }
+        for command in [
+            "bash - -c 'duduclaw channel-ingress list'",
+            "zsh -onoclobber script 'duduclaw channel-ingress list'",
+            "fish -c 'echo safe' -- -C 'duduclaw channel-ingress list'",
+        ] {
+            assert_eq!(bash_invokes_operator_command(command, INGRESS), None, "{command:?}");
         }
     }
 
