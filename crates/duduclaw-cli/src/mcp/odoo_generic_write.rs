@@ -476,7 +476,7 @@ fn positive_id(value: Option<&Value>) -> bool {
     value.and_then(Value::as_i64).is_some_and(|id| id > 0)
 }
 
-fn x2many_items<'a>(kind: &str, value: &'a Value, at: &str) -> Result<&'a [Value], String> {
+fn x2many_items<'a>(kind: &str, value: &'a Value, at: &str) -> std::result::Result<&'a [Value], String> {
     let items = match value {
         Value::Array(items) if !items.is_empty() => items,
         Value::Array(_) => {

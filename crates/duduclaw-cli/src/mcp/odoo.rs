@@ -1221,7 +1221,7 @@ pub(crate) fn schema_fields_metadata(report: &duduclaw_odoo::connector::SchemaFi
     })
 }
 
-pub(super) fn high_risk_ids(tool: &str, args: &Value) -> Result<Vec<i64>, String> {
+pub(super) fn high_risk_ids(tool: &str, args: &Value) -> std::result::Result<Vec<i64>, String> {
     if super::odoo_accounting::operation(tool, Some(args)).is_some() {
         return duduclaw_odoo::models::accounting_ops::review_ids(tool, args);
     }
@@ -1247,9 +1247,9 @@ pub(super) struct HighRiskSnapshot {
 }
 
 pub(super) async fn high_risk_snapshot(
-    policy: &super::odoo_access::ToolPolicy, connector: &OdooConnector,
+    policy: &super::odoo_access::ToolPolicy, connector: &duduclaw_odoo::OdooConnector,
     identity: Option<&OdooIdentity>, tool: &str, args: &Value,
-) -> Result<HighRiskSnapshot, String> {
+) -> std::result::Result<HighRiskSnapshot, String> {
     let (_, Some(model), _) = super::odoo_access::operation(tool, Some(args))
         .ok_or("Unknown Odoo high-risk operation")? else {
         return Err("Missing Odoo model".into());
@@ -1294,9 +1294,9 @@ pub(super) async fn high_risk_snapshot(
 }
 
 async fn read_review_rows(
-    policy: &super::odoo_access::ToolPolicy, connector: &OdooConnector,
+    policy: &super::odoo_access::ToolPolicy, connector: &duduclaw_odoo::OdooConnector,
     identity: Option<&OdooIdentity>, model: &str, mut ids: Vec<i64>, fields: &[&str],
-) -> Result<Vec<Value>, String> {
+) -> std::result::Result<Vec<Value>, String> {
     policy.check_connected_call("odoo_search", &serde_json::json!({"model":model}), identity, connector)?;
     ids.sort_unstable();
     ids.dedup();
@@ -1314,7 +1314,7 @@ async fn read_review_rows(
 
 pub(crate) async fn odoo_high_risk_review(
     home: &Path, pool: &OdooState, agent: &str, tool: &str, args: &Value,
-) -> Result<(String, Value, Option<f64>), String> {
+) -> std::result::Result<(String, Value, Option<f64>), String> {
     if crate::mcp_isolation::current().is_some() {
         return Err("A bound Odoo review requires the bound connector".into());
     }
@@ -1333,9 +1333,9 @@ pub(crate) async fn odoo_high_risk_review(
 }
 
 pub(super) async fn build_high_risk_review(
-    policy: &super::odoo_access::ToolPolicy, connector: &OdooConnector,
+    policy: &super::odoo_access::ToolPolicy, connector: &duduclaw_odoo::OdooConnector,
     identity: Option<&OdooIdentity>, tool: &str, args: &Value,
-) -> Result<(String, Value, Option<f64>), String> {
+) -> std::result::Result<(String, Value, Option<f64>), String> {
     let kind = super::odoo_access::high_risk_action(tool, args).ok_or("Unknown Odoo high-risk operation")?;
     let (_, Some(model), _) = super::odoo_access::operation(tool, Some(args))
         .ok_or("Unknown Odoo high-risk operation")? else {

@@ -89,7 +89,7 @@ fn high_risk_policy(tool: &str, args: &Value, mode: OdooApprovalMode, amount: Op
     Some(actions.decision(kind, amount))
 }
 
-pub(crate) fn reject_denied_odoo_action(home: &Path, agent: &str, tool: &str, args: &Value) -> Result<(), String> {
+pub(crate) fn reject_denied_odoo_action(home: &Path, agent: &str, tool: &str, args: &Value) -> std::result::Result<(), String> {
     use duduclaw_odoo::module_policy::HighRiskActionPolicy;
     if tool == "odoo_account_move_state" {
         super::odoo_accounting::validate(tool, args)?;
@@ -127,7 +127,7 @@ struct OdooReview {
 }
 
 pub(crate) fn set_odoo_review(agent: &str, tool: &str, payload: &Value, digest: String, amount: Option<f64>)
-    -> Result<(), String>
+    -> std::result::Result<(), String>
 {
     let grant = duduclaw_gateway::approval::action_grant::ActionGrant::build(agent, tool, payload);
     ODOO_REVIEW.try_with(|cell| *cell.borrow_mut() = Some(OdooReview { grant, digest, amount }))
@@ -218,7 +218,7 @@ pub(super) fn require_follow_execution_approval(agent: &str, tool: &str, args: &
 
 pub(super) async fn approve_bound_high_risk_call(
     home: &Path, agent: &str, tool: &str, args: &Value, connector: &duduclaw_odoo::OdooConnector,
-) -> Result<(), String> {
+) -> std::result::Result<(), String> {
     if crate::mcp_isolation::current().is_none() {
         return Err("Missing bound Odoo authority".into());
     }
@@ -242,7 +242,7 @@ pub(super) fn recheck_odoo_execution_policy(
     home: &Path, agent: &str, tool: &str, args: &Value,
     identity: Option<&super::odoo_identity_client::OdooIdentity>, connector: &duduclaw_odoo::OdooConnector,
     review: &VerifiedOdooExecution,
-) -> Result<(), String> {
+) -> std::result::Result<(), String> {
     if odoo_execution_requires_approval(home, agent, tool, args, identity, connector, review.amount)?
         && !review.approved
     {
@@ -255,7 +255,7 @@ fn odoo_execution_requires_approval(
     home: &Path, agent: &str, tool: &str, args: &Value,
     identity: Option<&super::odoo_identity_client::OdooIdentity>, connector: &duduclaw_odoo::OdooConnector,
     cap_amount: Option<f64>,
-) -> Result<bool, String> {
+) -> std::result::Result<bool, String> {
     use duduclaw_core::ActionVerdict;
     use duduclaw_odoo::module_policy::HighRiskActionPolicy;
     let policy = super::odoo_access::ToolPolicy::load(home, agent)?;
@@ -277,7 +277,7 @@ fn odoo_execution_requires_approval(
 pub(super) async fn require_high_risk_execution(
     home: &Path, agent: &str, tool: &str, args: &Value,
     identity: Option<&super::odoo_identity_client::OdooIdentity>, connector: &duduclaw_odoo::OdooConnector,
-) -> Result<Option<VerifiedOdooExecution>, String> {
+) -> std::result::Result<Option<VerifiedOdooExecution>, String> {
     let payload = serde_json::json!({"arguments":args});
     let grant = duduclaw_gateway::approval::action_grant::ActionGrant::build(agent, tool, &payload);
     let review = ODOO_REVIEW.try_with(|cell| cell.borrow_mut().take()).ok().flatten()
