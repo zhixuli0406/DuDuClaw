@@ -31,7 +31,7 @@ pub(crate) async fn turn(
     let input = TurnInput {
         state: state.clone(), auth_user: user.into(), credential: None, user_id: user.into(),
         agent_id: "worker".into(), requested_agent: Some("worker".into()), effective_agent: Some("worker".into()),
-        sid: sid.into(), conv_nonce: None, content: text.into(),
+        sid: sid.into(), conv_nonce: None, content: text.into(), context: None,
         attachments: if attachment { vec![ChatAttachment { filename: "input.txt".into(),
             mime: Some("text/plain".into()), data_base64: "dGVzdA==".into() }] } else { vec![] },
         assign_event: Some("all-entry".into()), resume_acl: false, arrival_seq: 1,

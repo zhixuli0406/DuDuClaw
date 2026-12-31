@@ -237,6 +237,16 @@ fn warn_no_responder(channel: &'static str) {
     }
 }
 
+fn client_context_prompt(context: Option<&str>) -> crate::session_notice::PreparedPrompt {
+    let mut prompt = crate::session_notice::PreparedPrompt::default();
+    if let Some(context) = context {
+        prompt.push_literal("<client_context source=\"webchat\" untrusted=\"true\">\n");
+        prompt.push_data(context);
+        prompt.push_literal("\n</client_context>\n\n");
+    }
+    prompt
+}
+
 /// Inner implementation shared by both default-agent and explicit-agent paths.
 ///
 /// Some(name) must resolve exactly; a missing explicit target is refused.
@@ -1182,9 +1192,14 @@ async fn build_reply_with_session_inner_impl(
     }
 
     // ── L2: Circuit breaker check ──
+    let (breaker_body, client_context) = super::WEBCHAT_TURN_CONTEXT
+        .try_with(|turn| (Some(turn.body.clone()), turn.context.clone()))
+        .unwrap_or_default();
     let mut breaker_state = duduclaw_security::circuit_breaker::BreakerState::Closed;
     if let Some(ref cb_registry) = ctx.circuit_breakers {
-        let decision = match super::breaker_wait::check_inbound_waiting(cb_registry, session_id, text).await {
+        let decision = match super::breaker_wait::check_inbound_waiting(
+            cb_registry, session_id, breaker_body.as_deref().unwrap_or(text),
+        ).await {
             super::breaker_wait::Admission::Decision(d) => d,
             super::breaker_wait::Admission::Refused { notify } => {
                 super::health::receive(ctx, &agent_id, session_id).await;
@@ -1212,7 +1227,17 @@ async fn build_reply_with_session_inner_impl(
                 breaker_state = duduclaw_security::circuit_breaker::BreakerState::HalfOpen;
                 // Allow through but mark for defensive prompt injection later
             }
-            duduclaw_security::circuit_breaker::BreakerDecision::Deny(_) => {
+            duduclaw_security::circuit_breaker::BreakerDecision::Deny { retry_after_secs, audit, .. } => {
+                if audit {
+                    duduclaw_security::audit::log_circuit_breaker_deny(
+                        &ctx.home_dir, &agent_id, session_id, retry_after_secs,
+                    );
+                }
+                super::notify_breaker_rejection(super::BreakerSilenceNotice {
+                    code: "circuit_breaker_denied",
+                    reason: "cooldown_active",
+                    retry_after_secs,
+                });
                 super::health::receive(ctx, &agent_id, session_id).await;
                 super::health::mark(&agent_id, Some("gate_refused"));
                 debug!(session_id, "Circuit breaker denied — message dropped");
@@ -1224,7 +1249,12 @@ async fn build_reply_with_session_inner_impl(
                 );
                 return String::new(); // silent drop
             }
-            duduclaw_security::circuit_breaker::BreakerDecision::Trip(reason) => {
+            duduclaw_security::circuit_breaker::BreakerDecision::Trip(reason, retry_after_secs) => {
+                super::notify_breaker_rejection(super::BreakerSilenceNotice {
+                    code: "circuit_breaker_tripped",
+                    reason: reason.code(),
+                    retry_after_secs,
+                });
                 super::health::receive(ctx, &agent_id, session_id).await;
                 super::health::mark(&agent_id, Some("gate_refused"));
                 warn!(session_id, reason = %reason, "Circuit breaker tripped");
@@ -1292,19 +1322,24 @@ async fn build_reply_with_session_inner_impl(
         ctx, session_id, user_id, &agent_id,
         explicit_route.as_ref().map(|route| (route, source_conversation)),
     ).await;
-    let scan = duduclaw_security::input_guard::scan_input_with_audit_in(
-        text,
+    let injection_context = duduclaw_security::input_guard::InjectionAuditContext {
+        session_id,
+        turn_id: &turn_id,
+        channel: super::input_guard_gate::audit_channel(session_id),
+    };
+    let scan = |input: &str, trust| duduclaw_security::input_guard::scan_input_with_audit_in(
+        input,
         duduclaw_security::input_guard::DEFAULT_BLOCK_THRESHOLD,
         &ctx.home_dir,
         &agent_id,
         trust,
-        &duduclaw_security::input_guard::InjectionAuditContext {
-            session_id,
-            turn_id: &turn_id,
-            channel: super::input_guard_gate::audit_channel(session_id),
-        },
+        &injection_context,
     );
-    if scan.blocked {
+    let body_scan = scan(text, trust);
+    let context_scan = client_context.as_deref().map(|context| {
+        scan(context, duduclaw_security::input_guard::ScanTrust::Strict)
+    });
+    if let Some(scan) = std::iter::once(body_scan).chain(context_scan).find(|scan| scan.blocked) {
         super::health::receive(ctx, &agent_id, session_id).await;
         super::health::mark(&agent_id, Some("gate_refused"));
         warn!(
@@ -1419,21 +1454,24 @@ async fn build_reply_with_session_inner_impl(
     // later consumer (goal intent, skill recorder, session, prompt, goal
     // finalize) sees only that. Default mode is `off` (passthrough). Fail
     // closed: a redaction error stops the turn instead of sending the raw text.
-    let redacted_user_text = match crate::redaction_sources::redact_text(
+    let redact_input = |input: &str| crate::redaction_sources::redact_text(
         &crate::redaction_sources::current(&ctx.home_dir),
         &agent_id,
         Some(session_id),
-        text,
+        input,
         &duduclaw_redaction::Source::UserChannelInput {
             channel_id: session_id.split(':').next().unwrap_or("").to_string(), authority: input_authority.clone()
         },
-    ) {
-        Ok(t) => t,
-        Err(e) => {
-            warn!(session_id, error = %e, "redaction of user input failed — turn stopped");
+    );
+    let redacted_context = client_context.as_deref().map(|context| {
+        redact_input(&duduclaw_security::credential_detect::mask(context))
+    }).transpose();
+    let (redacted_user_text, client_context) = match (redact_input(text), redacted_context) {
+        (Ok(body), Ok(context)) => (body, context),
+        (Err(error), _) | (_, Err(error)) => {
+            warn!(session_id, error = %error, "Redaction of user input failed");
             super::health::receive(ctx, &agent_id, session_id).await;
             super::health::mark(&agent_id, Some("gate_refused"));
-
             return live_only_notice(REDACTION_FAILED_REPLY.to_string());
         }
     };
@@ -2189,9 +2227,10 @@ async fn build_reply_with_session_inner_impl(
     let group_context = super::group_buffer::prompt(ctx).await;
     let mut quote_context = crate::conversation_ledger::quote::current_context_in_session(&ctx.home_dir, session_id).await;
     quote_context.push_prompt(&crate::conversation_ledger::quote::thread_context(&ctx.home_dir, session_id).await);
-    let mut group_user_part = crate::session_notice::compose_current_message(
+    let mut group_user_part = client_context_prompt(client_context.as_deref());
+    group_user_part.push_prompt(&crate::session_notice::compose_current_message(
         &sanitized_text, &quote_context, &group_context,
-    );
+    ));
     if let Some(answer) = &owner_answer_prompt {
         group_user_part.push_literal("\n\n");
         group_user_part.push_prompt(answer);

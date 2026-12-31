@@ -97,6 +97,35 @@ tokio::task_local! {
     static DELIBERATE_SILENCE: std::sync::Arc<std::sync::atomic::AtomicBool>;
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BreakerSilenceNotice {
+    pub code: &'static str,
+    pub reason: &'static str,
+    pub retry_after_secs: u64,
+}
+
+pub(crate) struct WebChatTurnContext {
+    pub body: String,
+    pub context: Option<String>,
+}
+
+tokio::task_local! {
+    pub(crate) static WEBCHAT_TURN_CONTEXT: WebChatTurnContext;
+    static BREAKER_SILENCE: std::cell::Cell<Option<BreakerSilenceNotice>>;
+}
+
+pub(crate) async fn track_breaker_rejection<F: std::future::Future>(
+    turn: F,
+) -> (F::Output, Option<BreakerSilenceNotice>) {
+    let mut scope = std::pin::pin!(BREAKER_SILENCE.scope(std::cell::Cell::new(None), turn));
+    let out = scope.as_mut().await;
+    (out, scope.take_value().and_then(std::cell::Cell::into_inner))
+}
+
+pub(crate) fn notify_breaker_rejection(notice: BreakerSilenceNotice) {
+    let _ = BREAKER_SILENCE.try_with(|slot| slot.set(Some(notice)));
+}
+
 /// Run a turn and report whether its empty answer (if any) was a
 /// deliberate silence (access gate, failsafe mute, breaker, rate limit,
 /// takeover) rather than a model that produced nothing. WebChat uses it to

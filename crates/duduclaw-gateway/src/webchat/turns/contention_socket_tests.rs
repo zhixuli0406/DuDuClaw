@@ -159,7 +159,7 @@ async fn exhausted_delivery_budget_sends_and_records_only_the_failure_notice() {
     let _serial = SOCKET_TEST_LOCK.lock().await;
     let mut fixture = Fixture::start(true).await.unwrap();
     // As in production, the turn binds its failure session before the model runs.
-    fixture.gate.bind_failure_sessions();
+    fixture.gate.as_ref().unwrap().bind_failure_sessions();
     let token = fixture.user("contention-exhausted");
     let (mut socket, _) = fixture.connect(&token).await;
     message(&mut socket, "busy", "busy").await;
@@ -210,7 +210,7 @@ async fn exhausted_delivery_budget_sends_and_records_only_the_failure_notice() {
 async fn notice_frame_is_given_up_once_while_users_db_stays_busy() {
     let _serial = SOCKET_TEST_LOCK.lock().await;
     let mut fixture = Fixture::start(true).await.unwrap();
-    fixture.gate.bind_failure_sessions();
+    fixture.gate.as_ref().unwrap().bind_failure_sessions();
     let token = fixture.user("contention-abandoned");
     let (mut socket, _) = fixture.connect(&token).await;
     message(&mut socket, "busy", "busy").await;
@@ -253,7 +253,7 @@ async fn notice_frame_is_given_up_once_while_users_db_stays_busy() {
 async fn access_revoked_during_notice_retries_sends_no_notice() {
     let _serial = SOCKET_TEST_LOCK.lock().await;
     let mut fixture = Fixture::start(true).await.unwrap();
-    fixture.gate.bind_failure_sessions();
+    fixture.gate.as_ref().unwrap().bind_failure_sessions();
     let (user, token) = fixture.employee("contention-revoked", &["finance"], None).await;
     let (mut socket, _) = fixture.connect(&token).await;
     message(&mut socket, "revoked", "revoked").await;

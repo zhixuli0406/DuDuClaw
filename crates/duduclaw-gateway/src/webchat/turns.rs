@@ -71,6 +71,7 @@ pub(super) enum MergedOutcome { Done, Failed, Cancelled }
 struct PendingMessage {
     credential: Option<(u64, Option<String>, Option<String>)>,
     content: String,
+    context: Option<String>,
     attachments: Vec<ChatAttachment>,
 }
 
@@ -315,7 +316,8 @@ impl Ticket {
                 crate::webchat::ChatCredential::Jwt(c) => (c.credential_epoch, c.jti.clone(), None),
                 crate::webchat::ChatCredential::Member(c) => (c.credential_epoch, None, c.member_key_id.clone()),
             }),
-            content: input.content.clone(), attachments: input.attachments.clone(),
+            content: input.content.clone(), context: input.context.clone(),
+            attachments: input.attachments.clone(),
         });
     }
 
@@ -339,7 +341,7 @@ impl Ticket {
         for (_, entry) in candidates {
             if entry.user != input.auth_user || entry.agent != agent { break; }
             let Some(message) = entry.pending.as_ref() else { break; };
-            if message.credential != credential { break; }
+            if message.credential != credential || message.context != input.context { break; }
             let size = message.content.chars().count() + MERGE_SEPARATOR.chars().count();
             if chars + size > MAX_MERGED_CHARS
                 || input.attachments.len() + message.attachments.len() > super::uploads::MAX_FILES { break; }

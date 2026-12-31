@@ -84,6 +84,8 @@ pub enum ChatMessage {
     #[serde(rename = "user_message")]
     UserMessage {
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
         session_id: Option<String>,
         /// L1 (per-agent routing): which AI staff member should answer. When
         /// present and the id resolves to a loaded agent, the reply runs against
@@ -328,6 +330,8 @@ pub enum ChatMessage {
         choices: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_secs: Option<u64>,
     },
     /// Server → Client: session info (sent on connect).
     #[serde(rename = "session_info")]
@@ -365,6 +369,7 @@ impl ChatMessage {
             code: None,
             choices: None,
             reason: None,
+            retry_after_secs: None,
         }
     }
 
@@ -377,6 +382,7 @@ impl ChatMessage {
             code: Some(code.to_string()),
             choices: None,
             reason: None,
+            retry_after_secs: None,
         }
     }
 
@@ -387,7 +393,44 @@ impl ChatMessage {
             code: Some(code.to_string()),
             choices: Some(choices),
             reason: None,
+            retry_after_secs: None,
         }
+    }
+}
+
+const MAX_WEBCHAT_CONTEXT_BYTES: usize = 4_096;
+const MAX_WEBCHAT_CONTEXT_CHARS: usize = 2_000;
+
+fn validate_client_context(context: Option<String>) -> std::result::Result<Option<String>, (&'static str, usize)> {
+    let Some(context) = context else { return Ok(None); };
+    let bytes = context.len();
+    if bytes > MAX_WEBCHAT_CONTEXT_BYTES || context.chars().nth(MAX_WEBCHAT_CONTEXT_CHARS).is_some() {
+        return Err(("length_limit", bytes));
+    }
+    if context.contains('\0') {
+        return Err(("nul_byte", bytes));
+    }
+    Ok((!context.trim().is_empty()).then_some(context))
+}
+
+#[cfg(test)]
+mod context_validation_tests {
+    use super::*;
+
+    #[test]
+    fn context_bounds_apply_before_normalization() {
+        let exact_bytes = "\u{10000}".repeat(1_024);
+        assert_eq!(validate_client_context(Some(exact_bytes.clone())), Ok(Some(exact_bytes)));
+        let exact_chars = "x".repeat(MAX_WEBCHAT_CONTEXT_CHARS);
+        assert_eq!(validate_client_context(Some(exact_chars.clone())), Ok(Some(exact_chars)));
+        assert_eq!(validate_client_context(None), Ok(None));
+        assert_eq!(validate_client_context(Some(" \t ".into())), Ok(None));
+        assert_eq!(validate_client_context(Some(" hi  ".into())), Ok(Some(" hi  ".into())));
+        assert_eq!(validate_client_context(Some("  \0 ".into())), Err(("nul_byte", 4)));
+        assert_eq!(validate_client_context(Some(" ".repeat(MAX_WEBCHAT_CONTEXT_BYTES + 1))),
+            Err(("length_limit", MAX_WEBCHAT_CONTEXT_BYTES + 1)));
+        assert_eq!(validate_client_context(Some("x".repeat(MAX_WEBCHAT_CONTEXT_CHARS + 1))),
+            Err(("length_limit", MAX_WEBCHAT_CONTEXT_CHARS + 1)));
     }
 }
 
@@ -1456,14 +1499,14 @@ async fn handle_chat_socket(mut socket: WebSocket, state: Arc<WebChatState>, pee
                                     let _ = sink.send(subscription_unavailable(&wanted, conv.as_deref())).await;
                                     continue;
                                 }
-                                (ChatMessage::UserMessage { content: String::new(), session_id: Some(wanted),
+                                (ChatMessage::UserMessage { content: String::new(), context: None, session_id: Some(wanted),
                                     agent: None, attachments: Vec::new(), conv, msg_id: None }, true)
                             }
                             message => (message, false),
                         };
                         match chat_msg {
                             ChatMessage::Logout => unreachable!("handled before credential check"),
-                            ChatMessage::UserMessage { content, session_id: custom_session, agent: requested_agent, attachments, conv, msg_id } => {
+                            ChatMessage::UserMessage { content, context, session_id: custom_session, agent: requested_agent, attachments, conv, msg_id } => {
                                 let arrival_seq = crate::trigger_route::pending::next_seq();
                                 // Reuse one event for admission and delayed command handling,
                                 // including legacy clients without a message id.
@@ -1802,6 +1845,36 @@ async fn handle_chat_socket(mut socket: WebSocket, state: Arc<WebChatState>, pee
                                     continue;
                                 }
 
+                                let bounded_msg_id = msg_id.as_deref()
+                                    .filter(|id| assign_event_id(Some(id)).is_some());
+                                let context = match validate_client_context(context) {
+                                    Ok(context) => context,
+                                    Err((reason, bytes)) => {
+                                        let event = duduclaw_security::audit::AuditEvent::new(
+                                            "webchat_context_rejected",
+                                            effective_agent.as_deref().unwrap_or(&agent_id),
+                                            duduclaw_security::audit::Severity::Info,
+                                            serde_json::json!({
+                                                "user_id": auth_user, "session_id": sid,
+                                                "bytes": bytes, "reason": reason,
+                                            }),
+                                        );
+                                        duduclaw_security::audit::append_audit_event(&state.ctx.home_dir, &event);
+                                        turns::TurnSink::new(
+                                            out_tx.clone(), sid, conv_nonce.clone(), bounded_msg_id.unwrap_or(""),
+                                        ).frame(ChatMessage::error_coded(
+                                            "\u{60c5}\u{5883}\u{8aaa}\u{660e}\u{9577}\u{5ea6}\u{8d85}\u{51fa}\u{4e0a}\u{9650}\u{ff0c}\u{8acb}\u{7e2e}\u{77ed}\u{5f8c}\u{91cd}\u{8a66}\u{3002}", "context_too_large",
+                                        )).await;
+                                        continue;
+                                    }
+                                };
+                                if context.is_some() && content.trim().is_empty() && attachments.is_empty() {
+                                    turns::TurnSink::new(
+                                        out_tx.clone(), sid, conv_nonce.clone(), bounded_msg_id.unwrap_or(""),
+                                    ).frame(ChatMessage::error_coded("\u{8acb}\u{8f38}\u{5165}\u{8a0a}\u{606f}\u{6216}\u{9644}\u{4e0a}\u{6a94}\u{6848}\u{3002}", "empty_message")).await;
+                                    continue;
+                                }
+
                                 // ── `@` routing (D6): a message may call another
                                 // employee the account may use, for this message
                                 // only; a forbidden call is refused here, before
@@ -1882,7 +1955,7 @@ async fn handle_chat_socket(mut socket: WebSocket, state: Arc<WebChatState>, pee
                                 // contract enforcement — the routed agent when one
                                 // was selected/adopted/called, else the default main agent.
 
-                                let msg_id = msg_id.filter(|id| assign_event_id(Some(id)).is_some())
+                                let msg_id = bounded_msg_id.map(str::to_owned)
                                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                                 let turn_sink = turns::TurnSink::new(
                                     out_tx.clone(), sid, conv_nonce.clone(), &msg_id,
@@ -1976,7 +2049,7 @@ async fn handle_chat_socket(mut socket: WebSocket, state: Arc<WebChatState>, pee
                                             credential: credential.clone(),
                                             user_id: user_id.clone(), agent_id: agent_id.clone(),
                                             effective_agent, requested_agent, sid: sid.to_owned(), conv_nonce,
-                                            content, attachments, assign_event, arrival_seq,
+                                            content, context, attachments, assign_event, arrival_seq,
                                             resume_acl: resume_acl || routed.called,
                                         };
                                         ticket.stage(&input);
@@ -2185,10 +2258,18 @@ pub(crate) fn continued_session_id(user: &str, agent: &str) -> String {
 
 /// Validate the complete batch before creating any file. Save failures roll back
 /// only files created by this batch; the durable quota reservation stays charged.
+#[cfg(test)]
 async fn save_webchat_attachments(
     base_dir: &std::path::Path,
     attachments: &[ChatAttachment],
-) -> Result<Vec<String>, String> {
+) -> std::result::Result<Vec<String>, String> {
+    save_owned_webchat_attachments(base_dir, attachments).await.map(|(refs, _)| refs)
+}
+
+async fn save_owned_webchat_attachments(
+    base_dir: &std::path::Path,
+    attachments: &[ChatAttachment],
+) -> std::result::Result<(Vec<String>, Vec<std::path::PathBuf>), String> {
     let prepared = uploads::prepare(attachments).await?;
     let mut refs = Vec::new();
     let mut paths = Vec::new();
@@ -2205,7 +2286,7 @@ async fn save_webchat_attachments(
         refs.push(crate::media::format_attachment_ref(&mt, &att.filename, &path));
         paths.push(path);
     }
-    Ok(refs)
+    Ok((refs, paths))
 }
 
 #[cfg(test)]
