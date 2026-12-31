@@ -68,6 +68,7 @@ const PROTECTED_KEYS: &[&str] = &[
     "security.chat_credentials",
     // RM-129: decides where OAuth providers send authorization codes.
     "dashboard.public_url",
+    "approval.external_url",
     "dashboard.task_webchat_writeback",
     "thinking.persist",
     "people.own_channel_history",
@@ -187,6 +188,7 @@ pub(crate) fn apply_v168_keys(table: &mut toml::Table, params: &Value) -> Result
     apply_team(table, params, &mut out)?;
     apply_redaction_purge(table, params, &mut out)?;
     apply_dashboard_public_url(table, params, &mut out)?;
+    apply_approval_external_url(table, params, &mut out)?;
     apply_dashboard_task_entries(table, params, &mut out)?;
     // Q24: shipped default-on relaxations, editable only by dashboard Admins.
     for (section, key) in [
@@ -204,7 +206,12 @@ pub(crate) fn apply_v168_keys(table: &mut toml::Table, params: &Value) -> Result
     for key in PROTECTED_KEYS {
         let (b, a) = (toml_at_json(&before, key), toml_at_json(table, key));
         if b != a {
-            out.protected.push(ProtectedChange { key: (*key).to_string(), before: b, after: a });
+            let (before, after) = if *key == "approval.external_url" {
+                (crate::deep_link::external_approval_audit_value(&b), crate::deep_link::external_approval_audit_value(&a))
+            } else {
+                (b, a)
+            };
+            out.protected.push(ProtectedChange { key: (*key).to_string(), before, after });
         }
     }
     Ok(out)
@@ -745,6 +752,25 @@ fn apply_dashboard_public_url(table: &mut toml::Table, params: &Value, out: &mut
     Ok(())
 }
 
+fn apply_approval_external_url(table: &mut toml::Table, params: &Value, out: &mut V168Outcome) -> Result<(), String> {
+    let Some(value) = str_param(params, "approval.external_url")? else { return Ok(()); };
+    let base = if value.trim().is_empty() {
+        String::new()
+    } else {
+        crate::deep_link::valid_external_approval_base(value)
+            .ok_or(crate::deep_link::INVALID_EXTERNAL_APPROVAL_BASE)?
+    };
+    let approval = table_at_mut(table, &["approval"])?;
+    if base.is_empty() {
+        approval.remove("external_url");
+    } else {
+        approval.insert("external_url".into(), toml::Value::String(base));
+    }
+    out.changes.push("approval.external_url".into());
+    out.applied_immediate = true;
+    Ok(())
+}
+
 /// Navigation only; the RPC dispatch requires Admin and audits the commit.
 fn apply_dashboard_task_entries(table: &mut toml::Table, params: &Value, out: &mut V168Outcome) -> Result<(), String> {
     if let Some(v) = bool_param(params, "dashboard.task_entries")? {
@@ -1096,6 +1122,24 @@ mod tests {
         for invalid in [json!("true"), json!(1), json!([])] {
             assert!(apply(json!({"security.mail_requester_approval": invalid})).is_err());
         }
+    }
+
+    #[test]
+    fn approval_url_is_validated_and_audited_without_its_value() {
+        let (mut table, out) = apply(json!({"approval": {"external_url": "https://workbench.example/review/"}})).unwrap();
+        assert_eq!(toml_at(&table, "approval.external_url").and_then(|v| v.as_str()), Some("https://workbench.example/review"));
+        assert!(out.applied_immediate);
+        assert!(out.restart_required.is_empty());
+        assert_eq!(out.protected[0].key, "approval.external_url");
+        assert_eq!(out.protected[0].after, json!(true));
+        assert_eq!(out.changes, ["approval.external_url"]);
+        for bad in [json!(true), json!("https://workbench.example/review?x=1"), json!("https://u:p@workbench.example")] {
+            let error = apply(json!({"approval.external_url": bad})).unwrap_err();
+            assert!(!error.contains("workbench.example"));
+        }
+        let out = apply_v168_keys(&mut table, &json!({"approval.external_url": ""})).unwrap();
+        assert_eq!(out.protected[0].after, json!(false));
+        assert!(toml_at(&table, "approval.external_url").is_none());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use super::*;
 use duduclaw_core::company_timezone;
 use chrono::Utc;
+use duduclaw_gateway::{cron_store::CronTaskRow, personal_visibility};
 
 /// The cron rail behind `tasks_create` with a cron `schedule`: write a
 /// recurring task. Writes directly to the shared
@@ -515,8 +516,8 @@ pub(crate) async fn cron_row_owner(
 }
 
 /// Resolve the one cron row an `id` / `name` addresses (id wins, like the
-/// update path always did; a name shared by several rows is refused with the
-/// candidate ids) and check that `actor` may change or trigger it
+/// update path always did; a name shared by several accessible rows is refused
+/// with the candidate ids) and check that `actor` may change or trigger it
 /// ([`check_record_change_allowed`] against the row's owner). Callers act on
 /// the returned row's id.
 pub(crate) async fn resolve_owned_cron_row(
@@ -526,25 +527,40 @@ pub(crate) async fn resolve_owned_cron_row(
     actor: RecordActor<'_>,
     tool: &str,
 ) -> std::result::Result<duduclaw_gateway::cron_store::CronTaskRow, Value> {
-    let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let id = match params.get("id").filter(|value| !value.is_null()) {
+        None => "",
+        Some(Value::String(id)) if id.is_empty() => "",
+        Some(Value::String(id)) if !id.trim().is_empty() => id.trim(),
+        Some(_) => return Err(tool_error("Pass the full task ID from list_cron_tasks.")),
+    };
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     if id.is_empty() && name.is_empty() {
-        return Err(tool_error("Either 'id' or 'name' is required"));
+        return Err(tool_error("Pass the full task ID or exact task name."));
     }
+    check_cron_actor(home_dir, actor, tool)?;
+    let personal_protected = duduclaw_gateway::runtime_readiness::isolation_active();
     let row = if !id.is_empty() {
         match store.get(id).await {
             Ok(Some(row)) => row,
-            Ok(None) => return Err(tool_error(&format!("Cron task not found: {id}"))),
+            Ok(None) => return Err(cron_id_not_found(id)),
             Err(e) => return Err(tool_error(&format!("lookup cron task: {e}"))),
         }
     } else {
-        // Names are not unique in the store. Acting on "the first row with
-        // this name" would let a caller aim at a row it cannot see the owner
-        // of, so an ambiguous name is refused with the candidate ids.
-        let mut rows: Vec<_> = match store.list_all().await {
-            Ok(all) => all.into_iter().filter(|r| r.name == name).collect(),
+        let all_rows = match store.list_all().await {
+            Ok(rows) => rows,
             Err(e) => return Err(tool_error(&format!("lookup cron task: {e}"))),
         };
+        // Only authorized rows may influence name resolution or candidates.
+        let mut rows = Vec::new();
+        for row in all_rows.into_iter().filter(|row| row.name == name) {
+            let owner = cron_row_owner(home_dir, &row).await;
+            if actor.agent().is_none_or(|caller| caller == owner)
+                || (!cron_owner_hidden(home_dir, personal_protected, actor.id(), &owner)
+                    && super::delegation::delegation_visible(home_dir, actor.id(), &owner, tool).await)
+            {
+                rows.push(row);
+            }
+        }
         match rows.len() {
             0 => return Err(tool_error(&format!("Cron task not found: {name}"))),
             1 => rows.remove(0),
@@ -562,6 +578,12 @@ pub(crate) async fn resolve_owned_cron_row(
         }
     };
     let owner = cron_row_owner(home_dir, &row).await;
+    if actor.agent().is_some_and(|caller| caller != owner)
+        && cron_owner_hidden(home_dir, personal_protected, actor.id(), &owner)
+    {
+        audit_record_refused(home_dir, actor.id(), tool, &owner, "personal_employee_target", &[]);
+        return Err(cron_id_not_found(id));
+    }
     if matches!(tool, "update_cron_task" | "run_cron_task") {
         let principal = host_on_behalf_of(home_dir, actor.id());
         for origin in [principal.as_deref(), row.on_behalf_of.as_deref()] {
@@ -576,102 +598,229 @@ pub(crate) async fn resolve_owned_cron_row(
     Ok(row)
 }
 
-/// List cron tasks, optionally filtered by agent_id and enabled status.
-///
-/// When `agent_id` is omitted, returns ALL tasks (not just the calling agent's).
-/// This matches dashboard behavior and allows the main agent to see sub-agent
-/// cron tasks — cron jobs are system resources, not session-scoped.
+fn cron_id_not_found(id: &str) -> Value {
+    if id.len() < 36 {
+        tool_error("Cron task not found. Pass the full task ID from list_cron_tasks.")
+    } else {
+        tool_error("Cron task not found.")
+    }
+}
+
+fn cron_owner_hidden(home: &Path, protected: bool, acting: &str, owner: &str) -> bool {
+    personal_visibility::management_refusal(home, protected, acting, owner).is_some()
+        || (protected && personal_visibility::owner_map(home).is_err())
+}
+
+fn cron_reader_hidden(
+    home: &Path,
+    protected: bool,
+    actor: RecordActor<'_>,
+    acting: &str,
+    owner: &str,
+) -> bool {
+    match actor.agent() {
+        Some(caller) => caller != owner && cron_owner_hidden(home, protected, acting, owner),
+        // An operator key does not prove Personal employee identity or dashboard step-up.
+        None => protected && !matches!(personal_visibility::personal_owner(home, owner), Ok(None)),
+    }
+}
+
+fn check_cron_actor(home: &Path, actor: RecordActor<'_>, tool: &str)
+    -> std::result::Result<(), Value> {
+    check_actor_identity(home, actor, "", tool).map_err(|reason| tool_error(&reason))?;
+    if actor.agent().is_some_and(duduclaw_core::is_reserved_agent_id) {
+        audit_record_refused(home, actor.id(), tool, "", "caller_unknown", &[]);
+        return Err(tool_error("Cannot verify cron caller identity."));
+    }
+    Ok(())
+}
+
+/// List authorized cron tasks or inspect one exact ID.
 pub(crate) async fn handle_list_cron_tasks(
     params: &Value,
     home_dir: &Path,
-    _default_agent: &str,
+    actor: RecordActor<'_>,
+    acting_for_target: &str,
+    personal_protected: bool,
 ) -> Value {
     use duduclaw_gateway::cron_store::CronStore;
 
-    // Explicit agent_id filter — empty or absent means show all tasks.
-    let agent_id_filter = params
-        .get("agent_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let enabled_only = params
-        .get("enabled_only")
-        .and_then(|v| v.as_bool())
-        .or_else(|| {
-            params
-                .get("enabled_only")
-                .and_then(|v| v.as_str())
-                .map(|s| s == "true")
-        })
-        .unwrap_or(false);
+    const TOOL: &str = "list_cron_tasks";
+    if let Err(refusal) = check_cron_actor(home_dir, actor, TOOL) {
+        return refusal;
+    }
+    let id = match params.get("id").filter(|value| !value.is_null()) {
+        None => "",
+        Some(Value::String(id)) => id.trim(),
+        Some(_) => return tool_error("Pass the full task ID from list_cron_tasks."),
+    };
+    let agent_filter = params.get("agent_id").and_then(Value::as_str).unwrap_or("").trim();
+    let resolved_filter = if agent_filter == "default" {
+        resolve_main_agent_name(home_dir).await
+    } else {
+        agent_filter.to_owned()
+    };
+    if id.is_empty() && !agent_filter.is_empty() {
+        if cron_reader_hidden(home_dir, personal_protected, actor, acting_for_target, &resolved_filter) {
+            audit_record_refused(home_dir, actor.id(), TOOL, &resolved_filter, "personal_employee_target", &[]);
+            return tool_error("Cannot access cron tasks for the requested agent.");
+        }
+        if check_record_change_allowed(home_dir, actor, &resolved_filter, TOOL, RecordKind::Cron)
+            .await
+            .is_err()
+        {
+            return tool_error("Cannot access cron tasks for the requested agent.");
+        }
+    }
 
     let store = match CronStore::open(home_dir) {
-        Ok(s) => s,
+        Ok(store) => store,
         Err(e) => return tool_error(&format!("open cron store: {e}")),
     };
+    let matches_filter = |owner: &str| agent_filter.is_empty() || owner == resolved_filter;
+    if !id.is_empty() {
+        let row = match store.get(id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return cron_id_not_found(id),
+            Err(e) => return tool_error(&format!("lookup cron task: {e}")),
+        };
+        let owner = cron_row_owner(home_dir, &row).await;
+        if cron_reader_hidden(home_dir, personal_protected, actor, acting_for_target, &owner) {
+            audit_record_refused(home_dir, actor.id(), TOOL, &owner, "personal_employee_target", &[]);
+            return cron_id_not_found(id);
+        }
+        if check_record_change_allowed(home_dir, actor, &owner, TOOL, RecordKind::Cron)
+            .await
+            .is_err()
+        {
+            return cron_id_not_found(id);
+        }
+        if !matches_filter(&owner) {
+            return cron_id_not_found(id);
+        }
+        return render_cron_task_detail(&row);
+    }
 
-    let all_tasks = match if enabled_only {
-        store.list_enabled().await
-    } else {
-        store.list_all().await
-    } {
-        Ok(t) => t,
+    let enabled_only = params.get("enabled_only").and_then(Value::as_bool)
+        .or_else(|| params.get("enabled_only").and_then(Value::as_str).map(|s| s == "true"))
+        .unwrap_or(false);
+    let all_rows = match if enabled_only { store.list_enabled().await } else { store.list_all().await } {
+        Ok(rows) => rows,
         Err(e) => return tool_error(&format!("list cron tasks: {e}")),
     };
 
-    // Filter by agent_id only if explicitly provided.
-    let tasks: Vec<_> = if agent_id_filter.is_empty() {
-        all_tasks
-    } else {
-        all_tasks
-            .into_iter()
-            .filter(|t| t.agent_id == agent_id_filter)
-            .collect()
-    };
-
-    render_cron_tasks(&tasks, agent_id_filter)
+    let mut tasks = Vec::new();
+    let mut visible_owners = std::collections::HashMap::new();
+    for row in all_rows {
+        let owner = cron_row_owner(home_dir, &row).await;
+        if !matches_filter(&owner) {
+            continue;
+        }
+        if agent_filter.is_empty() {
+            let visible = match visible_owners.get(&owner) {
+                Some(&visible) => visible,
+                None => {
+                    let hidden = cron_reader_hidden(home_dir, personal_protected, actor, acting_for_target, &owner);
+                    let visible = if let Some(caller) = actor.agent().filter(|caller| *caller != owner) {
+                        !hidden && super::delegation::delegation_visible(home_dir, caller, &owner, TOOL).await
+                    } else {
+                        !hidden
+                    };
+                    visible_owners.insert(owner, visible);
+                    visible
+                }
+            };
+            if !visible {
+                continue;
+            }
+        }
+        tasks.push(row);
+    }
+    render_cron_tasks(&tasks, agent_filter, params["full"].as_bool() == Some(true))
 }
 
-pub(crate) fn render_cron_tasks(tasks: &[duduclaw_gateway::cron_store::CronTaskRow], agent_id_filter: &str) -> Value {
+const FULL_CRON_LIST_MAX_BYTES: usize = 64 * 1024;
+
+pub(crate) fn render_cron_tasks(tasks: &[CronTaskRow], agent_filter: &str, full: bool) -> Value {
     if tasks.is_empty() {
-        let scope = if agent_id_filter.is_empty() {
-            "any agent".to_string()
+        return if agent_filter.is_empty() {
+            tool_text("No accessible cron tasks found.")
         } else {
-            format!("agent '{agent_id_filter}'")
+            tool_text(&format!("No cron tasks found for agent '{agent_filter}'."))
         };
-        return serde_json::json!({
-            "content": [{"type": "text", "text": format!("No cron tasks found for {scope}.")}]
-        });
     }
 
-    let mut lines = Vec::with_capacity(tasks.len() + 1);
-    lines.push(format!("Found {} cron task(s):\n", tasks.len()));
-    for t in tasks {
-        let status_icon = if t.enabled { "▶" } else { "⏸" };
-        let last_run = t.last_run_at.as_deref().unwrap_or("never");
-        let last_status = t.last_status.as_deref().unwrap_or("-");
-        let skip_reason = if t.skip_reason().is_some() {
-            " (timezone has daylight-saving changes or interval is under 15 minutes)"
-        } else { "" };
-        lines.push(format!(
-            "{status_icon} [{id}] {name}\n  cron: {cron} | agent: {agent} | runs: {runs} (fail: {fail})\n  last_run: {last_run} | last_status: {last_status}{skip_reason}\n  delivery: {delivery} | reason: {reason}\n  task: {task}\n",
-            id = truncate_bytes(&t.id, 8),
-            name = t.name,
-            cron = t.cron,
-            agent = t.agent_id,
-            runs = t.run_count,
-            fail = t.failure_count,
-            delivery = t.last_delivery_status.as_deref().unwrap_or("-"),
-            reason = t.last_delivery_reason.as_deref().unwrap_or("-"),
-            task = {
-                let t_task = truncate_bytes(&t.task, 120);
-                if t_task.len() < t.task.len() { format!("{t_task}…") } else { t.task.clone() }
-            },
-        ));
+    const TRUNCATED: &str = "Remaining tasks omitted due to the output limit. Pass an exact id for one task's full details.";
+    let mut text = format!("Found {} cron task(s):\n", tasks.len());
+    for (index, task) in tasks.iter().enumerate() {
+        let block = if full { format_cron_detail(task) } else { format_cron_summary(task) };
+        let footer_bytes = if index + 1 < tasks.len() { TRUNCATED.len() } else { 0 };
+        if full && text.len() + block.len() + footer_bytes > FULL_CRON_LIST_MAX_BYTES {
+            text.push_str(TRUNCATED);
+            break;
+        }
+        text.push_str(&block);
     }
+    tool_text(&text)
+}
 
-    serde_json::json!({
-        "content": [{"type": "text", "text": lines.join("")}]
-    })
+pub(crate) fn render_cron_task_detail(task: &CronTaskRow) -> Value {
+    tool_text(&format_cron_detail(task))
+}
+
+fn format_cron_summary(t: &CronTaskRow) -> String {
+    let status_icon = if t.enabled { "\u{25b6}" } else { "\u{23f8}" };
+    let timezone = t.cron_timezone.as_deref().map(|tz| format!(" | cron_timezone: {tz}")).unwrap_or_default();
+    let skip_reason = if t.skip_reason().is_some() {
+        " (timezone has daylight-saving changes or interval is under 15 minutes)"
+    } else {
+        ""
+    };
+    let task = truncate_bytes(&t.task, 120);
+    let more = if task.len() < t.task.len() {
+        "\u{2026} (pass id to read the full task)"
+    } else {
+        ""
+    };
+    format!(
+        "{status_icon} [{id}] {name}\n  cron: {cron}{timezone} | agent: {agent} | runs: {runs} (fail: {fail})\n  last_run: {last_run} | last_status: {last_status}{skip_reason}\n  delivery: {delivery} | reason: {reason}\n  task: {task}{more}\n",
+        id = t.id,
+        name = t.name,
+        cron = t.cron,
+        agent = t.agent_id,
+        runs = t.run_count,
+        fail = t.failure_count,
+        last_run = t.last_run_at.as_deref().unwrap_or("never"),
+        last_status = t.last_status.as_deref().unwrap_or("-"),
+        delivery = t.last_delivery_status.as_deref().unwrap_or("-"),
+        reason = t.last_delivery_reason.as_deref().unwrap_or("-"),
+    )
+}
+
+fn format_cron_detail(t: &CronTaskRow) -> String {
+    // Keep the exposed fields explicit. The store row also carries private
+    // channel proofs, internal principals and trigger state.
+    format!(
+        "[{id}] {name}\n  agent_id: {agent} | enabled: {enabled}\n  cron: {cron} | cron_timezone: {timezone} | trigger_kind: {trigger}\n  notify_channel: {channel} | notify_chat_id: {chat} | notify_thread_id: {thread}\n  run_count: {runs} | failure_count: {failures}\n  last_run_at: {last_run} | last_status: {last_status}\n  last_error: {last_error}\n  last_delivery_status: {delivery} | last_delivery_reason: {reason}\n  task: {task}\n",
+        id = t.id,
+        name = t.name,
+        agent = t.agent_id,
+        enabled = t.enabled,
+        cron = t.cron,
+        timezone = t.cron_timezone.as_deref().unwrap_or("UTC"),
+        trigger = t.trigger_kind,
+        channel = t.notify_channel.as_deref().unwrap_or("-"),
+        chat = t.notify_chat_id.as_deref().unwrap_or("-"),
+        thread = t.notify_thread_id.as_deref().unwrap_or("-"),
+        runs = t.run_count,
+        failures = t.failure_count,
+        last_run = t.last_run_at.as_deref().unwrap_or("never"),
+        last_status = t.last_status.as_deref().unwrap_or("-"),
+        last_error = t.last_error.as_deref().unwrap_or("-"),
+        delivery = t.last_delivery_status.as_deref().unwrap_or("-"),
+        reason = t.last_delivery_reason.as_deref().unwrap_or("-"),
+        task = t.task,
+    )
 }
 
 /// Update an existing cron task by ID or name. Only provided fields are changed.
@@ -793,7 +942,7 @@ pub(crate) async fn handle_update_cron_task(
             }
             serde_json::json!({"content":[{
                 "type": "text",
-                "text": format!("Cron task '{}' updated (id: {}).", new_name, duduclaw_core::truncate_chars(&existing.id, 8))
+                "text": format!("Cron task '{}' updated (id: {}).", new_name, existing.id)
             }]})
         }
         Ok(false) => tool_error("update returned no rows changed"),

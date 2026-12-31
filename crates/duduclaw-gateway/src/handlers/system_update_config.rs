@@ -1169,11 +1169,12 @@ impl MethodHandler {
         let actor = ctx.user_id.clone();
         let config_path_for_guard = config_path.clone();
         let expected_state = params.get("expected_state").and_then(Value::as_bool);
-        let transcription_change = params.get("transcription").is_some();
+        let requires_live_admin = params.get("transcription").is_some()
+            || super::config_commit::param_at(&params, "approval.external_url").is_some();
         let commit_home = self.home_dir.clone();
         let commit_actor = ctx.clone();
         let guard = move || {
-                if transcription_change {
+                if requires_live_admin {
                     require_live_admin_at_commit(&commit_home, &commit_actor)?;
                 }
                 if security_change {

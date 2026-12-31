@@ -117,7 +117,7 @@ DuDuClaw 是一套**多執行環境 AI Agent 平台（Multi-Runtime AI Agent Pla
 
 ### 排程
 - **HeartbeatScheduler**：逐 Agent 統一排程，涵蓋 bus 輪詢 + GVU 靜默斷路器 + cron，以 `max_concurrent_runs` semaphore 限流。
-- **CronScheduler**：讀取 `cron_tasks.jsonl`（v1.8.12 起加上 `cron_tasks.db`），依 cron 表達式觸發任務。`list_cron_tasks` 會回傳所有任務（v1.8.3 起不再依 default_agent 篩選）。排程以 `tasks_create` + `schedule` 建立；較舊的 `schedule_task` MCP 工具已在 v1.69.0 移除。
+- **CronScheduler**：讀取 `cron_tasks.jsonl`（v1.8.12 起加上 `cron_tasks.db`），依 cron 表達式觸發任務。`list_cron_tasks` 會回傳有權讀取的排程及其完整編號，指定完整編號即可讀取詳情。排程以 `tasks_create` + `schedule` 建立；較舊的 `schedule_task` MCP 工具已在 v1.69.0 移除。
 - **ReminderScheduler**：一次性提醒（相對時間 `5m`/`2h`/`1d` 或 ISO 8601），可用 `direct` 靜態訊息或 `agent_callback` 喚醒模式。
 
 ### Skill 生態系

@@ -173,8 +173,9 @@ where F: FnOnce(&duduclaw_auth::UserDb, &std::path::Path, &str, &str, i64) -> Re
     }
     // Ticket is already spent. The service rechecks live authority, receipt,
     // digest and pending status under its own decision lock.
+    let zone = card::company_zone(&env.home).await;
     let text = match decision_service::decide(env, &id, true, "", &Decider::ChatAdmin(proof)).await {
-        Ok(result) => card::result_text(card::kind_label(&row, lang), result.status == ApprovalStatus::Approved,
+        Ok(result) => card::result_text(&zone, card::kind_label(&row, lang), result.status == ApprovalStatus::Approved,
             &result.display_name.unwrap_or_else(|| words(lang, "管理員", "Administrator", "管理者")),
             chrono::Utc::now(), "Telegram", lang),
         Err(error) => error.user_text(lang),

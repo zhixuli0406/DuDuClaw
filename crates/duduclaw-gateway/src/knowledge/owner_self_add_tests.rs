@@ -300,7 +300,7 @@ async fn chat_needs_verb_full_uuid_and_same_self_approval_policy_as_dashboard() 
 async fn owners_editors_are_notified_and_only_owner_dm_has_escaped_preview() {
     let f = Fixture::new();
     f.add_grant("user", &f.editor, "editor");
-    // The same person appears in both collection deciders and admin fallback.
+    // Admin access and a direct Owner binding still yield one destination.
     Connection::open(f.home.path().join("users.db")).unwrap()
         .execute("UPDATE users SET role='admin' WHERE id=?1", [&f.owner]).unwrap();
     // Even a manually verified group-shaped identity cannot receive previews.
@@ -313,7 +313,7 @@ async fn owners_editors_are_notified_and_only_owner_dm_has_escaped_preview() {
     assert!(targets.contains(&("telegram".into(), "102".into())));
     assert_eq!(targets.iter().filter(|(_, id)| id == "101").count(), 1);
     let notice = approval::notice_body(&rec, false, "soon");
-    assert!(!notice.contains("私密內容"));
+    assert!(!notice.contains("\u{79c1}\u{5bc6}\u{5167}\u{5bb9}"));
     for dest in ["-100123", "102"] {
         assert_eq!(chat::body_for_target(f.home.path(), &rec, &("telegram".into(), dest.into()), &notice), notice);
     }
@@ -323,6 +323,62 @@ async fn owners_editors_are_notified_and_only_owner_dm_has_escaped_preview() {
     assert_eq!(chat::card_body(&rec, "telegram").chars().filter(|c| *c == '🦀').count(), 300);
     rec.payload["verified_requester"] = serde_json::json!(f.editor);
     assert!(!crate::approval_notify::dashboard_only_targets_for_test(f.home.path(), &rec).contains(&("telegram".into(), "101".into())));
+}
+
+#[tokio::test]
+async fn notice_scopes_targets_to_current_deciders() {
+    let f = Fixture::new();
+    let home = f.home.path();
+    let admin = f.db.list_users().unwrap().into_iter().find(|u| u.role == UserRole::Admin).unwrap();
+    let manager = f.db.create_user("manager@example.com", "Manager", "test-password", UserRole::Manager).unwrap();
+    f.db.bind_channel_identity(&admin.id, "telegram", "103", true).unwrap();
+    f.db.bind_channel_identity(&manager.id, "telegram", "104", true).unwrap();
+    f.db.bind_channel_identity(&admin.id, "telegram", "-105", true).unwrap();
+    f.add_grant("user", &f.editor, "editor");
+    let (_, rec) = f.card().await;
+    let users = Connection::open(home.join("users.db")).unwrap();
+    let targets = |rec| crate::approval_notify::dashboard_only_targets_for_test(home, rec);
+    for (channel, destination) in [("telegram", "101"), ("telegram", "102"), ("telegram", "103")] {
+        assert!(targets(&rec).contains(&(channel.into(), destination.into())));
+    }
+    assert_eq!(targets(&rec).len(), 3);
+    assert_eq!(targets(&rec)[0].1, "101");
+    users.execute("UPDATE users SET must_change_password=1 WHERE id=?1", [&admin.id]).unwrap();
+    users.execute("UPDATE users SET status='suspended' WHERE id=?1", [&f.editor]).unwrap();
+    assert_eq!(targets(&rec), vec![("telegram".into(), "101".into())]);
+}
+
+#[tokio::test]
+async fn ordinary_notice_mentions_only_the_collection_and_fixed_action() {
+    let f = Fixture::new();
+    let (_, mut rec) = f.card().await;
+    rec.payload["collection_name"] = serde_json::json!("<b>@all</b>\nForged field\u{202e}");
+    rec.payload["original_name"] = serde_json::json!("private-file.pdf");
+    rec.payload["url"] = serde_json::json!("https://private.example/document");
+    for (kind, action) in [
+        ("file", "\u{65b0}\u{589e}\u{6a94}\u{6848}\u{81f3}\u{77e5}\u{8b58}\u{5eab}"),
+        ("attachment", "\u{5c07}\u{804a}\u{5929}\u{9644}\u{4ef6}\u{52a0}\u{5165}\u{77e5}\u{8b58}\u{5eab}"),
+        ("paste", "\u{65b0}\u{589e}\u{6587}\u{5b57}\u{81f3}\u{77e5}\u{8b58}\u{5eab}"),
+        ("url", "\u{65b0}\u{589e}\u{7db2}\u{5740}\u{81f3}\u{77e5}\u{8b58}\u{5eab}"),
+        ("unexpected", "\u{65b0}\u{589e}\u{5167}\u{5bb9}\u{81f3}\u{77e5}\u{8b58}\u{5eab}"),
+    ] {
+        rec.payload["kind"] = serde_json::json!(kind);
+        let notice = approval::notice_body_with_target(&rec, false, "soon", true);
+        assert_eq!(notice.lines().count(), 7);
+        assert!(notice.contains("&lt;b&gt;"));
+        assert!(notice.contains(action));
+        assert!(notice.contains("\u{5be9}\u{6838}\u{5de5}\u{4f5c}\u{53f0}"));
+        for forbidden in ["<b>", "@all", "\nForged", "\u{202e}", &f.cid,
+            "\u{79c1}\u{5bc6}\u{5167}\u{5bb9}", "private-file.pdf", "https://private.example/document"] {
+            assert!(!notice.contains(forbidden), "{forbidden}");
+        }
+    }
+    rec.payload["collection_name"] = serde_json::json!(" \t\n ");
+    assert!(!approval::notice_body(&rec, false, "soon").contains("\u{96c6}\u{5408}\u{ff1a}"));
+    rec.payload.as_object_mut().unwrap().remove("collection_name");
+    let notice = approval::notice_body(&rec, false, "soon");
+    assert!(!notice.contains("\u{96c6}\u{5408}\u{ff1a}"));
+    assert!(notice.contains("\u{5f85}\u{8fa6}\u{6e05}\u{55ae}"));
 }
 
 #[test]

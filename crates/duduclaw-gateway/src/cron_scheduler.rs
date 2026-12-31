@@ -2298,7 +2298,7 @@ pub async fn run_cron_task_now_standalone(
     home_dir: &Path,
     id_or_name: &str,
 ) -> Result<String, String> {
-    run_cron_task_now_with(home_dir, id_or_name, &RealAgentInvoker).await
+    run_cron_task_now_with(home_dir, id_or_name, true, &RealAgentInvoker).await
 }
 
 /// Retain the employee who initiated a manual run through the final transport
@@ -2311,10 +2311,12 @@ pub enum ManualCronError {
 
 pub async fn run_cron_task_now_for_caller(
     home_dir: &Path,
-    id_or_name: &str,
+    id: &str,
     caller: Option<&str>,
 ) -> Result<String, ManualCronError> {
-    let run = run_cron_task_now_with(home_dir, id_or_name, &RealAgentInvoker);
+    // MCP already authorized this exact row. A concurrent deletion must
+    // never redirect the run to a row whose name happens to match the ID.
+    let run = run_cron_task_now_with(home_dir, id, false, &RealAgentInvoker);
     let (result, pause) = crate::autonomous_runtime::capture_pause(async {
         match caller {
             Some(caller) => crate::autonomous_runtime::scope(home_dir, caller, &[], async {
@@ -2335,17 +2337,16 @@ pub async fn run_cron_task_now_for_caller(
 async fn run_cron_task_now_with(
     home_dir: &Path,
     id_or_name: &str,
+    allow_name: bool,
     invoker: &dyn AgentInvoker,
 ) -> Result<String, String> {
     let store = Arc::new(CronStore::open(home_dir)?);
 
-    // Resolve by id first, then by name (mirrors the MCP lookup convention).
     let row = match store.get(id_or_name).await? {
         Some(r) => r,
-        None => store
-            .get_by_name(id_or_name)
-            .await?
+        None if allow_name => store.get_by_name(id_or_name).await?
             .ok_or_else(|| format!("找不到排程任務：{id_or_name}"))?,
+        None => return Err("Cron task not found.".into()),
     };
     if store.workflow_binding(&row.id).await?.is_some() {
         return Err(WORKFLOW_MANUAL_REQUEST_ID_REQUIRED.into());
@@ -2641,24 +2642,30 @@ mod tests {
         };
 
         // Unknown id → clear error, no dispatch.
-        let err = run_cron_task_now_with(dir.path(), "nope", &invoker)
+        let err = run_cron_task_now_with(dir.path(), "nope", true, &invoker)
             .await
             .unwrap_err();
         assert!(err.contains("找不到"), "unexpected error: {err}");
         assert!(calls.lock().unwrap().is_empty());
 
+        // A missing exact ID cannot be reinterpreted as somebody else's name.
+        assert!(run_cron_task_now_with(dir.path(), "Weekly", false, &invoker).await.is_err());
+        assert!(calls.lock().unwrap().is_empty());
+
         // Resolve by name → runs the dispatch path and reports a success summary.
-        let summary = run_cron_task_now_with(dir.path(), "Weekly", &invoker)
+        let summary = run_cron_task_now_with(dir.path(), "Weekly", true, &invoker)
             .await
             .unwrap();
         assert!(summary.contains("Weekly"), "summary: {summary}");
         assert!(summary.contains("success"), "summary: {summary}");
-        assert_eq!(calls.lock().unwrap().len(), 1);
+        let exact = run_cron_task_now_with(dir.path(), "sr1", false, &invoker).await.unwrap();
+        assert!(exact.contains("sr1") && exact.contains("success"), "summary: {exact}");
+        assert_eq!(calls.lock().unwrap().len(), 2);
         let store = CronStore::open(dir.path()).unwrap();
         let got = store.get("sr1").await.unwrap().unwrap();
         assert_eq!(
-            got.run_count, 1,
-            "standalone run should record exactly one run"
+            got.run_count, 2,
+            "each successful manual call should record one run"
         );
     }
 
