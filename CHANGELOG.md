@@ -9,6 +9,7 @@
 ### Fixed
 
 - WebChat accepts a separate turn context and reports circuit-breaker cooldowns without waiting for a reply timeout (RM-261).
+- RM-263 prevents undeclared Office files from generating Google Chat delivery notices or Drive uploads. Automatic delivery is opt-in per native file-capable channel.
 - Cron task listings and update receipts show complete IDs. Use the listed ID to retrieve the full prompt and schedule details.
 - RM-258 allows quoted Bash literals such as JSON arrays and objects in the employee file guard while retaining checks on protected paths and active shell expansion. The guard checks backtick substitutions, nested shell options, assignment suffixes, and symlink targets, and accepts ordinary timestamps and non-file URLs as data on Windows. It also checks ANSI-C words and all command and initialization payloads passed to fish, including supported long-option abbreviations. Bash command checks also recognize combined output redirects, heredoc and here-string operators, zsh and ksh command options, and shell keyword prefixes.
 

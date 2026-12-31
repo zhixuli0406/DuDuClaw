@@ -83,6 +83,7 @@ export interface ConfigRawGetResult {
   hidden_sections?: string[];
   /** Send back as `base_hash` so a concurrent edit is refused. */
   hash?: string;
+  undeclared_file_sweep?: Record<string, boolean>;
 }
 
 export interface ConfigRawSetResult {
