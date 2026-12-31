@@ -473,6 +473,7 @@ impl CircuitBreaker {
     pub fn reset(&mut self) {
         self.state = BreakerState::Closed;
         self.tripped_at = None;
+        self.audited_deny = false;
         self.trip_reason = None;
         self.half_open_passes = 0;
         // Clear sliding window data so stale metrics don't re-trip immediately
@@ -985,6 +986,26 @@ mod tests {
             check(&mut cb, 62_000),
             BreakerDecision::Deny { audit: true, .. }
         ));
+    }
+
+    #[test]
+    fn reset_clears_deny_audit_state_before_the_next_trip() {
+        let mut cb = CircuitBreaker::new(test_config());
+        cb.record_outbound("echo", 1);
+        let start = Instant::now();
+        for now in [start, start + Duration::from_secs(1)] {
+            assert!(matches!(
+                cb.check_inbound_at("echo", SenderKind::Person, now),
+                BreakerDecision::Trip(TripReason::EchoDetected, 1)
+            ));
+            assert!(matches!(
+                cb.check_inbound_at("follow-up", SenderKind::Person, now),
+                BreakerDecision::Deny { audit: true, .. }
+            ));
+            assert!(cb.audited_deny);
+            cb.reset();
+            assert!(!cb.audited_deny);
+        }
     }
 
     #[test]

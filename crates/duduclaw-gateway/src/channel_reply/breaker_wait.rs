@@ -196,10 +196,12 @@ mod tests {
             let route = crate::channel_reply::entry_gate_test_helpers::bind_and_require_fixture_route(
                 &ctx, channel, "breaker-fixture", &session, "owned-user", "worker",
             ).await;
+            let scope = route.session_id();
             for _ in 0..2 {
-                assert!(matches!(breakers.check_inbound(&session, body).await, BreakerDecision::Allow));
+                assert!(matches!(breakers.check_inbound(&scope, body).await, BreakerDecision::Allow));
             }
-            for _ in 0..2 {
+            // Trip once, then exercise both the first and the throttled denial.
+            for expected_denials in [0, 1, 1] {
                 let reply = crate::channel_routes::scope(
                     Some(route.clone()),
                     crate::channel_reply::build_reply_for_agent(
@@ -207,14 +209,18 @@ mod tests {
                     ),
                 ).await;
                 assert!(reply.is_empty(), "{channel}: {reply}");
+                let log = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+                let denials: Vec<_> = log.lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .filter(|event| event["event_type"] == "circuit_breaker_denied")
+                    .collect();
+                assert_eq!(denials.len(), expected_denials, "{channel}");
+                if let Some(denial) = denials.first() {
+                    assert_eq!(denial["details"]["scope"], scope);
+                }
+                assert!(!log.contains(body));
             }
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-            let log = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
-            let denials: Vec<_> = log.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-                .filter(|event| event["event_type"] == "circuit_breaker_denied").collect();
-            assert_eq!(denials.len(), 1);
-            assert_eq!(denials[0]["details"]["scope"], session);
-            assert!(!log.contains(body));
         }
     }
 
