@@ -618,6 +618,7 @@ impl MethodHandler {
         // users.db now (`live_context.rs`), so an unbinding, a demotion or a
         // suspension reaches an open connection on its very next call.
         // Pre-auth connections have no identity to refresh.
+        let odoo_browser_admin = matches!(method, "odoo.access_get" | "odoo.access_set" | "odoo.agent_access_set");
         let live_ctx;
         let ctx = if conn.pre_auth {
             ctx
@@ -627,11 +628,14 @@ impl MethodHandler {
                     live_ctx = live;
                     &live_ctx
                 }
+                Err(_) if odoo_browser_admin => return odoo_access_rpc::browser_admin_required(),
                 Err(frame) => return frame,
             }
         };
 
-        if let Err(frame) = self.member_key_gate(method, &params, ctx).await { return frame; }
+        if let Err(frame) = self.member_key_gate(method, &params, ctx).await {
+            return if odoo_browser_admin { odoo_access_rpc::browser_admin_required() } else { frame };
+        }
 
         // ── Forced password-change gate ─────────────────────────────────
         // Runs FIRST — before the edition gate, before the plugin extension

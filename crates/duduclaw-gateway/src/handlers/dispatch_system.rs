@@ -709,9 +709,15 @@ impl MethodHandler {
             }
 
             // ── Odoo (admin only) ────────────────────────────
-            "odoo.access_get" | "odoo.access_set" => {
-                require_admin!();
-                boxed_frame(|| self.handle_odoo_access_rpc(method, params, ctx)).await
+            "odoo.access_get" | "odoo.access_set" | "odoo.agent_access_set" => {
+                if acl::require_role(ctx, UserRole::Admin).is_err() {
+                    return super::odoo_access_rpc::browser_admin_required();
+                }
+                if method == "odoo.agent_access_set" {
+                    boxed_frame(|| self.handle_odoo_agent_access_set(params, ctx)).await
+                } else {
+                    boxed_frame(|| self.handle_odoo_access_rpc(method, params, ctx)).await
+                }
             }
             "odoo.status" => {
                 require_admin!();
@@ -746,10 +752,6 @@ impl MethodHandler {
             "odoo.agent_config_get" => {
                 require_admin!();
                 boxed_frame(|| self.handle_odoo_agent_config_get(params)).await
-            }
-            "odoo.agent_access_set" => {
-                require_admin!();
-                boxed_frame(|| self.handle_odoo_agent_access_set(params, ctx)).await
             }
             "odoo.agent_config_set" => {
                 require_admin!();

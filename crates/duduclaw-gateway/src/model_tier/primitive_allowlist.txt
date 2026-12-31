@@ -654,7 +654,7 @@ duduclaw-gateway/handlers/config_commit.rs::write_owner_only#1|model-transport|M
 duduclaw-gateway/handlers/confirm_policy_rpc.rs::handle_confirm_policy_rpc#1|model-transport|Model/HTTP transport candidate; retained for sink review|016f3d5f382d49ab|transport:request=1
 duduclaw-gateway/handlers/credential_protection_rpc.rs::handle_security_credential_protection#1|process|Process launch/wait candidate; retained for sink review|ae2674bf8a86ba0f|transport:status=1
 duduclaw-gateway/handlers/credential_protection_rpc.rs::handle_security_credential_protection_disable#1|process|Process launch/wait candidate; retained for sink review|ad7b7ac1d1421a89|transport:status=1
-duduclaw-gateway/handlers/dispatch_system.rs::dispatch_system#1|process|Process launch/wait candidate; retained for sink review|c47a344171d50c9d|publication:create=1,transport:status=1
+duduclaw-gateway/handlers/dispatch_system.rs::dispatch_system#1|process|Process launch/wait candidate; retained for sink review|aa4bf249bbc91273|publication:create=1,transport:status=1
 duduclaw-gateway/handlers/experts_import_rpc.rs::spawn_cli_group_detailed#1|process|Process launch/wait candidate; retained for sink review|bac0d42358fe0f92|transport:spawn=2
 duduclaw-gateway/handlers/experts_rpc.rs::confirmed_pack_result#1|process|Confirmed pack installation delegates to guarded CLI group; removes only temporary report files|3fdf7af42a19d765|publication:remove_file=1
 duduclaw-gateway/handlers/experts_rpc.rs::spawn_confirmed_pack_cli_reporting#1|process|Confirmed pack installation delegates to guarded CLI group; removes only temporary report files|def205e52e7f91ba|publication:remove_file=1

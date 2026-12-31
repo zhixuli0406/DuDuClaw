@@ -17,33 +17,45 @@ enum OwnAccount {
     Partial,
 }
 
-fn classify_account(odoo: Option<&AgentOdooConfig>, raw_odoo: Option<&toml::Value>) -> OwnAccount {
-    let Some(raw_odoo) = raw_odoo else { return OwnAccount::Absent; };
-    let Some(table) = raw_odoo.as_table() else { return OwnAccount::Partial; };
+fn classify_account(raw_odoo: Option<&toml::Value>, access_report: bool) -> Result<OwnAccount, String> {
+    let Some(raw_odoo) = raw_odoo else { return Ok(OwnAccount::Absent); };
+    let Some(section) = raw_odoo.as_table() else { return Ok(OwnAccount::Partial); };
     const POLICY_KEYS: &[&str] = &[
         "profile", "allowed_models", "allowed_actions", "company_ids",
         "unblock_models", "permission_override", "act_as_requester",
+        "module_permissions", "read_only_models", "high_risk_actions",
     ];
-    let policy_only = table.keys().all(|key| POLICY_KEYS.contains(&key.as_str()));
-    // Unknown or legacy account keys must never grant the company account.
-    if table.keys().any(|key| !POLICY_KEYS.contains(&key.as_str())
-        && !matches!(key.as_str(), "username" | "api_key_enc" | "password_enc" | "url" | "db")) {
-        return OwnAccount::Partial;
+    const ACCOUNT_KEYS: &[&str] = &[
+        "username", "api_key_enc", "password_enc", "url", "db", "auth_method",
+        "protocol", "api_key", "password",
+    ];
+    let policy_only = section.keys().all(|key| POLICY_KEYS.contains(&key.as_str()));
+    // Validate recognized fields with the strict parser. Unknown keys and
+    // plaintext credentials make the inventory entry ineligible for fallback.
+    let mut recognized = section.clone();
+    recognized.retain(|key, _| POLICY_KEYS.contains(&key) || ACCOUNT_KEYS.contains(&key));
+    let ambiguous = recognized.len() != section.len()
+        || section.contains_key("api_key") || section.contains_key("password");
+    if access_report {
+        // The dashboard reports the literal requester flag separately.
+        recognized.remove("act_as_requester");
     }
-    let Some(odoo) = odoo else {
-        return if policy_only { OwnAccount::Absent } else { OwnAccount::Partial };
-    };
+    let account_table = toml::Table::from_iter([("odoo".to_owned(), toml::Value::Table(recognized))]);
+    let odoo = AgentOdooConfig::from_table(&account_table)?;
+    if ambiguous {
+        return Ok(OwnAccount::Partial);
+    }
+
     let populated = |value: &Option<String>| value.as_ref().is_some_and(|s| !s.trim().is_empty());
-    if populated(&odoo.username) && (populated(&odoo.api_key_enc) || populated(&odoo.password_enc)) {
+    Ok(if odoo.as_ref().is_some_and(|odoo|
+        populated(&odoo.username) && (populated(&odoo.api_key_enc) || populated(&odoo.password_enc)))
+    {
         OwnAccount::Complete
-    } else if [&odoo.username, &odoo.api_key_enc, &odoo.password_enc, &odoo.url, &odoo.db]
-        .iter().any(|value| value.is_some()) {
-        OwnAccount::Partial
     } else if policy_only {
         OwnAccount::Absent
     } else {
         OwnAccount::Partial
-    }
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -98,20 +110,7 @@ fn employee_inventory(home: &Path, access_report: bool) -> Result<Vec<Employee>,
         let raw_odoo = table.get("odoo");
         let act_as_requester = raw_odoo.and_then(|o| o.get("act_as_requester"))
             .and_then(toml::Value::as_bool) == Some(true);
-        let mut account_table = table.clone();
-        if access_report {
-            // This policy flag has no bearing on the own-account summary.
-            // Do not coerce a string such as 'true' into enabled authority.
-            if let Some(odoo) = account_table.get_mut("odoo").and_then(toml::Value::as_table_mut) {
-                odoo.remove("act_as_requester");
-            }
-        }
-        let odoo = if raw_odoo.is_some_and(|value| !value.is_table()) {
-            None
-        } else {
-            AgentOdooConfig::from_table(&account_table)?
-        };
-        let own_account = classify_account(odoo.as_ref(), raw_odoo);
+        let own_account = classify_account(raw_odoo, access_report)?;
         let has_own_account = own_account == OwnAccount::Complete;
         let agent = table.get("agent").and_then(toml::Value::as_table);
         let display_name = agent.and_then(|a| a.get("display_name").or_else(|| a.get("name")))
@@ -208,16 +207,18 @@ mod tests {
             ("odoo='x'\n", OwnAccount::Partial),
             ("[odoo]\nusername='alice'\napi_key_enc='encrypted'\n", OwnAccount::Complete),
             ("[odoo]\nusername='alice'\napi_key_enc='encrypted'\nlogin='legacy'\n", OwnAccount::Partial),
+            ("[odoo]\nread_only_models=['account.move']\nmodule_permissions={accounting={read=true}}\nhigh_risk_actions={post='require_approval'}\n", OwnAccount::Absent),
         ] {
             let table: toml::Table = raw.parse().unwrap();
-            let odoo = AgentOdooConfig::from_agent_toml(raw);
-            assert_eq!(classify_account(odoo.as_ref(), table.get("odoo")), expected, "{raw}");
+            assert_eq!(classify_account(table.get("odoo"), false).unwrap(), expected, "{raw}");
         }
         for key in ["login", "api_key", "password", "user", "key", "server", "unknown"] {
             let raw = format!("[odoo]\n{key}='value'\n");
             let table: toml::Table = raw.parse().unwrap();
-            let odoo = AgentOdooConfig::parse_agent_toml(&raw).unwrap();
-            assert_eq!(classify_account(odoo.as_ref(), table.get("odoo")), OwnAccount::Partial, "{key}");
+            assert_eq!(classify_account(table.get("odoo"), false).unwrap(), OwnAccount::Partial, "{key}");
+            if !matches!(key, "api_key" | "password") {
+                assert!(AgentOdooConfig::parse_agent_toml(&raw).is_err(), "{key}");
+            }
         }
     }
 

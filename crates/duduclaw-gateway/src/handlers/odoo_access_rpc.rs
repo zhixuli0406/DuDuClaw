@@ -36,14 +36,18 @@ struct Empty {}
 
 pub(super) fn access_error_response(error: &str) -> WsFrame {
     if error == LOGIN {
-        return WsFrame::Response {
-            id: String::new(),
-            ok: false,
-            payload: None,
-            error: Some(json!({"code":"browser_admin_required","message":LOGIN})),
-        };
+        return browser_admin_required();
     }
     WsFrame::error_response("", error)
+}
+
+pub(super) fn browser_admin_required() -> WsFrame {
+    WsFrame::Response {
+        id: String::new(),
+        ok: false,
+        payload: None,
+        error: Some(json!({"code":"browser_admin_required","message":LOGIN})),
+    }
 }
 
 pub(super) fn fresh(db: &UserDb, ctx: &UserContext, session: &str) -> Result<UserContext, String> {
