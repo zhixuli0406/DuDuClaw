@@ -1511,6 +1511,7 @@ function EditAgentPageContent() {
                   deniedTools={caps.denied_tools}
                   approvalRequiredTools={caps.approval_required_tools}
                   actionRules={caps.action_rules}
+                  sandboxEnabled={form.sandbox_enabled ?? false}
                   thirdPartyRefreshKey={thirdPartyRefreshKey}
                   isAdmin={isAdmin}
                   onApply={(next) => {
@@ -1607,7 +1608,7 @@ function EditAgentPageContent() {
                           <code className="mt-0.5 block font-mono text-xs text-muted-foreground">{row.id}</code>
                         </span>
                         {row.missing && (
-                          <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                          <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
                             {t('agents.cap.dbSources.gone')}
                           </span>
                         )}
