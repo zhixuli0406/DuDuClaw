@@ -130,6 +130,7 @@ mod agent_control_cmd; // Operator-only pause/resume/freeze/unfreeze
 mod mcp_init_cmd; // standalone MCP profile: `duduclaw mcp init`
 mod egress_leases_cmd;
 mod doctor_egress_leases;
+mod company_tools_cmd;
 mod doctor_mcp_servers; // N5: doctor row for MCP servers DuDuClaw did not write
 #[cfg(test)]
 mod namespace_unification_tests;
@@ -1760,6 +1761,12 @@ enum CausalCommands {
 
 #[derive(Subcommand)]
 enum OpsCommands {
+    /// Review and adopt existing local company MCP tools.
+    CompanyTools {
+        #[command(subcommand)]
+        command: company_tools_cmd::CompanyToolsCommands,
+    },
+
     /// Run system diagnostics
     Doctor {
         /// Delete plaintext credential fields in `config.toml` that already
@@ -5644,6 +5651,9 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
         }) => causal_cmd::clear_revocation_fence(&db, &tenant, &acl, &artifact),
         Commands::EgressLeases { command } => egress_leases_cmd::run(&duduclaw_home(), command),
         Commands::MfaOps { command: users_mfa_cmd::MfaOpsCommands::Users { command } } => users_mfa_cmd::run(&duduclaw_home(), command),
+        Commands::Ops(OpsCommands::CompanyTools { command }) => {
+            company_tools_cmd::run(&duduclaw_home(), command).await
+        }
         Commands::Ops(OpsCommands::Doctor { fix_residue }) => cmd_doctor(fix_residue).await,
         Commands::Ops(OpsCommands::Responsibility { command }) => {
             responsibility_cmd::run(&duduclaw_home(), command).await

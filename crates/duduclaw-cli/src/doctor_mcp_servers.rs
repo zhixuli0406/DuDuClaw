@@ -119,7 +119,17 @@ pub(crate) fn other_servers_with(
                 Some((agent, server)) => describe_bridge(&agent, &server, owner, home),
                 None => describe_entry(entry),
             };
-            format!("{}（{}）", display_safe(name), desc)
+            let state = match (home, owner) {
+                (Some(home), Some(agent)) => {
+                    let exe = duduclaw_core::resolve_duduclaw_bin();
+                    match duduclaw_gateway::company_tool_policy_denial(home, agent, name, entry, &exe) {
+                        None => " [\u{5df2}\u{53d7}\u{7ba1}\u{555f}\u{7528}]".into(),
+                        Some(reason) => format!(" [\u{88ab}\u{653f}\u{7b56}\u{6514}\u{622a}\u{ff1a}{reason}\u{ff0c}\u{8acb}\u{57f7}\u{884c} duduclaw ops company-tools scan \u{6216}\u{81f3}\u{5100}\u{8868}\u{677f}\u{516c}\u{53f8}\u{5de5}\u{5177}\u{9801}\u{6aa2}\u{8996}]"),
+                    }
+                }
+                _ => String::new(),
+            };
+            format!("{}\u{ff08}{desc}\u{ff09}{state}", display_safe(name))
         })
         .collect();
     out.sort();
@@ -166,8 +176,7 @@ pub(crate) fn mcp_servers_check(home: &Path) -> (String, CheckStatus, String) {
     }
     if found_any {
         lines.push(
-            "這些指令會在員工啟動時以你的系統使用者身分執行，請確認每一個都是你自己或經核准的安裝加入的；\
-             不認得的請在儀表板移除或手動刪除該項目"
+            "\u{8acb}\u{5728}\u{516c}\u{53f8}\u{5de5}\u{5177}\u{9801}\u{6aa2}\u{8996}\u{9019}\u{4e9b}\u{9805}\u{76ee}\u{7684}\u{6838}\u{51c6}\u{8207}\u{6307}\u{6d3e}\u{72c0}\u{614b}\u{3002}\u{653f}\u{7b56}\u{672a}\u{653e}\u{884c}\u{7684}\u{9805}\u{76ee}\u{6703}\u{88ab}\u{6514}\u{622a}\u{3002}"
                 .to_string(),
         );
     }

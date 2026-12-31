@@ -2,6 +2,7 @@ use super::*;
 
 fn fixture(kind: SourceKind, auth: AuthMode) -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
+    duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
     std::fs::create_dir_all(home.path().join("agents/alice")).unwrap();
     std::fs::write(home.path().join("agents/alice/agent.toml"), "").unwrap();
     let now = chrono::Utc::now().to_rfc3339();
