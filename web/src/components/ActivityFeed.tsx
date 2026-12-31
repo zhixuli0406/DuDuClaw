@@ -1,7 +1,9 @@
 import { useEffect, useCallback, useState, useMemo } from 'react';
 import { useIntl } from 'react-intl';
+import { Link } from 'react-router';
 import { cn } from '@/lib/utils';
 import { useTasksStore } from '@/stores/tasks-store';
+import { useAuthStore } from '@/stores/auth-store';
 import { PartialLoadNotice } from '@/components/PartialLoadNotice';
 import { useConnectionStore } from '@/stores/connection-store';
 import type { ActivityEvent, ActivityType } from '@/lib/api';
@@ -22,6 +24,7 @@ import {
   Layers,
   RadioTower,
   Info,
+  ShieldCheck,
 } from 'lucide-react';
 
 type TypeConfig = {
@@ -142,6 +145,16 @@ const TYPE_CONFIG: Record<ActivityType, TypeConfig> = {
     color: 'text-success',
     bgColor: 'bg-success/10',
   },
+  company_tool_blocked: {
+    icon: AlertTriangle,
+    color: 'text-warning',
+    bgColor: 'bg-warning/10',
+  },
+  company_tool_batch_adopted: {
+    icon: ShieldCheck,
+    color: 'text-success',
+    bgColor: 'bg-success/10',
+  },
 };
 
 /**
@@ -169,6 +182,8 @@ const TIER: Record<ActivityType, Tier> = {
   // not routine chatter to fold behind "show all".
   channel_send_failure_alert: 1,
   channel_recovered: 1,
+  company_tool_blocked: 1,
+  company_tool_batch_adopted: 1,
   task_assigned: 2,
   evolution_triggered: 2,
   autopilot_triggered: 2,
@@ -182,7 +197,7 @@ const TIER: Record<ActivityType, Tier> = {
   agent_reply: 3,
 };
 
-function ActivityItem({ event }: { event: ActivityEvent }) {
+function ActivityItem({ event, isAdmin }: { event: ActivityEvent; isAdmin: boolean }) {
   const intl = useIntl();
   const outageMessage = OUTAGE_MESSAGES[event.type];
   const config = TYPE_CONFIG[event.type] ?? FALLBACK_CONFIG;
@@ -196,7 +211,21 @@ function ActivityItem({ event }: { event: ActivityEvent }) {
         <Icon className={cn('h-3.5 w-3.5', config.color)} />
       </div>
       <div className="min-w-0 flex-1">
-        <p className="text-sm text-foreground">{outageMessage ? intl.formatMessage({ id: outageMessage }) : event.summary}</p>
+        <p className="text-sm text-foreground">
+          {outageMessage
+            ? intl.formatMessage({ id: outageMessage })
+            : event.summary || (event.type === 'company_tool_batch_adopted'
+              ? intl.formatMessage({ id: 'activity.companyToolAdoptedFallback' })
+              : '')}
+        </p>
+        {event.type === 'company_tool_blocked' && isAdmin && (
+          <Link
+            to="/manage/tools?tab=tools&review=unmanaged"
+            className="mt-1 inline-block text-xs font-medium text-brand underline hover:text-brand/80"
+          >
+            {intl.formatMessage({ id: 'activity.companyToolBlockedAction' })}
+          </Link>
+        )}
         <div className="mt-0.5 flex items-center gap-2">
           <span className="text-xs text-muted-foreground">{event.agent_id}</span>
           <span className="text-xs text-muted-foreground/50">·</span>
@@ -255,6 +284,8 @@ function foldRuns(events: ReadonlyArray<ActivityEvent>): Row[] {
     while (
       j < events.length &&
       !OUTAGE_MESSAGES[events[i].type] && !OUTAGE_MESSAGES[events[j].type] &&
+      events[i].type !== 'company_tool_blocked' && events[j].type !== 'company_tool_blocked' &&
+      events[i].type !== 'company_tool_batch_adopted' && events[j].type !== 'company_tool_batch_adopted' &&
       events[j].agent_id === events[i].agent_id &&
       Math.abs(
         new Date(events[i].timestamp).getTime() - new Date(events[j].timestamp).getTime(),
@@ -285,6 +316,7 @@ export function ActivityFeed({
   agents?: ReadonlyArray<{ name: string; display_name: string; icon: string }>;
 }) {
   const intl = useIntl();
+  const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
   const { activities, activitiesPartialError, fetchActivities } = useTasksStore();
   const connectionState = useConnectionStore((s) => s.state);
   const [visibleCount, setVisibleCount] = useState(limit);
@@ -344,7 +376,7 @@ export function ActivityFeed({
         <div className="divide-y divide-surface-border">
           {rows.rows.map((row) =>
             row.kind === 'event' ? (
-              <ActivityItem key={row.event.id} event={row.event} />
+              <ActivityItem key={row.event.id} event={row.event} isAdmin={isAdmin} />
             ) : (
               <CollapsedRun key={`run-${row.key}`} agentId={row.agentId} count={row.count} />
             ),

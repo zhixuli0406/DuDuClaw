@@ -3,6 +3,7 @@ import { screen } from '@testing-library/react';
 import { mockWsClient } from '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
 import { McpPage } from './McpPage';
+import { useAuthStore } from '@/stores/auth-store';
 import { useConnectionStore } from '@/stores/connection-store';
 
 beforeEach(() => {
@@ -80,5 +81,77 @@ describe('McpPage OAuth provider cards', () => {
     renderWithProviders(<McpPage />);
 
     expect(await screen.findByText('Authenticated')).toBeInTheDocument();
+  });
+});
+
+describe('McpPage policy-blocked mcp_json entries (RM-259)', () => {
+  it('shows blocked policy status and admin approval link for policy-denied mcp_json tools', async () => {
+    useAuthStore.setState({
+      user: { id: 'admin-1', email: 'admin@example.test', display_name: 'Admin', role: 'admin', status: 'active' },
+    });
+    mockWsClient.call.mockImplementation((method: string) => {
+      if (method === 'mcp.list') {
+        return Promise.resolve({
+          agents: [
+            {
+              agent_id: 'sales-01',
+              servers: [
+                {
+                  name: 'erp_py',
+                  command: 'python3',
+                  args: ['-m', 'erp_mcp'],
+                  env: {},
+                  source: 'mcp_json',
+                  policy_state: 'not_registered',
+                  blocked: true,
+                  last_start: { ok: false, reason_code: 'policy_denied' },
+                },
+              ],
+            },
+          ],
+          catalog: [],
+        });
+      }
+      return Promise.resolve({ agents: [], catalog: [], providers: [] });
+    });
+
+    renderWithProviders(<McpPage />);
+    expect(await screen.findByText(/Blocked by policy \(Not registered in company tools\)/)).toBeInTheDocument();
+    const link = screen.getByRole('link', { name: 'Approve in Company tools' });
+    expect(link).toHaveAttribute('href', '/manage/tools?tab=tools&review=unmanaged');
+  });
+
+  it('hides the admin approval link for non-admin roles while keeping the blocked badge', async () => {
+    useAuthStore.setState({
+      user: { id: 'emp-1', email: 'emp@example.test', display_name: 'Emp', role: 'employee', status: 'active' },
+    });
+    mockWsClient.call.mockImplementation((method: string) => {
+      if (method === 'mcp.list') {
+        return Promise.resolve({
+          agents: [
+            {
+              agent_id: 'sales-01',
+              servers: [
+                {
+                  name: 'erp_py',
+                  command: 'python3',
+                  args: ['-m', 'erp_mcp'],
+                  env: {},
+                  source: 'mcp_json',
+                  policy_state: 'not_registered',
+                  blocked: true,
+                },
+              ],
+            },
+          ],
+          catalog: [],
+        });
+      }
+      return Promise.resolve({ agents: [], catalog: [], providers: [] });
+    });
+
+    renderWithProviders(<McpPage />);
+    expect(await screen.findByText(/Blocked by policy/)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Approve in Company tools' })).not.toBeInTheDocument();
   });
 });
