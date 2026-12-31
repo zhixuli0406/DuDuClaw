@@ -1,26 +1,53 @@
 import { useSelectableAgents } from '@/lib/data-scope';
 import { chatEntryLabel } from '@/lib/task-entry-visibility';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { useNavigate, useSearchParams } from 'react-router';
-import { Target, Plus, RefreshCw, Check, Trash2, Hand, Search, Pin } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Hand,
+  Inbox,
+  Lock,
+  Pin,
+  Plus,
+  RefreshCw,
+  Search,
+  Target,
+  Trash2,
+} from 'lucide-react';
 
-import { api, type TaskInfo } from '@/lib/api';
+import { api, type CriteriaLedger, type TaskInfo } from '@/lib/api';
 import { DiscoverySection } from '@/components/tasks/DiscoverySection';
 import { ScheduledAssignmentsSection } from '@/components/tasks/ScheduledAssignmentsSection';
-import { timeAgo } from '@/lib/format';
+import { formatHms, timeAgo } from '@/lib/format';
 import { toast, formatError } from '@/lib/toast';
 import { useAgentsStore } from '@/stores/agents-store';
 import { useOpenAssign } from '@/hooks/useOpenAssign';
 import { useAuthStore } from '@/stores/auth-store';
 import { useConnectionStore } from '@/stores/connection-store';
-import { PauseReasonChip, TaskListActionsMenu, RenameTaskDialog } from '@/components/task';
+import { CriteriaLedgerView, PauseReasonChip, TaskListActionsMenu, RenameTaskDialog } from '@/components/task';
+import { computeGoalQuotaMetrics, parseFrozenCriteriaLines } from '@/components/task/goal-criteria';
 import {
   ActorAvatar,
   Button,
   Card,
   CardContent,
   CollectionPageState,
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
   Input,
   Select,
   SelectTrigger,
@@ -68,12 +95,12 @@ const MINE_ACTIVE_LIMIT = 200;
 function statusTone(status: string): string {
   switch (status) {
     case 'needs_human':
-      return 'text-amber-600 dark:text-amber-400';
+      return 'text-status-ask-ink';
     case 'done':
-      return 'text-emerald-600 dark:text-emerald-400';
+      return 'text-status-allow-ink';
     case 'cancelled':
     case 'failed':
-      return 'text-rose-600 dark:text-rose-400';
+      return 'text-status-block-ink';
     case 'review':
     case 'revising':
       return 'text-chart-1';
@@ -85,34 +112,42 @@ function statusTone(status: string): string {
 function GoalStatusBadge({ status }: { status: string }) {
   const intl = useIntl();
   return (
-    <span className={`text-xs font-medium ${statusTone(status)}`}>
+    <span className={`shrink-0 text-xs font-medium ${statusTone(status)}`}>
       {intl.formatMessage({ id: `goals.status.${status}`, defaultMessage: status })}
     </span>
   );
 }
 
-/** needs_human intervention buttons, shared by list cards and the detail. */
-function InterventionButtons({
+/**
+ * Single primary CTA (Retry) + accessible overflow menu for secondary and
+ * destructive needs_human decisions (eliminates the flat 4-button card wall
+ * and protects Abort behind an explicit confirmation dialog).
+ */
+function GoalDecisionBar({
   task,
   compact,
   onDecided,
+  onOpenInbox,
 }: {
   task: TaskInfo;
   compact?: boolean;
   onDecided: () => void;
+  onOpenInbox: () => void;
 }) {
   const intl = useIntl();
   const [busy, setBusy] = useState<string | null>(null);
-  const [noteFor, setNoteFor] = useState<'retry' | null>(null);
+  const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState('');
+  const [abortConfirmOpen, setAbortConfirmOpen] = useState(false);
 
   const decide = async (action: 'retry' | 'done' | 'abort' | 'takeover', withNote?: string) => {
     setBusy(action);
     try {
-      const r = await api.tasks.goalDecide(task.id, action, withNote);
+      const r = await api.tasks.goalDecide(task.id, action, withNote, task.updated_at);
       toast.success(r.message);
-      setNoteFor(null);
+      setNoteOpen(false);
       setNote('');
+      setAbortConfirmOpen(false);
       onDecided();
     } catch (e) {
       toast.error(intl.formatMessage({ id: 'toast.error.loadFailed' }, { message: formatError(e) }));
@@ -122,31 +157,58 @@ function InterventionButtons({
   };
 
   return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap gap-1.5">
+    <div className="space-y-2" data-testid="goal-decision-bar">
+      <div className="flex flex-wrap items-center gap-2">
         <Button
-          variant="outline"
+          variant="brand"
           size="sm"
           disabled={busy !== null}
-          onClick={() => setNoteFor(noteFor === 'retry' ? null : 'retry')}
+          onClick={() => setNoteOpen((prev) => !prev)}
         >
-          <RefreshCw className="size-3.5" />
+          <RefreshCw className="size-3.5" aria-hidden="true" />
           {intl.formatMessage({ id: 'goals.decide.retry' })}
         </Button>
-        <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => decide('done')}>
-          <Check className="size-3.5" />
-          {intl.formatMessage({ id: 'goals.decide.done' })}
-        </Button>
-        <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => decide('abort')}>
-          <Trash2 className="size-3.5" />
-          {intl.formatMessage({ id: 'goals.decide.abort' })}
-        </Button>
-        <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => decide('takeover')}>
-          <Hand className="size-3.5" />
-          {intl.formatMessage({ id: 'goals.decide.takeover' })}
-        </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy !== null}
+                data-testid="goal-more-actions"
+              >
+                {intl.formatMessage({ id: 'goals.decide.more' })}
+                <ChevronDown className="size-3.5" aria-hidden="true" />
+              </Button>
+            }
+          />
+          <DropdownMenuContent className="min-w-44">
+            <DropdownMenuItem disabled={busy !== null} onClick={() => void decide('done')}>
+              <Check className="size-3.5" aria-hidden="true" />
+              {intl.formatMessage({ id: 'goals.decide.done' })}
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={busy !== null} onClick={() => void decide('takeover')}>
+              <Hand className="size-3.5" aria-hidden="true" />
+              {intl.formatMessage({ id: 'goals.decide.takeover' })}
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={onOpenInbox}>
+              <Inbox className="size-3.5" aria-hidden="true" />
+              {intl.formatMessage({ id: 'goals.decide.openInInbox' })}
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              variant="destructive"
+              disabled={busy !== null}
+              onClick={() => setAbortConfirmOpen(true)}
+            >
+              <Trash2 className="size-3.5" aria-hidden="true" />
+              {intl.formatMessage({ id: 'goals.decide.abort' })}
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>
-      {noteFor === 'retry' && (
+
+      {noteOpen && (
         <div className="flex gap-1.5">
           <Input
             value={note}
@@ -154,9 +216,152 @@ function InterventionButtons({
             onChange={(e) => setNote(e.target.value)}
             className={compact ? 'h-8 text-xs' : ''}
           />
-          <Button variant="brand" size="sm" disabled={busy !== null} onClick={() => decide('retry', note)}>
+          <Button variant="brand" size="sm" disabled={busy !== null} onClick={() => void decide('retry', note)}>
             {intl.formatMessage({ id: 'goals.decide.retryGo' })}
           </Button>
+        </div>
+      )}
+
+      <Dialog open={abortConfirmOpen} onOpenChange={setAbortConfirmOpen}>
+        <DialogContent className="sm:max-w-sm" data-testid="goal-abort-dialog">
+          <DialogHeader>
+            <DialogTitle>{intl.formatMessage({ id: 'goals.decide.abortConfirmTitle' })}</DialogTitle>
+            <DialogDescription>
+              {intl.formatMessage({ id: 'goals.decide.abortConfirmDesc' }, { title: task.title })}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex items-start gap-2 rounded-md border border-status-block-border bg-status-block-bg px-3 py-2 text-xs text-status-block-ink">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 break-words">{task.title}</span>
+          </div>
+          <DialogFooter>
+            <DialogClose render={<Button variant="outline">{intl.formatMessage({ id: 'common.cancel' })}</Button>} />
+            <Button
+              variant="destructive"
+              disabled={busy !== null}
+              onClick={() => void decide('abort')}
+            >
+              {intl.formatMessage({ id: 'goals.decide.abortConfirmAction' })}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+/** In-page frozen acceptance criteria inspection with lazy judge ledger hydration. */
+function GoalCriteriaDisclosure({ task }: { task: TaskInfo }) {
+  const intl = useIntl();
+  const criteriaLines = useMemo(() => parseFrozenCriteriaLines(task.acceptance_criteria), [task.acceptance_criteria]);
+  const [open, setOpen] = useState(false);
+  const [loadingLedger, setLoadingLedger] = useState(false);
+  const [ledger, setLedger] = useState<CriteriaLedger | null>(null);
+  const fetchedKeyRef = useRef<string | null>(null);
+
+  const shouldRender = criteriaLines.length > 0 || task.status === 'needs_human';
+  if (!shouldRender) return null;
+
+  const cacheKey = `${task.id}:${task.updated_at}`;
+
+  const toggle = () => {
+    const nextOpen = !open;
+    setOpen(nextOpen);
+    if (nextOpen && fetchedKeyRef.current !== cacheKey) {
+      fetchedKeyRef.current = cacheKey;
+      setLoadingLedger(true);
+      void api.tasks
+        .timeline(task.id)
+        .then((timeline) => {
+          if (fetchedKeyRef.current === cacheKey) {
+            setLedger(timeline?.criteria_ledger ?? null);
+          }
+        })
+        .catch(() => {
+          if (fetchedKeyRef.current === cacheKey) {
+            setLedger(null);
+          }
+        })
+        .finally(() => {
+          if (fetchedKeyRef.current === cacheKey) {
+            setLoadingLedger(false);
+          }
+        });
+    }
+  };
+
+  const ledgerUnits = ledger?.units ?? [];
+  const ledgerCovered = ledgerUnits.filter((u) => u.status === 'covered').length;
+  const countText =
+    ledgerUnits.length > 0
+      ? intl.formatMessage(
+          { id: 'goals.criteria.progress' },
+          {
+            done: ledgerCovered,
+            total: ledgerUnits.length,
+            pct: Math.round((ledgerCovered / ledgerUnits.length) * 100),
+          },
+        )
+      : criteriaLines.length > 0
+        ? intl.formatMessage({ id: 'goals.criteria.count' }, { n: criteriaLines.length })
+        : null;
+
+  return (
+    <div className="border-t border-surface-border pt-2">
+      <button
+        type="button"
+        aria-expanded={open}
+        data-testid="goal-criteria-toggle"
+        onClick={toggle}
+        className="console-transition flex w-full items-center gap-1.5 rounded-md px-1 py-1 text-left text-xs font-medium text-ink-muted hover:bg-surface-hover hover:text-ink"
+      >
+        {open ? (
+          <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+        ) : (
+          <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
+        )}
+        <Lock className="size-3.5 shrink-0" aria-hidden="true" />
+        <span className="min-w-0 flex-1 truncate">{intl.formatMessage({ id: 'goals.criteria.toggle' })}</span>
+        {countText && <span className="shrink-0 font-mono tabular-nums text-ink-muted">{countText}</span>}
+      </button>
+
+      {open && (
+        <div
+          data-testid="goal-criteria-panel"
+          className="mt-1.5 space-y-2 rounded-md border border-surface-border bg-page-canvas px-2.5 py-2 text-xs"
+        >
+          {loadingLedger && ledgerUnits.length === 0 && (
+            <p className="text-xs text-muted-foreground">{intl.formatMessage({ id: 'goals.criteria.loading' })}</p>
+          )}
+          {ledger && ledgerUnits.length > 0 ? (
+            <CriteriaLedgerView ledger={ledger} />
+          ) : criteriaLines.length > 0 ? (
+            <div className="space-y-1.5">
+              <p className="flex items-center gap-1.5 font-medium text-ink-muted">
+                <Lock className="size-3 shrink-0" aria-hidden="true" />
+                {intl.formatMessage({ id: 'goals.criteria.frozenHeader' })}
+              </p>
+              <ul className="space-y-1">
+                {criteriaLines.map((line, index) => (
+                  <li
+                    key={index}
+                    className="flex items-start gap-2 rounded border border-surface-border bg-surface px-2 py-1.5"
+                  >
+                    <span className="mt-0.5 shrink-0 rounded bg-surface-soft px-1.5 py-0.5 font-mono text-xs font-medium tabular-nums text-foreground">
+                      C{index + 1}
+                    </span>
+                    <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground">
+                      {line}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : (
+            !loadingLedger && (
+              <p className="text-xs text-muted-foreground">{intl.formatMessage({ id: 'goals.criteria.empty' })}</p>
+            )
+          )}
         </div>
       )}
     </div>
@@ -169,7 +374,7 @@ function GoalSpend({ task }: { task: TaskInfo }) {
   if (!cap) return null;
   const money = (cents: number) => intl.formatNumber(cents / 100, { style: 'currency', currency: 'USD' });
   return (
-    <p className="text-xs text-muted-foreground">
+    <p className="font-mono text-xs tabular-nums text-muted-foreground">
       {intl.formatMessage({ id: task.measured_spent_cents == null ? 'goals.cost.unavailable' : 'goals.cost.spent' }, {
         spent: money(task.measured_spent_cents ?? 0), cap: money(cap),
       })}
@@ -177,20 +382,24 @@ function GoalSpend({ task }: { task: TaskInfo }) {
   );
 }
 
-function GoalCost({ task, onChanged }: { task: TaskInfo; onChanged: () => void }) {
+function GoalCostLedger({ task, onChanged }: { task: TaskInfo; onChanged: () => void }) {
   const intl = useIntl();
   const [newCap, setNewCap] = useState('');
   const [busy, setBusy] = useState(false);
-  const cap = task.effective_cost_cap_cents ?? task.cost_cap_cents;
-  if (!cap) return null;
+  const metrics = useMemo(() => computeGoalQuotaMetrics(task), [task]);
+  const cap = metrics.capCents;
+  const hasSecondaryMetrics = metrics.agentSeconds !== null || metrics.retryMax !== null;
+  if (!cap && !hasSecondaryMetrics) return null;
+
   const parsed = Number(newCap);
-  const canRaise = Number.isSafeInteger(parsed) && parsed > Math.max(cap, task.measured_spent_cents ?? 0);
+  const canRaise =
+    cap !== null && Number.isSafeInteger(parsed) && parsed > Math.max(cap, task.measured_spent_cents ?? 0);
   const raiseAndRetry = async () => {
     if (!canRaise || busy) return;
     setBusy(true);
     try {
       await api.tasks.update(task.id, { cost_cap_cents: parsed });
-      const result = await api.tasks.goalDecide(task.id, 'retry');
+      const result = await api.tasks.goalDecide(task.id, 'retry', '', task.updated_at);
       toast.success(result.message);
       setNewCap('');
       onChanged();
@@ -201,11 +410,77 @@ function GoalCost({ task, onChanged }: { task: TaskInfo; onChanged: () => void }
       setBusy(false);
     }
   };
+
+  const meterToneClass =
+    metrics.tone === 'exceeded'
+      ? 'bg-status-block-ink'
+      : metrics.tone === 'warning'
+        ? 'bg-status-ask-ink'
+        : 'bg-status-allow-ink';
+
+  const ratioToneClass =
+    metrics.tone === 'exceeded'
+      ? 'text-status-block-ink'
+      : metrics.tone === 'warning'
+        ? 'text-status-ask-ink'
+        : 'text-ink-muted';
+
   return (
-    <div className="space-y-2 text-xs text-muted-foreground">
-      <GoalSpend task={task} />
-      {task.status === 'needs_human' && (
-        <div className="flex flex-wrap items-end gap-1.5">
+    <div className="space-y-2 border-t border-surface-border pt-2 text-xs text-muted-foreground" data-testid="goal-cost-ledger">
+      {cap !== null && (
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <GoalSpend task={task} />
+            {metrics.usagePercent !== null && (
+              <span className={`font-mono text-xs font-medium tabular-nums ${ratioToneClass}`}>
+                {intl.formatMessage(
+                  { id: metrics.tone === 'exceeded' ? 'goals.cost.overCap' : 'goals.cost.usageRatio' },
+                  { pct: metrics.usagePercent },
+                )}
+              </span>
+            )}
+          </div>
+          {metrics.usagePercent !== null && (
+            <div
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={metrics.clampedPercent}
+              aria-label={intl.formatMessage(
+                { id: metrics.tone === 'exceeded' ? 'goals.cost.overCap' : 'goals.cost.usageRatio' },
+                { pct: metrics.usagePercent },
+              )}
+              className="h-1.5 w-full overflow-hidden rounded-full bg-surface-soft"
+            >
+              <div
+                className={`h-full rounded-full transition-[width] duration-200 ${meterToneClass}`}
+                style={{ width: `${metrics.clampedPercent}%` }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {hasSecondaryMetrics && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs tabular-nums text-ink-muted">
+          {metrics.agentSeconds !== null && (
+            <span>
+              {intl.formatMessage({ id: 'goals.ledger.agentTime' }, { duration: formatHms(metrics.agentSeconds) })}
+            </span>
+          )}
+          {metrics.retryMax !== null && metrics.retryUsed !== null && (
+            <span>
+              {intl.formatMessage(
+                { id: 'goals.ledger.retries' },
+                { used: metrics.retryUsed, max: metrics.retryMax },
+              )}
+            </span>
+          )}
+        </div>
+      )}
+
+      {cap !== null && task.status === 'needs_human' && (
+        <div className="flex flex-wrap items-end gap-1.5 pt-0.5">
           <div className="space-y-1">
             <label htmlFor={`goal-cap-${task.id}`}>{intl.formatMessage({ id: 'goals.cost.newCap' })}</label>
             <Input
@@ -216,7 +491,7 @@ function GoalCost({ task, onChanged }: { task: TaskInfo; onChanged: () => void }
               value={newCap}
               disabled={busy}
               onChange={(e) => setNewCap(e.target.value)}
-              className="h-8 w-40 text-xs"
+              className="h-8 w-40 font-mono text-xs tabular-nums"
             />
           </div>
           <Button variant="outline" size="sm" disabled={!canRaise || busy} onClick={() => void raiseAndRetry()}>
@@ -231,6 +506,7 @@ function GoalCost({ task, onChanged }: { task: TaskInfo; onChanged: () => void }
 function GoalCard({
   task,
   onOpen,
+  onOpenInbox,
   onChanged,
   onTogglePin,
   onToggleArchive,
@@ -238,6 +514,7 @@ function GoalCard({
 }: {
   task: TaskInfo;
   onOpen: () => void;
+  onOpenInbox: () => void;
   onChanged: () => void;
   onTogglePin: () => void;
   onToggleArchive: () => void;
@@ -245,8 +522,8 @@ function GoalCard({
 }) {
   const intl = useIntl();
   return (
-    <Card data-size="sm" className="transition-colors hover:border-surface-border-strong">
-      <CardContent className="space-y-2 py-3">
+    <Card data-size="sm" className="console-transition hover:border-surface-border-strong">
+      <CardContent className="space-y-2.5 py-3">
         <div className="flex items-start gap-1">
           <button type="button" onClick={onOpen} className="block min-w-0 flex-1 text-left">
             <div className="flex items-center gap-2">
@@ -256,11 +533,11 @@ function GoalCard({
               <GoalStatusBadge status={task.status} />
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              <span>
+              <span className="font-mono tabular-nums">
                 {intl.formatMessage({ id: 'goals.roundBadge' }, { n: (task.revision_round ?? 0) + 1 })}
               </span>
               {task.diminishing && (
-                <span className="text-amber-600 dark:text-amber-400">
+                <span className="text-status-ask-ink">
                   {intl.formatMessage({ id: 'goals.diminishing' })}
                 </span>
               )}
@@ -277,19 +554,23 @@ function GoalCard({
             onRename={onRename}
           />
         </div>
-        <GoalCost task={task} onChanged={onChanged} />
+
+        <GoalCostLedger task={task} onChanged={onChanged} />
+
+        <GoalCriteriaDisclosure task={task} />
+
         {task.blocked_reason && (
           <p role="status" className="whitespace-pre-wrap break-words text-xs text-warning">{task.blocked_reason}</p>
         )}
         {task.status === 'needs_human' && (
-          <div className="border-t border-surface-border pt-2">
-            <div className="mb-1.5">
+          <div className="space-y-2 border-t border-surface-border pt-2">
+            <div>
               <PauseReasonChip reason={task.pause_reason} />
             </div>
             {task.judge_feedback && (
-              <p className="mb-1.5 whitespace-pre-wrap break-words text-xs text-muted-foreground">{task.judge_feedback}</p>
+              <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{task.judge_feedback}</p>
             )}
-            <InterventionButtons task={task} compact onDecided={onChanged} />
+            <GoalDecisionBar task={task} compact onDecided={onChanged} onOpenInbox={onOpenInbox} />
           </div>
         )}
       </CardContent>
@@ -525,6 +806,10 @@ export function GoalsPage() {
   }, [redirectTaskId, navigate]);
 
   const openDetail = useCallback((id: string) => navigate(`/tasks/${id}`), [navigate]);
+  const openInInbox = useCallback(
+    (id: string) => navigate(`/inbox?item=${encodeURIComponent(`blocked:${id}`)}`),
+    [navigate],
+  );
 
   const handleTogglePin = useCallback(
     async (task: TaskInfo) => {
@@ -689,7 +974,7 @@ export function GoalsPage() {
             <>
               {filteredWaiting.length > 0 && (
                 <section className="space-y-2">
-                  <h2 className="text-sm font-medium text-amber-600 dark:text-amber-400">
+                  <h2 className="text-sm font-medium text-status-ask-ink">
                     {intl.formatMessage({ id: 'goals.section.waiting' }, { n: filteredWaiting.length })}
                   </h2>
                   <div className="grid gap-3 lg:grid-cols-2">
@@ -698,6 +983,7 @@ export function GoalsPage() {
                         key={t.id}
                         task={t}
                         onOpen={() => openDetail(t.id)}
+                        onOpenInbox={() => openInInbox(t.id)}
                         onChanged={load}
                         onTogglePin={() => void handleTogglePin(t)}
                         onToggleArchive={() => void handleToggleArchive(t)}
@@ -723,6 +1009,7 @@ export function GoalsPage() {
                         key={t.id}
                         task={t}
                         onOpen={() => openDetail(t.id)}
+                        onOpenInbox={() => openInInbox(t.id)}
                         onChanged={load}
                         onTogglePin={() => void handleTogglePin(t)}
                         onToggleArchive={() => void handleToggleArchive(t)}
