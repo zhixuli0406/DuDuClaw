@@ -640,7 +640,9 @@ impl GatewayHandler<'_> {
         "send_to_agent" => handle_send_to_agent(&arguments, home_dir, record_actor.id()).await,
         "send_photo" => handle_send_media(&arguments, home_dir, http, "photo").await,
         "send_sticker" => handle_send_media(&arguments, home_dir, http, "sticker").await,
-        "list_cron_tasks" => handle_list_cron_tasks(&arguments, home_dir, default_agent).await,
+        "list_cron_tasks" => handle_list_cron_tasks(
+            &arguments, home_dir, record_actor, acting_for_target, personal_protected,
+        ).await,
         "update_cron_task" => handle_update_cron_task(&arguments, home_dir, record_actor).await,
         "delete_cron_task" => handle_delete_cron_task(&arguments, home_dir, record_actor).await,
         "pause_cron_task" => handle_pause_cron_task(&arguments, home_dir, record_actor).await,

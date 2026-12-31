@@ -5,12 +5,13 @@ use duduclaw_isolation::{bounded::{List, Text}, capability::{CapabilityId, Capab
     EmployeeBinding, Lane, LiveRequestVerifier, Principal}, ids::{EmployeeId, RunId, Sha256Digest}};
 use duduclaw_mcp_boundary::{RequestContext, VerificationError, resources::ResourceRoots,
     tool_policy::{self, ResourceResolver, ToolPolicy}};
-use std::{path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{path::Path, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 
-struct Live(Arc<AtomicBool>);
+struct Live(Arc<AtomicUsize>);
 impl LiveRequestVerifier for Live {
     fn verify_live(&self, _: &CapabilityRecord, _: u64) -> Result<(), VerificationError> {
-        if self.0.load(Ordering::SeqCst) { Ok(()) } else { Err(VerificationError::Unavailable) }
+        self.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
+            .map(|_| ()).map_err(|_| VerificationError::Unavailable)
     }
 }
 struct Grants;
@@ -20,17 +21,17 @@ impl ResourceResolver for Grants {
         Ok(context.record().resources.as_slice().to_vec())
     }
 }
-fn current(home: &Path, tasks: &[&str], scope: bool) -> (Arc<IsolatedCall>, Arc<AtomicBool>) {
+fn current(home: &Path, tasks: &[&str], scope: bool) -> (Arc<IsolatedCall>, Arc<AtomicUsize>) {
     let employee = EmployeeId([2; 16]);
     let mut resources = vec![ResourceGrant::Employee { id: employee }];
     if scope { resources.push(ResourceGrant::EmployeeScope { id: employee }); }
     else { resources.extend(tasks.iter().map(|id| ResourceGrant::Task { id: Text::new((*id).into()).unwrap() })); }
-    let live = Arc::new(AtomicBool::new(true));
+    let live = Arc::new(AtomicUsize::new(usize::MAX));
     let context = RequestContext::with_live_verifier(CapabilityRecord {
         id: CapabilityId(Sha256Digest([1; 32])), employee, run: RunId([3; 16]), task: None,
         principal: Principal::Human { user_id: Text::new("owner".into()).unwrap(), generation: 1 },
         employee_binding: EmployeeBinding::Personal(Text::new("owner".into()).unwrap()), lane: Lane::Standard,
-        tools: List::new(["tasks_list", "activity_list", "goals_list", "list_reminders", "responsibility_get"]
+        tools: List::new(["tasks_list", "activity_list", "goals_list", "list_reminders", "responsibility_get", "list_cron_tasks"]
             .iter().map(|name| Text::new((*name).into()).unwrap()).collect()).unwrap(),
         resources: List::new(resources).unwrap(), policy_revision: 1, gateway_epoch: [4; 16],
         issued_at: 1, not_before: 1, expires_at: u64::MAX - 1, nonce: [5; 32], jti: [6; 16],
@@ -135,7 +136,7 @@ async fn employee_scope_defers_and_missing_mismatched_or_revoked_authority_refus
     ISOLATED_CALL.scope(scoped, async {
         assert_eq!(execute(&call).await.unwrap()["isError"], true);
     }).await;
-    live.store(false, Ordering::SeqCst);
+    live.store(0, Ordering::SeqCst);
     ISOLATED_CALL.scope(current, async {
         assert_eq!(execute(&call).await.unwrap()["isError"], true);
     }).await;
@@ -179,5 +180,50 @@ async fn finite_reminder_renderer_keeps_legacy_shape_without_ungranted_rows() {
         assert_eq!(output[0]["id"], "one");
         assert_eq!(output[0]["message"], "remind");
         assert!(output[0].get("isolation_bound").is_none());
+    }).await;
+}
+
+#[tokio::test]
+async fn finite_cron_detail_requires_an_exact_signed_owned_id_and_live_authority() {
+    use duduclaw_gateway::cron_store::{CronStore, CronTaskRow};
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path();
+    let own = "11223344-1234-4abc-a123-123456789abc";
+    let foreign = "11223344-1234-4abc-a123-123456789def";
+    let own_grant = format!("cron:{own}");
+    let foreign_grant = format!("cron:{foreign}");
+    let prompt = "complete prompt ".repeat(50);
+    let (current, live) = current(path, &[own_grant.as_str(), foreign_grant.as_str()], false);
+    let detail = authorized(&current, "list_cron_tasks", json!({"id":format!(" {own} "), "enabled_only":true}));
+    let prefix = authorized(&current, "list_cron_tasks", json!({"id":"11223344", "full":true}));
+    let ungranted = authorized(&current, "list_cron_tasks", json!({"id":"ungranted", "full":true}));
+    let wrong_owner = authorized(&current, "list_cron_tasks", json!({"id":foreign}));
+    let list = authorized(&current, "list_cron_tasks", json!({"full":true}));
+
+    ISOLATED_CALL.scope(current, async {
+        for call in [&prefix, &ungranted] {
+            assert_eq!(execute(call).await.unwrap()["isError"], true);
+        }
+        assert!(!path.join("cron_tasks.db").exists());
+        let store = CronStore::open(path).unwrap();
+        for (id, agent) in [(own, "alice"), (foreign, "bob"), ("ungranted", "alice")] {
+            let mut row = CronTaskRow::new(id.into(), format!("task-{id}"), agent.into(),
+                "0 9 * * *".into(), prompt.clone());
+            row.enabled = false;
+            store.insert(&row).await.unwrap();
+        }
+        for call in [&detail, &list] {
+            let out = execute(call).await.unwrap();
+            let text = out["content"][0]["text"].as_str().unwrap();
+            assert_ne!(out["isError"], true, "{out}");
+            assert!(text.contains(own) && text.contains("enabled: false") && text.contains(&prompt));
+            assert!(!text.contains(foreign) && !text.contains("ungranted"));
+        }
+        let refused = execute(&wrong_owner).await.unwrap();
+        assert_eq!(refused["isError"], true);
+
+        // Allow entry and the pre-read check, then revoke before rendering.
+        live.store(2, Ordering::SeqCst);
+        assert_eq!(execute(&detail).await.unwrap(), refused);
     }).await;
 }
