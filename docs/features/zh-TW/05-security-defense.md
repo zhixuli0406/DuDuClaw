@@ -396,7 +396,7 @@ Hook 依序從這些地方取得資料目錄：`--home`（只認絕對路徑）�
 
 Live fork（`fork_run`）從另一側守住同一批檔案：分支可以讀 agent 的結構檔，但把分支採用回 agent 目錄時，絕不會用分支的版本覆蓋上層的 `SOUL.md`、`CONTRACT.toml`、`agent.toml`、`.mcp.json`、`.claude/` 或其他 agent 結構檔。
 
-**去識別化私有檔案。** 員工 CLI 的 PreToolUse 守門保護整個 `<home>/redaction/` 資料夾，禁止原生工具讀寫，包含金鑰、保管庫、`audit.jsonl`、SQLite 的 `-wal`／`-shm`／journal 檔、金鑰輪替日誌、金絲雀、自訂規則及未來新增的檔案；自訂規則仍可透過 RPC 管理。守門以完整路徑元件比對原始路徑與解析後的位置，涵蓋既有符號連結，以及從已知工作目錄解析的相對路徑；`redaction-notes/x.md` 不會誤擋。原生 Read 也會將有多個硬連結的一般檔案與目前 redaction 目錄內的檔案身分比對，拒絕硬連結別名；目錄無法讀取時拒絕這次讀取。絕對路徑中的字面檔名（例如 `/Users/x/Documents/~$budget.xlsx`）可正常讀取；原生相對路徑開頭的 `~/` 則會拒絕，不猜測其展開結果。Bash 指令只要指向 redaction 資料夾，唯讀也會被擋；指向 DuDuClaw home 且含 shell 展開字元（`*?[]{}`、`$`、反引號或指令替換）的 token 一律拒絕，不嘗試展開，涵蓋絕對路徑、`~/.duduclaw`、`$HOME/.duduclaw`、`$DUDUCLAW_HOME`、`${DUDUCLAW_HOME}`，以及從已知工作目錄解析的相對路徑。hook 輸入格式錯誤、stdin 讀取失敗或受管工具缺少必要欄位，也會拒絕。**Bash 通道仍是減速帶，不是隔離**：任意程式仍能另行組出路徑，或在檢查後建立連結。需要強保護的員工請不要開放 Bash，或使用任務沙箱。gateway 與 MCP 子行程自行讀取檔案不經過員工 hook，因此不受影響。
+**去識別化私有檔案。** 員工 CLI 的 PreToolUse 守門保護整個 `<home>/redaction/` 資料夾，禁止原生工具讀寫，包含金鑰、保管庫、`audit.jsonl`、SQLite 的 `-wal`／`-shm`／journal 檔、金鑰輪替日誌、金絲雀、自訂規則及未來新增的檔案；自訂規則仍可透過 RPC 管理。守門以完整路徑元件比對原始路徑與解析後的位置，涵蓋既有符號連結，以及從已知工作目錄解析的相對路徑；`redaction-notes/x.md` 不會誤擋。原生 Read 也會將有多個硬連結的一般檔案與目前 redaction 目錄內的檔案身分比對，拒絕硬連結別名；目錄無法讀取時拒絕這次讀取。絕對路徑中的字面檔名（例如 `/Users/x/Documents/~$budget.xlsx`）可正常讀取；原生相對路徑開頭的 `~/` 則會拒絕，不猜測其展開結果。Bash 指令只要指向 redaction 資料夾，唯讀也會被擋。守門允許 JSON 陣列與物件等引號內的字面引數。指向 DuDuClaw home 的作用中 shell 展開仍會被攔截，包含從已知工作目錄解析的相對路徑。詞元若直接指定 home，或透過 `..` 指向 home，只要含展開字元，即使有引號也會被攔截。守門最多檢查兩層傳給已辨識 shell 或 `eval` 的巢狀指令，並拒絕引號語法不完整的指令。hook 輸入格式錯誤、stdin 讀取失敗或受管工具缺少必要欄位，也會拒絕。**Bash 通道仍是減速帶，不是隔離**：任意程式仍能另行組出路徑，或在檢查後建立連結。需要強保護的員工請不要開放 Bash，或使用任務沙箱。gateway 與 MCP 子行程自行讀取檔案不經過員工 hook，因此不受影響。
 
 ## 守衛 2，`data-file-guard`（PreToolUse，Rust，RFC-23 §14.4）
 

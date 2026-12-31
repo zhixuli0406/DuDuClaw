@@ -877,6 +877,17 @@ pub fn check_bash_protected_write(command: &str, home: &Path, caller: &HookCalle
     check_bash_protected_write_in(command, home, caller, None)
 }
 
+/// Find literal nested shell text in a command already split into words.
+pub(crate) fn private_read_shell_payload(words: &[String]) -> Option<String> {
+    let parsed = bash_cmd::command_and_args(words)?;
+    let name = parsed.cmd.split_once('.').map_or(parsed.cmd.as_str(), |(stem, _)| stem);
+    let shell = match name {
+        "ash" | "fish" | "ksh" => "sh",
+        _ => name,
+    };
+    operator_cmd::shell_payload(shell, parsed.args)
+}
+
 /// [`check_bash_protected_write`] with the shell's `cwd` from the hook
 /// envelope; `None` falls back to `<home>/agents/<caller>` (the gateway's
 /// spawn directory).

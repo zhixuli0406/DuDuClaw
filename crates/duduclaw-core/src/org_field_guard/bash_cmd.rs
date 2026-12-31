@@ -165,9 +165,11 @@ fn skip_prefix_options<'a>(name: &str, words: &'a [String], mut i: usize, p: &mu
                 }
             }
             i += 2;
-        } else if f.len() > 2 && !f.starts_with("--") && (spec.value.contains(&&f[..2]) || spec.dest.contains(&&f[..2])) {
-            if spec.dest.contains(&&f[..2]) {
-                p.dests.push(&f[2..]);
+        } else if let Some((flag, value)) = f.split_at_checked(2).filter(|(flag, value)| {
+            !value.is_empty() && (spec.value.contains(flag) || spec.dest.contains(flag))
+        }) {
+            if spec.dest.contains(&flag) {
+                p.dests.push(value);
             }
             i += 1;
         } else if f.len() > 2
