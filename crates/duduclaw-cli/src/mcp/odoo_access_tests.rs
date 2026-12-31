@@ -62,7 +62,7 @@ fn bound_preconnect_intersects_all_engine_gates_even_with_possible_follow() {
     p.agent.allowed_actions = vec!["write:crm.lead".into()];
     assert!(bound(&p, "odoo_execute", &read).is_err());
     p.agent.allowed_actions.clear();
-    p.access.always_refuse = vec!["read:crm.lead".into()];
+    p.access.always_refuse = vec!["*:crm.lead".into()];
     assert!(bound(&p, "odoo_execute", &read).unwrap_err().contains("一律不允許"));
     p.access.always_refuse.clear();
     p.global.features_crm = false;
@@ -393,8 +393,9 @@ fn accounting_host_preflights_do_not_require_admin_settings_grants() {
         assert!(p.data_preconnect_bound(tool, args, None, Protocol::JsonRpc).is_ok());
     }
 
-    p.access.always_refuse = vec!["read:ir.attachment".into(), "read:res.company".into()];
+    p.access.always_refuse = vec!["*:ir.attachment".into(), "*:res.company".into()];
     assert!(!p.accounting_attachment_metadata_allowed());
+    assert!(p.listed_for(detail, None, Some(Protocol::JsonRpc)));
     assert!(p.data_preconnect_bound(detail, &detail_args, None, Protocol::JsonRpc).is_ok());
     assert!(!p.listed_for(journal, None, Some(Protocol::JsonRpc)));
     assert!(p.data_preconnect_bound(journal, &journal_args, None, Protocol::JsonRpc).is_err());
@@ -418,6 +419,8 @@ fn using_read_only_taxes_is_allowed_on_invoice_and_bill_drafts() {
     assert!(p.listed_for(update, Some(&args), Some(Protocol::JsonRpc)));
     assert!(p.data_preconnect_bound(update, &args, None, Protocol::JsonRpc).is_ok());
 
-    p.access.always_refuse = vec!["read:account.tax".into()];
+    p.access.always_refuse = vec!["*:account.tax".into()];
     assert!(p.data_preconnect_bound(update, &args, None, Protocol::JsonRpc).is_err());
+    let without_taxes = json!({"move_id":12,"ref":"INV-1"});
+    assert!(p.data_preconnect_bound(update, &without_taxes, None, Protocol::JsonRpc).is_ok());
 }

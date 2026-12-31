@@ -571,7 +571,7 @@ const MCP_TOOLS: &[(&str, &str, &str, &str)] = &[
     ("odoo_account_bank_statements", "Read Community bank statement lines", "odoo:read", "odoo"),
     ("odoo_account_reconcile", "Assign, reconcile or remove reconciliation with reviewed approval", "odoo:execute", "odoo"),
     ("odoo_account_journal_entry_create", "Create a balanced draft journal entry", "odoo:write", "odoo"),
-    ("odoo_account_move_state", "Post, reset, cancel or confirm accounting records with reviewed approval", "odoo:execute", "odoo"),
+    ("odoo_account_move_state", "Post, reset or cancel accounting records, or confirm payments, with reviewed approval", "odoo:execute", "odoo"),
     ("odoo_account_master_read", "Read accounts, taxes, analytic accounts, currency rates or journals", "odoo:read", "odoo"),
     ("odoo_account_report", "Calculate a Community financial report in company currency", "odoo:read", "odoo"),
     (
