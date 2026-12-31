@@ -1,7 +1,7 @@
 # RFC-22: Multi-Agent Coordination Design Principles
 
 > **Status**: Approved (2026-05-05)
-> **Decided by**: lizhixu (project owner)
+> **Decided by**: Project Owner
 > **Discussion trigger**: 2026-05-05 端到端 Discord trace 揭露 4 個結構性問題
 > **Related**: [RFC-21 Identity Resolution](RFC-21-identity-credential-isolation.md), `TODO-gateway-revival-202605.md` (internal)
 
@@ -279,5 +279,5 @@ Dashboard 顯示「文中聲稱多 agent 共寫但實際只有單 agent caller�
 
 ---
 
-*Approved by lizhixu | 2026-05-05*
+*Approved by Project Owner | 2026-05-05*
 *Implementation owner: TBD per phase*

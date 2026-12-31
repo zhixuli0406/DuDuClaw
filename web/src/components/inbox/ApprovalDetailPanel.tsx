@@ -22,6 +22,7 @@ import {
   ActorAvatar,
   Badge,
   Button,
+  Checkbox,
   Textarea,
   Dialog,
   DialogContent,
@@ -63,6 +64,7 @@ import {
 } from './autopilot-action-payload';
 import { AdminAiSettingsView, parseAdminAiSettings } from './AdminAiSettingsView';
 import { visibleEscapes } from '@/lib/visible-escapes';
+import { extractExternalTargets, parseStructuredActionPreview } from './action-grant-preview';
 
 // ── Local mds-token property primitives (replace the Calm Glass PropertyRow) ──
 
@@ -186,15 +188,80 @@ export function parseActionGrant(payload: unknown): ActionGrantView | null {
   };
 }
 
+/** 3-node single-use ActionGrant trajectory: Pending -> Approved (1x) -> Consumed (1x). */
+function ActionGrantTrajectory({
+  stage,
+  digest,
+  t,
+}: {
+  stage: 'pending' | 'approved' | 'consumed' | 'terminated';
+  digest: string;
+  t: (id: string) => string;
+}) {
+  const steps = [
+    { key: 'pending', label: t('approval.grant.stage.pending') },
+    { key: 'approved', label: t('approval.grant.stage.approved') },
+    { key: 'consumed', label: t('approval.grant.stage.consumed') },
+  ] as const;
+
+  return (
+    <div
+      data-testid="action-grant-trajectory"
+      aria-label={t('approval.grant.stage.label')}
+      className="rounded-md border border-surface-border bg-surface-soft px-2.5 py-2"
+    >
+      <ol className="flex flex-wrap items-center gap-1.5 text-xs">
+        {steps.map((step, index) => {
+          const isCurrent =
+            (stage === 'pending' && index === 0) ||
+            (stage === 'approved' && index === 1) ||
+            (stage === 'consumed' && index === 2);
+          const isCompleted =
+            (stage === 'approved' && index < 1) || (stage === 'consumed' && index < 2);
+          const isDimmed =
+            stage === 'terminated' ||
+            (stage === 'pending' && index > 0) ||
+            (stage === 'approved' && index > 1);
+          return (
+            <li key={step.key} className="inline-flex items-center gap-1.5">
+              {index > 0 && (
+                <span aria-hidden="true" className="text-muted-foreground">
+                  →
+                </span>
+              )}
+              <span
+                aria-current={isCurrent ? 'step' : undefined}
+                data-stage-state={isCurrent ? 'current' : isCompleted ? 'completed' : 'upcoming'}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium',
+                  isCurrent && stage === 'pending' && 'bg-status-ask-bg text-status-ask-ink ring-1 ring-inset ring-status-ask-border',
+                  (isCurrent || isCompleted) && (stage === 'approved' || stage === 'consumed') && 'bg-status-allow-bg text-status-allow-ink ring-1 ring-inset ring-status-allow-border',
+                  isDimmed && 'text-muted-foreground',
+                )}
+              >
+                <span className="font-mono tabular-nums">{index + 1}.</span>
+                <span>{step.label}</span>
+              </span>
+            </li>
+          );
+        })}
+        <li className="ml-auto font-mono text-xs tabular-nums text-muted-foreground">
+          {digest.slice(0, 16)}
+        </li>
+      </ol>
+    </div>
+  );
+}
+
 function ActionGrantSection({ grant, expiresAt, t }: { grant: ActionGrantView; expiresAt: number | null; t: (id: string) => string }) {
   const intl = useIntl();
   useCompanyTimeZone();
-  const destinations = Object.entries(grant.fullArgs ?? {}).filter(([key]) =>
-    ['channel', 'chat_id', 'recipient', 'recipients', 'to', 'cc', 'bcc', 'email', 'url', 'destination', 'agent', 'agent_id', 'notify_channel', 'notify_chat_id', 'notify_thread_id', 'attendees'].includes(key),
-  );
+  const preview = useMemo(() => parseStructuredActionPreview(grant), [grant]);
+
   return (
     <Section title={t('approval.grant.title')}>
-      <div className="space-y-1 rounded-lg border p-3 text-sm" data-testid="action-grant">
+      <div className="space-y-2.5 rounded-lg border border-surface-border bg-surface p-3 text-sm" data-testid="action-grant">
+        <ActionGrantTrajectory stage="pending" digest={grant.digest} t={t} />
         <p className="text-xs text-muted-foreground">{t('approval.grant.singleUse')}</p>
         <Row label={t('approval.grant.tool')}>
           <Mono>{grant.tool}</Mono>
@@ -219,18 +286,148 @@ function ActionGrantSection({ grant, expiresAt, t }: { grant: ActionGrantView; e
           )}
         </div>
         <div className="space-y-2 pt-2" data-testid={grant.fullArgs ? 'approval-full-content' : undefined}>
-          {grant.fullArgs && (
+          {grant.fullArgs && preview && (
             <>
-              <div>
-                <p className="text-xs text-muted-foreground">{t('approval.grant.destination')}</p>
-                {destinations.length ? destinations.map(([key, value]) => (
-                  <p key={key} className="break-all text-sm">{key}: {typeof value === 'string' ? value : JSON.stringify(value)}</p>
-                )) : <p className="text-xs">{t('approval.grant.destinationInContent')}</p>}
-              </div>
-              <p className="text-xs text-muted-foreground">{t('approval.grant.fullContent')}</p>
-              <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs" tabIndex={0}>
-                {JSON.stringify(grant.fullArgs, null, 2)}
-              </pre>
+              {preview.kind === 'mail' && (
+                <div
+                  data-testid="action-grant-mail-preview"
+                  className="space-y-2 rounded-md border border-surface-border bg-page-canvas p-3"
+                >
+                  <p className="text-xs font-medium text-foreground">{t('approval.grant.preview.mailTitle')}</p>
+                  <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                    {preview.to.length > 0 && (
+                      <>
+                        <dt className="text-muted-foreground">{t('approval.grant.preview.to')}</dt>
+                        <dd className="min-w-0 break-all font-medium text-foreground">{preview.to.join(', ')}</dd>
+                      </>
+                    )}
+                    {preview.cc.length > 0 && (
+                      <>
+                        <dt className="text-muted-foreground">{t('approval.grant.preview.cc')}</dt>
+                        <dd className="min-w-0 break-all text-foreground">{preview.cc.join(', ')}</dd>
+                      </>
+                    )}
+                    {preview.bcc.length > 0 && (
+                      <>
+                        <dt className="text-muted-foreground">{t('approval.grant.preview.bcc')}</dt>
+                        <dd className="min-w-0 break-all text-foreground">{preview.bcc.join(', ')}</dd>
+                      </>
+                    )}
+                    {preview.subject !== null && (
+                      <>
+                        <dt className="text-muted-foreground">{t('approval.grant.preview.subject')}</dt>
+                        <dd className="min-w-0 break-words font-medium text-foreground">{preview.subject}</dd>
+                      </>
+                    )}
+                    {preview.attachments.length > 0 && (
+                      <>
+                        <dt className="text-muted-foreground">{t('approval.grant.preview.attachments')}</dt>
+                        <dd className="min-w-0 break-all text-foreground">{preview.attachments.join(', ')}</dd>
+                      </>
+                    )}
+                  </dl>
+                  {preview.body !== null && (
+                    <div className="border-t border-surface-border pt-2">
+                      <p className="mb-1 text-xs text-muted-foreground">{t('approval.grant.preview.body')}</p>
+                      <p className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded bg-surface p-2 text-sm text-foreground">
+                        {preview.body}
+                      </p>
+                    </div>
+                  )}
+                  {preview.extraFields.length > 0 && (
+                    <div className="border-t border-surface-border pt-2">
+                      <dl className="space-y-1 text-xs">
+                        {preview.extraFields.map((field) => (
+                          <div key={field.key} className="grid grid-cols-[auto_1fr] gap-x-2">
+                            <dt className="font-mono text-muted-foreground">{field.key}:</dt>
+                            <dd className="min-w-0 whitespace-pre-wrap break-all text-foreground">{field.value}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+                  )}
+                  <p className="text-xs text-muted-foreground">{t('approval.grant.preview.mailOnceNote')}</p>
+                </div>
+              )}
+
+              {preview.kind === 'webhook' && (
+                <div
+                  data-testid="action-grant-webhook-preview"
+                  className="space-y-2 rounded-md border border-surface-border bg-page-canvas p-3"
+                >
+                  <p className="text-xs font-medium text-foreground">{t('approval.grant.preview.webhookTitle')}</p>
+                  <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                    <dt className="text-muted-foreground">{t('approval.grant.preview.endpoint')}</dt>
+                    <dd className="min-w-0 break-all font-mono text-foreground">{preview.url}</dd>
+                    {preview.method && (
+                      <>
+                        <dt className="text-muted-foreground">{t('approval.grant.preview.method')}</dt>
+                        <dd className="font-mono text-foreground">{preview.method}</dd>
+                      </>
+                    )}
+                  </dl>
+                  {preview.fields.length > 0 && (
+                    <div className="border-t border-surface-border pt-2">
+                      <p className="mb-1 text-xs text-muted-foreground">{t('approval.grant.preview.fields')}</p>
+                      <dl className="space-y-1 text-xs">
+                        {preview.fields.map((field) => (
+                          <div key={field.key} className="grid grid-cols-[auto_1fr] gap-x-2">
+                            <dt className="font-mono text-muted-foreground">{field.key}:</dt>
+                            <dd className="min-w-0 whitespace-pre-wrap break-all text-foreground">{field.value}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+                  )}
+                  <p className="text-xs text-status-ask-ink">{t('approval.grant.preview.noRecallNote')}</p>
+                </div>
+              )}
+
+              {preview.kind === 'generic' && (
+                <div
+                  data-testid="action-grant-generic-preview"
+                  className="space-y-2 rounded-md border border-surface-border bg-page-canvas p-3"
+                >
+                  <div>
+                    <p className="text-xs text-muted-foreground">{t('approval.grant.destination')}</p>
+                    {preview.destinations.length > 0 ? (
+                      preview.destinations.map(({ key, value }) => (
+                        <p key={key} className="break-all text-sm text-foreground">
+                          <span className="font-mono text-xs text-muted-foreground">{key}: </span>
+                          {value}
+                        </p>
+                      ))
+                    ) : (
+                      <p className="text-xs text-muted-foreground">{t('approval.grant.destinationInContent')}</p>
+                    )}
+                  </div>
+                  {preview.fields.length > 0 && (
+                    <div className="border-t border-surface-border pt-2">
+                      <p className="mb-1 text-xs text-muted-foreground">{t('approval.grant.fullContent')}</p>
+                      <dl className="space-y-1 text-xs">
+                        {preview.fields.map((field) => (
+                          <div key={field.key} className="grid grid-cols-[auto_1fr] gap-x-2">
+                            <dt className="font-mono text-muted-foreground">{field.key}:</dt>
+                            <dd className="min-w-0 whitespace-pre-wrap break-all text-foreground">{field.value}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <details data-testid="action-grant-raw-args" className="rounded-md border border-surface-border bg-surface-soft/50">
+                <summary className="cursor-pointer select-none px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground">
+                  {t('approval.grant.preview.rawToggle')}
+                </summary>
+                <pre
+                  className="max-h-80 overflow-auto whitespace-pre-wrap break-all border-t border-surface-border bg-muted p-3 font-mono text-xs text-foreground"
+                  tabIndex={0}
+                >
+                  {JSON.stringify(grant.fullArgs, null, 2)}
+                </pre>
+              </details>
             </>
           )}
           {grant.reason !== 'recipient_guard' && <p className="text-sm">{t('approval.grant.reason')}: {t(grant.reason === 'egress_guard' ? 'approval.grant.reasonEgress' : grant.reason === 'action_rule' ? 'approval.grant.reasonRule' : 'approval.grant.reasonRequired')}</p>}
@@ -248,8 +445,8 @@ function ActionGrantSection({ grant, expiresAt, t }: { grant: ActionGrantView; e
             <p className="text-xs">{t('approval.grant.expires')}: <time dateTime={new Date(expiresAt * 1000).toISOString()}>{formatDateTime(expiresAt * 1000, { locale: intl.locale, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' })}</time></p>
           )}
         </div>
-        <p className="text-[11px] text-muted-foreground">
-          {t('approval.grant.digest')} <Mono className="text-[11px]">{grant.digest.slice(0, 16)}</Mono>
+        <p className="text-xs text-muted-foreground">
+          {t('approval.grant.digest')} <Mono className="text-xs tabular-nums">{grant.digest.slice(0, 16)}</Mono>
         </p>
       </div>
     </Section>
@@ -489,7 +686,9 @@ function QuestionRequestView({ approval }: { approval: ApprovalItem }) {
 function ProcessedApprovalView({ approval, outcome }: { approval: ApprovalItem; outcome?: 'approved' | 'denied' }) {
   const intl = useIntl();
   useCompanyTimeZone();
+  const t = (id: string) => intl.formatMessage({ id });
   const execution = approval.kind === 'admin_ai_settings' ? approval.execution_result : null;
+  const actionGrant = useMemo(() => parseActionGrant(approval.payload), [approval.payload]);
   const status = outcome ?? approval.status;
   const labelKey = status === 'approved' ? 'inbox.status.approved'
     : status === 'denied' ? 'inbox.status.denied'
@@ -503,6 +702,19 @@ function ProcessedApprovalView({ approval, outcome }: { approval: ApprovalItem; 
   return (
     <div className="space-y-4">
       <Badge variant="secondary">{intl.formatMessage({ id: labelKey })}</Badge>
+      {actionGrant && (
+        <ActionGrantTrajectory
+          stage={
+            status === 'approved'
+              ? approval.execution_result?.outcome === 'complete'
+                ? 'consumed'
+                : 'approved'
+              : 'terminated'
+          }
+          digest={actionGrant.digest}
+          t={t}
+        />
+      )}
       {execution ? <div className="space-y-2 text-sm">
         {execution.outcome === 'complete' && <p>{intl.formatMessage({ id: 'approval.adminAi.result.complete' }, { completed: execution.completed ?? '—' })}</p>}
         {execution.outcome === 'partial' && <>
@@ -623,6 +835,9 @@ function GenericApprovalView({
 
   const [spotCheck, setSpotCheck] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  // Synchronous key-bound verification state eliminates any async useEffect
+  // race window when switching approvals or digests.
+  const [verifiedKey, setVerifiedKey] = useState<string | null>(null);
   // org_change: a request made against an org position that has since moved
   // can only be rejected.
   const [orgStale, setOrgStale] = useState(false);
@@ -654,7 +869,11 @@ function GenericApprovalView({
     ? t('approval.plan.kind.knowledge_quarantine.conflict')
     : described ? t(`approval.plan.kind.${approval.kind}`) : t('approval.plan.kind.unknown');
   const discoverySpec = approval.kind === 'discovery' ? parseDiscoveryApproval(approval.payload) : null;
-  const actionGrant = parseActionGrant(approval.payload);
+  const actionGrant = useMemo(() => parseActionGrant(approval.payload), [approval.payload]);
+  const externalTargets = useMemo(() => extractExternalTargets(actionGrant), [actionGrant]);
+  const verifyKey = `${approval.id}:${actionGrant?.digest ?? ''}`;
+  const externalVerified = verifiedKey === verifyKey;
+  const approveLockedByExternal = externalTargets.requiresLock && !externalVerified;
   const reviewLink = approval.kind === 'support_pilot_review'
     ? pilotReviewDeepLink(approval.payload, approval.id) : null;
   // The Decision Lab deep link is admin-only (`RoleGuard minRole="admin"` on
@@ -683,6 +902,7 @@ function GenericApprovalView({
     : typeof approval.payload === 'string' ? approval.payload : JSON.stringify(approval.payload, null, 2);
 
   const requestApprove = () => {
+    if (approveLockedByExternal) return;
     if (riskNeedsConfirm(risk)) setConfirmOpen(true);
     else approveReviewed();
   };
@@ -779,7 +999,7 @@ function GenericApprovalView({
             <Row label={t('approval.plan.tools')}>
               <span className="flex flex-wrap justify-end gap-1">
                 {facts.tools.map((tool) => (
-                  <Mono key={tool} className="rounded bg-muted px-1 text-[11px]">
+                  <Mono key={tool} className="rounded bg-muted px-1 text-xs">
                     {tool}
                   </Mono>
                 ))}
@@ -790,7 +1010,7 @@ function GenericApprovalView({
             <Row label={t('approval.plan.targets')}>
               <span className="flex flex-col items-end gap-0.5">
                 {facts.targets.map((target) => (
-                  <span key={target} className="max-w-full truncate text-[11px]" title={target}>
+                  <span key={target} className="max-w-full truncate text-xs" title={target}>
                     {target}
                   </span>
                 ))}
@@ -830,7 +1050,7 @@ function GenericApprovalView({
                 </Row>
               )}
             </div>
-            <pre className="max-h-64 overflow-auto rounded-lg bg-muted p-2 text-[11px] leading-relaxed text-muted-foreground">
+            <pre className="max-h-64 overflow-auto rounded-lg bg-muted p-2 text-xs leading-relaxed text-muted-foreground">
               {payload}
             </pre>
           </div>
@@ -850,10 +1070,51 @@ function GenericApprovalView({
         </div>
       )}
 
+      {externalTargets.requiresLock && (
+        <div
+          data-testid="external-domain-lock"
+          className="space-y-2 rounded-lg border border-status-ask-border bg-status-ask-bg p-3 text-xs text-status-ask-ink"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="font-semibold">{t('approval.grant.externalLock.title')}</p>
+              {externalTargets.domains.length > 0 && (
+                <p className="break-all">
+                  {t('approval.grant.externalLock.domains')}:{' '}
+                  <span className="font-mono font-semibold">{externalTargets.domains.join(', ')}</span>
+                </p>
+              )}
+            </div>
+          </div>
+          <label className="flex cursor-pointer items-start gap-2 pt-0.5 text-foreground">
+            <Checkbox
+              data-testid="external-domain-confirm"
+              checked={externalVerified}
+              onCheckedChange={(checked) => setVerifiedKey(checked ? verifyKey : null)}
+              className="mt-0.5"
+            />
+            <span className="min-w-0 leading-snug">
+              {externalTargets.domains.length > 0
+                ? intl.formatMessage(
+                    { id: 'approval.grant.externalLock.checkbox' },
+                    { domains: externalTargets.domains.join(', ') },
+                  )
+                : t('approval.grant.externalLock.recipientCheckbox')}
+            </span>
+          </label>
+        </div>
+      )}
+
       </div>
       {/* Keep decisions visible while the evidence scrolls. */}
       <div data-testid="approval-actions" className="z-10 flex shrink-0 items-center gap-2 border-t border-surface-border bg-surface py-3">
-        <Button variant="brand" onClick={requestApprove} disabled={approval.kind === 'org_change' && orgStale} className="flex-1">
+        <Button
+          variant="brand"
+          onClick={requestApprove}
+          disabled={(approval.kind === 'org_change' && orgStale) || approveLockedByExternal}
+          className="flex-1"
+        >
           {t('inbox.approval.approve')}
         </Button>
         <Button variant="destructive" onClick={onReject} className="flex-1">
@@ -1241,14 +1502,14 @@ function SkillCreateApprovalView({
             <p className="px-0.5 text-xs text-muted-foreground">{t('inbox.skillCreate.noFindings')}</p>
           )}
           {sr?.sandbox_trial && !sr.sandbox_trial.ran && (
-            <p className="px-0.5 text-[11px] text-muted-foreground/70">{t('inbox.skillCreate.sandboxSkipped')}</p>
+            <p className="px-0.5 text-xs text-muted-foreground">{t('inbox.skillCreate.sandboxSkipped')}</p>
           )}
         </div>
       </Section>
 
       {/* The artifact that installs on approve — reviewed verbatim */}
       <Section title={t('inbox.skillCreate.skillMd')}>
-        <pre className="max-h-72 overflow-auto rounded-lg bg-muted p-2 text-[11px] leading-relaxed text-muted-foreground">
+        <pre className="max-h-72 overflow-auto rounded-lg bg-muted p-2 text-xs leading-relaxed text-muted-foreground">
           {payload.skill_md}
         </pre>
       </Section>

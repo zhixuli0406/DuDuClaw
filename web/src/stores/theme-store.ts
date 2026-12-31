@@ -20,10 +20,11 @@ function storedTheme(): Theme {
   return 'system';
 }
 
-/** Toggle the `.dark` class that drives the Tailwind dark variant. */
+/** Toggle both `.dark` class and `data-theme` attribute for CSS tokens and Tailwind dark variants. */
 export function applyTheme(theme: Theme): void {
   const dark = theme === 'dark' || (theme === 'system' && systemPrefersDark());
   document.documentElement.classList.toggle('dark', dark);
+  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
 }
 
 interface ThemeStore {

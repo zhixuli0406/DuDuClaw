@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { useNavigate } from 'react-router';
-import { CircleDot, Hand, Radar, UserCheck } from 'lucide-react';
+import { CircleDot, Hand, Lock, Radar, UserCheck } from 'lucide-react';
 import { api, type CriteriaLedger, type GoalTimeline, type PauseReasonToken, type TaskInfo } from '@/lib/api';
 import { parseComputerWatch } from '@/stores/chat-frames';
 import { timeAgo, formatHms, secondsBetween } from '@/lib/format';
@@ -43,7 +43,7 @@ export function PauseReasonChip({ reason }: { reason?: string | null }) {
     ? (reason as PauseReasonToken)
     : 'unknown';
   return (
-    <span className="inline-flex items-center rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+    <span className="inline-flex items-center rounded-md border border-status-ask-border bg-status-ask-bg px-2 py-0.5 text-xs font-medium text-status-ask-ink">
       {intl.formatMessage({ id: `goals.pauseReason.${token}` })}
     </span>
   );
@@ -91,10 +91,10 @@ export function GoalTakeoverButton({
 }
 
 const LEDGER_STATUS_STYLE: Record<string, string> = {
-  planned: 'border-border bg-background text-muted-foreground',
-  covered: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
-  blocked: 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300',
-  candidate: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+  planned: 'border-surface-border bg-surface-soft text-ink-muted',
+  covered: 'border-status-allow-border bg-status-allow-bg text-status-allow-ink',
+  blocked: 'border-status-block-border bg-status-block-bg text-status-block-ink',
+  candidate: 'border-status-ask-border bg-status-ask-bg text-status-ask-ink',
 };
 
 /** WP-G2 — the frozen acceptance criteria as a per-criterion ledger. Evidence
@@ -105,18 +105,43 @@ export function CriteriaLedgerView({ ledger }: { ledger: CriteriaLedger }) {
   const total = ledger.units.length;
   const done = ledger.units.filter((u) => u.status === 'covered').length;
   const blocked = ledger.units.filter((u) => u.status === 'blocked').length;
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   return (
-    <div className="space-y-1.5">
-      <p className="text-muted-foreground">
+    <div className="space-y-2" data-testid="criteria-ledger">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="inline-flex items-center gap-1.5 font-medium text-ink-muted">
+          <Lock className="size-3.5 shrink-0" aria-hidden="true" />
+          {intl.formatMessage({ id: 'goals.criteria.frozenHeader' })}
+        </span>
+        <span className="font-mono tabular-nums text-ink-muted">
+          {intl.formatMessage({ id: 'goals.criteria.progress' }, { done, total, pct })}
+        </span>
+      </div>
+      {total > 0 && (
+        <div
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={pct}
+          aria-label={intl.formatMessage({ id: 'goals.criteria.progress' }, { done, total, pct })}
+          className="h-1.5 w-full overflow-hidden rounded-full bg-surface-soft"
+        >
+          <div
+            className="h-full rounded-full bg-status-allow-ink transition-[width] duration-200"
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+      )}
+      <p className="text-xs tabular-nums text-muted-foreground">
         {intl.formatMessage({ id: 'goals.ledger.summary' }, { n: total, done, blocked })}
       </p>
       {ledger.mode === 'enforce' && (
-        <p className="text-[11px] text-muted-foreground/80">
+        <p className="text-xs text-muted-foreground">
           {intl.formatMessage({ id: 'goals.ledger.enforce' })}
         </p>
       )}
       {ledger.invalid_reports > 0 && (
-        <p className="text-[11px] text-muted-foreground/80">
+        <p className="text-xs text-muted-foreground">
           {intl.formatMessage({ id: 'goals.ledger.invalidReport' })}
         </p>
       )}
@@ -125,24 +150,26 @@ export function CriteriaLedgerView({ ledger }: { ledger: CriteriaLedger }) {
           const status = u.status in LEDGER_STATUS_STYLE ? u.status : 'planned';
           const hasDetail = u.evidence.length > 0 || u.unresolved.length > 0;
           return (
-            <li key={u.id} className="rounded-md border border-border/60 bg-background/50 px-2 py-1.5">
+            <li key={u.id} className="rounded-md border border-surface-border bg-surface px-2.5 py-2">
               <div className="flex items-start gap-2">
-                <span className="mt-0.5 shrink-0 rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
+                <span className="mt-0.5 shrink-0 rounded bg-surface-soft px-1.5 py-0.5 font-mono text-xs font-medium tabular-nums text-foreground">
                   {u.handle}
                 </span>
-                <span className="min-w-0 flex-1 whitespace-pre-wrap text-foreground">{u.text}</span>
+                <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground">
+                  {u.text}
+                </span>
                 <span
-                  className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${LEDGER_STATUS_STYLE[status]}`}
+                  className={`shrink-0 rounded-md border px-2 py-0.5 text-xs font-medium ${LEDGER_STATUS_STYLE[status]}`}
                 >
                   {intl.formatMessage({ id: `goals.ledger.status.${status}` })}
                 </span>
               </div>
               {status === 'blocked' && u.unresolved[0] && (
-                <p className="mt-1 pl-8 text-rose-700 dark:text-rose-300">{u.unresolved[0]}</p>
+                <p className="mt-1 break-words pl-8 text-xs text-status-block-ink">{u.unresolved[0]}</p>
               )}
               {hasDetail && (
-                <details className="mt-1 pl-8">
-                  <summary className="cursor-pointer text-muted-foreground/80">
+                <details className="mt-1 pl-8 text-xs">
+                  <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
                     {intl.formatMessage({ id: 'goals.ledger.details' })}
                   </summary>
                   {u.evidence.length > 0 && (
@@ -150,9 +177,9 @@ export function CriteriaLedgerView({ ledger }: { ledger: CriteriaLedger }) {
                       <p className="font-medium text-foreground">
                         {intl.formatMessage({ id: 'goals.ledger.evidence' })}
                       </p>
-                      <ul className="list-disc pl-4 text-muted-foreground">
+                      <ul className="list-disc space-y-0.5 pl-4 text-muted-foreground">
                         {u.evidence.map((e, i) => (
-                          <li key={`e${i}`}>{e}</li>
+                          <li key={`e${i}`} className="break-words">{e}</li>
                         ))}
                       </ul>
                     </div>
@@ -162,9 +189,9 @@ export function CriteriaLedgerView({ ledger }: { ledger: CriteriaLedger }) {
                       <p className="font-medium text-foreground">
                         {intl.formatMessage({ id: 'goals.ledger.unresolved' })}
                       </p>
-                      <ul className="list-disc pl-4 text-muted-foreground">
+                      <ul className="list-disc space-y-0.5 pl-4 text-muted-foreground">
                         {u.unresolved.map((e, i) => (
-                          <li key={`u${i}`}>{e}</li>
+                          <li key={`u${i}`} className="break-words">{e}</li>
                         ))}
                       </ul>
                     </div>
@@ -280,8 +307,8 @@ export function GoalPendingKickoff({
   };
 
   return (
-    <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2">
-      <p className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-300">
+    <div className="rounded-lg border border-status-ask-border bg-status-ask-bg px-3 py-2">
+      <p className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-status-ask-ink">
         <UserCheck className="size-3.5" />
         {intl.formatMessage({ id: 'goals.kickoff.pending' })}
       </p>
@@ -439,7 +466,7 @@ export function GoalRoundTimeline({ task, timeline }: { task: TaskInfo; timeline
                       </p>
                       {n.round.aspects.filter((a) => a.criterion).map((a) => (
                         <div key={a.name} className="flex items-start gap-2">
-                          <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
+                          <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 font-mono text-xs font-medium tabular-nums text-foreground">
                             {a.name}
                           </span>
                           <span

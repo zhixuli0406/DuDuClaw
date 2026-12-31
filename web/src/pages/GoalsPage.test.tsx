@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { IntlProvider } from 'react-intl';
@@ -78,17 +78,25 @@ describe('GoalsPage', () => {
     expect(screen.getAllByRole('button', { name: /New chat/ }).length).toBeGreaterThan(0);
   });
 
-  it('lists only goal_mode tasks, grouped into the needs-you section', async () => {
+  it('lists only goal_mode tasks, grouped into the needs-you section without a 4-button wall', async () => {
+    const user = userEvent.setup();
     renderWithProviders(<GoalsPage />);
     expect(await screen.findByText('整理客戶月報')).toBeInTheDocument();
     // The non-goal board task is filtered out entirely.
     expect(screen.getAllByText('整理客戶月報')).toHaveLength(1);
     expect(screen.getByText('Needs your decision (1)')).toBeInTheDocument();
-    // Judge feedback preview + inline intervention buttons on the card.
+    // Judge feedback + single primary CTA + overflow menu (no flat 4-button wall).
     expect(screen.getByText('缺少營收圖表')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Retry/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Mark done/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /take over/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Mark done/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /take over/i })).not.toBeInTheDocument();
+
+    // Secondary and destructive actions are cleanly accessible inside the overflow menu.
+    await user.click(screen.getByTestId('goal-more-actions'));
+    expect(await screen.findByRole('menuitem', { name: /Mark done/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /take over/i })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /Open in Inbox/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /Abandon|Abort/i })).toBeInTheDocument();
   });
 
   // H11: the free-text feedback says WHAT the judge complained about; the chip
@@ -120,7 +128,8 @@ describe('GoalsPage', () => {
     const user = userEvent.setup();
     renderWithProviders(<GoalsPage />);
     await screen.findByText('整理客戶月報');
-    await user.click(screen.getByRole('button', { name: /Mark done/ }));
+    await user.click(screen.getByTestId('goal-more-actions'));
+    await user.click(await screen.findByRole('menuitem', { name: /Mark done/ }));
     await waitFor(() => {
       expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
         task_id: 'gt-1',
@@ -428,6 +437,129 @@ describe('GoalsPage — goal cost cap', () => {
       await user.type(input, value);
       expect(save).toBeDisabled();
     }
+  });
+});
+
+describe('GoalsPage — PR3 frozen criteria, quota ledger, overflow keyboard & abort guard', () => {
+  it('inspects frozen acceptance criteria in-page and hydrates live judge ledger without navigating away', async () => {
+    const user = userEvent.setup();
+    const longCriterion = 'Verify every quarterly billing line item matches the audited ledger '.repeat(6).trim();
+    mockWsClient.call.mockImplementation((method: string) => {
+      if (method === 'tasks.list') {
+        return Promise.resolve({
+          tasks: [{ ...goalTask, acceptance_criteria: `1. Include executive summary\n2. ${longCriterion}` }],
+        });
+      }
+      if (method === 'agents.list') return Promise.resolve({ agents: [{ name: 'agnes', display_name: 'Agnes' }] });
+      if (method === 'tasks.timeline') {
+        return Promise.resolve({
+          task: goalTask,
+          iterations: [],
+          activity: [],
+          runs: [],
+          pending_kickoff: null,
+          criteria_ledger: {
+            mode: 'enforce',
+            last_report_round: 2,
+            invalid_reports: 0,
+            units: [
+              { id: 'u1', handle: 'C1', text: 'Include executive summary', status: 'covered', evidence: ['Section 1 added'], unresolved: [], updated_round: 1 },
+              { id: 'u2', handle: 'C2', text: longCriterion, status: 'blocked', evidence: [], unresolved: ['Missing Q4 export'], updated_round: 2 },
+            ],
+          },
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    renderWithProviders(<GoalsPage />);
+    await screen.findByText(goalTask.title);
+    const toggle = screen.getByTestId('goal-criteria-toggle');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(toggle).toHaveTextContent('2 criteria');
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    const panel = await screen.findByTestId('goal-criteria-panel');
+    await waitFor(() => expect(within(panel).getByTestId('criteria-ledger')).toBeInTheDocument());
+    expect(within(panel).getByText('C1')).toBeInTheDocument();
+    expect(within(panel).getByText('C2')).toBeInTheDocument();
+    expect(within(panel).getByText(longCriterion)).toHaveClass('break-words');
+    expect(within(panel).getAllByText('Missing Q4 export').length).toBeGreaterThan(0);
+    expect(within(panel).getByRole('progressbar')).toHaveAttribute('aria-valuenow', '50');
+    expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
+  it('shows honest empty criteria notice when a needs_human goal has no criteria or ledger', async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<GoalsPage />);
+    await screen.findByText(goalTask.title);
+    await user.click(screen.getByTestId('goal-criteria-toggle'));
+    const panel = await screen.findByTestId('goal-criteria-panel');
+    expect(await within(panel).findByText(en['goals.criteria.empty'])).toBeInTheDocument();
+  });
+
+  it('renders tabular-nums quota ratio, progressbar, agent time, and retries only from real backend fields', async () => {
+    mockWsClient.call.mockImplementation((method: string) => {
+      if (method === 'tasks.list') {
+        return Promise.resolve({
+          tasks: [{
+            ...goalTask,
+            effective_cost_cap_cents: 400,
+            measured_spent_cents: 320,
+            agent_seconds: 95,
+            retry_count: 1,
+            max_retries: 3,
+          }],
+        });
+      }
+      if (method === 'agents.list') return Promise.resolve({ agents: [{ name: 'agnes', display_name: 'Agnes' }] });
+      return Promise.resolve({});
+    });
+    renderWithProviders(<GoalsPage />);
+    const ledger = await screen.findByTestId('goal-cost-ledger');
+    expect(ledger).toHaveTextContent('Spent $3.20 / $4.00 cap');
+    expect(ledger).toHaveTextContent('80% of cap');
+    expect(ledger).toHaveTextContent('Retries 1/3');
+    expect(within(ledger).getByRole('progressbar')).toHaveAttribute('aria-valuenow', '80');
+  });
+
+  it('guards destructive abandon behind a second confirmation dialog and supports keyboard menu + inbox deep link', async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<GoalsPage />);
+    await screen.findByText(goalTask.title);
+
+    // Open overflow menu via keyboard Enter.
+    const trigger = screen.getByTestId('goal-more-actions');
+    trigger.focus();
+    await user.keyboard('{Enter}');
+    const abortItem = await screen.findByRole('menuitem', { name: /Abandon|Abort/i });
+    await user.click(abortItem);
+
+    // Confirmation dialog blocks accidental abandon until confirmed.
+    const dialog = await screen.findByTestId('goal-abort-dialog');
+    expect(mockWsClient.call.mock.calls.some(([m]) => m === 'tasks.goal_decide')).toBe(false);
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(mockWsClient.call.mock.calls.some(([m]) => m === 'tasks.goal_decide')).toBe(false);
+
+    // Open menu again and confirm abandon.
+    await user.click(trigger);
+    await user.click(await screen.findByRole('menuitem', { name: /Abandon|Abort/i }));
+    const confirmDialog = await screen.findByTestId('goal-abort-dialog');
+    await user.click(within(confirmDialog).getByRole('button', { name: en['goals.decide.abortConfirmAction'] }));
+    await waitFor(() => {
+      expect(mockWsClient.call).toHaveBeenCalledWith('tasks.goal_decide', {
+        task_id: 'gt-1',
+        expected_updated_at: goalTask.updated_at,
+        action: 'abort',
+        note: '',
+      });
+    });
+
+    // Open in Inbox closes the escalation loop directly to the blocked item.
+    await user.click(trigger);
+    await user.click(await screen.findByRole('menuitem', { name: en['goals.decide.openInInbox'] }));
+    expect(mockNavigate).toHaveBeenCalledWith('/inbox?item=blocked%3Agt-1');
   });
 });
 
