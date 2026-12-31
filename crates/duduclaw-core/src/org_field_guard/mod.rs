@@ -877,6 +877,19 @@ pub fn check_bash_protected_write(command: &str, home: &Path, caller: &HookCalle
     check_bash_protected_write_in(command, home, caller, None)
 }
 
+/// Find literal nested shell payloads, or report a launcher we cannot inspect.
+pub(crate) fn private_read_shell_payloads(words: &[String]) -> Result<Vec<String>, ()> {
+    let Some(parsed) = bash_cmd::command_and_args(words) else {
+        return Ok(Vec::new());
+    };
+    if parsed.strict {
+        // Launcher options such as env -S use a different splitting grammar.
+        return Err(());
+    }
+    let name = parsed.cmd.split_once('.').map_or(parsed.cmd.as_str(), |(stem, _)| stem);
+    Ok(operator_cmd::shell_payloads(name, parsed.args))
+}
+
 /// [`check_bash_protected_write`] with the shell's `cwd` from the hook
 /// envelope; `None` falls back to `<home>/agents/<caller>` (the gateway's
 /// spawn directory).

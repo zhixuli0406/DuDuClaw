@@ -300,7 +300,7 @@ impl CircuitBreaker {
                     .as_ref()
                     .is_some_and(|p| *p == prefix);
                 if prefix_match {
-                    // Bot loop still active — re-trip immediately
+                    // Trip again immediately while the bot loop is still active.
                     let reason = TripReason::EchoDetected;
                     return self.trip(reason, now);
                 }

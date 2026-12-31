@@ -256,6 +256,9 @@ fn tokenize(s: &str) -> Vec<Tok> {
                 st.flush();
                 if chars.get(i + 1) == Some(&'<') {
                     i += 1;
+                    if matches!(chars.get(i + 1), Some('-' | '<')) {
+                        i += 1;
+                    }
                 }
                 st.pending_in = true;
             }

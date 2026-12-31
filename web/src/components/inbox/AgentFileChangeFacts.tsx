@@ -84,7 +84,7 @@ export function AgentFileChangeFacts({ approval, agentName, preview, resolvePers
         <dd className="min-w-0">
           {file ? agentFileLabel(intl, file) : '—'}
           {isAgentFileKey(file) && (
-            <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">{agentFileName(file)}</span>
+            <span className="ml-1.5 font-mono text-xs text-muted-foreground">{agentFileName(file)}</span>
           )}
         </dd>
         <dt className="text-xs text-muted-foreground">{t('agentFiles.approval.requestedBy')}</dt>

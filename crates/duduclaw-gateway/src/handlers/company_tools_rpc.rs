@@ -9,6 +9,7 @@ pub(super) const METHODS: &[&str] = &[
     "company_tools.assign", "company_tools.unassign", "company_tools.reconfirm",
     "company_tools.approve_cwd", "company_tools.set_auth_mode", "company_tools.refresh_tools",
     "company_tools.rebuild", "company_tools.remove",
+    "company_tools.scan_unmanaged", "company_tools.adopt_batch",
 ];
 
 const REGISTRY_ERROR: &str = "無法更新公司工具清單，請檢查清單與員工設定後重試。";
@@ -17,6 +18,8 @@ const REMOTE_PENDING: &str = "請先設定遠端公司工具的 OAuth 定義。"
 mod remote;
 #[path = "company_tools_external.rs"]
 mod external;
+#[path = "company_tools_unmanaged.rs"]
+pub(super) mod unmanaged;
 const CWD_REVIEW: &str = "工作目錄仍不符合員工目錄所有權規則，請先修正目錄或設定，再確認目前的設定。";
 
 fn registry_error(_: impl std::fmt::Display) -> String { REGISTRY_ERROR.into() }
@@ -25,16 +28,21 @@ fn source(home: &Path, server: &str) -> Result<ToolSource, String> {
     registry(home)?.source(server).map_err(registry_error)?.ok_or_else(|| "尚未加入這個工具。".into())
 }
 fn server_param(params: &Value) -> Result<&str, String> {
-    params.get("server").and_then(Value::as_str).filter(|s| company_tools::is_valid_server_name(s))
-        .ok_or_else(|| "請指定有效的工具名稱。".into())
+    let server = params.get("server").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+        .ok_or("Specify a tool name (server).")?;
+    if !company_tools::is_valid_server_name(server) || matches!(server, "." | "..")
+        || duduclaw_core::mcp_proxy_rewrite::is_builtin_slot_name(server)
+    {
+        return Err("Tool names must use 1-64 letters, digits, dots, underscores or hyphens and cannot be reserved.".into());
+    }
+    Ok(server)
 }
 fn agent_param<'a>(home: &Path, params: &'a Value, ctx: &UserContext) -> Result<&'a str, String> {
     let agent = params.get("agent_id").and_then(Value::as_str)
         .filter(|s| duduclaw_core::is_valid_agent_id(s) && !duduclaw_core::is_internal_agent_dir(s)
             && !crate::ephemeral::is_ephemeral_id(s)).ok_or("請指定有效的 AI 員工。")?;
     if ctx.hides_agent(agent) { return Err("permission denied".into()); }
-    let dir = home.join("agents").join(agent);
-    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+    if !unmanaged::employee_dir(home, agent).is_ok_and(|dir| dir.is_some()) {
         return Err("找不到 AI 員工。".into());
     }
     Ok(agent)
@@ -71,6 +79,9 @@ impl MethodHandler {
     pub(crate) async fn handle_company_tools_rpc(&self, method: &str, params: Value, ctx: &UserContext) -> WsFrame {
         if let Err(e) = acl::require_role(ctx, UserRole::Admin) { return WsFrame::error_response("", &e); }
         if !METHODS.contains(&method) { return WsFrame::error_response("", "不支援此公司工具操作。"); }
+        if super::system_update_config::require_live_admin_at_commit(&self.home_dir, ctx).is_err() {
+            return WsFrame::error_response("", "admin_required");
+        }
         let personal = self.resolve_edition_profile().await.is_personal();
         if method == "company_tools.refresh_tools" {
             return self.refresh_company_tools(&params, ctx).await;
@@ -104,6 +115,8 @@ impl MethodHandler {
             let mut revocations = Vec::new();
             let value = match method.as_str() {
                 "company_tools.list" => list(&home, personal, catalog, &ctx),
+                "company_tools.scan_unmanaged" => unmanaged::scan(&home, &params, &ctx),
+                "company_tools.adopt_batch" => unmanaged::adopt(&home, &params, &ctx),
                 "company_tools.rebuild" => {
                     if params.get("confirmed").and_then(Value::as_bool) != Some(true) {
                         return Err("重新建立可能重新啟用既有工具，請再次確認。".into());
@@ -112,13 +125,21 @@ impl MethodHandler {
                     // automatic fallback when the normal upgrade retry fails.
                     let report = match params.get("discard_old_registry") {
                         None | Some(Value::Bool(false)) => crate::company_tools_migrate::rebuild(&home, &ctx, true),
-                        Some(Value::Bool(true)) => crate::company_tools_migrate::discard_and_rebuild(&home, &ctx, true,
-                            params.get("discard_confirmed").and_then(Value::as_bool) == Some(true)),
+                        Some(Value::Bool(true)) => {
+                            if params.get("discard_confirmed").and_then(Value::as_bool) != Some(true) {
+                                return Err("Confirm discarding the old company tools registry separately.".into());
+                            }
+                            crate::company_tools_migrate::discard_and_rebuild(&home, &ctx, true, true)
+                        }
                         _ => return Err("放棄舊清單的選項無效。".into()),
                     }.map_err(registry_error)?;
                     Ok(json!({"success":true,"report":report}))
                 }
-                _ => mutate_with_revocations(&home, &method, &params, &ctx, personal, &mut revocations),
+                _ => {
+                    super::system_update_config::require_live_admin_at_commit(&home, &ctx)
+                        .map_err(|_| "admin_required")?;
+                    mutate_with_revocations(&home, &method, &params, &ctx, personal, &mut revocations, true)
+                },
             }?;
             Ok((value, revocations))
         }).await;
@@ -248,21 +269,36 @@ fn list(home: &Path, personal: bool, catalog: Vec<Value>, ctx: &UserContext) -> 
         crate::company_tools_migrate::RegistryState::MigrationFailed => Some("公司工具清單建立失敗，請檢查設定後重試。"),
     };
     Ok(json!({"builtin":builtin,"sources":sources,"catalog":catalog,
-        "registry_state":status.registry_state,"admin_error":admin_error}))
+        "registry_state":status.registry_state,"admin_error":admin_error,
+        "unmanaged_blocked_summary":unmanaged::summary(home, ctx)?}))
 }
 
 fn mutate(home: &Path, method: &str, params: &Value, ctx: &UserContext, personal: bool) -> Result<Value, String> {
-    mutate_with_revocations(home, method, params, ctx, personal, &mut Vec::new())
+    mutate_with_revocations(home, method, params, ctx, personal, &mut Vec::new(), false)
 }
 
 fn mutate_with_revocations(home: &Path, method: &str, params: &Value, ctx: &UserContext, personal: bool,
-    revocations: &mut Vec<crate::remote_mcp::connect::RevocationTarget>) -> Result<Value, String> {
+    revocations: &mut Vec<crate::remote_mcp::connect::RevocationTarget>, live: bool) -> Result<Value, String> {
     let server = server_param(params)?;
+    let authorize = || -> Result<(), String> {
+        if live {
+            super::system_update_config::require_live_admin_at_commit(home, ctx)
+                .map_err(|_| "admin_required")?;
+        }
+        Ok(())
+    };
+    if live {
+        use duduclaw_security::audit::{AuditEvent, Severity, try_append_audit_event};
+        try_append_audit_event(home, &AuditEvent::new("company_tool_mutation_requested", "system",
+            Severity::Info, json!({"actor":ctx.user_id,"server":server,"method":method})))
+            .map_err(|_| "Company tools audit unavailable")?;
+    }
     let actor = &ctx.user_id;
     let now = chrono::Utc::now().to_rfc3339();
     match method {
         "company_tools.enable" => {
             company_tools::store::write(home, |writer| {
+                authorize().map_err(Unreadable)?;
                 let mut source = match writer.source(server)? {
                     Some(source) => source,
                     None => {
@@ -272,9 +308,14 @@ fn mutate_with_revocations(home: &Path, method: &str, params: &Value, ctx: &User
                         if kind == SourceKind::External {
                             return external::register(home, writer, server, params, actor, &now);
                         }
-                        let def: McpServerDef = serde_json::from_value(params["definition"].clone())
+                        let mut def: McpServerDef = serde_json::from_value(params["definition"].clone())
                             .map_err(|_| Unreadable("工具定義無效。".into()))?;
                         if crate::remote_mcp::bridge_def::is_bridge_def(&def) { return Err(Unreadable(REMOTE_PENDING.into())); }
+                        if def.cwd.is_some() {
+                            return Err(Unreadable(unmanaged::UNSAFE_DEFINITION.into()));
+                        }
+                        unmanaged::normalize_command(server, &mut def)
+                            .map_err(|_| Unreadable(unmanaged::UNSAFE_DEFINITION.into()))?;
                         company_tools::fingerprint::of_mcp(home, server, &params["definition"],
                             &duduclaw_core::resolve_duduclaw_bin(), None)?;
                         let auth = requested_auth(params, personal, AuthMode::Company).map_err(Unreadable)?;
@@ -361,7 +402,7 @@ fn mutate_with_revocations(home: &Path, method: &str, params: &Value, ctx: &User
             let raw = registry(home)?.meta(&format!("definition:{server}")).map_err(registry_error)?
                 .map(|s| crate::company_tool_definition::open(home, server, SourceKind::Stdio, &s).map_err(|_| REGISTRY_ERROR))
                 .transpose()?;
-            let def: McpServerDef = match raw {
+            let mut def: McpServerDef = match raw {
                 Some(raw) => serde_json::from_str(&raw).map_err(registry_error)?,
                 None => {
                     // Migrated sources have no company template. Require an
@@ -370,8 +411,11 @@ fn mutate_with_revocations(home: &Path, method: &str, params: &Value, ctx: &User
                 }
             };
             if crate::remote_mcp::bridge_def::is_bridge_def(&def) { return Err(REMOTE_PENDING.into()); }
-            crate::company_tools_install::install_to_agent(home, agent, server, &def, actor, Origin::Manual)
-                .map_err(registry_error)?;
+            def.cwd = None;
+            unmanaged::normalize_command(server, &mut def).map_err(|_| unmanaged::UNSAFE_DEFINITION)?;
+            crate::company_tools_install::install_with_review(home, agent, server, actor, Origin::Manual,
+                Default::default(), || Ok(def), authorize)
+                .map_err(|error| if error == "admin_required" { error } else { registry_error(error) })?;
             audit(home, "company_tool_assigned", actor, server, Some(agent), json!({"kind":source.kind}));
         }
         "company_tools.reconfirm" | "company_tools.approve_cwd" => {
@@ -398,7 +442,7 @@ fn mutate_with_revocations(home: &Path, method: &str, params: &Value, ctx: &User
                 return Err("移除會刪除所有員工的指派與連線，請再次確認。".into());
             }
             let kind = source(home, server)?.kind;
-            let agents = if remove { employee_ids(home)? } else { vec![agent_param(home, params, ctx)?.into()] };
+            let agents = if remove { employee_ids(home, true)? } else { vec![agent_param(home, params, ctx)?.into()] };
             if remove && agents.iter().any(|agent| ctx.hides_agent(agent)) {
                 return Err("請先取得所有受影響員工的管理權限。".into());
             }
@@ -442,6 +486,7 @@ fn mutate_with_revocations(home: &Path, method: &str, params: &Value, ctx: &User
 fn safe_mutation_error(error: &Unreadable) -> String {
     // Only host-authored UI messages cross the boundary, never SQLite/parser,
     // endpoint or definition errors (which can contain credentials).
+    if error.0 == unmanaged::UNSAFE_DEFINITION || error.0 == "admin_required" { return error.0.clone(); }
     for message in [REMOTE_PENDING, CWD_REVIEW, "請指定工具類型。", "工具定義無效。", "本機工具不支援每人授權。",
         "顯示名稱無效。", "授權方式無效。", "個人版的遠端工具使用公司共用授權。", "請指定授權方式。",
         "只有遠端工具可以切換授權方式。", "請先指派此工具給員工。", "工具定義已變更，請重新載入並確認目前的指紋。",
@@ -451,9 +496,15 @@ fn safe_mutation_error(error: &Unreadable) -> String {
     REGISTRY_ERROR.into()
 }
 
-fn employee_ids(home: &Path) -> Result<Vec<String>, String> {
+fn employee_ids(home: &Path, refuse_links: bool) -> Result<Vec<String>, String> {
     let mut agents = Vec::new();
-    let entries = match std::fs::read_dir(home.join("agents")) {
+    let root = home.join("agents");
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if meta.is_dir() && !duduclaw_core::fs_safety::is_link_metadata(&meta) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(agents),
+        _ => return Err(REGISTRY_ERROR.into()),
+    }
+    let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(agents),
         Err(e) => return Err(registry_error(e)),
@@ -464,8 +515,8 @@ fn employee_ids(home: &Path) -> Result<Vec<String>, String> {
         if !duduclaw_core::is_valid_agent_id(&name) || duduclaw_core::is_internal_agent_dir(&name)
             || crate::ephemeral::is_ephemeral_id(&name) { continue; }
         let kind = entry.file_type().map_err(registry_error)?;
-        if kind.is_symlink() { return Err(REGISTRY_ERROR.into()); }
-        if kind.is_dir() { agents.push(name); }
+        if kind.is_symlink() && refuse_links { return Err(REGISTRY_ERROR.into()); }
+        if kind.is_dir() || kind.is_symlink() { agents.push(name); }
     }
     agents.sort();
     Ok(agents)

@@ -547,3 +547,58 @@ describe('InboxPage member notifications', () => {
     expect(memberNotificationReturn(`/inbox?item=notification:${id}&next=/chat`)).toBeUndefined();
   });
 });
+
+describe('InboxPage department scope filter (PR2)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    signIn('admin');
+    useConnectionStore.setState({ state: 'authenticated' as never, error: null });
+  });
+
+  it('hides the department filter bar honestly when backend agents carry no department', async () => {
+    mockWsClient.call.mockImplementation((method: string) => {
+      if (method === 'agents.list') return Promise.resolve({ agents: [{ name: 'agent-a', display_name: 'Agent A' }] });
+      if (method === 'approvals.list') {
+        return Promise.resolve({ approvals: [{ ...APPROVAL_FIXTURE, id: 'a1', agent_id: 'agent-a', summary: 'Plain approval' }] });
+      }
+      return Promise.resolve({});
+    });
+    renderAt('/inbox');
+    await screen.findByText('Plain approval');
+    expect(screen.queryByTestId('inbox-department-filter')).not.toBeInTheDocument();
+  });
+
+  it('filters visible items by real backend agent departments', async () => {
+    mockWsClient.call.mockImplementation((method: string) => {
+      if (method === 'agents.list') {
+        return Promise.resolve({
+          agents: [
+            { name: 'sales-bot', display_name: 'Sales Bot', department: 'Sales' },
+            { name: 'fin-bot', display_name: 'Finance Bot', department: 'Finance' },
+          ],
+        });
+      }
+      if (method === 'approvals.list') {
+        return Promise.resolve({
+          approvals: [
+            { ...APPROVAL_FIXTURE, id: 'a-sales', agent_id: 'sales-bot', summary: 'Send quote to lead' },
+            { ...APPROVAL_FIXTURE, id: 'a-fin', agent_id: 'fin-bot', summary: 'Approve vendor invoice' },
+          ],
+        });
+      }
+      return Promise.resolve({});
+    });
+    renderAt('/inbox');
+    await screen.findByText('Send quote to lead');
+    expect(screen.getByText('Approve vendor invoice')).toBeInTheDocument();
+
+    const bar = screen.getByTestId('inbox-department-filter');
+    fireEvent.click(within(bar).getByRole('button', { name: 'Finance' }));
+    expect(screen.getByText('Approve vendor invoice')).toBeInTheDocument();
+    expect(screen.queryByText('Send quote to lead')).not.toBeInTheDocument();
+
+    fireEvent.click(within(bar).getByRole('button', { name: en['inbox.filter.allDepartments'] }));
+    expect(screen.getByText('Send quote to lead')).toBeInTheDocument();
+    expect(screen.getByText('Approve vendor invoice')).toBeInTheDocument();
+  });
+});

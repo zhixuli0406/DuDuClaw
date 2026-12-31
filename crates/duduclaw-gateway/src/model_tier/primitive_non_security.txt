@@ -23,7 +23,7 @@ duduclaw-agent/ipc.rs::complete#1|non-security|State/file publication; no model 
 duduclaw-agent/ipc.rs::receive#1|non-security|State/file publication; no model or process terminal|1e50ace895ec4bc8|publication:write=1
 duduclaw-agent/ipc.rs::send#1|non-security|State/file publication; no model or process terminal|69dd8b6517e179f1|publication:write=2
 duduclaw-agent/mcp_template.rs::add_server_to_config#1|non-security|State/file publication; no model or process terminal|4dd42bf3d838d74d|publication:write=1
-duduclaw-agent/mcp_template.rs::add_server_to_config_transactional#1|non-security|State/file publication; no model or process terminal|78fdec7724f4645c|publication:remove_file=1
+duduclaw-agent/mcp_template.rs::add_server_to_config_checked#1|non-security|Configuration rollback under the existing MCP lock; no model or process terminal|bb9443840e7eacaa|publication:remove_file=1
 duduclaw-agent/mcp_template.rs::ensure_global_mcp_server#1|non-security|State/file publication; no model or process terminal|c321cc8e5e0a431f|publication:rename=1,publication:write=1
 duduclaw-agent/mcp_template.rs::write_mcp_config#1|non-security|State/file publication; no model or process terminal|0070bb782d4d867b|publication:create_new=1,publication:write=1,publication:write_all=1
 duduclaw-agent/mcp_template.rs::write_owner_only_atomic#1|non-security|State/file publication; no model or process terminal|3df646cb8107e00d|publication:create_new=1,publication:remove_file=2,publication:rename=1,publication:write=1,publication:write_all=1
@@ -256,6 +256,7 @@ duduclaw-auth/user_update.rs::apply_user_update_as_with_history#1|non-security|S
 duduclaw-auth/user_update.rs::create_user_with_credentials#1|non-security|SQLite execute; database mutation only|ed7e3efe19e78ff2|transport:execute=1
 duduclaw-cli-runtime/pty.rs::spawn_reader_pump#1|non-security|State/SQL/channel/task operations; no model or process terminal|a49746207c7cedc2|transport:send=5,transport:spawn=1
 duduclaw-cli-runtime/pty.rs::spawn_with_binding#1|non-security|Rust task/thread scheduling; no model or OS process terminal|6dc8133a1f6c672e|transport:spawn=1
+duduclaw-cli/company_tools_cmd.rs::call#1|non-security|Authenticated local company-tool operator WebSocket RPC; no model transport or OS process launch|86db7a4adbd17b10|transport:send=1
 duduclaw-cli/acp/client_protocol.rs::handle_session_cancel#1|non-security|In-process channel delivery; no provider HTTP terminal|3e8f1c8a06727db2|transport:send=1
 duduclaw-cli/acp/client_protocol.rs::handle_session_prompt#1|non-security|Rust task/thread scheduling; no model or OS process terminal|0783c41b74db9158|transport:spawn=1
 duduclaw-cli/acp/client_protocol.rs::run_acp_client_protocol#1|non-security|State/SQL/channel/task operations; no model or process terminal|523dc064f6048869|publication:write_all=1,transport:send=3,transport:spawn=1
@@ -909,7 +910,8 @@ duduclaw-gateway/company_templates.rs::save_new#1|non-security|State/file public
 duduclaw-gateway/company_templates.rs::update#1|non-security|State/file publication; no model or process terminal|77f5d1bcfd4e1a7b|publication:persist=1
 duduclaw-gateway/company_templates.rs::update_team#1|non-security|State/file publication; no model or process terminal|7282f67e3176f5e9|publication:persist=1
 duduclaw-gateway/company_timezone_init.rs::run_once_with#1|non-security|State/file publication; no model or process terminal|2c9ba3582012a67a|publication:replace_owner_only=1
-duduclaw-gateway/company_tools_install.rs::install_to_agent#1|non-security|Rust task/thread scheduling; no model or OS process terminal|b668d21eccac385a|publication:write=1,transport:spawn=1
+duduclaw-gateway/company_tools_gate.rs::append_activity#1|non-security|Tokio schedules a sanitized activity database write; no model or OS process terminal|4301923d9112f597|transport:spawn=1
+duduclaw-gateway/company_tools_install.rs::install_with_review#1|non-security|Registry transaction and optional Tokio probe scheduling; no direct model or OS process terminal|21dec13a88e29fde|publication:write=1,transport:spawn=1
 duduclaw-gateway/company_tools_migrate.rs::pin_external_cwds#1|non-security|State/file publication; no model or process terminal|c8774e7db5b6c14f|publication:commit_text_locked=1
 duduclaw-gateway/company_tools_migrate.rs::pin_mcp_cwds#1|non-security|State/file publication; no model or process terminal|bf066c7f7952e127|publication:commit_text_locked=1
 duduclaw-gateway/company_tools_migrate.rs::preserve_unreadable#1|non-security|State/file publication; no model or process terminal|1d8a311a3ebc4638|publication:rename=1
@@ -1360,7 +1362,7 @@ duduclaw-gateway/handlers/company_tools_external.rs::assign#1|non-security|State
 duduclaw-gateway/handlers/company_tools_remote.rs::enable#1|non-security|State/file publication; no model or process terminal|68c61f8d666e1cf2|publication:write=1
 duduclaw-gateway/handlers/company_tools_remote.rs::probe#1|non-security|State/file publication; no model or process terminal|5750286a51bcb6b3|publication:write=1
 duduclaw-gateway/handlers/company_tools_remote.rs::set_member_mode#1|non-security|State/file publication; no model or process terminal|b9504c791431966b|publication:write=1
-duduclaw-gateway/handlers/company_tools_rpc.rs::mutate_with_revocations#1|non-security|State/file publication; no model or process terminal|ce469d60e5241f88|publication:write=4
+duduclaw-gateway/handlers/company_tools_rpc.rs::mutate_with_revocations#1|non-security|State/file publication; no model or process terminal|500624030fbaa6a6|publication:write=4
 duduclaw-gateway/handlers/company_tools_rpc.rs::remove_definition#1|non-security|State/file publication; no model or process terminal|d04fc515c07c7ec7|publication:commit_text_locked=1
 duduclaw-gateway/handlers/computer_team_rpc.rs::handle_computer_snapshot#1|non-security|State/file publication; no model or process terminal|b9877b62042f1f8e|publication:write=1
 duduclaw-gateway/handlers/computer_team_rpc.rs::record#1|non-security|State/file publication; no model or process terminal|d4b92c78fe72315b|publication:write=1
@@ -1871,7 +1873,7 @@ duduclaw-gateway/redaction_custom_rules.rs::save_profile#1|non-security|State/fi
 duduclaw-gateway/redaction_leak_test/mod.rs::retain_summary#1|non-security|State/file publication; no model or process terminal|a982416670975455|publication:create=1
 duduclaw-gateway/redaction_leak_test/mod.rs::write_private#1|non-security|State/file publication; no model or process terminal|ecabac8b65803834|publication:create_new=1,publication:write=1,publication:write_all=1
 duduclaw-gateway/redaction_ner_model.rs::install_start#1|non-security|Rust task/thread scheduling; no model or OS process terminal|ab94834aac077468|transport:spawn=1
-duduclaw-gateway/redaction_proxy.rs::write_gated_mcp_config_value#1|non-security|State/file publication; no model or process terminal|6b1abd4e0fb12446|publication:write_all=1
+duduclaw-gateway/redaction_proxy.rs::write_gated_mcp_config_value#1|non-security|State/file publication; no model or process terminal|fabb25cd3712829e|publication:write_all=1
 duduclaw-gateway/redaction_sources.rs::set_current#1|non-security|State/file publication; no model or process terminal|56944f5b5def1247|publication:write=1
 duduclaw-gateway/relay_client.rs::local_private_ipv4#1|non-security|State/file publication; no model or process terminal|32da8920b86f711c|publication:bind=1
 duduclaw-gateway/relay_client.rs::spawn_relay_client#1|non-security|Rust task/thread scheduling; no model or OS process terminal|8f4c87e5f1ec51e2|transport:spawn=1

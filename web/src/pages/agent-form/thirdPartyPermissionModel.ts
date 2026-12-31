@@ -181,6 +181,38 @@ export function blockServer(server: string, rules: readonly ActionRule[]): Actio
   return [...rules, { tool, verdict: 'block' }];
 }
 
+/** Apply a target 3-state verdict (`allow` / `ask` / `block`) to a third-party
+ *  tool while enforcing server `editable_use` / `editable_ask` flags and
+ *  monotonic narrowing. Returns `{ locked: true }` if the transition is refused. */
+export function applyThirdPartyMode(
+  model: ThirdPartyTool,
+  rules: readonly unknown[],
+  serverFlags: { editableUse: boolean; editableAsk: boolean },
+  target: ActionVerdict,
+): RuleChange {
+  const current = rowState(model, rules);
+  if (target === current.decision) return { rules, locked: false };
+  if (model.companyBlock) return { rules, locked: true };
+
+  if (target === 'block') {
+    if (!serverFlags.editableUse) return { rules, locked: true };
+    return setPermission(model, rules, 'use', false);
+  }
+
+  let working = rules;
+  if (current.decision === 'block') {
+    if (!serverFlags.editableUse) return { rules, locked: true };
+    const unblocked = setPermission(model, working, 'use', true);
+    if (unblocked.locked) return { rules, locked: true };
+    working = unblocked.rules;
+  }
+
+  const afterUnblock = rowState(model, working).decision;
+  if (afterUnblock === target) return { rules: working, locked: false };
+  if (!serverFlags.editableAsk) return { rules, locked: true };
+  return setPermission(model, working, 'ask', target === 'ask');
+}
+
 export function isTableManagedRule(rule: ActionRule): boolean {
   return !!rule.tool && /^mcp__(?!duduclaw__)[A-Za-z0-9_-]+__[A-Za-z0-9_.-]+$/.test(rule.tool);
 }
