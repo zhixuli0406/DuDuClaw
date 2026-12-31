@@ -101,3 +101,23 @@ describe('ActivityFeed AI service outages', () => {
     expect(screen.queryByText(/consecutive updates/i)).not.toBeInTheDocument();
   });
 });
+
+describe('ActivityFeed company tool policy events (RM-259)', () => {
+  it('renders company_tool_blocked with approval link and company_tool_batch_adopted without folding', () => {
+    useTasksStore.setState({
+      activities: [
+        ev('b1', 'company_tool_blocked', 'sales-01', 'Local MCP tool "erp_py" was blocked by company tool policy.'),
+        ev('b2', 'company_tool_blocked', 'sales-01', 'Local MCP tool "crm_py" was blocked by company tool policy.'),
+        ev('b3', 'company_tool_batch_adopted', 'sales-01', 'Batch-approved local MCP tool "erp_py" for 37 AI employees.'),
+      ],
+      activitiesPartialError: null,
+    });
+    renderWithProviders(<ActivityFeed />);
+    expect(screen.getByText('Local MCP tool "erp_py" was blocked by company tool policy.')).toBeInTheDocument();
+    expect(screen.getByText('Batch-approved local MCP tool "erp_py" for 37 AI employees.')).toBeInTheDocument();
+    const links = screen.getAllByRole('link', { name: 'Review & approve in Company tools' });
+    expect(links).toHaveLength(2);
+    expect(links[0]).toHaveAttribute('href', '/manage/tools?tab=tools&review=unmanaged');
+    expect(screen.queryByText(/consecutive updates/i)).not.toBeInTheDocument();
+  });
+});
