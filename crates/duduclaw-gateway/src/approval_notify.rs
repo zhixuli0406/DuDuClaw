@@ -1094,7 +1094,7 @@ mod tests {
         let at = |iso: &str| DateTime::parse_from_rfc3339(iso).unwrap().with_timezone(&Utc);
         let deadline = at("2027-01-02T16:00:00Z");
         let now = at("2026-12-30T16:00:00Z");
-        assert_eq!(format_deadline_phrase(&company, now, deadline), "01/03 00:00 CST \u{524d}\u{ff08}\u{7d04} 3 \u{5929}\u{ff09}");
+        assert_eq!(format_deadline_phrase(&company, now, deadline), "2027/01/03 00:00 CST \u{524d}\u{ff08}\u{7d04} 3 \u{5929}\u{ff09}");
         assert_eq!(format_deadline_phrase(&company, now + chrono::Duration::seconds(1), deadline),
             format_deadline_phrase(&company, now, deadline));
         let now = at("2026-12-30T15:00:00Z");
