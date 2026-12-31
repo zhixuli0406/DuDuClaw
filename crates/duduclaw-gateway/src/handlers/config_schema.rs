@@ -88,6 +88,7 @@ pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
     ("security", "mail_requester_approval", Bool),
     ("auth", "mfa_enforced", Bool),
     ("approval", "skill_ttl_days", UInt),
+    ("approval", "external_url", Str),
     ("product", "profile", OneOf(&["standard", "restricted"])),
     ("general", "log_level", Str),
     ("general", "default_agent", Str),

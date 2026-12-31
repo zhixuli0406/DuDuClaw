@@ -15,12 +15,14 @@ pub(crate) mod tests;
 #[derive(Default, Debug)]
 pub(crate) struct DeliveryResult {
     pub(crate) delivered: usize,
+    pub(crate) notified_users: std::collections::HashSet<String>,
     pub(crate) first: Option<(String, String)>,
 }
 
 impl DeliveryResult {
     fn record(&mut self, target: &Target) {
         self.delivered += 1;
+        self.notified_users.insert(target.user_id.clone());
         if self.first.is_none() {
             self.first = Some((target.proof.channel.clone(), target.proof.proof_dm.clone()));
         }

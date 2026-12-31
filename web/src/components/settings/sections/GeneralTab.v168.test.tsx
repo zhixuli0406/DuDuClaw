@@ -79,6 +79,50 @@ describe('<GeneralTab> v1.68', () => {
   });
 });
 
+describe('<GeneralTab> external approval URL', () => {
+  it('loads the workbench, validates edits and saves or clears only its URL', async () => {
+    useAuthStore.setState({ user: { id: 'admin', role: 'admin' } } as never);
+    configMock.mockResolvedValue({
+      config: '[dashboard]\npublic_url = "https://dashboard.example"\n[approval]\nexternal_url = "https://workbench.example/old"\n',
+    });
+    renderWithProviders(<GeneralTab />);
+    const input = await screen.findByRole('textbox', { name: 'External approval URL' });
+    const save = screen.getByRole('button', { name: 'Save' });
+    await waitFor(() => expect(input).toHaveValue('https://workbench.example/old'));
+
+    for (const url of [
+      'http://workbench.example/review', 'https://user:pass@workbench.example',
+      'https://workbench.example/%2e', 'https://workbench.example/review?',
+      'https://workbench.example/with space', ' https://workbench.example/review',
+    ]) {
+      fireEvent.change(input, { target: { value: url } });
+      expect(screen.getByRole('alert')).toHaveTextContent('HTTPS');
+      fireEvent.click(save);
+      expect(updateConfigMock).not.toHaveBeenCalled();
+    }
+
+    fireEvent.change(input, { target: { value: 'http://127.0.0.2:8080/review' } });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: 'https://workbench.example/new' } });
+    fireEvent.click(save);
+    await waitFor(() => expect(updateConfigMock).toHaveBeenCalledWith({
+      approval: { external_url: 'https://workbench.example/new' },
+    }));
+    await waitFor(() => expect(input).toBeEnabled());
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.click(save);
+    await waitFor(() => expect(updateConfigMock).toHaveBeenLastCalledWith({ approval: { external_url: '' } }));
+  });
+
+  it('keeps the workbench setting hidden from non-admins', async () => {
+    useAuthStore.setState({ user: { id: 'manager', role: 'manager' } } as never);
+    configMock.mockResolvedValue({ config: '[approval]\nexternal_url = "https://workbench.example"\n' });
+    renderWithProviders(<GeneralTab />);
+    await waitFor(() => expect(configMock).toHaveBeenCalled());
+    expect(screen.queryByRole('textbox', { name: 'External approval URL' })).not.toBeInTheDocument();
+  });
+});
+
 describe('<GeneralTab> v1.87 controls', () => {
   beforeEach(() => useAuthStore.setState({ user: { id: 'admin', role: 'admin' } } as never));
 

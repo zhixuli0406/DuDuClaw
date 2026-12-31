@@ -539,6 +539,15 @@ fn mark_permissions_if_edited(new_text: &str, stored: &str) -> Result<String, St
 /// applies when it reads each section.
 pub(crate) fn validate_config_table(table: &toml::Table) -> Result<(), String> {
     duduclaw_agent::account_rotator::configured_timezone(table)?;
+    if let Some(approval) = table.get("approval") {
+        let approval = approval.as_table().ok_or("[approval] must be a table")?;
+        if let Some(value) = approval.get("external_url") {
+            let raw = value.as_str().ok_or("approval.external_url must be a string")?;
+            if !raw.trim().is_empty() && crate::deep_link::valid_external_approval_base(raw).is_none() {
+                return Err(crate::deep_link::INVALID_EXTERNAL_APPROVAL_BASE.into());
+            }
+        }
+    }
     if let Some(security) = table.get("security") {
         let security = security.as_table().ok_or("[security] must be a table")?;
         if security.get("mail_requester_approval").is_some_and(|v| !v.is_bool()) {
@@ -741,6 +750,7 @@ const RAW_REFUSED_KEYS: &[&str] = &[
     "dispatch.judge_command", "evolution.eval_binary", "company_tools.registry_initialized",
 ];
 const RAW_CONFIG_SENSITIVE_KEYS: &[&str] = &[
+    "approval.external_url",
     "knowledge.owner_self_add",
     "people.manager_team_history",
     "people.bound_history_privacy",
@@ -777,6 +787,11 @@ pub(crate) fn sensitive_key_changes(
     let mut check = |key: &str, out: &mut Vec<(String, Value, Value)>| {
         let (b, a) = (toml_at_json(before, key), toml_at_json(after, key));
         if b != a {
+            let (b, a) = if key == "approval.external_url" {
+                (crate::deep_link::external_approval_audit_value(&b), crate::deep_link::external_approval_audit_value(&a))
+            } else {
+                (b, a)
+            };
             out.push((key.to_string(), b, a));
         }
     };
@@ -1106,7 +1121,8 @@ fn key_changed(before: &toml::Table, after: &toml::Table, path: &str) -> bool {
 /// Protected sections/keys per file kind.
 pub(crate) fn protected_changed(file: &RawFile, before: &toml::Table, after: &toml::Table, sections: &[String]) -> bool {
     match file {
-        RawFile::Config => sections.iter().any(|s| s == "delegation" || s == "acp"),
+        RawFile::Config => sections.iter().any(|s| s == "delegation" || s == "acp")
+            || key_changed(before, after, "approval.external_url"),
         RawFile::Inference => false,
         RawFile::Agent(_) => {
             sections.iter().any(|s| s == "agent" || s == "capabilities")
@@ -1591,6 +1607,9 @@ impl MethodHandler {
                         restart.push((*s).to_string());
                     }
                 }
+                if key_changed(before, after, "approval.external_url") {
+                    hot.push("approval.external_url".into());
+                }
                 if key_changed(before, after, "general.name") {
                     restart.push("general.name".into());
                 }
@@ -1737,6 +1756,23 @@ mod tests {
             assert!(validate_raw(&RawFile::Config, text).is_err(), "{text}");
             assert!(validate_config_table(&text.parse().unwrap()).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn approval_url_raw_editor_validates_and_audits() {
+        let before = toml::Table::new();
+        let parse = |raw: &str| format!("[approval]\nexternal_url = {raw}").parse::<toml::Table>().unwrap();
+        for valid in ["''", "'   '", "'https://workbench.example/approvals/'", "'http://127.0.0.2:8080'"] {
+            assert!(validate_config_table(&parse(valid)).is_ok(), "{valid}");
+        }
+        for invalid in ["true", "'http://workbench.example'", "'https://workbench.example/%2e'", "'https://u:p@workbench.example'"] {
+            let error = validate_config_table(&parse(invalid)).unwrap_err();
+            assert!(error.starts_with("approval.external_url"));
+            assert!(!error.contains("workbench.example"));
+        }
+        let after = parse("'https://workbench.example/approvals'");
+        let changes = sensitive_key_changes(&RawFile::Config, &before, &after).unwrap();
+        assert_eq!(changes, vec![("approval.external_url".into(), json!(false), json!(true))]);
     }
 
     #[test]
