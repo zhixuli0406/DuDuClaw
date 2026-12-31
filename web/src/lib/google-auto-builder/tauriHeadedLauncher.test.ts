@@ -51,15 +51,15 @@ describe('validateLoopbackCdpEndpoint & validateIsolatedTempDirPath', () => {
     expect(validateIsolatedTempDirPath('/tmp/duduclaw-headed-oauth-xyz/downloads')).toBe(
       '/tmp/duduclaw-headed-oauth-xyz/downloads',
     );
-    expect(validateIsolatedTempDirPath('C:\\Users\\demo\\AppData\\Local\\Temp\\duduclaw-1')).toBe(
-      'C:\\Users\\demo\\AppData\\Local\\Temp\\duduclaw-1',
+    expect(validateIsolatedTempDirPath('C:\\Users\\example-user\\AppData\\Local\\Temp\\duduclaw-1')).toBe(
+      'C:\\Users\\example-user\\AppData\\Local\\Temp\\duduclaw-1',
     );
     for (const bad of [
       '/',
       'C:\\',
       '/etc',
       '/etc/duduclaw-fake',
-      '/Users/victim/.ssh',
+      '/Users/example-user/.ssh',
       'C:\\Windows\\System32\\duduclaw-fake',
       'relative/duduclaw-dir',
       '/tmp/duduclaw-1/../etc',
@@ -290,7 +290,7 @@ describe('TauriHeadedBrowserLauncher — IPC contract & fail-closed degradation'
       session_id: 's-bad-dir',
       cdp_port: 49222,
       cdp_ws_url: 'ws://127.0.0.1:49222/devtools/browser/abc',
-      isolated_download_dir: '/Users/victim/.ssh',
+      isolated_download_dir: '/Users/example-user/.ssh',
     }));
     const badDirRes = await launcher.launch({
       initialUrl: 'https://console.cloud.google.com/projectcreate?hl=en',

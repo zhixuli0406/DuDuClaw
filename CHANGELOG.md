@@ -2,9 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- RM-259 lets administrators review and batch-adopt existing local MCP tools with `duduclaw ops company-tools`. MCP status and activity show when company policy blocks a tool.
+
 ### Fixed
 
 - RM-263 prevents undeclared Office files from generating Google Chat delivery notices or Drive uploads. Automatic delivery is opt-in per native file-capable channel.
+- RM-258 allows quoted Bash literals such as JSON arrays and objects in the employee file guard while retaining checks on protected paths and active shell expansion. The guard checks backtick substitutions, nested shell options, assignment suffixes, and symlink targets, and accepts ordinary timestamps and non-file URLs as data on Windows. It also checks ANSI-C words and all command and initialization payloads passed to fish, including supported long-option abbreviations. Bash command checks also recognize combined output redirects, heredoc and here-string operators, zsh and ksh command options, and shell keyword prefixes.
+
 - 即時對話期間，沒有可執行工作的排程派工會等待下一次檢查。需要人員回覆的排程會在收到回答或送達逾時通知後才排入續跑。
 - Migration can recognize v1.90 cron databases and import schedule definitions. Pending runs and execution state stay with the source installation.
 - Reduce MCP tool dispatch stack usage on debug worker threads.

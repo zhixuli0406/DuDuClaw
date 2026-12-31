@@ -45,13 +45,17 @@ pub(crate) fn refuse_mcp_credentials_in_ai_session(
 // Unit tests share process env with unrelated identity tests. Only these
 // command paths use the isolated source; raw environment tests keep markers().
 pub(crate) fn command_markers() -> Vec<&'static str> {
+    markers_with(&command_marker_is_present)
+}
+
+pub(crate) fn command_marker_is_present(key: &str) -> bool {
     #[cfg(not(test))]
     {
-        markers()
+        std::env::var_os(key).is_some()
     }
     #[cfg(test)]
     {
-        markers_with(&|k| test_session_env(k).is_some())
+        test_session_env(key).is_some()
     }
 }
 

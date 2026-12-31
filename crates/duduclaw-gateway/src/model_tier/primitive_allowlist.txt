@@ -104,7 +104,7 @@ duduclaw-cli/lib.rs::detect_claude_auth#1|process|Process launch/wait candidate;
 duduclaw-cli/lib.rs::entry_point#1|process|Employee tool command status goes through execution_gate with EmployeeTool|87ef5da1e221d2dd|transport:status=1
 duduclaw-cli/lib.rs::entry_point_blocking#1|process|Process launch/wait candidate; retained for sink review|acabbf0fc86b4ead|transport:spawn=1
 duduclaw-cli/lib.rs::gateway_instance_check#1|process|Process launch/wait candidate; retained for sink review|d4eb898b78f0da3c|transport:status=1
-duduclaw-cli/lib.rs::run#1|model-transport|CLI dispatch to discover_cli::execute stays in scope for transport review|c60b221064bf941f|transport:execute=1
+duduclaw-cli/lib.rs::run#1|model-transport|CLI dispatch to discover_cli::execute stays in scope for transport review|e8ba988f9467b307|transport:execute=1
 duduclaw-cli/license.rs::cmd_rebind#1|model-transport|Model/HTTP transport candidate; retained for sink review|10112f1cb6f6879e|transport:send=1,transport:status=2
 duduclaw-cli/license.rs::cmd_refresh#1|model-transport|Model/HTTP transport candidate; retained for sink review|2f798465e75072a2|transport:send=1,transport:status=1
 duduclaw-cli/license.rs::cmd_subscriptions#1|model-transport|Model/HTTP transport candidate; retained for sink review|0f3c6f6b63383592|transport:send=1,transport:status=1

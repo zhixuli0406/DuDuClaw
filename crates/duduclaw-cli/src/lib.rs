@@ -130,6 +130,7 @@ mod agent_control_cmd; // Operator-only pause/resume/freeze/unfreeze
 mod mcp_init_cmd; // standalone MCP profile: `duduclaw mcp init`
 mod egress_leases_cmd;
 mod doctor_egress_leases;
+mod company_tools_cmd;
 mod doctor_mcp_servers; // N5: doctor row for MCP servers DuDuClaw did not write
 #[cfg(test)]
 mod namespace_unification_tests;
@@ -1760,6 +1761,12 @@ enum CausalCommands {
 
 #[derive(Subcommand)]
 enum OpsCommands {
+    /// Review and adopt existing local company MCP tools.
+    CompanyTools {
+        #[command(subcommand)]
+        command: company_tools_cmd::CompanyToolsCommands,
+    },
+
     /// Run system diagnostics
     Doctor {
         /// Delete plaintext credential fields in `config.toml` that already
@@ -5644,6 +5651,9 @@ async fn run(cli: Cli) -> duduclaw_core::error::Result<()> {
         }) => causal_cmd::clear_revocation_fence(&db, &tenant, &acl, &artifact),
         Commands::EgressLeases { command } => egress_leases_cmd::run(&duduclaw_home(), command),
         Commands::MfaOps { command: users_mfa_cmd::MfaOpsCommands::Users { command } } => users_mfa_cmd::run(&duduclaw_home(), command),
+        Commands::Ops(OpsCommands::CompanyTools { command }) => {
+            company_tools_cmd::run(&duduclaw_home(), command).await
+        }
         Commands::Ops(OpsCommands::Doctor { fix_residue }) => cmd_doctor(fix_residue).await,
         Commands::Ops(OpsCommands::Responsibility { command }) => {
             responsibility_cmd::run(&duduclaw_home(), command).await
@@ -7066,6 +7076,9 @@ fn agent_file_guard_decision(
                         })
                         .or_else(|| {
                             users_mfa_cmd::bash_decision(command, caller)
+                        })
+                        .or_else(|| {
+                            duduclaw_core::bash_operator_command_decision(command, caller, company_tools_cmd::OPERATOR_COMMANDS)
                         })
                         .or_else(|| {
                             agent_control_cmd::bash_agent_control_decision(command, &caller)
@@ -15867,6 +15880,25 @@ mod removed_name_hook_tests {
     }
 
     #[test]
+    fn bash_company_tools_is_blocked_through_the_hook() {
+        let home = home_with_trash();
+        for command in [
+            "duduclaw ops company-tools scan",
+            "duduclaw ops company-tools adopt",
+            "sh -c 'duduclaw ops company-tools scan'",
+            "env duduclaw ops company-tools adopt",
+        ] {
+            for caller in [agent("ceo"), HookCaller::Untrusted("unknown".into())] {
+                let decision = agent_file_guard_decision("Bash", &operator_bash(command), home.path(), &caller).unwrap();
+                assert!(matches!(decision, GuardDecision::BlockedOperatorCommand { command: "duduclaw ops company-tools", .. }),
+                    "{command}: {decision:?}");
+            }
+            let operator = agent_file_guard_decision("Bash", &operator_bash(command), home.path(), &HookCaller::Absent).unwrap();
+            assert!(operator.is_allowed(), "{command}: {operator:?}");
+        }
+    }
+
+    #[test]
     fn bash_computer_profiles_is_blocked_through_the_hook() {
         let h = home_with_trash();
         for cmd in [
@@ -16094,6 +16126,34 @@ mod agent_file_guard_input_tests {
             "od $DUDUCLAW_HOME/$FILE", "od ${DUDUCLAW_HOME}/vault.d[b]"] {
             let envelope = json!({"tool_name":"Bash", "cwd":cwd, "tool_input":{"command":command}});
             assert!(!agent_file_guard_decision("Bash", &envelope, home.path(), &caller).unwrap().is_allowed());
+        }
+    }
+
+    #[test]
+    fn agent_file_guard_accepts_quoted_bash_literals_with_employee_cwd() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("agents/tester");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let caller = HookCaller::Agent("tester".into());
+        for command in [
+            "echo '[1]'",
+            "echo '{}'",
+            r#"python3 tool.py search project.project --domain '[["active","=",true]]'"#,
+            r#"python3 tool.py write project.project --vals '{"name":"x"}'"#,
+        ] {
+            let envelope = json!({"tool_name":"Bash", "cwd":cwd, "tool_input":{"command":command}});
+            read_agent_file_guard_envelope(envelope.to_string().as_bytes()).unwrap();
+            let decision = agent_file_guard_decision("Bash", &envelope, home.path(), &caller).unwrap();
+            assert!(decision.is_allowed(), "{command}: {decision:?}");
+        }
+        for command in [
+            format!("cat '{}'", home.path().join("users.db").display()),
+            "cat 'foo'[a]".to_owned(),
+            "cat 'red''action'/vault.db".to_owned(),
+        ] {
+            let envelope = json!({"tool_name":"Bash", "cwd":cwd, "tool_input":{"command":command}});
+            let decision = agent_file_guard_decision("Bash", &envelope, home.path(), &caller).unwrap();
+            assert!(!decision.is_allowed(), "{command}: {decision:?}");
         }
     }
 
