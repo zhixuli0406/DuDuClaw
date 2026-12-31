@@ -194,11 +194,18 @@ fn read_only_intersects_personal_policy_and_hides_execute_even_for_read_method()
 #[test]
 fn exact_and_segment_refusals_and_feature_switches_apply_in_follow() {
     let mut p = policy();
+    let follow = identity(IdentityPermission::Follow);
+    let adjacent = json!({"model":"res.partnership"});
+    assert!(p.check_call("odoo_write", &adjacent, Some(&follow)).is_err());
+    // Enable writes in Other so the allowed sibling exercises the segment rule.
+    p.access.module_permissions = Some(toml::from_str("[other]\nwrite=true").unwrap());
     p.access.always_refuse = vec!["write:res.partner.*".into()];
     for (model, allowed) in [("res.partner", true), ("res.partner.child", false), ("res.partnership", true)] {
-        assert_eq!(p.check_call("odoo_write", &json!({"model":model}),
-            Some(&identity(IdentityPermission::Follow))).is_ok(), allowed);
+        assert_eq!(p.check_call("odoo_write", &json!({"model":model}), Some(&follow)).is_ok(),
+            allowed, "{model}");
     }
+    p.access.module_permissions = None;
+    assert!(p.check_call("odoo_crm_leads", &json!({}), Some(&follow)).is_ok());
     p.global.features_crm = false;
     assert!(!p.listed("odoo_crm_leads", None));
     assert!(p.check_call("odoo_crm_leads", &json!({}), Some(&identity(IdentityPermission::Follow))).is_err());

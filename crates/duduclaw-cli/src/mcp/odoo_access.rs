@@ -292,7 +292,7 @@ impl ToolPolicy {
     }
 
     pub(super) fn common(&self, model: &str, method: &str) -> Result<(), String> {
-        self.common_operation(ToolKind::Generic, method_verb(method), model, method)
+        self.common_operation(ToolKind::Generic, method_verb(method), model, method, None)
     }
 
     fn accounting_preflight_read(&self, model: &str, method: &str) -> Result<(), String> {
@@ -318,7 +318,8 @@ impl ToolPolicy {
             "odoo_attachment_add" => (ToolKind::Attachment, Verb::Attach),
             _ => (ToolKind::Generic, method_verb(method)),
         };
-        self.common_operation(kind, verb, model, method)?;
+        let generic_write_tool = super::odoo_generic_write::generic_write_verb(tool).map(|_| tool);
+        self.common_operation(kind, verb, model, method, generic_write_tool)?;
         if tool == "odoo_account_journal_entry_create" {
             // Company lock dates are consumed by the host before any write.
             self.accounting_preflight_read("res.company", "read")?;
@@ -336,7 +337,8 @@ impl ToolPolicy {
         Ok(())
     }
 
-    fn common_operation(&self, tool: ToolKind, verb: Verb, model: &str, method: &str) -> Result<(), String> {
+    fn common_operation(&self, tool: ToolKind, verb: Verb, model: &str, method: &str,
+        generic_write_tool: Option<&str>) -> Result<(), String> {
         if !valid_policy_model(model) { return Err(DENIED.into()); }
         let op = OdooOp { tool, model, method, verb };
         if let Some(refusal) = fixed_refusal(&op) { return Err(fixed_refusal_message(refusal)); }
@@ -355,6 +357,12 @@ impl ToolPolicy {
             || HighRiskActionKind::classify(model, method).is_some_and(|action|
                 self.agent.high_risk_actions.decision(action, None) == HighRiskActionPolicy::Deny)
         {
+            // Preserve the generic writer's diagnosis when the shared gate denies first.
+            if let Some(tool) = generic_write_tool
+                && super::odoo_generic_write::never_generically_writable(model)
+            {
+                return Err(super::odoo_generic_write::GenericWriteDenial::NeverWritable.message(tool, model));
+            }
             return Err(DENIED.into());
         }
         Ok(())
