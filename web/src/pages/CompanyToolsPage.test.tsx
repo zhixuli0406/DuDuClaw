@@ -9,6 +9,7 @@ import { useAuthStore } from '@/stores/auth-store';
 import { useSystemStore } from '@/stores/system-store';
 import type { CompanyToolsList, CompanyToolSource } from '@/lib/api';
 import { CompanyToolsPage, companyToolsTab } from './CompanyToolsPage';
+import { isValidCustomServerName } from '@/components/company-tools/AddCustomLocalDialog';
 
 vi.mock('@/components/mcp/McpRegistryTab', () => ({ McpRegistryTab: () => <div>Registry search</div> }));
 vi.mock('./McpPage', () => ({ ImportFromUrlDialog: () => <div role="dialog">Import URL</div> }));
@@ -447,7 +448,7 @@ describe('CompanyToolsPage', () => {
     const dialog = await screen.findByRole('dialog');
     const serverInput = within(dialog).getByLabelText('Tool ID (server)');
     await user.type(serverInput, 'duduclaw');
-    expect(within(dialog).getByText(/cannot be duduclaw/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/cannot be \., \.\., duduclaw, or duduclaw-\*/)).toBeInTheDocument();
 
     await user.clear(serverInput);
     await user.type(serverInput, 'corp_erp');
@@ -490,5 +491,191 @@ describe('CompanyToolsPage', () => {
     });
     expect(await screen.findByRole('alert')).toHaveTextContent('Only administrators');
     expect(screen.queryByRole('heading', { name: 'Built-in integrations' })).not.toBeInTheDocument();
+  });
+
+  it('includes and locks source_agent_id in targets and updates preview command under unify_from_agent (P1-2)', async () => {
+    const scanResponse = {
+      registry_state: 'ok',
+      summary: { blocked_instances: 2, affected_agents: 2, distinct_servers: 1 },
+      groups: [
+        {
+          server: 'erp_py',
+          kind: 'stdio',
+          already_registered: false,
+          has_divergence: true,
+          variants: [
+            {
+              variant_id: 'v1',
+              command_display: 'python3',
+              args_preview: ['-m', 'erp_v1'],
+              env_status: {},
+              cwd_status: 'ok',
+              scan: { passed: true, risk_level: 'low', findings: [] },
+              adoptable: true,
+              block_reasons: ['not_registered'],
+              agents: [
+                { agent_id: 'sam', reason: 'not_registered', raw_entry_sha256: '1'.repeat(64), cwd_ok: true },
+              ],
+            },
+            {
+              variant_id: 'v2',
+              command_display: 'python3',
+              args_preview: ['-m', 'erp_v2'],
+              env_status: {},
+              cwd_status: 'ok',
+              scan: { passed: true, risk_level: 'low', findings: [] },
+              adoptable: true,
+              block_reasons: ['not_registered'],
+              agents: [
+                { agent_id: 'lee', reason: 'not_registered', raw_entry_sha256: '2'.repeat(64), cwd_ok: true },
+              ],
+            },
+          ],
+        },
+      ],
+      unreadable_files: [],
+    };
+    const original = mockWsClient.call.getMockImplementation()!;
+    mockWsClient.call.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'company_tools.scan_unmanaged') return structuredClone(scanResponse);
+      if (method === 'company_tools.adopt_batch') {
+        return { success: true, server: String(params?.server), succeeded: ['sam', 'lee'], failed: [] };
+      }
+      return original(method, params);
+    });
+
+    const user = userEvent.setup();
+    mount();
+    await screen.findByRole('heading', { name: 'Built-in integrations' });
+    await user.click(screen.getByRole('button', { name: 'Scan .mcp.json' }));
+
+    const dialog = await screen.findByRole('dialog');
+    // Initially variant 1 (sam) is selected and previewed.
+    expect(within(dialog).getByText('Command to approve:').parentElement).toHaveTextContent('python3 -m erp_v1');
+
+    // Switch to unify_from_agent and pick lee (from variant 2) as reference source.
+    await user.click(within(dialog).getByRole('radio', { name: /Unify selected employees/ }));
+    const sourceSelect = within(dialog).getByRole('combobox', { name: 'Reference AI employee' });
+    await user.selectOptions(sourceSelect, 'lee');
+
+    // Lee is automatically included and locked as checked + disabled, and preview command switches to variant 2.
+    const leeCheckbox = within(dialog).getByRole('checkbox', { name: /Lee/ });
+    expect(leeCheckbox).toBeChecked();
+    expect(leeCheckbox).toBeDisabled();
+    expect(within(dialog).getByText('Reference source')).toBeInTheDocument();
+    expect(within(dialog).getByText('Command to approve:').parentElement).toHaveTextContent('python3 -m erp_v2');
+
+    await user.click(within(dialog).getByRole('checkbox', { name: /I confirm overwriting divergent/ }));
+    await user.click(within(dialog).getByRole('checkbox', { name: /I have reviewed the command/ }));
+    await user.click(within(dialog).getByRole('button', { name: 'Batch register & approve (2)' }));
+
+    await waitFor(() => expect(called('company_tools.adopt_batch')).toHaveLength(1));
+    expect(called('company_tools.adopt_batch')[0][1]).toEqual({
+      server: 'erp_py',
+      confirmed: true,
+      mode: 'unify_from_agent',
+      targets: [
+        { agent_id: 'sam', raw_entry_sha256: '1'.repeat(64) },
+        { agent_id: 'lee', raw_entry_sha256: '2'.repeat(64) },
+      ],
+      source_agent_id: 'lee',
+      overwrite_divergent_confirmed: true,
+    });
+  });
+
+  it('requires explicit enable_if_disabled confirmation for disabled tools and distinguishes same-name kinds (P2-2, P3-1)', async () => {
+    const scanResponse = {
+      registry_state: 'ok',
+      summary: { blocked_instances: 2, affected_agents: 2, distinct_servers: 1 },
+      groups: [
+        {
+          server: 'shared_tool',
+          kind: 'remote',
+          already_registered: false,
+          has_divergence: false,
+          variants: [
+            {
+              variant_id: 'vr',
+              command_display: 'https://remote.example/mcp',
+              args_preview: [],
+              env_status: {},
+              cwd_status: 'ok',
+              scan: { passed: true, risk_level: 'low', findings: [] },
+              adoptable: false,
+              block_reasons: ['not_registered'],
+              agents: [{ agent_id: 'lee', reason: 'not_registered', raw_entry_sha256: '9'.repeat(64), cwd_ok: true }],
+            },
+          ],
+        },
+        {
+          server: 'shared_tool',
+          kind: 'stdio',
+          already_registered: true,
+          has_divergence: false,
+          variants: [
+            {
+              variant_id: 'vs',
+              command_display: 'python3',
+              args_preview: ['-m', 'shared_local'],
+              env_status: {},
+              cwd_status: 'ok',
+              scan: { passed: true, risk_level: 'low', findings: [] },
+              adoptable: true,
+              block_reasons: ['disabled'],
+              agents: [{ agent_id: 'sam', reason: 'disabled', raw_entry_sha256: '8'.repeat(64), cwd_ok: true }],
+            },
+          ],
+        },
+      ],
+      unreadable_files: [],
+    };
+    const original = mockWsClient.call.getMockImplementation()!;
+    mockWsClient.call.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'company_tools.scan_unmanaged') return structuredClone(scanResponse);
+      if (method === 'company_tools.adopt_batch') {
+        return { success: true, server: String(params?.server), succeeded: ['sam'], failed: [] };
+      }
+      return original(method, params);
+    });
+
+    const user = userEvent.setup();
+    mount();
+    await screen.findByRole('heading', { name: 'Built-in integrations' });
+    await user.click(screen.getByRole('button', { name: 'Scan .mcp.json' }));
+
+    const dialog = await screen.findByRole('dialog');
+    // Both same-name groups (remote and stdio) render distinctly.
+    expect(within(dialog).getAllByRole('heading', { name: 'shared_tool' })).toHaveLength(2);
+
+    const approveBtn = within(dialog).getByRole('button', { name: 'Batch register & approve (1)' });
+    await user.click(within(dialog).getByRole('checkbox', { name: /I have reviewed the command/ }));
+    // Still disabled until explicit re-enable checkbox is ticked.
+    expect(approveBtn).toBeDisabled();
+
+    const enableDisabledBox = within(dialog).getByRole('checkbox', { name: /Re-enable this disabled tool/ });
+    expect(enableDisabledBox).not.toBeChecked();
+    await user.click(enableDisabledBox);
+    expect(approveBtn).toBeEnabled();
+    await user.click(approveBtn);
+
+    await waitFor(() => expect(called('company_tools.adopt_batch')).toHaveLength(1));
+    expect(called('company_tools.adopt_batch')[0][1]).toEqual({
+      server: 'shared_tool',
+      confirmed: true,
+      mode: 'adopt_exact',
+      targets: [{ agent_id: 'sam', raw_entry_sha256: '8'.repeat(64) }],
+      source_agent_id: null,
+      overwrite_divergent_confirmed: false,
+      enable_if_disabled: true,
+    });
+  });
+
+  it('rejects reserved and dot server names in isValidCustomServerName (P2-1)', () => {
+    for (const invalid of ['', '.', '..', 'duduclaw', 'DuDuClaw', 'duduclaw-pro', 'duduclaw-inst1', '../escape']) {
+      expect(isValidCustomServerName(invalid)).toBe(false);
+    }
+    for (const valid of ['erp_py', 'corp.tool-1', 'my_mcp_2']) {
+      expect(isValidCustomServerName(valid)).toBe(true);
+    }
   });
 });

@@ -14632,7 +14632,7 @@
   "companyTools.customLocal.dialogTitle": "カスタムローカル MCP ツールを追加",
   "companyTools.customLocal.dialogDesc": "カスタムローカル stdio MCP サーバーを手動登録し、選択した AI 従業員へ割り当てます。",
   "companyTools.customLocal.serverLabel": "ツール ID (server)",
-  "companyTools.customLocal.serverInvalid": "英数字および . _ - で 1〜64 文字にしてください（duduclaw は使用不可）。",
+  "companyTools.customLocal.serverInvalid": "英数字および . _ - で 1〜64 文字にしてください（.、..、duduclaw、duduclaw-* は使用不可）。",
   "companyTools.customLocal.displayNameLabel": "表示名（任意）",
   "companyTools.customLocal.displayNamePlaceholder": "社内 ERP ツール",
   "companyTools.customLocal.commandLabel": "コマンド",
@@ -14656,5 +14656,9 @@
   "mcp.policyBlocked": "ポリシーでブロック中（{reason}）",
   "mcp.policyApproveLink": "社内ツールで承認",
   "activity.companyToolBlockedAction": "社内ツールで確認・承認",
-  "activity.companyToolAdoptedFallback": "管理者がローカル MCP ツールを一括承認しました。"
+  "activity.companyToolAdoptedFallback": "管理者がローカル MCP ツールを一括承認しました。",
+  "companyTools.unmanaged.sourceAgentBadge": "基準ソース",
+  "companyTools.unmanaged.sourceAgentIncludedHint": "基準 AI 従業員は承認時のハッシュ検証のため対象一覧へ自動的に含まれ、選択が固定されます。",
+  "companyTools.unmanaged.enableDisabledNotice": "このツールは社内ツールで無効化されています。明示的に確認しない限り自動的に再有効化されません。",
+  "companyTools.unmanaged.enableDisabledConfirm": "無効化されているこのツールを再有効化し、選択した AI 従業員へ適用することを確認します。"
 }

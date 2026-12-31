@@ -3,6 +3,7 @@ import { useIntl } from 'react-intl';
 import { Link } from 'react-router';
 import { cn } from '@/lib/utils';
 import { useTasksStore } from '@/stores/tasks-store';
+import { useAuthStore } from '@/stores/auth-store';
 import { PartialLoadNotice } from '@/components/PartialLoadNotice';
 import { useConnectionStore } from '@/stores/connection-store';
 import type { ActivityEvent, ActivityType } from '@/lib/api';
@@ -196,7 +197,7 @@ const TIER: Record<ActivityType, Tier> = {
   agent_reply: 3,
 };
 
-function ActivityItem({ event }: { event: ActivityEvent }) {
+function ActivityItem({ event, isAdmin }: { event: ActivityEvent; isAdmin: boolean }) {
   const intl = useIntl();
   const outageMessage = OUTAGE_MESSAGES[event.type];
   const config = TYPE_CONFIG[event.type] ?? FALLBACK_CONFIG;
@@ -217,7 +218,7 @@ function ActivityItem({ event }: { event: ActivityEvent }) {
               ? intl.formatMessage({ id: 'activity.companyToolAdoptedFallback' })
               : '')}
         </p>
-        {event.type === 'company_tool_blocked' && (
+        {event.type === 'company_tool_blocked' && isAdmin && (
           <Link
             to="/manage/tools?tab=tools&review=unmanaged"
             className="mt-1 inline-block text-xs font-medium text-brand underline hover:text-brand/80"
@@ -315,6 +316,7 @@ export function ActivityFeed({
   agents?: ReadonlyArray<{ name: string; display_name: string; icon: string }>;
 }) {
   const intl = useIntl();
+  const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
   const { activities, activitiesPartialError, fetchActivities } = useTasksStore();
   const connectionState = useConnectionStore((s) => s.state);
   const [visibleCount, setVisibleCount] = useState(limit);
@@ -374,7 +376,7 @@ export function ActivityFeed({
         <div className="divide-y divide-surface-border">
           {rows.rows.map((row) =>
             row.kind === 'event' ? (
-              <ActivityItem key={row.event.id} event={row.event} />
+              <ActivityItem key={row.event.id} event={row.event} isAdmin={isAdmin} />
             ) : (
               <CollapsedRun key={`run-${row.key}`} agentId={row.agentId} count={row.count} />
             ),

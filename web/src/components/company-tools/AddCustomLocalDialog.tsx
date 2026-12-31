@@ -28,7 +28,13 @@ interface EnvRow {
 
 export function isValidCustomServerName(raw: string): boolean {
   const trimmed = raw.trim();
-  return SERVER_NAME_RE.test(trimmed) && trimmed.toLowerCase() !== 'duduclaw';
+  if (!SERVER_NAME_RE.test(trimmed)) return false;
+  if (trimmed === '.' || trimmed === '..') return false;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'duduclaw' || lower === 'duduclaw-pro' || lower.startsWith('duduclaw-')) {
+    return false;
+  }
+  return true;
 }
 
 export function AddCustomLocalDialog({

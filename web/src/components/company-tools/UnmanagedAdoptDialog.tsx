@@ -31,8 +31,12 @@ const POLICY_REASON_KEYS = new Set([
   'registry_unreadable',
 ]);
 
-function variantKey(server: string, variantId: string): string {
-  return `${server}::${variantId}`;
+function groupKey(group: Pick<UnmanagedMcpGroup, 'server' | 'kind'>): string {
+  return `${group.server}::${group.kind}`;
+}
+
+function variantKey(group: Pick<UnmanagedMcpGroup, 'server' | 'kind'>, variantId: string): string {
+  return `${groupKey(group)}::${variantId}`;
 }
 
 export function UnmanagedAdoptDialog({
@@ -53,14 +57,15 @@ export function UnmanagedAdoptDialog({
   const [error, setError] = useState<string | null>(null);
   const [revoked, setRevoked] = useState(false);
 
-  // Active group + variant selection for batch adoption.
-  const [selectedGroupServer, setSelectedGroupServer] = useState<string | null>(null);
+  // Active group + variant selection for batch adoption (keyed by server::kind).
+  const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
   const [selectedVariantId, setSelectedVariantId] = useState<string | null>(null);
   const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([]);
   const [displayName, setDisplayName] = useState('');
   const [mode, setMode] = useState<'adopt_exact' | 'unify_from_agent'>('adopt_exact');
   const [sourceAgentId, setSourceAgentId] = useState<string>('');
   const [overwriteConfirmed, setOverwriteConfirmed] = useState(false);
+  const [enableIfDisabled, setEnableIfDisabled] = useState(false);
   const [riskConfirmed, setRiskConfirmed] = useState(false);
   const [expandedVariants, setExpandedVariants] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
@@ -71,13 +76,14 @@ export function UnmanagedAdoptDialog({
   const clearLocalState = useCallback(() => {
     reqRef.current += 1;
     setScan(null);
-    setSelectedGroupServer(null);
+    setSelectedGroupKey(null);
     setSelectedVariantId(null);
     setSelectedAgentIds([]);
     setDisplayName('');
     setMode('adopt_exact');
     setSourceAgentId('');
     setOverwriteConfirmed(false);
+    setEnableIfDisabled(false);
     setRiskConfirmed(false);
     setResult(null);
     setRevoked(true);
@@ -97,6 +103,7 @@ export function UnmanagedAdoptDialog({
     setResult(null);
     setRiskConfirmed(false);
     setOverwriteConfirmed(false);
+    setEnableIfDisabled(false);
     try {
       const res = await api.companyTools.scanUnmanaged();
       if (id !== reqRef.current) return;
@@ -104,13 +111,13 @@ export function UnmanagedAdoptDialog({
       const firstAdoptableGroup = res.groups.find((g) => g.variants.some((v) => v.adoptable && v.scan.passed));
       if (firstAdoptableGroup) {
         const firstVariant = firstAdoptableGroup.variants.find((v) => v.adoptable && v.scan.passed)!;
-        setSelectedGroupServer(firstAdoptableGroup.server);
+        setSelectedGroupKey(groupKey(firstAdoptableGroup));
         setSelectedVariantId(firstVariant.variant_id);
         setSelectedAgentIds(firstVariant.agents.map((a) => a.agent_id));
         setSourceAgentId(firstVariant.agents[0]?.agent_id ?? '');
         setMode('adopt_exact');
       } else {
-        setSelectedGroupServer(null);
+        setSelectedGroupKey(null);
         setSelectedVariantId(null);
         setSelectedAgentIds([]);
         setSourceAgentId('');
@@ -134,14 +141,26 @@ export function UnmanagedAdoptDialog({
   }, [runScan]);
 
   const activeGroup: UnmanagedMcpGroup | null = useMemo(
-    () => scan?.groups.find((g) => g.server === selectedGroupServer) ?? null,
-    [scan, selectedGroupServer],
+    () => scan?.groups.find((g) => groupKey(g) === selectedGroupKey) ?? null,
+    [scan, selectedGroupKey],
   );
 
   const activeVariant: UnmanagedMcpVariant | null = useMemo(
     () => activeGroup?.variants.find((v) => v.variant_id === selectedVariantId) ?? null,
     [activeGroup, selectedVariantId],
   );
+
+  // WYSIWYG: under unify_from_agent, preview the command of sourceAgentId's variant.
+  const effectiveVariant: UnmanagedMcpVariant | null = useMemo(() => {
+    if (!activeGroup) return null;
+    if (mode === 'unify_from_agent' && sourceAgentId) {
+      const sourceVariant = activeGroup.variants.find(
+        (v) => v.adoptable && v.scan.passed && v.agents.some((a) => a.agent_id === sourceAgentId),
+      );
+      if (sourceVariant) return sourceVariant;
+    }
+    return activeVariant;
+  }, [activeGroup, activeVariant, mode, sourceAgentId]);
 
   // All agents eligible for selection under the current mode.
   const selectableAgents = useMemo(() => {
@@ -157,12 +176,13 @@ export function UnmanagedAdoptDialog({
 
   const selectVariant = (group: UnmanagedMcpGroup, variant: UnmanagedMcpVariant) => {
     if (!variant.adoptable || !variant.scan.passed) return;
-    setSelectedGroupServer(group.server);
+    setSelectedGroupKey(groupKey(group));
     setSelectedVariantId(variant.variant_id);
     setSelectedAgentIds(variant.agents.map((a) => a.agent_id));
     setSourceAgentId(variant.agents[0]?.agent_id ?? '');
     setMode('adopt_exact');
     setOverwriteConfirmed(false);
+    setEnableIfDisabled(false);
     setRiskConfirmed(false);
     setResult(null);
     setError(null);
@@ -170,15 +190,20 @@ export function UnmanagedAdoptDialog({
 
   const toggleAgent = (group: UnmanagedMcpGroup, variant: UnmanagedMcpVariant, agentId: string) => {
     if (!variant.adoptable || !variant.scan.passed) return;
-    if (selectedGroupServer !== group.server || (mode === 'adopt_exact' && selectedVariantId !== variant.variant_id)) {
-      setSelectedGroupServer(group.server);
+    const gKey = groupKey(group);
+    if (selectedGroupKey !== gKey || (mode === 'adopt_exact' && selectedVariantId !== variant.variant_id)) {
+      setSelectedGroupKey(gKey);
       setSelectedVariantId(variant.variant_id);
       setSelectedAgentIds([agentId]);
       setSourceAgentId(agentId);
       setMode('adopt_exact');
       setOverwriteConfirmed(false);
+      setEnableIfDisabled(false);
       setRiskConfirmed(false);
       setResult(null);
+      return;
+    }
+    if (mode === 'unify_from_agent' && agentId === sourceAgentId) {
       return;
     }
     setSelectedAgentIds((prev) =>
@@ -204,17 +229,31 @@ export function UnmanagedAdoptDialog({
     && selectedTargets.length > 0,
   );
 
+  const hasDisabledTargets = useMemo(() => {
+    const byId = new Map(selectableAgents.map((a) => [a.agent_id, a]));
+    const anySelectedDisabled = selectedAgentIds.some((id) => byId.get(id)?.reason === 'disabled');
+    const variantDisabled = Boolean(effectiveVariant?.block_reasons.includes('disabled'));
+    return anySelectedDisabled || variantDisabled;
+  }, [selectableAgents, selectedAgentIds, effectiveVariant]);
+
+  const sourceIncludedInTargets = Boolean(
+    sourceAgentId.trim().length > 0
+    && selectedAgentIds.includes(sourceAgentId)
+    && selectedTargets.some((target) => target.agent_id === sourceAgentId),
+  );
+
   const canSubmit = Boolean(
     !revoked
     && !busy
     && scan?.registry_state === 'ok'
     && activeGroup
-    && activeVariant
-    && activeVariant.adoptable
-    && activeVariant.scan.passed
+    && effectiveVariant
+    && effectiveVariant.adoptable
+    && effectiveVariant.scan.passed
     && selectedTargets.length > 0
     && riskConfirmed
-    && (!hasDivergentTargets || (sourceAgentId.trim().length > 0 && overwriteConfirmed)),
+    && (!hasDisabledTargets || enableIfDisabled)
+    && (!hasDivergentTargets || (sourceIncludedInTargets && overwriteConfirmed)),
   );
 
   const submitAdopt = async () => {
@@ -231,9 +270,11 @@ export function UnmanagedAdoptDialog({
         targets: selectedTargets,
         source_agent_id: mode === 'unify_from_agent' ? sourceAgentId : null,
         overwrite_divergent_confirmed: hasDivergentTargets ? overwriteConfirmed : false,
+        ...(hasDisabledTargets && enableIfDisabled ? { enable_if_disabled: true } : {}),
       });
       setResult(response);
       setRiskConfirmed(false);
+      setEnableIfDisabled(false);
       await onAdopted();
       if (response.failed.length === 0) {
         const refreshed = await api.companyTools.scanUnmanaged();
@@ -241,14 +282,16 @@ export function UnmanagedAdoptDialog({
         const nextGroup = refreshed.groups.find((g) => g.variants.some((v) => v.adoptable && v.scan.passed));
         if (nextGroup) {
           const nextVariant = nextGroup.variants.find((v) => v.adoptable && v.scan.passed)!;
-          setSelectedGroupServer(nextGroup.server);
+          setSelectedGroupKey(groupKey(nextGroup));
           setSelectedVariantId(nextVariant.variant_id);
           setSelectedAgentIds(nextVariant.agents.map((a) => a.agent_id));
           setSourceAgentId(nextVariant.agents[0]?.agent_id ?? '');
+          setMode('adopt_exact');
         } else {
-          setSelectedGroupServer(null);
+          setSelectedGroupKey(null);
           setSelectedVariantId(null);
           setSelectedAgentIds([]);
+          setSourceAgentId('');
         }
       }
     } catch (e) {
@@ -320,9 +363,11 @@ export function UnmanagedAdoptDialog({
               </div>
             ) : (
               <div className="space-y-3">
-                {scan.groups.map((group) => (
+                {scan.groups.map((group) => {
+                  const gKey = groupKey(group);
+                  return (
                   <section
-                    key={group.server}
+                    key={gKey}
                     className="space-y-3 rounded-xl border border-surface-border bg-surface p-4"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -348,15 +393,15 @@ export function UnmanagedAdoptDialog({
 
                     <div className="space-y-2.5">
                       {group.variants.map((variant) => {
-                        const vKey = variantKey(group.server, variant.variant_id);
+                        const vKey = variantKey(group, variant.variant_id);
                         const isBlockedByScan = !variant.adoptable || !variant.scan.passed;
                         const isSelectedVariant =
-                          selectedGroupServer === group.server && selectedVariantId === variant.variant_id;
+                          selectedGroupKey === gKey && selectedVariantId === variant.variant_id;
                         const isExpanded = Boolean(expandedVariants[vKey]) || variant.agents.length <= 5;
                         const commandLine = [variant.command_display, ...variant.args_preview].join(' ').trim();
                         const envEntries = Object.entries(variant.env_status);
                         const selectedInVariant = variant.agents.filter((a) =>
-                          selectedGroupServer === group.server && selectedAgentIds.includes(a.agent_id),
+                          selectedGroupKey === gKey && selectedAgentIds.includes(a.agent_id),
                         ).length;
 
                         return (
@@ -458,10 +503,17 @@ export function UnmanagedAdoptDialog({
                               {isExpanded && (
                                 <div className="grid max-h-40 gap-1 overflow-y-auto sm:grid-cols-2">
                                   {variant.agents.map((entry) => {
+                                    const isLockedSource =
+                                      selectedGroupKey === gKey
+                                      && mode === 'unify_from_agent'
+                                      && entry.agent_id === sourceAgentId;
                                     const checked =
-                                      selectedGroupServer === group.server
-                                      && (mode === 'unify_from_agent' || selectedVariantId === variant.variant_id)
-                                      && selectedAgentIds.includes(entry.agent_id);
+                                      isLockedSource
+                                      || (
+                                        selectedGroupKey === gKey
+                                        && (mode === 'unify_from_agent' || selectedVariantId === variant.variant_id)
+                                        && selectedAgentIds.includes(entry.agent_id)
+                                      );
                                     return (
                                       <label
                                         key={entry.agent_id}
@@ -470,7 +522,7 @@ export function UnmanagedAdoptDialog({
                                         <input
                                           type="checkbox"
                                           checked={checked}
-                                          disabled={isBlockedByScan || busy}
+                                          disabled={isBlockedByScan || busy || isLockedSource}
                                           onChange={() => toggleAgent(group, variant, entry.agent_id)}
                                         />
                                         <span className="truncate font-medium text-foreground">
@@ -479,6 +531,11 @@ export function UnmanagedAdoptDialog({
                                         <span className="truncate text-[11px] text-muted-foreground">
                                           ({reasonLabel(entry.reason)})
                                         </span>
+                                        {isLockedSource && (
+                                          <Badge variant="secondary" className="text-[10px]">
+                                            {t('unmanaged.sourceAgentBadge')}
+                                          </Badge>
+                                        )}
                                       </label>
                                     );
                                   })}
@@ -490,7 +547,8 @@ export function UnmanagedAdoptDialog({
                       })}
                     </div>
                   </section>
-                ))}
+                  );
+                })}
               </div>
             )}
 
@@ -507,7 +565,7 @@ export function UnmanagedAdoptDialog({
               </div>
             )}
 
-            {activeGroup && activeVariant && activeVariant.adoptable && activeVariant.scan.passed && (
+            {activeGroup && effectiveVariant && effectiveVariant.adoptable && effectiveVariant.scan.passed && (
               <div className="space-y-3 rounded-xl border border-warning/40 bg-warning/5 p-4">
                 <h4 className="text-sm font-semibold text-foreground">{t('unmanaged.confirmSectionTitle')}</h4>
 
@@ -535,8 +593,11 @@ export function UnmanagedAdoptDialog({
                         disabled={busy}
                         onChange={() => {
                           setMode('adopt_exact');
-                          setSelectedAgentIds(activeVariant.agents.map((a) => a.agent_id));
+                          if (activeVariant) {
+                            setSelectedAgentIds(activeVariant.agents.map((a) => a.agent_id));
+                          }
                           setOverwriteConfirmed(false);
+                          setRiskConfirmed(false);
                         }}
                       />
                       {t('unmanaged.modeExact')}
@@ -548,9 +609,16 @@ export function UnmanagedAdoptDialog({
                         checked={mode === 'unify_from_agent'}
                         disabled={busy}
                         onChange={() => {
+                          const nextSource = activeVariant?.agents[0]?.agent_id
+                            ?? activeGroup.variants.find((v) => v.adoptable && v.scan.passed)?.agents[0]?.agent_id
+                            ?? '';
                           setMode('unify_from_agent');
-                          setSourceAgentId(activeVariant.agents[0]?.agent_id ?? '');
+                          setSourceAgentId(nextSource);
+                          if (nextSource) {
+                            setSelectedAgentIds((prev) => (prev.includes(nextSource) ? prev : [...prev, nextSource]));
+                          }
                           setOverwriteConfirmed(false);
+                          setRiskConfirmed(false);
                         }}
                       />
                       {t('unmanaged.modeUnify')}
@@ -560,9 +628,19 @@ export function UnmanagedAdoptDialog({
                         <label className="block">
                           <span className="text-muted-foreground">{t('unmanaged.sourceAgentLabel')}</span>
                           <select
+                            aria-label={t('unmanaged.sourceAgentLabel')}
                             value={sourceAgentId}
                             disabled={busy}
-                            onChange={(e) => setSourceAgentId(e.target.value)}
+                            onChange={(e) => {
+                              const nextSource = e.target.value;
+                              setSourceAgentId(nextSource);
+                              if (nextSource) {
+                                setSelectedAgentIds((prev) =>
+                                  prev.includes(nextSource) ? prev : [...prev, nextSource],
+                                );
+                              }
+                              setRiskConfirmed(false);
+                            }}
                             className="mt-1 w-full rounded-md border border-surface-border bg-surface px-2 py-1.5 text-xs text-foreground"
                           >
                             {selectableAgents.map((entry) => (
@@ -572,6 +650,7 @@ export function UnmanagedAdoptDialog({
                             ))}
                           </select>
                         </label>
+                        <p className="text-[11px] text-muted-foreground">{t('unmanaged.sourceAgentIncludedHint')}</p>
                         <label className="flex items-start gap-2">
                           <input
                             type="checkbox"
@@ -586,11 +665,26 @@ export function UnmanagedAdoptDialog({
                   </div>
                 )}
 
+                {hasDisabledTargets && (
+                  <div className="space-y-1.5 rounded-lg border border-warning/40 bg-surface p-3 text-xs">
+                    <p className="text-muted-foreground">{t('unmanaged.enableDisabledNotice')}</p>
+                    <label className="flex items-start gap-2 font-medium text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={enableIfDisabled}
+                        disabled={busy}
+                        onChange={(e) => setEnableIfDisabled(e.target.checked)}
+                      />
+                      <span>{t('unmanaged.enableDisabledConfirm')}</span>
+                    </label>
+                  </div>
+                )}
+
                 <div className="space-y-1 text-xs text-foreground">
                   <p>
                     <span className="font-medium">{t('unmanaged.previewCommand')}: </span>
                     <code className="break-all font-mono">
-                      {[activeVariant.command_display, ...activeVariant.args_preview].join(' ').trim()}
+                      {[effectiveVariant.command_display, ...effectiveVariant.args_preview].join(' ').trim()}
                     </code>
                   </p>
                   <p>

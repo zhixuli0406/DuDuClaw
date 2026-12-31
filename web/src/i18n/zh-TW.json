@@ -14632,7 +14632,7 @@
   "companyTools.customLocal.dialogTitle": "新增自訂本機 MCP 工具",
   "companyTools.customLocal.dialogDesc": "手動登記自訂本機 stdio MCP 工具，並可一次指派給多位 AI 員工。",
   "companyTools.customLocal.serverLabel": "工具名稱（server）",
-  "companyTools.customLocal.serverInvalid": "僅限 1–64 字元的英數字、.、_、-，且不可為 duduclaw。",
+  "companyTools.customLocal.serverInvalid": "僅限 1–64 字元的英數字、.、_、-，且不可為 .、..、duduclaw 或 duduclaw-*。",
   "companyTools.customLocal.displayNameLabel": "顯示名稱（選填）",
   "companyTools.customLocal.displayNamePlaceholder": "內部 ERP 工具",
   "companyTools.customLocal.commandLabel": "執行指令",
@@ -14656,5 +14656,9 @@
   "mcp.policyBlocked": "政策未放行（{reason}）",
   "mcp.policyApproveLink": "前往公司工具核准",
   "activity.companyToolBlockedAction": "前往「公司工具」檢視並核准",
-  "activity.companyToolAdoptedFallback": "管理員已批次核准沿用本機 MCP 工具。"
+  "activity.companyToolAdoptedFallback": "管理員已批次核准沿用本機 MCP 工具。",
+  "companyTools.unmanaged.sourceAgentBadge": "基準來源",
+  "companyTools.unmanaged.sourceAgentIncludedHint": "基準 AI 員工會自動納入並鎖定於目標清單，確保送出時驗證其審查雜湊值。",
+  "companyTools.unmanaged.enableDisabledNotice": "此工具目前於公司工具中為停用狀態，未經明確確認不會靜默重新啟用。",
+  "companyTools.unmanaged.enableDisabledConfirm": "確認重新啟用此停用工具，並套用至所選 AI 員工。"
 }

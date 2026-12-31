@@ -5,6 +5,7 @@ import '@/test/mocks';
 import { renderWithProviders } from '@/test/render';
 import { ActivityFeed } from './ActivityFeed';
 import { useTasksStore } from '@/stores/tasks-store';
+import { useAuthStore } from '@/stores/auth-store';
 import { useConnectionStore } from '@/stores/connection-store';
 import type { ActivityEvent } from '@/lib/api';
 
@@ -103,7 +104,10 @@ describe('ActivityFeed AI service outages', () => {
 });
 
 describe('ActivityFeed company tool policy events (RM-259)', () => {
-  it('renders company_tool_blocked with approval link and company_tool_batch_adopted without folding', () => {
+  it('renders company_tool_blocked with approval link for admins and company_tool_batch_adopted without folding', () => {
+    useAuthStore.setState({
+      user: { id: 'admin-1', email: 'admin@example.test', display_name: 'Admin', role: 'admin', status: 'active' },
+    });
     useTasksStore.setState({
       activities: [
         ev('b1', 'company_tool_blocked', 'sales-01', 'Local MCP tool "erp_py" was blocked by company tool policy.'),
@@ -119,5 +123,20 @@ describe('ActivityFeed company tool policy events (RM-259)', () => {
     expect(links).toHaveLength(2);
     expect(links[0]).toHaveAttribute('href', '/manage/tools?tab=tools&review=unmanaged');
     expect(screen.queryByText(/consecutive updates/i)).not.toBeInTheDocument();
+  });
+
+  it('hides the admin approval link on company_tool_blocked for non-admin users (P3-2)', () => {
+    useAuthStore.setState({
+      user: { id: 'emp-1', email: 'emp@example.test', display_name: 'Employee', role: 'employee', status: 'active' },
+    });
+    useTasksStore.setState({
+      activities: [
+        ev('b1', 'company_tool_blocked', 'sales-01', 'Local MCP tool "erp_py" was blocked by company tool policy.'),
+      ],
+      activitiesPartialError: null,
+    });
+    renderWithProviders(<ActivityFeed />);
+    expect(screen.getByText('Local MCP tool "erp_py" was blocked by company tool policy.')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Review & approve in Company tools' })).not.toBeInTheDocument();
   });
 });

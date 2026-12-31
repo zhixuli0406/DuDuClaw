@@ -14632,7 +14632,7 @@
   "companyTools.customLocal.dialogTitle": "Add custom local MCP tool",
   "companyTools.customLocal.dialogDesc": "Register a custom local stdio MCP server and assign it to selected AI employees.",
   "companyTools.customLocal.serverLabel": "Tool ID (server)",
-  "companyTools.customLocal.serverInvalid": "Use 1–64 letters, digits, ., _, or - (cannot be duduclaw).",
+  "companyTools.customLocal.serverInvalid": "Use 1–64 letters, digits, ., _, or - (cannot be ., .., duduclaw, or duduclaw-*).",
   "companyTools.customLocal.displayNameLabel": "Display name (optional)",
   "companyTools.customLocal.displayNamePlaceholder": "Internal ERP tool",
   "companyTools.customLocal.commandLabel": "Command",
@@ -14656,5 +14656,9 @@
   "mcp.policyBlocked": "Blocked by policy ({reason})",
   "mcp.policyApproveLink": "Approve in Company tools",
   "activity.companyToolBlockedAction": "Review & approve in Company tools",
-  "activity.companyToolAdoptedFallback": "Administrator batch-approved a local MCP tool."
+  "activity.companyToolAdoptedFallback": "Administrator batch-approved a local MCP tool.",
+  "companyTools.unmanaged.sourceAgentBadge": "Reference source",
+  "companyTools.unmanaged.sourceAgentIncludedHint": "The reference AI employee is automatically included and locked in the target list so its reviewed hash is verified on commit.",
+  "companyTools.unmanaged.enableDisabledNotice": "This tool is currently disabled in Company tools. Adopting it will not silently re-enable it unless you explicitly confirm below.",
+  "companyTools.unmanaged.enableDisabledConfirm": "Re-enable this disabled tool and apply it to the selected AI employees."
 }
