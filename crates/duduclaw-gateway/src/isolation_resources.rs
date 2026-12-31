@@ -143,8 +143,9 @@ impl GatewayResourceResolver {
             "responsibility" => "responsibility_id", _ => "task_id" };
         if domain != "task" {
             if let Some(id) = string(args, selector)? {
-                let id = if policy.name == "responsibility_get" { id.trim() } else { id };
-                if policy.name != "responsibility_get" || !id.is_empty() {
+                let optional_id = matches!(policy.name, "responsibility_get" | "list_cron_tasks");
+                let id = if optional_id { id.trim() } else { id };
+                if !optional_id || !id.is_empty() {
                     selected.push(format!("{domain}:{id}"));
                 }
             }

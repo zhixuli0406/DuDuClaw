@@ -120,7 +120,7 @@ duduclaw-cli/mcp/computer_use_client.rs::handle_computer_use_tool#1|model-transp
 duduclaw-cli/mcp/computer_use_client.rs::post#1|model-transport|Model/HTTP transport candidate; retained for sink review|e8d67e568ddc7875|transport:post=1,transport:send=1,transport:status=1
 duduclaw-cli/mcp/delegation_roles.rs::fetch#1|model-transport|Model/HTTP transport candidate; retained for sink review|37daade2daad40f6|transport:post=1,transport:send=1,transport:status=1
 duduclaw-cli/mcp/dispatch.rs::execute#1|model-transport|Model/HTTP transport candidate; retained for sink review|bf6f2b129bc2702a|transport:execute=1
-duduclaw-cli/mcp/dispatch.rs::handle_tools_call#1|model-transport|Keeps the existing gated tool executor; refuses employee-wide memory in a verified routed run and records run provenance for audited writes|d40c9150ecf866f0|transport:execute=1
+duduclaw-cli/mcp/dispatch.rs::handle_tools_call#1|model-transport|Keeps the existing gated tool executor; refuses employee-wide memory in a verified routed run and records run provenance for audited writes|29f8471b802f98bf|transport:execute=1
 duduclaw-cli/mcp/dispatch.rs::invoke_connector_tool#1|model-transport|Model/HTTP transport candidate; retained for sink review|4655bd41cd70fb5b|transport:execute=2
 duduclaw-cli/mcp/google_execute_client.rs::post_body#1|model-transport|Model/HTTP transport candidate; retained for sink review|fd098d876ff59667|transport:post=1,transport:send=1,transport:status=1
 duduclaw-cli/mcp/google_identity_client.rs::execute_dedicated#1|model-transport|Model/HTTP transport candidate; retained for sink review|626de48ecbb2d16d|transport:execute=1

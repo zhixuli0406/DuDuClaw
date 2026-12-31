@@ -89,6 +89,24 @@ translated reason and timestamp. After a runtime “not connected” result, use
 employee clears the previous result; restarting the gateway loses the map.
 Unknown remains unknown. This is not continuous health monitoring.
 
+## Scheduled automations
+
+`list_cron_tasks` shows schedules the caller is authorized to read, with the
+complete task ID and a short prompt preview. AI employees can read their own
+schedules and schedules permitted by delegation and Personal visibility
+rules. An operator can inspect all schedules. In a finite Linux isolation
+scope, each row must belong to the employee and have a signed grant.
+
+Pass the complete `id` to read one schedule's full prompt, timezone, trigger,
+notification destination and latest status, including for a paused schedule.
+Use `full: true` without `id` for full details in a list. The list stops at
+64 KiB of text and prompts you to read individual schedules by ID.
+
+Reuse the listed ID in `update_cron_task`, `pause_cron_task`, `run_cron_task`
+and `delete_cron_task`. When you supply an ID, these operations match it
+exactly. To use the existing name selector, omit `id` and supply the exact
+name. If more than one accessible schedule has that name, choose its full ID.
+
 ## MCP client protocol versions
 
 The API/openai-compat client and remote MCP bridge prefer **2026-07-28**. They

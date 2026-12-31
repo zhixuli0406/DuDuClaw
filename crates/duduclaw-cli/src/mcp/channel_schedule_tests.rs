@@ -175,11 +175,41 @@ fn delivery_failure_is_in_the_mcp_listing() {
     row.last_status = Some("success".into());
     row.last_delivery_status = Some("delivery_failed".into());
     row.last_delivery_reason = Some("notification_delivery_failed".into());
-    let result = render_cron_tasks(&[row], "sales");
+    let result = render_cron_tasks(&[row], "sales", false);
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("last_status: success"));
     assert!(text.contains("delivery_failed"));
     assert!(text.contains("notification_delivery_failed"));
+}
+
+#[test]
+fn cron_full_rendering_allows_safe_fields_and_bounds_only_the_collection() {
+    let mut row = CronTaskRow::new("11223344-1234-4abc-a123-123456789abc".into(), "report".into(),
+        "sales".into(), "0 9 * * *".into(), "first ".repeat(6000));
+    row.notify_origin_proof = Some("hidden-proof".into());
+    row.created_by_user_id = Some("hidden-creator".into());
+    row.scoped_by_user_id = Some("hidden-scope".into());
+    row.on_behalf_of = Some("hidden-principal".into());
+    row.condition_state = Some("hidden-state".into());
+    row.last_error = Some("visible-error".into());
+    let mut second = row.clone();
+    second.id = "11223344-1234-4abc-a123-123456789def".into();
+    second.task = "second ".repeat(11000);
+
+    let output = render_cron_tasks(&[row.clone(), second.clone()], "", true);
+    let list = output["content"][0]["text"].as_str().unwrap();
+    assert!(list.len() <= FULL_CRON_LIST_MAX_BYTES);
+    assert!(list.contains(&row.task) && list.contains("Remaining tasks omitted"));
+    assert!(!list.contains(&second.id));
+
+    let output = render_cron_task_detail(&second);
+    let detail = output["content"][0]["text"].as_str().unwrap();
+    assert!(detail.len() > FULL_CRON_LIST_MAX_BYTES && detail.contains(&second.task));
+    assert!(detail.contains("cron_timezone: UTC") && detail.contains("last_error: visible-error"));
+    for forbidden in ["notify_origin_proof", "created_by_user_id", "scoped_by_user_id", "on_behalf_of",
+        "condition_state", "hidden-"] {
+        assert!(!detail.contains(forbidden) && !list.contains(forbidden));
+    }
 }
 
 #[tokio::test]

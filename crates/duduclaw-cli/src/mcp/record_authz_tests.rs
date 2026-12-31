@@ -808,6 +808,166 @@ async fn load_cron(
 }
 
 #[tokio::test]
+async fn cron_list_id_round_trips_to_detail_and_management() {
+    use duduclaw_gateway::cron_store::{CronStore, CronTaskRow};
+    let home = Home::new();
+    let h = home.path();
+    let store = CronStore::open(h).unwrap();
+    let id = "11223344-1234-4abc-a123-123456789abc";
+    let prompt = format!("{} end-of-prompt", "\u{6392}".repeat(500));
+    let mut row = CronTaskRow::new(id.into(), "daily".into(), "sales-rep".into(),
+        "0 9 * * *".into(), prompt.clone());
+    row.cron_timezone = Some("Asia/Taipei".into());
+    row.notify_channel = Some("discord".into());
+    row.notify_chat_id = Some("test-room".into());
+    row.notify_thread_id = Some("test-thread".into());
+    // This fixture reaches the manual trigger gate without invoking a provider.
+    row.trigger_kind = "condition".into();
+    store.insert(&row).await.unwrap();
+
+    let actor = A("sales-rep");
+    let listed = text(&handle_list_cron_tasks(&serde_json::json!({}), h, actor, actor.id(), false).await);
+    let listed_id = listed.split_once('[').unwrap().1.split_once(']').unwrap().0;
+    assert_eq!(listed_id, id);
+    assert!(!listed.contains(&prompt));
+    assert!(listed.contains("pass id"));
+
+    let out = handle_update_cron_task(
+        &serde_json::json!({"id": listed_id, "new_name": "daily-updated"}), h, actor,
+    ).await;
+    assert!(!is_error(&out) && text(&out).contains(id), "{out}");
+    let out = handle_pause_cron_task(&serde_json::json!({"id": listed_id, "enabled": false}), h, actor).await;
+    assert!(!is_error(&out), "{out}");
+    let out = handle_list_cron_tasks(
+        &serde_json::json!({"id": listed_id, "enabled_only": true, "full": false}),
+        h, actor, actor.id(), false,
+    ).await;
+    assert!(!is_error(&out), "{out}");
+    let detail = text(&out);
+    for expected in [&prompt[..], "daily-updated", "Asia/Taipei", "test-room", "test-thread", "enabled: false", "trigger_kind: condition"] {
+        assert!(detail.contains(expected), "missing {expected}");
+    }
+    let out = handle_run_cron_task(&serde_json::json!({"id": listed_id}), h, actor).await;
+    assert!(!is_error(&out) && text(&out).contains(id), "{out}");
+    let out = handle_delete_cron_task(&serde_json::json!({"id": listed_id}), h, actor).await;
+    assert!(!is_error(&out), "{out}");
+    assert!(store.get(id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn cron_list_scopes_summary_full_and_exact_id_to_authorized_owners() {
+    let home = Home::new();
+    let h = home.path();
+    fs::write(h.join("config.toml"), "[delegation]\npolicy = \"hierarchy\"\n").unwrap();
+    let own = seed_cron(h, "own-task", "sales-lead").await;
+    let child = seed_cron(h, "child-task", "sales-rep").await;
+    let foreign = seed_cron(h, "foreign-task", "mkt-rep").await;
+    let actor = A("sales-lead");
+    for full in [false, true] {
+        let listed = text(&handle_list_cron_tasks(
+            &serde_json::json!({"full": full}), h, actor, actor.id(), false,
+        ).await);
+        assert!(listed.contains(&own) && listed.contains(&child), "{listed}");
+        assert!(!listed.contains(&foreign) && !listed.contains("foreign-task"), "{listed}");
+    }
+    assert!(audit_rows(h, "delegation_denied").is_empty());
+    let outsider = handle_list_cron_tasks(
+        &serde_json::json!({"id": foreign, "full": true}), h, actor, actor.id(), false,
+    ).await;
+    let missing = handle_list_cron_tasks(
+        &serde_json::json!({"id": "00000000-0000-4000-8000-000000000000"}), h, actor, actor.id(), false,
+    ).await;
+    assert!(is_error(&outsider));
+    assert_eq!(outsider, missing);
+    assert_eq!(audit_rows(h, "delegation_denied").len(), 1);
+    let foreign_prefix: String = foreign.chars().take(8).collect();
+    let prefix = handle_list_cron_tasks(
+        &serde_json::json!({"id": foreign_prefix}), h, actor, actor.id(), false,
+    ).await;
+    let random_prefix = handle_list_cron_tasks(
+        &serde_json::json!({"id": "no-match"}), h, actor, actor.id(), false,
+    ).await;
+    assert_eq!(prefix, random_prefix);
+    assert!(is_error(&prefix) && !text(&prefix).contains(&foreign));
+    let targeted = handle_list_cron_tasks(
+        &serde_json::json!({"agent_id": "mkt-rep"}), h, actor, actor.id(), false,
+    ).await;
+    assert!(is_error(&targeted));
+    assert_eq!(audit_rows(h, "delegation_denied").len(), 2);
+
+    let operator = handle_list_cron_tasks(
+        &serde_json::json!({"agent_id": "mkt-rep", "id": foreign}), h, OP, OP.id(), true,
+    ).await;
+    assert!(!is_error(&operator) && text(&operator).contains("foreign-task"));
+}
+
+#[tokio::test]
+async fn cron_list_fails_closed_for_invalid_identity_or_unreadable_personal_index() {
+    let home = Home::new();
+    let h = home.path();
+    let own = seed_cron(h, "own-task", "sales-lead").await;
+    let child = seed_cron(h, "child-task", "sales-rep").await;
+    for caller in ["", "cron", duduclaw_core::UNTRUSTED_AGENT_ID] {
+        let out = handle_list_cron_tasks(&serde_json::json!({"full": true}), h, A(caller), caller, false).await;
+        assert!(is_error(&out) && !text(&out).contains(&own), "{out}");
+    }
+    let actor = A("sales-lead");
+    let listed = text(&handle_list_cron_tasks(&serde_json::json!({}), h, actor, actor.id(), true).await);
+    assert!(listed.contains(&own) && !listed.contains(&child), "{listed}");
+    assert!(!h.join("users.db").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cron_list_hides_other_personal_employees_even_from_their_org_manager() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let h = home.path();
+    let path = h.join("users.db");
+    let mut conn = rusqlite::Connection::open(&path).unwrap();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    for (agent, owner) in [("sales-rep", "owner-a"), ("sales-rep2", "owner-b")] {
+        assert!(duduclaw_auth::db::insert_personal_agent_in_transaction(&tx, agent, owner).unwrap());
+        assert!(duduclaw_auth::db::bind_personal_owner_in_transaction(&tx, agent, owner).unwrap());
+    }
+    tx.commit().unwrap();
+    drop(conn);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(duduclaw_gateway::personal_visibility::personal_owner(h, "sales-rep").unwrap().as_deref(),
+        Some("owner-a"));
+
+    let hidden = seed_cron(h, "personal-task", "sales-rep").await;
+    for caller in ["sales-lead", "sales-rep2"] {
+        let list = handle_list_cron_tasks(&serde_json::json!({"full": true}), h, A(caller), caller, true).await;
+        assert!(!is_error(&list) && !text(&list).contains(&hidden));
+        let detail = handle_list_cron_tasks(&serde_json::json!({"id": hidden}), h, A(caller), caller, true).await;
+        let missing = handle_list_cron_tasks(
+            &serde_json::json!({"id": "00000000-0000-4000-8000-000000000000"}), h, A(caller), caller, true,
+        ).await;
+        assert!(is_error(&detail));
+        assert_eq!(detail, missing);
+    }
+    let self_read = handle_list_cron_tasks(
+        &serde_json::json!({"id": hidden}), h, A("sales-rep"), "sales-rep", true,
+    ).await;
+    assert!(!is_error(&self_read) && text(&self_read).contains("personal-task"));
+}
+
+#[tokio::test]
+async fn cron_mutations_never_fall_back_from_an_exact_id_to_a_name() {
+    let home = Home::new();
+    let h = home.path();
+    let id = seed_cron(h, "standup", "sales-rep").await;
+    let prefix: String = id.chars().take(8).collect();
+    for wrong_id in [prefix, "no-match".to_string()] {
+        let params = serde_json::json!({"id": wrong_id, "name": "standup"});
+        let out = handle_delete_cron_task(&params, h, A("sales-rep")).await;
+        assert!(is_error(&out) && text(&out).contains("full task ID from list_cron_tasks"), "{out}");
+        assert!(load_cron(h, &id).await.is_some());
+    }
+}
+
+#[tokio::test]
 async fn cron_management_is_limited_to_the_owner_and_related_agents() {
     let home = Home::new();
     let h = home.path();
@@ -874,6 +1034,7 @@ async fn cron_name_shared_by_several_rows_is_refused_with_candidate_ids() {
     let home = Home::new();
     let h = home.path();
     let mine = seed_cron(h, "standup", "sales-rep").await;
+    let other_mine = seed_cron(h, "standup", "sales-rep").await;
     let theirs = seed_cron(h, "standup", "mkt-rep").await;
 
     for (tool, out) in [
@@ -908,7 +1069,8 @@ async fn cron_name_shared_by_several_rows_is_refused_with_candidate_ids() {
     ] {
         assert!(is_error(&out), "{tool}: {out}");
         let t = text(&out);
-        assert!(t.contains(&mine) && t.contains(&theirs), "{tool}: {t}");
+        assert!(t.contains(&mine) && t.contains(&other_mine), "{tool}: {t}");
+        assert!(!t.contains(&theirs) && !t.contains("mkt-rep"), "{tool}: {t}");
     }
     // Even an operator must disambiguate.
     let out = handle_delete_cron_task(&serde_json::json!({ "name": "standup" }), h, OP).await;

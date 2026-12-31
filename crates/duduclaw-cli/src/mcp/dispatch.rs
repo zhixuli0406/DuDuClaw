@@ -63,6 +63,12 @@ pub(crate) async fn handle_tools_call(
         }
     }
 
+    // Resolve the authenticated record role before the Personal target gate.
+    let record_actor = match try_record_actor_for(home_dir, caller_client_id, default_agent) {
+        Ok(actor) => actor,
+        Err(RemoteBindingMissing) => return jsonrpc_error(id, -32003, REMOTE_UNBOUND_MESSAGE),
+    };
+
     // ── v1.81 P1/P1b: never act on another person's Personal employee ──────
     // Protected mode only. Cross-agent management / file / delegation / read
     // tools naming another employee, `task_status` on a foreign process
@@ -79,11 +85,21 @@ pub(crate) async fn handle_tools_call(
     let identity_protected = super::personal_wildcard::external_identity_gate_applies();
     let personal_acting = super::personal_wildcard::personal_acting_id(principal, default_agent);
     let acting_for_target = personal_acting.as_str();
+    let operator_cron_read = tool_name == "list_cron_tasks"
+        && caller_is_admin && !principal.is_external && record_actor.agent().is_none();
     if let Some(refusal) = super::personal_wildcard::external_identity_refusal(home_dir, identity_protected, principal)
-        .or_else(|| super::personal_target::pre_dispatch_refusal(
-            home_dir, personal_protected, tool_name, &arguments,
-            acting_for_target, default_agent, &ns_ctx.write_namespace,
-        ))
+        .or_else(|| {
+            if operator_cron_read {
+                let namespace = arguments.get("namespace").and_then(Value::as_str)?;
+                return super::personal_target::namespace_refusal(
+                    home_dir, personal_protected, &ns_ctx.write_namespace, namespace,
+                );
+            }
+            super::personal_target::pre_dispatch_refusal(
+                home_dir, personal_protected, tool_name, &arguments,
+                acting_for_target, default_agent, &ns_ctx.write_namespace,
+            )
+        })
     {
         duduclaw_security::audit::append_tool_call_denied(
             home_dir,
@@ -244,12 +260,6 @@ pub(crate) async fn handle_tools_call(
             | "os_audio_get"
             | "os_audio_set"
     );
-    // Who this call acts as for the record-relationship checks
-    // (`record_authz.rs`), resolved once per call.
-    let record_actor = match try_record_actor_for(home_dir, caller_client_id, default_agent) {
-        Ok(actor) => actor,
-        Err(RemoteBindingMissing) => return jsonrpc_error(id, -32003, REMOTE_UNBOUND_MESSAGE),
-    };
     if changes_background_work(tool_name, &arguments)
         && let Err(reason) = check_background_caller(home_dir, record_actor, tool_name)
     {
@@ -640,7 +650,9 @@ impl GatewayHandler<'_> {
         "send_to_agent" => handle_send_to_agent(&arguments, home_dir, record_actor.id()).await,
         "send_photo" => handle_send_media(&arguments, home_dir, http, "photo").await,
         "send_sticker" => handle_send_media(&arguments, home_dir, http, "sticker").await,
-        "list_cron_tasks" => handle_list_cron_tasks(&arguments, home_dir, default_agent).await,
+        "list_cron_tasks" => handle_list_cron_tasks(
+            &arguments, home_dir, record_actor, acting_for_target, personal_protected,
+        ).await,
         "update_cron_task" => handle_update_cron_task(&arguments, home_dir, record_actor).await,
         "delete_cron_task" => handle_delete_cron_task(&arguments, home_dir, record_actor).await,
         "pause_cron_task" => handle_pause_cron_task(&arguments, home_dir, record_actor).await,

@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Cron task listings and update receipts show complete IDs. Use the listed ID to retrieve the full prompt and schedule details.
 - 即時對話期間，沒有可執行工作的排程派工會等待下一次檢查。需要人員回覆的排程會在收到回答或送達逾時通知後才排入續跑。
 - Migration can recognize v1.90 cron databases and import schedule definitions. Pending runs and execution state stay with the source installation.
 - Reduce MCP tool dispatch stack usage on debug worker threads.
@@ -11,6 +12,7 @@
 
 ### Security
 
+- Cron task reads enforce employee, delegation and Personal visibility rules. Exact-ID reads use the same response for missing and hidden records.
 - RM-255 rechecks the caller's original session when changing passwords and invalidates older Google sign-in and computer-use viewer credentials after role changes.
 - Dashboard refreshes follow the access token expiry and preserve the latest session across tabs. Chrome and Stream Deck keep refreshed credentials bound to the gateway and account that requested them.
 - Session revocation updates both remembered and API session records. Refresh and logout report storage failures as retryable service errors.

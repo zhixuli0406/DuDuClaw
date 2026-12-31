@@ -51,6 +51,17 @@ pub(crate) async fn check_human_principal(
     path_kind: &str,
     policy: duduclaw_core::DelegationPolicy,
 ) -> std::result::Result<(), String> {
+    check_human_principal_with_audit(home_dir, sender, target, path_kind, policy, true).await
+}
+
+pub(crate) async fn check_human_principal_with_audit(
+    home_dir: &Path,
+    sender: &str,
+    target: &str,
+    path_kind: &str,
+    policy: duduclaw_core::DelegationPolicy,
+    audit: bool,
+) -> std::result::Result<(), String> {
     let mode = duduclaw_core::HumanPrincipalMode::from_home(home_dir);
     let principal = crate::mcp_isolation_identity::host_principal_checked();
     if let Err(rejection) = &principal {
@@ -93,6 +104,7 @@ pub(crate) async fn check_human_principal(
     };
     match result {
         Ok(()) => Ok(()),
+        Err(denied) if !audit => Err(denied.message_zh()),
         Err(denied) => {
             duduclaw_security::audit::append_tool_call_with_extras(
                 home_dir,
