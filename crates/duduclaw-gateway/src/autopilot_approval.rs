@@ -700,10 +700,9 @@ async fn push_notice_to(home: &Path, rule_id: &str, body: &str, targets: Vec<(St
 /// dashboard, until when, and the card number — never the rule's action,
 /// prompt, message, target or the rule name.
 pub(crate) fn pending_notice_body(home: &Path, rec: &ApprovalRecord, reminder: bool, lang: Lang) -> String {
-    let deadline = rec
-        .expires_at_epoch()
-        .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0))
-        .map(|dt| duduclaw_core::company_timezone::format_local(&duduclaw_core::company_timezone::read(home), dt, "%H:%M"));
+    let deadline = rec.expires_at().map(|dt| crate::approval_notify::format_deadline_date(
+        &duduclaw_core::company_timezone::read(home), chrono::Utc::now(), dt,
+    ));
     let id = duduclaw_core::truncate_chars(rec.id.as_str(), 8);
     match lang {
         Lang::ZhTw => format!(

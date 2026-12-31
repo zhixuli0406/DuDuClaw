@@ -8,6 +8,7 @@
 - Migration can recognize v1.90 cron databases and import schedule definitions. Pending runs and execution state stay with the source installation.
 - Reduce MCP tool dispatch stack usage on debug worker threads.
 - Recognize the v1.90 account database during migration without importing login sessions.
+- Knowledge base approval notices reach eligible reviewers in verified private chats and show the collection, action and deadline. Approval notifications can open a configured workbench, and chat approval cards show the company time zone.
 
 ### Security
 

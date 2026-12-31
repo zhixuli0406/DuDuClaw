@@ -187,9 +187,16 @@ where F: FnOnce(Receipt, String) -> Fut, Fut: std::future::Future<Output = Optio
             refused_reason: Some("step_up_required") };
     }
     let (home, id) = (env.home.clone(), fallback_id);
-    let link = tokio::task::spawn_blocking(move || crate::deep_link::public_deep_link(
-        &home, crate::deep_link::DeepLinkKind::Approval, &id)).await.ok().flatten();
-    let mut text = words(lang, "這類審批請到儀表板核准", "Please approve this request on the dashboard.", "この依頼はダッシュボードで承認してください。");
+    let (link, external) = tokio::task::spawn_blocking(move || {
+        let link = crate::deep_link::approval_deep_link(&home, &id);
+        let external = link.is_some() && crate::deep_link::uses_external_approval_url(&home);
+        (link, external)
+    }).await.unwrap_or_default();
+    let mut text = if external {
+        words(lang, "\u{8acb}\u{524d}\u{5f80}\u{5be9}\u{6838}\u{5de5}\u{4f5c}\u{53f0}\u{8655}\u{7406}\u{3002}", "Please review this request in the approval workbench.", "\u{627f}\u{8a8d}\u{30da}\u{30fc}\u{30b8}\u{3067}\u{3053}\u{306e}\u{4f9d}\u{983c}\u{3092}\u{78ba}\u{8a8d}\u{3057}\u{3066}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}")
+    } else {
+        words(lang, "\u{9019}\u{985e}\u{5be9}\u{6279}\u{8acb}\u{5230}\u{5100}\u{8868}\u{677f}\u{6838}\u{51c6}", "Please approve this request on the dashboard.", "\u{3053}\u{306e}\u{4f9d}\u{983c}\u{306f}\u{30c0}\u{30c3}\u{30b7}\u{30e5}\u{30dc}\u{30fc}\u{30c9}\u{3067}\u{627f}\u{8a8d}\u{3057}\u{3066}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}")
+    };
     if let Some(link) = link { text.push(' '); text.push_str(&link); }
     PressOutcome::refused(text, "step_up_required", true)
 }
