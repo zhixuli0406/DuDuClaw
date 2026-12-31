@@ -202,16 +202,26 @@ mod tests {
             }
             // Trip once, then exercise both the first and the throttled denial.
             for expected_denials in [0, 1, 1] {
-                let reply = crate::channel_routes::scope(
+                // LINE and Telegram hold the route lease until delivery.
+                let (reply, quiet) = crate::channel_reply::track_silence(crate::channel_routes::scope(
                     Some(route.clone()),
-                    crate::channel_reply::build_reply_for_agent(
+                    crate::channel_reply::build_guarded_reply_for_agent(
                         body, &ctx, "worker", &session, "owned-user", None,
                     ),
-                ).await;
-                assert!(reply.is_empty(), "{channel}: {reply}");
+                )).await;
+                assert!(quiet, "{channel}: expected deliberate silence");
+                assert!(reply.still_valid().await, "{channel}: route lease must remain valid");
+                assert!(reply.text.is_empty(), "{channel}: {}", reply.text);
                 let log = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
-                let denials: Vec<_> = log.lines()
+                let events: Vec<_> = log.lines()
                     .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .collect();
+                let trips: Vec<_> = events.iter()
+                    .filter(|event| event["event_type"] == "circuit_breaker_tripped")
+                    .collect();
+                assert_eq!(trips.len(), 1, "{channel}");
+                assert_eq!(trips[0]["details"]["scope"], scope);
+                let denials: Vec<_> = events.iter()
                     .filter(|event| event["event_type"] == "circuit_breaker_denied")
                     .collect();
                 assert_eq!(denials.len(), expected_denials, "{channel}");

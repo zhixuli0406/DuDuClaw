@@ -251,6 +251,11 @@ impl crate::runtime::AgentRuntime for ContextRuntime {
         prompt: &crate::session_notice::PreparedPrompt,
         runtime: &crate::runtime::RuntimeContext,
     ) -> std::result::Result<crate::runtime::RuntimeResponse, String> {
+        // Background utilities share this runtime registry. They must not
+        // publish a chat capture or wait for the WebSocket test to release them.
+        if crate::runtime_dispatch::in_utility_call() {
+            return Err(crate::runtime_config::utility_unavailable_error());
+        }
         let (release, wait) = tokio::sync::oneshot::channel();
         self.0.send((prompt.as_str().into(), runtime.system_prompt.clone(), release)).unwrap();
         wait.await.unwrap();
@@ -294,7 +299,7 @@ async fn expected_terminal(socket: &mut Socket, id: &str) -> Value {
                 return value;
             }
         }
-    }).await.expect("no terminal frame")
+    }).await.unwrap_or_else(|error| panic!("no terminal frame for {id}: {error}"))
 }
 
 async fn next_prompt(prompts: &mut mpsc::UnboundedReceiver<ContextCapture>) -> ContextCapture {
@@ -322,6 +327,7 @@ async fn webchat_turn_context_only_reaches_current_user_prompt() {
         }
         send(&mut socket, message).await;
         let (prompt, system, release) = next_prompt(&mut prompts).await;
+        assert!(prompt.contains(text), "{id}: chat body missing from prompt");
         if id == "legacy" {
             assert!(!prompt.contains("<client_context"), "{prompt}");
         } else {
@@ -416,7 +422,9 @@ async fn webchat_breaker_trip_and_denials_are_correlated_and_audited() {
             "type":"user_message", "content":content, "context":id, "conv":"breaker", "msg_id":id,
         })).await;
         if matches!(id, "first" | "second") {
-            next_prompt(&mut prompts).await.2.send(()).unwrap();
+            let (prompt, _, release) = next_prompt(&mut prompts).await;
+            assert!(prompt.contains(content), "{id}: chat body missing from prompt");
+            release.send(()).unwrap();
             let done = expected_terminal(&mut socket, id).await;
             assert_eq!(done["type"], "assistant_done", "{done}");
             sid = done["session_id"].as_str().unwrap().into();
