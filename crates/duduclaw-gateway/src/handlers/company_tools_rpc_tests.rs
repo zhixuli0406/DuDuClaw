@@ -2,6 +2,7 @@ use super::*;
 
 fn fixture(kind: SourceKind, auth: AuthMode) -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
+    duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
     std::fs::create_dir_all(home.path().join("agents/alice")).unwrap();
     std::fs::write(home.path().join("agents/alice/agent.toml"), "").unwrap();
     let now = chrono::Utc::now().to_rfc3339();
@@ -30,6 +31,22 @@ fn success(frame: WsFrame) -> Value {
         WsFrame::Response { ok:true, payload:Some(value), .. } => value,
         other => panic!("unexpected frame: {other:?}"),
     }
+}
+
+fn assert_refusal(frame: WsFrame, expected: &str) {
+    match frame {
+        WsFrame::Response { ok: false, error: Some(error), .. } => assert_eq!(error, json!(expected)),
+        other => panic!("expected refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn server_param_rejects_builtin_slots() {
+    let instance_slot = duduclaw_core::mcp_server_key();
+    for server in ["duduclaw", "duduclaw-pro", instance_slot.as_str(), ".", ".."] {
+        assert!(server_param(&json!({"server":server})).is_err(), "{server}");
+    }
+    assert_eq!(server_param(&json!({"server":"inventory-tools"})), Ok("inventory-tools"));
 }
 
 #[tokio::test]
@@ -235,26 +252,32 @@ fn unassign_removes_external_source_and_materialized_artifact() {
 #[tokio::test]
 async fn rebuild_requires_confirmation() {
     let home = tempfile::tempdir().unwrap();
+    duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
     let handler = MethodHandler::new(home.path().into()).await;
-    assert!(matches!(handler.handle("company_tools.rebuild", json!({}), &UserContext::admin_fallback()).await,
-        WsFrame::Response { ok:false, .. }));
+    assert_refusal(
+        handler.handle("company_tools.rebuild", json!({}), &UserContext::admin_fallback()).await,
+        "\u{91cd}\u{65b0}\u{5efa}\u{7acb}\u{53ef}\u{80fd}\u{91cd}\u{65b0}\u{555f}\u{7528}\u{65e2}\u{6709}\u{5de5}\u{5177}\u{ff0c}\u{8acb}\u{518d}\u{6b21}\u{78ba}\u{8a8d}\u{3002}",
+    );
     assert!(!company_tools::database_path(home.path()).exists());
 }
 
 #[tokio::test]
 async fn discard_rebuild_requires_separate_explicit_confirmation() {
     let home = tempfile::tempdir().unwrap();
+    duduclaw_auth::UserDb::new(&home.path().join("users.db")).unwrap();
     let handler = MethodHandler::new(home.path().into()).await;
     duduclaw_core::gateway_instance::acquire(home.path()).unwrap();
-    for params in [
-        json!({"confirmed":true,"discard_old_registry":true}),
-        json!({"confirmed":true,"discard_old_registry":true,"discard_confirmed":false}),
-        json!({"confirmed":true,"discard_old_registry":true,"discard_confirmed":"true"}),
-        json!({"confirmed":false,"discard_old_registry":true,"discard_confirmed":true}),
-        json!({"confirmed":true,"discard_old_registry":"true","discard_confirmed":true}),
+    let confirm_discard = "Confirm discarding the old company tools registry separately.";
+    for (params, error) in [
+        (json!({"confirmed":true,"discard_old_registry":true}), confirm_discard),
+        (json!({"confirmed":true,"discard_old_registry":true,"discard_confirmed":false}), confirm_discard),
+        (json!({"confirmed":true,"discard_old_registry":true,"discard_confirmed":"true"}), confirm_discard),
+        (json!({"confirmed":false,"discard_old_registry":true,"discard_confirmed":true}),
+            "\u{91cd}\u{65b0}\u{5efa}\u{7acb}\u{53ef}\u{80fd}\u{91cd}\u{65b0}\u{555f}\u{7528}\u{65e2}\u{6709}\u{5de5}\u{5177}\u{ff0c}\u{8acb}\u{518d}\u{6b21}\u{78ba}\u{8a8d}\u{3002}"),
+        (json!({"confirmed":true,"discard_old_registry":"true","discard_confirmed":true}),
+            "\u{653e}\u{68c4}\u{820a}\u{6e05}\u{55ae}\u{7684}\u{9078}\u{9805}\u{7121}\u{6548}\u{3002}"),
     ] {
-        assert!(matches!(handler.handle("company_tools.rebuild", params, &UserContext::admin_fallback()).await,
-            WsFrame::Response { ok:false, .. }));
+        assert_refusal(handler.handle("company_tools.rebuild", params, &UserContext::admin_fallback()).await, error);
         assert!(!company_tools::database_path(home.path()).exists());
     }
 }

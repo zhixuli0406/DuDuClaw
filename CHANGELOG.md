@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- RM-259 lets administrators review and batch-adopt existing local MCP tools with `duduclaw ops company-tools`. MCP status and activity show when company policy blocks a tool.
+
 ### Fixed
 
 - RM-258 allows quoted Bash literals such as JSON arrays and objects in the employee file guard while retaining checks on protected paths and active shell expansion. The guard checks backtick substitutions, nested shell options, assignment suffixes, and symlink targets, and accepts ordinary timestamps and non-file URLs as data on Windows. It also checks ANSI-C words and all command and initialization payloads passed to fish, including supported long-option abbreviations. Bash command checks also recognize combined output redirects, heredoc and here-string operators, zsh and ksh command options, and shell keyword prefixes.

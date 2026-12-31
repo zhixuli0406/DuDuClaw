@@ -5,6 +5,18 @@
 
 ---
 
+## Adopting existing local MCP servers
+
+Run these commands beside the gateway as an administrator. The CLI uses the configured gateway authentication token or a dashboard administrator access token supplied through `DUDUCLAW_ADMIN_JWT`.
+
+```sh
+duduclaw ops company-tools scan
+duduclaw ops company-tools adopt --server inventory --agents sales-01,sales-02 --yes
+```
+
+Review the scan first. Its variants show employees whose reviewed definitions match. Use `--all-matching` to select every eligible employee for the named server. The default mode requires matching definitions. To use one employee's definition for a divergent group, include the source employee among the selected employees and pass `--mode unify-from-agent --source-agent <id> --overwrite-divergent`. The gateway retains each target's existing credential values for matching environment keys.
+
+Adoption rechecks the reviewed entry for each employee. Rescan if an entry changed. An adopted tool remains subject to runtime isolation and call approval. Review blocked entries and their reasons in Company Tools or in the MCP status listing.
 
 ## Getting and verifying the caller identity
 
