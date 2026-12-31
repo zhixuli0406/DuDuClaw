@@ -51,11 +51,18 @@ DuDuClaw 的 agent 能產出真正的辦公檔案:Word(`.docx`)、Excel(`.xlsx`)
 這套協議原本只寫在 office skill 的 SKILL.md 裡,一次真實事故(2026-07-28)暴露了缺口:agent 產出了真正的 `.docx`,寫到 `~/Desktop`,卻始終沒有輸出 marker。使用者收到一段聲稱檔案存在的文字;gateway 沒有東西可送、可歸檔。於是落地了兩個修法:
 
 - **常駐系統規則**(`channel_reply.rs` 的 `deliver_rules`):每個通道 system prompt 裡的一段靜態、prompt-cache 友善的區塊;檔案必須存進工作目錄、每個檔案要有自己的 `📎DELIVER:` 行,而且「用文字描述檔案」不算交付。同級的另一段常駐區塊(`pacing_rules`)修另一則實地回報:重任務輪之後,一句單純的打招呼應該得到簡短回覆,不是把前一個任務重跑一遍。
-- **下述的 sweep**,補上 prompt 規則保證不了的那一半。
+- 支援傳檔的通道可選擇開啟下述的**自動補送**。
 
-## Sweep 安全網
+## 自動補送未宣告檔案
 
-`sweep_undeclared_deliverables` 是「檔案寫進了工作目錄但忘了 marker」的確定性補網。當一則沒有 marker 的回覆*談到*產出了文件(關鍵詞閘:副檔名、"Word"/"Excel"/"PowerPoint"、zh-TW 詞彙如 檔案/簡報/報表),gateway 掃描 agent 目錄,把找到的東西照宣告過一樣遞送:
+自動補送未宣告檔案預設關閉。管理員可在 **通道 → 行為與存取 → 自動補送未宣告檔案** 逐一開啟。WebChat 可從通道頁的 **WebChat 檔案交付** 設定。支援的通道為 Telegram、Discord、Slack、WhatsApp、飛書及登入後的 WebChat。設定立即生效。在 `config.toml` 為 Telegram 開啟的範例如下。
+
+```toml
+[office.undeclared_file_sweep]
+telegram = true
+```
+
+開啟後，回覆若提到文件且未寫 `📎DELIVER:`，gateway 只有在交付租約有效、且確認實際答覆的 AI 員工仍在運作時，才會掃描該員工的工作目錄。同一位員工的多個對話共用工作目錄，同時進行時可能把其中一個對話產生的檔案送到另一個對話。Google Chat 的雲端硬碟連結僅適用於明確宣告交付的檔案。Google Chat、LINE、Teams、WeCom 和 DingTalk 均不會自動補送。
 
 | 條件 | 值 |
 |---|---|
@@ -85,7 +92,7 @@ Files 頁透過 `GET /api/files/preview` 在瀏覽器裡預覽辦公文件:
 | 來源 | 意義 |
 |---|---|
 | `declared` | agent 透過 `📎DELIVER:` 親手交付。 |
-| `swept` | `sweep_undeclared_deliverables` 撿回來的;檔案存在,只是 marker 被忘了。 |
+| `swept` | 已啟用自動補送的通道在回覆未宣告交付時，從實際答覆的員工工作目錄補送檔案。 |
 | `uploaded` | 人類透過某個通道送進來的(入站附件)。 |
 | `produced` | 在讀取時從任務自己的 change ledger 推導出來,從未真正寫進 artifacts 檔案本身。 |
 | `unknown` | 證據不足以判斷。誠實留白,不亂猜。 |

@@ -314,6 +314,10 @@ pub async fn has_pending_confirmation(user_id: &str) -> bool {
 /// screenshots, progress, and confirmations.
 #[async_trait]
 pub trait ChannelSender: Send + Sync {
+    fn home_dir(&self) -> Option<&Path> {
+        None
+    }
+
     /// Send a text message to the channel.
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError>;
 
@@ -357,12 +361,30 @@ pub trait ChannelSender: Send + Sync {
             crate::channel_capabilities::Capability::FileUpload,
             "send_document: no native override, degrading to text notice",
         );
-        let kb = data.len() / 1024;
-        let filename = delivery_filename(filename);
-        self.send_text(&format!(
-            "📎 已生成檔案「{filename}」（約 {kb} KB）。此通道不支援直接傳送檔案，請向管理員索取檔案，或改用可傳檔的通道。"
-        ))
-        .await
+        self.send_text(&delivery_notice(
+            self.home_dir(),
+            filename,
+            DeliveryNotice::Unsupported { kb: data.len() / 1024, archived: false },
+        )).await
+    }
+
+    /// Deliver a staged file with its verified dashboard archive status.
+    async fn send_document_with_archive(
+        &self,
+        data: &[u8],
+        filename: &str,
+        mime: &str,
+        archived: bool,
+    ) -> Result<(), ChannelSendError> {
+        if matches!(self.channel_type(), "line" | "teams" | "wecom" | "dingtalk") {
+            let notice = if archived {
+                DeliveryNotice::Unsupported { kb: data.len() / 1024, archived }
+            } else {
+                DeliveryNotice::Failed { archived }
+            };
+            return self.send_text(&delivery_notice(self.home_dir(), filename, notice)).await;
+        }
+        self.send_document(data, filename, mime).await
     }
 
     /// Request confirmation from the user and wait for their reply.
@@ -444,6 +466,7 @@ pub fn create_sender_for_home(home_dir: &Path, target: &ChannelTarget, http: req
             http,
         }),
         "line" => Box::new(LineSender {
+            home_dir: home_dir.to_path_buf(),
             access_token: target.token.clone(),
             user_id: target.chat_id.clone(),
             http,
@@ -1128,6 +1151,7 @@ impl ChannelSender for TelegramSender {
 
 /// LINE channel sender — Messaging API `push message`.
 pub struct LineSender {
+    home_dir: std::path::PathBuf,
     pub(crate) access_token: String,
     pub(crate) user_id: String,
     pub(crate) http: reqwest::Client,
@@ -1135,6 +1159,10 @@ pub struct LineSender {
 
 #[async_trait]
 impl ChannelSender for LineSender {
+    fn home_dir(&self) -> Option<&Path> {
+        Some(&self.home_dir)
+    }
+
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
         self.send_text_receipt(text, "notify", "").await.map(|_| ())
     }
@@ -1947,9 +1975,74 @@ pub fn create_googlechat_sender_for(
     })
 }
 
-/// Keep user-visible filenames independent of the host's path syntax.
-pub(crate) fn delivery_filename(filename: &str) -> &str {
-    filename.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("document")
+/// Keep notice filenames independent of the host path syntax and chat markup.
+pub(crate) fn delivery_filename(filename: &str) -> String {
+    let leaf = filename.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("");
+    let cleaned: String = leaf.chars().filter(|c| {
+        !c.is_control() && !matches!(c,
+            '<' | '>' | '`' | '&' | '*' | '~' | '[' | ']' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }).take(200).collect();
+    let cleaned = cleaned.trim();
+    if matches!(cleaned, "" | "." | "..") { "document".to_owned() } else { cleaned.to_owned() }
+}
+
+pub(crate) enum DeliveryNotice {
+    Unsupported { kb: usize, archived: bool },
+    DriveDisabled,
+    Failed { archived: bool },
+}
+
+pub(crate) fn delivery_notice(home: Option<&Path>, filename: &str, notice: DeliveryNotice) -> String {
+    use crate::trigger_route::texts::{Lang, lang_for};
+    let lang = home.map_or(Lang::ZhTw, lang_for);
+    let name = delivery_filename(filename);
+    match (notice, lang) {
+        (DeliveryNotice::Unsupported { kb, archived: true }, Lang::En) => format!(
+            "\u{1f4ce} File \"{name}\" (~{kb} KB) is ready. This channel does not support direct file transfers. Please download it from the web Files page or use a channel that supports file delivery."
+        ),
+        (DeliveryNotice::Unsupported { kb, archived: true }, Lang::ZhTw) => format!(
+            "\u{1f4ce} \u{5df2}\u{7522}\u{751f}\u{6a94}\u{6848}\u{300c}{name}\u{300d}\u{ff08}\u{7d04} {kb} KB\u{ff09}\u{3002}\u{6b64}\u{901a}\u{9053}\u{4e0d}\u{652f}\u{63f4}\u{76f4}\u{63a5}\u{50b3}\u{9001}\u{6a94}\u{6848}\u{ff0c}\u{8acb}\u{81f3}\u{7db2}\u{9801}\u{7248}\u{6a94}\u{6848}\u{9801}\u{4e0b}\u{8f09}\u{ff0c}\u{6216}\u{6539}\u{7528}\u{652f}\u{63f4}\u{50b3}\u{6a94}\u{7684}\u{901a}\u{9053}\u{3002}"
+        ),
+        (DeliveryNotice::Unsupported { kb, archived: true }, Lang::Ja) => format!(
+            "\u{1f4ce} \u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{300c}{name}\u{300d}\u{ff08}\u{7d04} {kb} KB\u{ff09}\u{3092}\u{4f5c}\u{6210}\u{3057}\u{307e}\u{3057}\u{305f}\u{3002}\u{3053}\u{306e}\u{30c1}\u{30e3}\u{30cd}\u{30eb}\u{306f}\u{76f4}\u{63a5}\u{306e}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{9001}\u{4fe1}\u{306b}\u{5bfe}\u{5fdc}\u{3057}\u{3066}\u{3044}\u{307e}\u{305b}\u{3093}\u{3002}Web \u{306e}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{753b}\u{9762}\u{304b}\u{3089}\u{30c0}\u{30a6}\u{30f3}\u{30ed}\u{30fc}\u{30c9}\u{3059}\u{308b}\u{304b}\u{3001}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{9001}\u{4fe1}\u{5bfe}\u{5fdc}\u{306e}\u{30c1}\u{30e3}\u{30cd}\u{30eb}\u{3092}\u{3054}\u{5229}\u{7528}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}"
+        ),
+        (DeliveryNotice::Unsupported { kb, archived: false }, Lang::En) => format!(
+            "\u{1f4ce} File \"{name}\" (~{kb} KB) is ready. This channel does not support direct file transfers. Please use a channel that supports file delivery."
+        ),
+        (DeliveryNotice::Unsupported { kb, archived: false }, Lang::ZhTw) => format!(
+            "\u{1f4ce} \u{5df2}\u{7522}\u{751f}\u{6a94}\u{6848}\u{300c}{name}\u{300d}\u{ff08}\u{7d04} {kb} KB\u{ff09}\u{3002}\u{6b64}\u{901a}\u{9053}\u{4e0d}\u{652f}\u{63f4}\u{76f4}\u{63a5}\u{50b3}\u{9001}\u{6a94}\u{6848}\u{ff0c}\u{8acb}\u{6539}\u{7528}\u{652f}\u{63f4}\u{50b3}\u{6a94}\u{7684}\u{901a}\u{9053}\u{3002}"
+        ),
+        (DeliveryNotice::Unsupported { kb, archived: false }, Lang::Ja) => format!(
+            "\u{1f4ce} \u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{300c}{name}\u{300d}\u{ff08}\u{7d04} {kb} KB\u{ff09}\u{3092}\u{4f5c}\u{6210}\u{3057}\u{307e}\u{3057}\u{305f}\u{3002}\u{3053}\u{306e}\u{30c1}\u{30e3}\u{30cd}\u{30eb}\u{306f}\u{76f4}\u{63a5}\u{306e}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{9001}\u{4fe1}\u{306b}\u{5bfe}\u{5fdc}\u{3057}\u{3066}\u{3044}\u{307e}\u{305b}\u{3093}\u{3002}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{9001}\u{4fe1}\u{5bfe}\u{5fdc}\u{306e}\u{30c1}\u{30e3}\u{30cd}\u{30eb}\u{3092}\u{3054}\u{5229}\u{7528}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}"
+        ),
+        (DeliveryNotice::DriveDisabled, Lang::En) => format!(
+            "\u{1f4ce} File \"{name}\" is ready. Google Drive link delivery is not enabled for this channel. Please download it from the web Files page or use a channel that supports file delivery."
+        ),
+        (DeliveryNotice::DriveDisabled, Lang::ZhTw) => format!(
+            "\u{1f4ce} \u{5df2}\u{7522}\u{751f}\u{6a94}\u{6848}\u{300c}{name}\u{300d}\u{3002}\u{6b64}\u{901a}\u{9053}\u{76ee}\u{524d}\u{672a}\u{555f}\u{7528}\u{96f2}\u{7aef}\u{786c}\u{789f}\u{9023}\u{7d50}\u{4ea4}\u{4ed8}\u{ff0c}\u{8acb}\u{81f3}\u{7db2}\u{9801}\u{7248}\u{6a94}\u{6848}\u{9801}\u{4e0b}\u{8f09}\u{ff0c}\u{6216}\u{6539}\u{7528}\u{652f}\u{63f4}\u{50b3}\u{6a94}\u{7684}\u{901a}\u{9053}\u{3002}"
+        ),
+        (DeliveryNotice::DriveDisabled, Lang::Ja) => format!(
+            "\u{1f4ce} \u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{300c}{name}\u{300d}\u{3092}\u{4f5c}\u{6210}\u{3057}\u{307e}\u{3057}\u{305f}\u{3002}\u{3053}\u{306e}\u{30c1}\u{30e3}\u{30cd}\u{30eb}\u{3067}\u{306f} Google \u{30c9}\u{30e9}\u{30a4}\u{30d6}\u{30ea}\u{30f3}\u{30af}\u{914d}\u{4fe1}\u{304c}\u{6709}\u{52b9}\u{306b}\u{306a}\u{3063}\u{3066}\u{3044}\u{307e}\u{305b}\u{3093}\u{3002}Web \u{306e}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{753b}\u{9762}\u{304b}\u{3089}\u{30c0}\u{30a6}\u{30f3}\u{30ed}\u{30fc}\u{30c9}\u{3059}\u{308b}\u{304b}\u{3001}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{9001}\u{4fe1}\u{5bfe}\u{5fdc}\u{306e}\u{30c1}\u{30e3}\u{30cd}\u{30eb}\u{3092}\u{3054}\u{5229}\u{7528}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}"
+        ),
+        (DeliveryNotice::Failed { archived: true }, Lang::En) => format!(
+            "\u{26a0}\u{fe0f} File \"{name}\" could not be sent in this channel. It has been saved in the system\u{2014}please download it from the web Files page or try again later."
+        ),
+        (DeliveryNotice::Failed { archived: true }, Lang::ZhTw) => format!(
+            "\u{26a0}\u{fe0f} \u{6a94}\u{6848}\u{300c}{name}\u{300d}\u{7121}\u{6cd5}\u{900f}\u{904e}\u{6b64}\u{901a}\u{9053}\u{9001}\u{51fa}\u{ff0c}\u{5df2}\u{4fdd}\u{7559}\u{65bc}\u{7cfb}\u{7d71}\u{4e2d}\u{ff0c}\u{8acb}\u{81f3}\u{7db2}\u{9801}\u{7248}\u{6a94}\u{6848}\u{9801}\u{4e0b}\u{8f09}\u{6216}\u{7a0d}\u{5f8c}\u{91cd}\u{8a66}\u{3002}"
+        ),
+        (DeliveryNotice::Failed { archived: true }, Lang::Ja) => format!(
+            "\u{26a0}\u{fe0f} \u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{300c}{name}\u{300d}\u{306f}\u{3053}\u{306e}\u{30c1}\u{30e3}\u{30cd}\u{30eb}\u{3067}\u{9001}\u{4fe1}\u{3067}\u{304d}\u{307e}\u{305b}\u{3093}\u{3067}\u{3057}\u{305f}\u{3002}\u{30b7}\u{30b9}\u{30c6}\u{30e0}\u{306b}\u{4fdd}\u{5b58}\u{3055}\u{308c}\u{3066}\u{3044}\u{308b}\u{305f}\u{3081}\u{3001}Web \u{306e}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{753b}\u{9762}\u{304b}\u{3089}\u{30c0}\u{30a6}\u{30f3}\u{30ed}\u{30fc}\u{30c9}\u{3059}\u{308b}\u{304b}\u{3001}\u{6642}\u{9593}\u{3092}\u{304a}\u{3044}\u{3066}\u{518d}\u{8a66}\u{884c}\u{3057}\u{3066}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}"
+        ),
+        (DeliveryNotice::Failed { archived: false }, Lang::En) => format!(
+            "\u{26a0}\u{fe0f} File \"{name}\" could not be delivered here. Please regenerate the file or try again later."
+        ),
+        (DeliveryNotice::Failed { archived: false }, Lang::ZhTw) => format!(
+            "\u{26a0}\u{fe0f} \u{6a94}\u{6848}\u{300c}{name}\u{300d}\u{7121}\u{6cd5}\u{5728}\u{6b64}\u{4ea4}\u{4ed8}\u{ff0c}\u{8acb}\u{91cd}\u{65b0}\u{7522}\u{751f}\u{6a94}\u{6848}\u{6216}\u{7a0d}\u{5f8c}\u{91cd}\u{8a66}\u{3002}"
+        ),
+        (DeliveryNotice::Failed { archived: false }, Lang::Ja) => format!(
+            "\u{26a0}\u{fe0f} \u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{300c}{name}\u{300d}\u{306f}\u{3053}\u{3053}\u{3067}\u{306f}\u{9001}\u{4fe1}\u{3067}\u{304d}\u{307e}\u{305b}\u{3093}\u{3067}\u{3057}\u{305f}\u{3002}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{3092}\u{518d}\u{4f5c}\u{6210}\u{3059}\u{308b}\u{304b}\u{3001}\u{6642}\u{9593}\u{3092}\u{304a}\u{3044}\u{3066}\u{518d}\u{8a66}\u{884c}\u{3057}\u{3066}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}"
+        ),
+    }
 }
 
 #[async_trait]
@@ -1966,11 +2059,17 @@ impl ChannelSender for GoogleChatSender {
     }
 
     async fn send_photo(&self, png_data: &[u8], caption: &str) -> Result<(), ChannelSendError> {
-        googlechat_files::send(self, png_data, "image.png", "image/png", caption).await
+        googlechat_files::send(self, png_data, "image.png", "image/png", caption, false).await
     }
 
     async fn send_document(&self, data: &[u8], filename: &str, mime: &str) -> Result<(), ChannelSendError> {
-        googlechat_files::send(self, data, filename, mime, "").await
+        self.send_document_with_archive(data, filename, mime, false).await
+    }
+
+    async fn send_document_with_archive(
+        &self, data: &[u8], filename: &str, mime: &str, archived: bool,
+    ) -> Result<(), ChannelSendError> {
+        googlechat_files::send(self, data, filename, mime, "", archived).await
     }
 
     async fn request_confirmation(
@@ -2026,6 +2125,10 @@ pub fn create_teams_sender(
 
 #[async_trait]
 impl ChannelSender for TeamsSender {
+    fn home_dir(&self) -> Option<&Path> {
+        Some(&self.home_dir)
+    }
+
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
         crate::msteams::send_text_to_conversation(&self.home_dir, &self.conversation_id, text)
             .await
@@ -2090,6 +2193,10 @@ pub fn create_wecom_sender(home_dir: std::path::PathBuf, touser: String) -> Box<
 
 #[async_trait]
 impl ChannelSender for WeComSender {
+    fn home_dir(&self) -> Option<&Path> {
+        Some(&self.home_dir)
+    }
+
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
         crate::wecom::send_text_via_config(&self.home_dir, &self.touser, text)
             .await
@@ -2155,6 +2262,10 @@ pub fn create_dingtalk_sender(
 
 #[async_trait]
 impl ChannelSender for DingTalkSender {
+    fn home_dir(&self) -> Option<&Path> {
+        Some(&self.home_dir)
+    }
+
     async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
         crate::dingtalk::send_text_to_conversation(&self.home_dir, &self.conversation_id, text)
             .await
@@ -2353,11 +2464,15 @@ mod tests {
     /// A channel with no `send_document` override falls back to a text notice
     /// (not a silent drop). Uses a sender that records send_text calls.
     struct TextOnlySender {
+        home: Option<std::path::PathBuf>,
+        channel: &'static str,
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     #[async_trait]
     impl ChannelSender for TextOnlySender {
+        fn home_dir(&self) -> Option<&Path> { self.home.as_deref() }
+
         async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
             self.seen.lock().unwrap().push(text.to_string());
             Ok(())
@@ -2374,14 +2489,14 @@ mod tests {
             Ok(false)
         }
         fn channel_type(&self) -> &'static str {
-            "textonly"
+            self.channel
         }
     }
 
     #[tokio::test]
     async fn send_document_default_falls_back_to_text() {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sender = TextOnlySender { seen: seen.clone() };
+        let sender = TextOnlySender { home: None, channel: "textonly", seen: seen.clone() };
         sender
             .send_document(&vec![0u8; 2048], "report.docx", "application/octet-stream")
             .await
@@ -2393,20 +2508,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rm263_text_only_notices_follow_language_archive_and_safe_filename() {
+        let home = tempfile::tempdir().unwrap();
+        for (locale, files) in [
+            ("en", "web Files page"),
+            ("zh-TW", "\u{7db2}\u{9801}\u{7248}\u{6a94}\u{6848}\u{9801}"),
+            ("ja-JP", "Web \u{306e}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{753b}\u{9762}"),
+        ] {
+            std::fs::write(home.path().join("config.toml"), format!("[general]\ndefault_language = {locale:?}")).unwrap();
+            for channel in ["line", "teams", "wecom", "dingtalk"] {
+                let sender = TextOnlySender {
+                    home: Some(home.path().to_path_buf()),
+                    channel,
+                    seen: Default::default(),
+                };
+                for archived in [true, false] {
+                    sender.send_document_with_archive(
+                        b"fixture", "C:\\private/rep\t<scr`ipt>ort.docx", "application/octet-stream", archived,
+                    ).await.unwrap();
+                    let notes = sender.seen.lock().unwrap();
+                    let notice = notes.last().unwrap();
+                    assert!(notice.contains("repscriptort.docx"), "{notice}");
+                    assert_eq!(notice.contains(files), archived, "{notice}");
+                    for unsafe_part in ["private", "<", ">", "`", "\t", "\u{8acb}\u{5411}\u{7ba1}\u{7406}\u{54e1}\u{7d22}\u{53d6}"] {
+                        assert!(!notice.contains(unsafe_part), "{notice}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn fallback_filename_never_includes_host_directories() {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sender = TextOnlySender { seen: seen.clone() };
+        let sender = TextOnlySender { home: None, channel: "textonly", seen: seen.clone() };
         for filename in ["/private/operator/報告.pdf", r"C:\Users\operator\報告.pdf"] {
             sender.send_document(b"data", filename, "application/pdf").await.unwrap();
             let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join("config.toml"), "[channels]\ngooglechat_file_delivery = 'notice'\n").unwrap();
             let io = FakeFileIo::default();
-            googlechat_files::deliver(home.path(), None, "spaces/A", &io, b"data", filename, "application/pdf", "").await.unwrap();
+            googlechat_files::deliver(home.path(), None, "spaces/A", &io, b"data", filename, "application/pdf", "", false).await.unwrap();
             let notes = io.messages.lock().unwrap();
             let note = &notes[0];
             assert!(note.contains("「報告.pdf」"));
             assert!(!note.contains("operator"));
-            assert!(!note.contains("Dashboard"));
-            assert!(note.contains("已停止上傳"));
+            assert!(!note.contains("\u{7db2}\u{9801}\u{7248}\u{6a94}\u{6848}\u{9801}\u{4e0b}\u{8f09}"));
+            assert!(note.contains("\u{91cd}\u{65b0}\u{7522}\u{751f}\u{6a94}\u{6848}"));
         }
         for note in seen.lock().unwrap().iter() {
             assert!(note.contains("報告.pdf"));

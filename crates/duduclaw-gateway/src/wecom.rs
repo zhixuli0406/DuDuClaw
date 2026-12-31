@@ -829,7 +829,7 @@ async fn handle_message(msg_xml: &str, state: &Arc<WeComState>, corp_id: &str, a
         return;
     }
     let reply_text = crate::thinking::channel_presenter::with_footer(
-        guarded.text.clone(),
+        crate::channel_reply::text_only_document_reply(&state.ctx, &guarded, "wecom").await,
         thinking_footer.as_ref(),
     );
 

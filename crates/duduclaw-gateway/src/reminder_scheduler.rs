@@ -1911,7 +1911,7 @@ mod tests {
         let reply = prepare_reminder_reply(home.path(), &reminder,
             "完成\n📎DELIVER:/private/operator/report.pdf", &crate::channel_sender::NullSender).await;
         assert!(reply.contains("report.pdf"));
-        assert!(reply.contains("傳送失敗"));
+        assert!(reply.contains("\u{7121}\u{6cd5}\u{5728}\u{6b64}\u{4ea4}\u{4ed8}"));
         assert!(!reply.contains("DELIVER:"));
         assert!(!reply.contains("/private/operator"));
     }

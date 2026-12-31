@@ -558,11 +558,27 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     // really landed in attachments/.
     let mut owned_archives: Vec<PathBuf> = Vec::new();
     let reply = {
-        let (cleaned, paths) = crate::office_docs::parse_deliverables(&reply);
+        use crate::artifacts::ArtifactOrigin;
+        let declared = reply.contains(crate::office_docs::DELIVER_MARKER);
+        let (cleaned, mut paths) = crate::office_docs::parse_deliverables(&reply);
+        let mut agent_dir = state.ctx.home_dir.join("agents").join(effective_agent_id);
+        if !declared && !is_widget_visitor(&auth_user)
+            && crate::office_docs::reply_mentions_document(&reply)
+            && crate::office_docs::undeclared_sweep_enabled_for_channel(&state.ctx.home_dir, "webchat")
+            && let Some(dir) = crate::channel_reply::resolve_answering_delivery_dir(
+                &state.ctx,
+                answered_by.as_ref().map(|answerer| answerer.id.as_str()),
+            ).await
+            && guarded.still_valid().await
+        {
+            agent_dir = dir;
+            paths.extend(crate::office_docs::sweep_candidates(&agent_dir)
+                .into_iter().filter_map(|path| path.into_os_string().into_string().ok()));
+        }
         if paths.is_empty() {
-            reply
+            if declared { cleaned } else { reply }
         } else {
-            let agent_dir = state.ctx.home_dir.join("agents").join(effective_agent_id);
+            let origin = if declared { ArtifactOrigin::Declared } else { ArtifactOrigin::Swept };
             let mut delivered: Vec<String> = Vec::new();
             let mut failed: Vec<String> = Vec::new();
             // `office_docs::DeliveryCheck` is a sync
@@ -579,6 +595,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                     &agent_dir,
                     &state.ctx.home_dir,
                     Some(&delivery_valid),
+                    origin,
                 )
                 .await
                 {
@@ -590,22 +607,14 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                         if let Some(path) = staged.owned_archive_path() {
                             owned_archives.push(path.to_path_buf());
                         }
-                        delivered.push(staged.filename)
+                        delivered.push(crate::channel_sender::delivery_filename(&staged.filename))
                     }
-                    Ok(staged) => failed.push(format!(
-                        "{}：封存副本寫入失敗，檔案仍在工作目錄",
-                        staged.filename
+                    _ if declared => failed.push(crate::channel_sender::delivery_notice(
+                        Some(&state.ctx.home_dir),
+                        p,
+                        crate::channel_sender::DeliveryNotice::Failed { archived: false },
                     )),
-                    Err(e) => {
-                        // The gate/validator message is
-                        // already zh-TW actionable; the
-                        // raw path never echoes here.
-                        let name = std::path::Path::new(p)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("檔案");
-                        failed.push(format!("{name}：{e}"));
-                    }
+                    _ => {}
                 }
             }
             if !guarded.still_valid().await {
@@ -620,9 +629,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                         delivered.join("、")
                     ));
                 }
-                for f in &failed {
-                    notes.push(format!("⚠️ 交付被攔下——{f}"));
-                }
+                notes.extend(failed);
                 if notes.is_empty() {
                     cleaned
                 } else if cleaned.is_empty() {
