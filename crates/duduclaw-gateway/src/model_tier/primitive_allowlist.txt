@@ -308,7 +308,7 @@ duduclaw-gateway/agent_files/writer.rs::commit_locked_inner#1|model-transport|Fi
 duduclaw-gateway/approval/chat_admin/deliver/transport.rs::remind#1|model-transport|Model/HTTP transport candidate; retained for sink review|6e53bf4bef79c8fc|transport:post=2,transport:status=1
 duduclaw-gateway/approval/chat_admin/deliver/transport.rs::send_checked#1|model-transport|Model/HTTP transport candidate; retained for sink review|cd4650f7fdc3ff93|transport:post=1,transport:status=1
 duduclaw-gateway/approval/chat_admin/deliver/transport.rs::telegram#1|model-transport|Model/HTTP transport candidate; retained for sink review|ef6b1019a25e3926|transport:post=1,transport:status=1
-duduclaw-gateway/approval/chat_admin/step_up.rs::begin_with_prompt#1|model-transport|Model/HTTP transport candidate; retained for sink review|5bb076fcb41bb96d|transport:send=1
+duduclaw-gateway/approval/chat_admin/step_up.rs::begin_with_prompt#1|model-transport|Model/HTTP transport candidate; retained for sink review|20ecc37576a8c219|transport:send=1
 duduclaw-gateway/approval/delivery.rs::send_notice_document#1|model-transport|Model/HTTP transport candidate; retained for sink review|e458adae1f9a64d8|transport:post=5,transport:send=5,transport:status=3
 duduclaw-gateway/approval/delivery.rs::send_text#1|model-transport|Model/HTTP transport candidate; retained for sink review|d14d5474ada462c5|transport:post=5,transport:status=1
 duduclaw-gateway/approval/operator_cli_gate.rs::file#1|model-transport|Model/HTTP transport candidate; retained for sink review|1c50eaea0e674fb3|transport:request=1

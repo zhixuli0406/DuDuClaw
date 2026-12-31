@@ -37,6 +37,9 @@
 
 use std::path::Path;
 
+use chrono::{DateTime, Datelike, Utc};
+use duduclaw_core::company_timezone::{self, CompanyZone};
+
 use crate::approval::{
     ApprovalBroker, ApprovalId, ApprovalRecord, ApprovalStatus, SimulationNarrative,
 };
@@ -78,20 +81,46 @@ pub(crate) fn zh_action_kind(kind: &str) -> &str {
     }
 }
 
-/// Render the deadline as a company-zone `HH:MM` clock with a zone label
-/// plus the remaining minutes —
-/// an ISO timestamp is not something a person reads on a phone.
+/// Use the company calendar for the year boundary, and UTC for elapsed time.
+pub(crate) fn format_deadline_date(company: &CompanyZone, now: DateTime<Utc>, deadline: DateTime<Utc>) -> String {
+    let (now_year, deadline_year) = match company {
+        CompanyZone::Set(zone) => (now.with_timezone(zone).year(), deadline.with_timezone(zone).year()),
+        CompanyZone::Unset | CompanyZone::Invalid => (now.year(), deadline.year()),
+    };
+    let fmt = if now_year == deadline_year { "%m/%d %H:%M" } else { "%Y/%m/%d %H:%M" };
+    company_timezone::format_local(company, deadline, fmt)
+}
+
+fn remaining_phrase(seconds: i64) -> String {
+    match seconds {
+        ..60 => "\u{4e0d}\u{5230} 1 \u{5206}\u{9418}".into(),
+        60..3600 => format!("\u{7d04} {} \u{5206}\u{9418}", (seconds + 59) / 60),
+        3600..86400 => {
+            let (hours, minutes) = (seconds / 3600, seconds % 3600 / 60);
+            if minutes == 0 { format!("\u{7d04} {hours} \u{5c0f}\u{6642}") }
+            else { format!("\u{7d04} {hours} \u{5c0f}\u{6642} {minutes} \u{5206}\u{9418}") }
+        }
+        _ => {
+            // Keep a newly filed 72-hour request at about three days even
+            // after the first few seconds of delivery work.
+            let rounded_hours = seconds / 3600 + (seconds % 3600 + 1800) / 3600;
+            let (days, hours) = (rounded_hours / 24, rounded_hours % 24);
+            if hours == 0 { format!("\u{7d04} {days} \u{5929}") }
+            else { format!("\u{7d04} {days} \u{5929} {hours} \u{5c0f}\u{6642}") }
+        }
+    }
+}
+
+pub(crate) fn format_deadline_phrase(company: &CompanyZone, now: DateTime<Utc>, deadline: DateTime<Utc>) -> String {
+    let date = format_deadline_date(company, now, deadline);
+    let remaining = remaining_phrase((deadline - now).num_seconds().max(0));
+    format!("{date} \u{524d}\u{ff08}{remaining}\u{ff09}")
+}
+
 fn deadline_phrase(home: &Path, rec: &ApprovalRecord) -> String {
-    let mins = (rec.ttl_seconds as f64 / 60.0).ceil() as i64;
-    match rec.deadline_rfc3339() {
-        Some(iso) => match chrono::DateTime::parse_from_rfc3339(&iso) {
-            Ok(dt) => format!(
-                "{} 前（約 {mins} 分鐘）",
-                duduclaw_core::company_timezone::format_local(&duduclaw_core::company_timezone::read(home), dt.with_timezone(&chrono::Utc), "%H:%M")
-            ),
-            Err(_) => format!("約 {mins} 分鐘內"),
-        },
-        None => format!("約 {mins} 分鐘內"),
+    match rec.expires_at() {
+        Some(deadline) => format_deadline_phrase(&company_timezone::read(home), Utc::now(), deadline),
+        None => format!("{}\u{5167}", remaining_phrase(rec.ttl_seconds)),
     }
 }
 
@@ -291,7 +320,12 @@ pub(crate) fn dashboard_only_notice_body(home: &Path, rec: &ApprovalRecord, remi
         return (spec.notice)(rec, reminder, &deadline_phrase(home, rec));
     }
     if rec.action_kind == crate::knowledge::add_source_approval::ACTION_KIND {
-        return crate::knowledge::add_source_approval::notice_body(rec, reminder, &deadline_phrase(home, rec));
+        let deadline = deadline_phrase(home, rec);
+        return if crate::deep_link::uses_external_approval_url(home) {
+            crate::knowledge::add_source_approval::notice_body_with_target(rec, reminder, &deadline, true)
+        } else {
+            crate::knowledge::add_source_approval::notice_body(rec, reminder, &deadline)
+        };
     }
     if rec.action_kind == crate::agent_files::approval::ACTION_KIND {
         return agent_file_notice_body(home, rec, reminder);
@@ -380,31 +414,47 @@ pub(crate) fn activation_notice_body(home: &Path, rec: &ApprovalRecord, reminder
     )
 }
 
-/// Keep every outbound reviewer's identity and role until the delivery check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TargetScope {
+    Unscoped,
+    OutboundAdmin,
+    OutboundDeptManager,
+    KnowledgeDecider,
+}
+
+/// Retain the expected identity and decision scope until the delivery check.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct NoticeTarget {
     destination: (String, String),
     expected_user_id: Option<String>,
-    department_manager: bool,
+    scope: TargetScope,
 }
 
 impl NoticeTarget {
     fn unscoped(destination: (String, String)) -> Self {
-        Self { destination, expected_user_id: None, department_manager: false }
+        Self { destination, expected_user_id: None, scope: TargetScope::Unscoped }
     }
 
     fn allows_send(&self, home: &Path, rec: &ApprovalRecord) -> bool {
-        let Some(user_id) = self.expected_user_id.as_deref() else {
-            return !crate::approval::is_outbound_data_card(rec);
-        };
+        let knowledge = rec.action_kind == crate::knowledge::add_source_approval::ACTION_KIND;
+        if self.scope == TargetScope::Unscoped {
+            return !knowledge && !crate::approval::is_outbound_data_card(rec);
+        }
+        if knowledge != (self.scope == TargetScope::KnowledgeDecider) {
+            return false;
+        }
+        let Some(user_id) = self.expected_user_id.as_deref() else { return false; };
         let Ok(Some(db)) = crate::decision_notify::open_user_db_read_only(home) else { return false; };
         let Ok(Some(user)) = db.get_user(user_id) else { return false; };
         if user.status != duduclaw_auth::UserStatus::Active || user.must_change_password { return false; }
-        let allowed = if self.department_manager {
-            user.role == duduclaw_auth::UserRole::Manager
-                && crate::dept_grants::DeptGrantView::notification_allows(home, user_id, &rec.agent_id)
-        } else {
-            user.role == duduclaw_auth::UserRole::Admin
+        let allowed = match self.scope {
+            TargetScope::Unscoped => false,
+            TargetScope::OutboundAdmin => user.role == duduclaw_auth::UserRole::Admin,
+            TargetScope::OutboundDeptManager => user.role == duduclaw_auth::UserRole::Manager
+                && crate::dept_grants::DeptGrantView::notification_allows(home, user_id, &rec.agent_id),
+            TargetScope::KnowledgeDecider => crate::knowledge::add_source_chat::private_destination(
+                &self.destination.0, &self.destination.1)
+                && crate::knowledge::add_source_chat::may_receive_notice(home, rec, &user),
         };
         if !allowed { return false; }
         db.verified_dm_destinations_for_user(user_id).is_ok_and(|destinations|
@@ -426,7 +476,11 @@ fn outbound_targets(home: &Path, rec: &ApprovalRecord) -> Vec<NoticeTarget> {
             targets.extend(destinations.into_iter().map(|dest| NoticeTarget {
                 destination: (dest.channel, dest.channel_user_id),
                 expected_user_id: Some(user.id.clone()),
-                department_manager: user.role == duduclaw_auth::UserRole::Manager,
+                scope: if user.role == duduclaw_auth::UserRole::Manager {
+                    TargetScope::OutboundDeptManager
+                } else {
+                    TargetScope::OutboundAdmin
+                },
             }));
         }
     }
@@ -440,18 +494,19 @@ fn dashboard_only_targets(
 ) -> Vec<NoticeTarget> {
     let origin = origin_target();
     let kb = rec.action_kind == crate::knowledge::add_source_approval::ACTION_KIND;
+    let outbound = crate::approval::is_outbound_data_card(rec);
+    if kb && outbound { return vec![]; }
     let owners = if kb { crate::knowledge::add_source_chat::owner_targets(home_dir, rec) } else { vec![] };
-    let base = if crate::approval::is_outbound_data_card(rec) {
+    let base = if outbound {
         // Recompute even for reminders; a previous destination is not authority.
         outbound_targets(home_dir, rec)
     } else if kb {
-        let mut targets: Vec<_> = crate::knowledge::add_source_chat::decider_targets(home_dir, rec)
-            .into_iter().map(|(_, ch, id)| (ch, id)).collect();
-        if let Some(target) = crate::goal_notify::agent_notify_target(home_dir, &rec.agent_id) { targets.push(target); }
-        targets.extend(approver_links(home_dir));
-        let mut seen = std::collections::HashSet::new();
-        targets.retain(|t| seen.insert(t.clone()));
-        targets.into_iter().map(NoticeTarget::unscoped).collect()
+        crate::knowledge::add_source_chat::authorized_notice_targets(home_dir, rec)
+            .into_iter().map(|(user_id, channel, chat_id)| NoticeTarget {
+                destination: (channel, chat_id),
+                expected_user_id: Some(user_id),
+                scope: TargetScope::KnowledgeDecider,
+            }).collect()
     } else { match (
         reminder,
         rec.notify_channel.as_deref(),
@@ -543,11 +598,7 @@ async fn push_dashboard_only_targets(
         let who = crate::on_behalf_of::label::display_label(home_dir, p);
         text.push_str(&format!("\n由 {} 交辦", crate::goal_state::xml_escape(&who)));
     }
-    if let Some(url) = crate::deep_link::public_deep_link(
-        home_dir,
-        crate::deep_link::DeepLinkKind::Approval,
-        rec.id.as_str(),
-    ) {
+    if let Some(url) = crate::deep_link::approval_deep_link(home_dir, rec.id.as_str()) {
         text.push_str(&format!("\n\n👉 {url}"));
     }
     let http = reqwest::Client::new();
@@ -558,36 +609,27 @@ async fn push_dashboard_only_targets(
     for target in targets {
         if delivered_destinations.contains(&target.destination) { continue; }
         let (channel, chat_id) = target.destination.clone();
-        // Re-read owner and destinations at delivery time. Never reuse a
-        // queued content preview after an ACL or identity change.
-        let uid = if kb {
-            crate::decision_notify::open_user_db_read_only(home_dir).ok().flatten().and_then(|db| {
-                db.list_users().ok()?.into_iter().find_map(|u| {
-                    db.verified_dm_destinations_for_user(&u.id).ok()?.iter()
-                        .any(|d| d.channel == channel && d.channel_user_id == chat_id).then_some(u.id)
-                })
-            })
-        } else { None };
-        if uid.as_ref().is_some_and(|u| notified_users.contains(u)) { continue; }
+        let uid = target.expected_user_id.as_ref().filter(|_| kb);
+        if uid.is_some_and(|u| notified_users.contains(u)) { continue; }
         let Some(token) = crate::goal_notify::channel_token_for_target(home_dir, &rec.agent_id, &channel, &chat_id).await else { continue; };
         if duduclaw_mcp_boundary::io_authority::verify_before_io().is_err() { return delivered; }
-        let is_owner = kb && crate::knowledge::add_source_chat::owner_targets(home_dir, rec)
-            .contains(&(channel.clone(), chat_id.clone()));
         // Recheck the expected user, role/grant and exact verified DM after
         // token resolution, immediately before each first send or reminder.
         if !target.allows_send(home_dir, rec) {
             tracing::debug!("approval notice skipped: recipient authority or verified DM unavailable");
             continue;
         }
-        let sent = if is_owner {
-            crate::knowledge::add_source_chat::push_owner_card(home_dir, &http, rec, &channel, &token, &chat_id).await
+        let owner = uid.filter(|user_id| crate::knowledge::add_source_chat::is_owner_notice_target(
+            home_dir, rec, user_id, &channel, &chat_id));
+        let sent = if let Some(user_id) = owner {
+            crate::knowledge::add_source_chat::push_owner_card(home_dir, &http, rec, user_id, &channel, &token, &chat_id).await
         } else {
             crate::channel_sender::send_plain_text(home_dir, &http, &channel, &token, &chat_id, &text).await
         };
         if sent {
             delivered_destinations.insert((channel.clone(), chat_id.clone()));
             if !kb && !crate::approval::is_outbound_data_card(rec) { return Some((channel, chat_id)); }
-            if let Some(uid) = uid { notified_users.insert(uid); }
+            if let Some(uid) = uid { notified_users.insert(uid.clone()); }
             if delivered.is_none() { delivered = Some((channel, chat_id)); }
         }
     }
@@ -652,6 +694,13 @@ async fn push(home_dir: &Path, rec: &ApprovalRecord, reminder: bool) -> Option<(
         return None;
     }
     if let Some(result) = crate::approval::chat_admin::deliver::try_push(home_dir, rec, reminder).await {
+        if rec.action_kind == crate::knowledge::add_source_approval::ACTION_KIND {
+            let targets = dashboard_only_targets(home_dir, rec, reminder).into_iter()
+                .filter(|t| t.expected_user_id.as_ref().is_some_and(|uid| !result.notified_users.contains(uid)))
+                .collect();
+            let notice = push_dashboard_only_targets(home_dir, rec, reminder, targets).await;
+            return result.first.or(notice);
+        }
         if crate::approval::is_outbound_data_card(rec) {
             // Admin chat receipts do not suppress department reviewers' dashboard notices.
             let notice = push_dashboard_only(home_dir, rec, reminder).await;
@@ -698,14 +747,8 @@ async fn push(home_dir: &Path, rec: &ApprovalRecord, reminder: bool) -> Option<(
         .as_deref()
         .map(|p| crate::on_behalf_of::label::display_label(home_dir, p));
     let body = approval_body_with(home_dir, rec, reminder, assigner.as_deref());
-    // A clickable deep link to the unified inbox — `None` when no valid
-    // public dashboard address is configured (never a localhost link), in
-    // which case the rendered text stays exactly as it reads without it.
-    let link = crate::deep_link::public_deep_link(
-        home_dir,
-        crate::deep_link::DeepLinkKind::Approval,
-        rec.id.as_str(),
-    );
+    // Use the configured workbench or the dashboard inbox for per-item review.
+    let link = crate::deep_link::approval_deep_link(home_dir, rec.id.as_str());
     let card = DecisionCard {
         source: DecisionSource::Approval,
         decision_id: rec.id.as_str(),
@@ -1038,11 +1081,37 @@ mod tests {
         let mut record = rec("mcp_install");
         record.created_at = "2026-11-27T01:25:00Z".into();
         record.ttl_seconds = 300;
-        assert!(super::deadline_phrase(home.path(), &record).contains("01:30 UTC"));
+        assert!(super::deadline_phrase(home.path(), &record).contains("11/27 01:30 UTC"));
         std::fs::write(home.path().join("config.toml"), "[general]\ncompany_timezone = 'Asia/Taipei'").unwrap();
-        assert!(super::deadline_phrase(home.path(), &record).contains("09:30 CST"));
+        assert!(super::deadline_phrase(home.path(), &record).contains("11/27 09:30 CST"));
         record.created_at = "bad timestamp".into();
         assert_eq!(super::deadline_phrase(home.path(), &record), "約 5 分鐘內");
+    }
+
+    #[test]
+    fn deadline_phrase_uses_elapsed_time_and_local_year() {
+        let company = CompanyZone::Set("Asia/Taipei".parse().unwrap());
+        let at = |iso: &str| DateTime::parse_from_rfc3339(iso).unwrap().with_timezone(&Utc);
+        let deadline = at("2027-01-02T16:00:00Z");
+        let now = at("2026-12-30T16:00:00Z");
+        assert_eq!(format_deadline_phrase(&company, now, deadline), "2027/01/03 00:00 CST \u{524d}\u{ff08}\u{7d04} 3 \u{5929}\u{ff09}");
+        assert_eq!(format_deadline_phrase(&company, now + chrono::Duration::seconds(1), deadline),
+            format_deadline_phrase(&company, now, deadline));
+        let now = at("2026-12-30T15:00:00Z");
+        assert_eq!(format_deadline_phrase(&company, now, deadline), "2027/01/03 00:00 CST \u{524d}\u{ff08}\u{7d04} 3 \u{5929} 1 \u{5c0f}\u{6642}\u{ff09}");
+        let utc_now = at("2026-12-31T16:00:00Z");
+        assert!(format_deadline_date(&company, utc_now, deadline).starts_with("01/03"));
+        assert!(format_deadline_date(&CompanyZone::Invalid, utc_now, deadline).starts_with("2027/01/02"));
+        for (seconds, expected) in [
+            (-1, "\u{4e0d}\u{5230} 1 \u{5206}\u{9418}"),
+            (59, "\u{4e0d}\u{5230} 1 \u{5206}\u{9418}"),
+            (61, "\u{7d04} 2 \u{5206}\u{9418}"),
+            (3600, "\u{7d04} 1 \u{5c0f}\u{6642}"),
+            (3660, "\u{7d04} 1 \u{5c0f}\u{6642} 1 \u{5206}\u{9418}"),
+        ] {
+            let now = deadline - chrono::Duration::seconds(seconds);
+            assert!(format_deadline_phrase(&company, now, deadline).contains(expected));
+        }
     }
 
     use super::*;
@@ -1731,6 +1800,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn knowledge_notice_rechecks_queued_acl_and_verified_destination() {
+        use duduclaw_knowledge::{
+            acl::{self, PrincipalKind, Role}, limits::KnowledgeConfig, schema, store,
+        };
+
+        let f = crate::dept_grants::tests::fixture().await;
+        let mut conn = schema::open_home(&f.home).unwrap();
+        let owner = f.admin.user_id.clone();
+        let editor = &f.emp.user_id;
+        let collection = store::create_collection(&mut conn, &store::NewCollection {
+            name: "Operations".into(),
+            ..Default::default()
+        }, &owner, &KnowledgeConfig::default()).unwrap();
+        acl::set_acl(&mut conn, &collection.id, &[
+            (PrincipalKind::User, owner.clone(), Role::Owner),
+            (PrincipalKind::User, editor.clone(), Role::Editor),
+        ], 0, &owner).unwrap();
+        f.db.bind_channel_identity(editor, "telegram", "33333", true).unwrap();
+        let mut record = rec(crate::knowledge::add_source_approval::ACTION_KIND);
+        record.payload = json!({"collection_id": collection.id});
+
+        for reminder in [false, true] {
+            let targets = dashboard_only_targets(&f.home, &record, reminder);
+            let target = targets.iter().find(|target| target.expected_user_id.as_ref() == Some(editor)).unwrap();
+            assert_eq!(target.scope, TargetScope::KnowledgeDecider);
+            assert!(target.allows_send(&f.home, &record));
+            conn.execute("UPDATE collection_acl SET role='viewer' WHERE principal_id=?1", [editor]).unwrap();
+            assert!(!target.allows_send(&f.home, &record));
+            conn.execute("UPDATE collection_acl SET role='editor' WHERE principal_id=?1", [editor]).unwrap();
+            f.db.unbind_channel_identity("telegram", "33333").unwrap();
+            f.db.bind_channel_identity(&owner, "telegram", "33333", true).unwrap();
+            assert!(!target.allows_send(&f.home, &record));
+            f.db.unbind_channel_identity("telegram", "33333").unwrap();
+            f.db.bind_channel_identity(editor, "telegram", "33333", true).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn outbound_notice_rechecks_queued_manager_before_first_send_and_reminder() {
         let (f, provider, record) = outbound_notice_fixture().await;
         for reminder in [false, true] {
@@ -1739,9 +1846,9 @@ mod tests {
             let targets = dashboard_only_targets(&f.home, &record, reminder);
             assert_eq!(targets.len(), 2);
             assert_eq!(targets[0].expected_user_id.as_deref(), Some(f.admin.user_id.as_str()));
-            assert!(!targets[0].department_manager);
+            assert_eq!(targets[0].scope, TargetScope::OutboundAdmin);
             assert_eq!(targets[1].expected_user_id.as_deref(), Some(f.mgr_a.user_id.as_str()));
-            assert!(targets[1].department_manager);
+            assert_eq!(targets[1].scope, TargetScope::OutboundDeptManager);
             let before = provider.requests().len();
             // Legitimate control proves the transport/token path is reachable.
             assert!(push_dashboard_only_targets(&f.home, &record, reminder, targets.clone()).await.is_some());
@@ -1897,7 +2004,7 @@ mod chat_admin_delivery_tests {
         assert_eq!(chat_delivery_or_notice(DeliveryResult::default(), fallback).await,
             Some(("telegram".into(), "old-control-target".into())));
         let first = Some(("telegram".into(), "proven-private-dm".into()));
-        let result = DeliveryResult { delivered:1, first:first.clone() };
+        let result = DeliveryResult { delivered: 1, first: first.clone(), ..Default::default() };
         assert_eq!(chat_delivery_or_notice(result, fallback).await, first);
         assert_eq!(notices.load(Ordering::SeqCst), 1);
     }
