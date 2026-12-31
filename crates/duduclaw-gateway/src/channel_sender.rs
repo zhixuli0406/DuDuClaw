@@ -377,6 +377,11 @@ pub trait ChannelSender: Send + Sync {
         archived: bool,
     ) -> Result<(), ChannelSendError> {
         if matches!(self.channel_type(), "line" | "teams" | "wecom" | "dingtalk") {
+            crate::channel_capabilities::log_unsupported(
+                self.channel_type(),
+                crate::channel_capabilities::Capability::FileUpload,
+                "send_document_with_archive: no native upload, degrading to text notice",
+            );
             let notice = if archived {
                 DeliveryNotice::Unsupported { kb: data.len() / 1024, archived }
             } else {

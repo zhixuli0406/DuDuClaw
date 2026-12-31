@@ -552,9 +552,17 @@ pub(crate) fn line_progress_callback(
 #[derive(Default)]
 pub(crate) struct LineNoticeCollector {
     notices: std::sync::Mutex<Vec<String>>,
+    home_dir: Option<std::path::PathBuf>,
 }
 
 impl LineNoticeCollector {
+    pub(crate) fn for_home(home: &std::path::Path) -> Self {
+        Self {
+            home_dir: Some(home.to_path_buf()),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn take(&self) -> Vec<String> {
         self.notices
             .lock()
@@ -579,6 +587,10 @@ impl LineNoticeCollector {
 
 #[async_trait::async_trait]
 impl crate::channel_sender::ChannelSender for LineNoticeCollector {
+    fn home_dir(&self) -> Option<&std::path::Path> {
+        self.home_dir.as_deref()
+    }
+
     async fn send_text(&self, text: &str) -> Result<(), crate::channel_sender::ChannelSendError> {
         self.notices
             .lock()
