@@ -102,6 +102,14 @@ fn lex(command: &str) -> Result<Vec<Segment>, ()> {
                     backtick_quote = Some(std::mem::take(&mut quote));
                 }
             }
+            (QuoteState::Unquoted, '&') if chars.peek() == Some(&'>') => {
+                finish_word(&mut segment, &mut word, &mut redirect);
+                chars.next();
+                if chars.peek() == Some(&'>') {
+                    chars.next();
+                }
+                redirect = true;
+            }
             (QuoteState::Unquoted, c) if matches!(c, ';' | '&' | '|' | '(' | ')' | '\n') => {
                 finish_word(&mut segment, &mut word, &mut redirect);
                 segments.push(std::mem::take(&mut segment));
@@ -116,10 +124,17 @@ fn lex(command: &str) -> Result<Vec<Segment>, ()> {
                     word = None;
                 }
                 finish_word(&mut segment, &mut word, &mut redirect);
-                // A repeated redirect operator or descriptor duplication still
-                // takes one target in this segment.
-                if chars.peek().is_some_and(|next| *next == c || *next == '&') {
-                    chars.next();
+                match (c, chars.peek()) {
+                    ('<', Some('<')) => {
+                        chars.next();
+                        if matches!(chars.peek(), Some('-' | '<')) {
+                            chars.next();
+                        }
+                    }
+                    ('<', Some('&')) | ('>', Some('>' | '&' | '|')) => {
+                        chars.next();
+                    }
+                    _ => {}
                 }
                 redirect = true;
             }
@@ -486,6 +501,32 @@ mod tests {
             matches!(decision, GuardDecision::BlockedCredentialRead { .. }),
             "{command:?}: {decision:?}"
         );
+    }
+
+    #[test]
+    fn redirect_targets_preserve_the_command_arguments() {
+        for (operator, target) in [
+            ("2>|", "/dev/null"),
+            ("&>", "/dev/null"),
+            ("&>>", "/dev/null"),
+            ("<<-", "EOF"),
+            ("<<<", "data"),
+        ] {
+            for separator in ["", " "] {
+                let command = format!("echo {operator}{separator}{target} ok");
+                let segments = lex(&command).unwrap();
+                assert_eq!(segments.len(), 1, "{command}");
+                let segment = &segments[0];
+                let args: Vec<_> = segment
+                    .argv
+                    .iter()
+                    .map(|word| word.whole.text.as_str())
+                    .collect();
+                assert_eq!(args, ["echo", "ok"], "{command}");
+                assert_eq!(segment.redirects.len(), 1, "{command}");
+                assert_eq!(segment.redirects[0].whole.text, target, "{command}");
+            }
+        }
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub(super) const READ_ONLY_COMMANDS: &[&str] = &[
 const PREFIX_COMMANDS: &[&str] = &[
     "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "time", "nice", "ionice",
     "stdbuf", "timeout", "caffeinate", "!", "{", "then", "do", "else", "elif", "if", "while",
-    "until",
+    "until", "coproc", "noglob", "nocorrect",
 ];
 
 /// One prefix command's option syntax: options taking a value, options that

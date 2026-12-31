@@ -119,21 +119,27 @@ fn posix_shell_payload<'a>(shell: &str, args: &'a [String]) -> Option<&'a String
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--" | "-" | "++" => return if command_mode { args.next() } else { None },
+            "+" if matches!(shell, "zsh" | "ksh") => {
+                return if command_mode { args.next() } else { None };
+            }
             "+" => continue,
             _ => {}
         }
-        let Some(flags) = arg.strip_prefix(['-', '+']) else {
+        let Some(mut flags) = arg.strip_prefix(['-', '+']) else {
             return command_mode.then_some(arg);
         };
-        if flags.starts_with('-') {
-            if matches!(arg.as_str(), "--rcfile" | "--init-file") {
-                args.next();
+        if let Some(short) = flags.strip_prefix('-') {
+            if arg.starts_with("--") || shell != "ksh" {
+                if matches!(arg.as_str(), "--rcfile" | "--init-file") {
+                    args.next();
+                }
+                continue;
             }
-            continue;
+            flags = short;
         }
-        // Only switches before the first -o/-O option argument affect parsing.
+        // Only switches before the first option that takes a value affect parsing.
         let (switches, option_arg) = flags
-            .split_once(['o', 'O'])
+            .split_once(|c| matches!(c, 'o' | 'O') || (shell == "ksh" && c == 'T'))
             .map_or((flags, None), |(switches, value)| (switches, Some(value)));
         command_mode |= switches.contains('c');
         if shell == "zsh" && switches.contains('b') {
@@ -484,6 +490,62 @@ mod bash_operator_tests {
             bash_invokes_operator_command("zsh -onoclobber 'duduclaw channel-ingress list'", INGRESS),
             None
         );
+    }
+
+    #[test]
+    fn redirects_keep_the_target_out_of_command_words() {
+        for (operator, target) in [
+            ("2>|", "/dev/null"),
+            ("&>", "/dev/null"),
+            ("&>>", "/dev/null"),
+            ("<<-", "EOF"),
+            ("<<<", "data"),
+        ] {
+            for separator in ["", " "] {
+                let command = format!("echo {operator}{separator}{target} ok");
+                let words = super::super::bash_parse::command_words(&command);
+                assert_eq!(words.len(), 1, "{command}");
+                assert_eq!(words[0], ["echo", "ok"], "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn zsh_and_ksh_command_options_select_the_payload() {
+        for (shell, flags) in [
+            ("zsh", "-c +"),
+            ("ksh", "-c +"),
+            ("ksh", "+-c"),
+            ("ksh", "+-ec"),
+            ("ksh", "+-co errexit"),
+            ("ksh", "-T 0 -c"),
+            ("ksh", "-c -T 0"),
+            ("ksh", "-cT 0"),
+            ("ksh", "-T0 -c"),
+            ("bash", "-c +"),
+        ] {
+            let mut args: Vec<String> = flags.split_whitespace().map(str::to_owned).collect();
+            args.extend(["echo ok".to_owned(), "unused".to_owned()]);
+            assert_eq!(
+                super::posix_shell_payload(shell, &args).map(String::as_str),
+                Some("echo ok"),
+                "{shell} {flags}"
+            );
+        }
+        let args = ["+".to_owned(), "-c".to_owned(), "echo ok".to_owned()];
+        for shell in ["zsh", "ksh"] {
+            assert_eq!(super::posix_shell_payload(shell, &args), None, "{shell}");
+        }
+    }
+
+    #[test]
+    fn shell_keyword_prefixes_preserve_the_command() {
+        for prefix in ["coproc", "noglob", "nocorrect"] {
+            let words = [prefix.to_owned(), "echo".to_owned(), "ok".to_owned()];
+            let command = super::super::bash_cmd::command_and_args(&words).unwrap();
+            assert_eq!(command.cmd, "echo", "{prefix}");
+            assert_eq!(command.args, ["ok"], "{prefix}");
+        }
     }
 
     #[test]
