@@ -1066,6 +1066,7 @@ async fn stage_owned_webchat_deliverable(
     agent_dir: &std::path::Path,
     home: &std::path::Path,
     check: Option<&crate::office_docs::DeliveryCheck<'_>>,
+    origin: crate::artifacts::ArtifactOrigin,
 ) -> Result<crate::office_docs::StagedDeliverable, String> {
     crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL
         .scope(
@@ -1074,7 +1075,7 @@ async fn stage_owned_webchat_deliverable(
                 raw,
                 agent_dir,
                 home,
-                crate::artifacts::ArtifactOrigin::Declared,
+                origin,
                 Some("webchat"),
                 check,
             ),
@@ -2447,7 +2448,7 @@ mod tests {
         std::fs::write(&source, "synthetic own reply").unwrap();
         let permit = || true;
         let staged = stage_owned_webchat_deliverable(
-            "alice", source.to_str().unwrap(), &agent, home.path(), Some(&permit),
+            "alice", source.to_str().unwrap(), &agent, home.path(), Some(&permit), crate::artifacts::ArtifactOrigin::Declared,
         ).await.unwrap();
         assert!(staged.archived);
         let records = || {
@@ -2463,12 +2464,12 @@ mod tests {
         assert_eq!(rows[0]["origin"], "declared");
 
         stage_owned_webchat_deliverable(
-            "widget-visitor:visitor", source.to_str().unwrap(), &agent, home.path(), Some(&permit),
+            "widget-visitor:visitor", source.to_str().unwrap(), &agent, home.path(), Some(&permit), crate::artifacts::ArtifactOrigin::Declared,
         ).await.unwrap();
         assert!(records().last().unwrap().get("owner_user_id").is_none());
         let deny = || false;
         assert!(stage_owned_webchat_deliverable(
-            "alice", source.to_str().unwrap(), &agent, home.path(), Some(&deny),
+            "alice", source.to_str().unwrap(), &agent, home.path(), Some(&deny), crate::artifacts::ArtifactOrigin::Declared,
         ).await.is_err());
         assert_eq!(records().len(), 2);
     }

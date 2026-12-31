@@ -55,7 +55,7 @@ pub async fn resolve_attachment_base(
 
 /// WP1.3: post-process a finished reply for `📎DELIVER:` markers — send any
 /// referenced files through `sender` and return the user-visible text (marker
-/// lines stripped). No marker → the reply is returned untouched with zero I/O.
+/// lines stripped). Markerless replies can send files only with a guarded opt-in.
 /// When the sandbox root can't be resolved, markers are stripped without
 /// sending (fail-closed — never leak the raw marker, never send unvalidated).
 pub async fn deliver_documents_for_reply(
@@ -65,6 +65,61 @@ pub async fn deliver_documents_for_reply(
     sender: &dyn crate::channel_sender::ChannelSender,
 ) -> String {
     deliver_documents_for_reply_guarded(ctx, explicit_agent, reply, sender, None).await
+}
+
+pub(crate) async fn resolve_answering_delivery_dir(
+    ctx: &ReplyContext,
+    delivery_agent: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    match delivery_agent.filter(|id| duduclaw_core::is_valid_agent_id(id)) {
+        Some(id) => ctx
+            .registry
+            .read()
+            .await
+            .get(id)
+            .filter(|agent| agent.config.agent.status.is_operational())
+            .map(|agent| agent.dir.clone()),
+        None => None,
+    }
+}
+
+/// Process explicit files for a text-only adapter using its existing reply
+/// transport. The adapter retains its account, room, and reply-webhook scope.
+pub(crate) async fn text_only_document_reply(
+    ctx: &ReplyContext,
+    guarded: &GuardedReply,
+    channel: &'static str,
+) -> String {
+    use crate::channel_sender::{ChannelSendError, ChannelSender};
+    struct ReplyNotes<'a> {
+        home: &'a Path,
+        channel: &'static str,
+        notes: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl ChannelSender for ReplyNotes<'_> {
+        fn home_dir(&self) -> Option<&Path> { Some(self.home) }
+        fn channel_type(&self) -> &'static str { self.channel }
+        async fn send_text(&self, text: &str) -> std::result::Result<(), ChannelSendError> {
+            self.notes.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+        async fn send_photo(&self, _: &[u8], _: &str) -> std::result::Result<(), ChannelSendError> {
+            Err(ChannelSendError("Document reply does not send photos".into()))
+        }
+        async fn request_confirmation(&self, _: &str, _: Option<&[u8]>, _: u64) -> std::result::Result<bool, ChannelSendError> {
+            Ok(false)
+        }
+    }
+
+    let sender = ReplyNotes { home: &ctx.home_dir, channel, notes: Default::default() };
+    let cleaned = deliver_documents_for_reply_guarded(ctx, None, guarded.text.clone(), &sender, Some(guarded)).await;
+    if guard_lost(Some(guarded)).await {
+        return CCR_DELIVERY_REFUSED_TEXT.to_string();
+    }
+    let mut parts = vec![cleaned];
+    parts.extend(sender.notes.into_inner().unwrap());
+    parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
 /// Retain and recheck the source lease across file staging and every channel
@@ -87,27 +142,24 @@ pub async fn deliver_documents_for_reply_guarded(
     }
     let check = guarded.map(|_| &still_valid as &crate::office_docs::DeliveryCheck<'_>);
     // The adapter's default can differ from the employee that answered.
-    // A guarded turn with no answerer cannot authorize an employee directory.
-    // Mentioning a document supplies no evidence that a recent file in this
-    // employee's directory belongs to this conversation.
-    if !reply.contains(crate::office_docs::DELIVER_MARKER) {
+    // Markerless sweeps are an explicit opt-in for a guarded turn only.
+    let declared = reply.contains(crate::office_docs::DELIVER_MARKER);
+    if !declared
+        && !(guarded.is_some()
+            && crate::office_docs::reply_mentions_document(&reply)
+            && crate::office_docs::undeclared_sweep_enabled_for_channel(&ctx.home_dir, sender.channel_type()))
+    {
         return if guard_lost(guarded).await { CCR_DELIVERY_REFUSED_TEXT.to_string() } else { reply };
     }
     let delivery_agent = match guarded {
         Some(turn) => turn.answered_by.as_ref().map(|who| who.id.as_str()),
         None => explicit_agent,
     };
-    let agent_dir = match delivery_agent.filter(|id| duduclaw_core::is_valid_agent_id(id)) {
-        Some(id) => ctx
-            .registry
-            .read()
-            .await
-            .get(id)
-            .filter(|agent| agent.config.agent.status.is_operational())
-            .map(|agent| agent.dir.clone()),
-        None => None,
-    };
+    let agent_dir = resolve_answering_delivery_dir(ctx, delivery_agent).await;
     let Some(agent_dir) = agent_dir else {
+        if !declared {
+            return if guard_lost(guarded).await { CCR_DELIVERY_REFUSED_TEXT.to_string() } else { reply };
+        }
         if guard_lost(guarded).await {
             return CCR_DELIVERY_REFUSED_TEXT.to_string();
         }
@@ -117,6 +169,15 @@ pub async fn deliver_documents_for_reply_guarded(
 
     if guard_lost(guarded).await {
         return CCR_DELIVERY_REFUSED_TEXT.to_string();
+    }
+    if !declared {
+        crate::channel_routes::transport(guarded, crate::office_docs::sweep_undeclared_deliverables_checked(
+            &agent_dir,
+            &ctx.home_dir,
+            sender,
+            check,
+        )).await;
+        return if guard_lost(guarded).await { CCR_DELIVERY_REFUSED_TEXT.to_string() } else { reply };
     }
     let delivered = crate::channel_routes::transport(guarded, crate::office_docs::process_deliverables_checked(
         &reply,
@@ -506,3 +567,52 @@ pub(super) async fn api_key_with_env(env: Option<String>, home_dir: &Path) -> Op
 // RFC-21 §1 step 4 — sender block construction
 // ─────────────────────────────────────────────────────────────────────
 
+
+#[cfg(test)]
+#[tokio::test]
+async fn rm263_telegram_sweep_requires_opt_in_answerer_and_live_guard() {
+    use std::io::Write;
+    let (home, ctx, _runtime, _calls) =
+        super::entry_gate_test_helpers::owned_channel(duduclaw_core::types::RuntimeType::Codex).await;
+    let agent = home.path().join("agents/main");
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("xl/workbook.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(b"<workbook/>").unwrap();
+    std::fs::write(agent.join("report.xlsx"), zip.finish().unwrap().into_inner()).unwrap();
+
+    let provider = crate::test_channel_provider::TestChannelProvider::start().await;
+    let sender = crate::channel_sender::TelegramSender {
+        home_dir: home.path().into(),
+        bot_token: provider.token.clone(),
+        chat_id: "42".into(),
+        thread: None,
+        http: reqwest::Client::new(),
+    };
+    let reply = "Synthetic \u{5831}\u{8868} is ready.";
+    let answerer = crate::trigger_route::AnsweredBy {
+        id: "main".into(),
+        display_name: "Fixture".into(),
+        via_trigger: false,
+        session_id: "telegram:42".into(),
+    };
+    let turn = GuardedReply::new(reply.into(), None, Vec::new(), None)
+        .await.with_answered_by(Some(answerer.clone()));
+    assert_eq!(deliver_documents_for_reply_guarded(&ctx, None, reply.into(), &sender, Some(&turn)).await, reply);
+    assert!(provider.requests().is_empty());
+    assert!(!agent.join("attachments").exists());
+
+    std::fs::write(home.path().join("config.toml"), "[office.undeclared_file_sweep]\ntelegram = true\n").unwrap();
+    let unanswered = GuardedReply::new(reply.into(), None, Vec::new(), None).await;
+    assert_eq!(deliver_documents_for_reply_guarded(&ctx, Some("main"), reply.into(), &sender, Some(&unanswered)).await, reply);
+    assert_eq!(deliver_documents_for_reply(&ctx, Some("main"), reply.into(), &sender).await, reply);
+    let revoked = GuardedReply::new(reply.into(), None, Vec::new(), None)
+        .await.with_answered_by(Some(answerer));
+    revoked.refuse_delivery();
+    assert_eq!(deliver_documents_for_reply_guarded(&ctx, None, reply.into(), &sender, Some(&revoked)).await, CCR_DELIVERY_REFUSED_TEXT);
+    assert!(provider.requests().is_empty());
+    assert!(!agent.join("attachments").exists());
+
+    assert_eq!(deliver_documents_for_reply_guarded(&ctx, None, reply.into(), &sender, Some(&turn)).await, reply);
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(std::fs::read_dir(agent.join("attachments")).unwrap().count(), 1);
+}

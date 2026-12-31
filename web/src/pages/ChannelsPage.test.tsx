@@ -284,7 +284,7 @@ describe('ChannelsPage — Telegram table display setting', () => {
 
     await openDetailDialog(user);
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('This setting could not be read safely');
+    expect(await screen.findByText(/This setting could not be read safely/)).toHaveAttribute('role', 'alert');
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     expect(screen.getByRole('combobox')).toBeDisabled();
     expect(screen.getAllByRole('button', { name: 'Save' })[0]).toBeDisabled();
@@ -481,5 +481,66 @@ describe('ChannelsPage — Google Chat files', () => {
     } finally {
       window.history.replaceState({}, '', originalSearch || '/');
     }
+  });
+});
+
+describe('ChannelsPage undeclared file delivery', () => {
+  const label = 'Automatically send undeclared files';
+
+  async function open(platform: string, role = 'admin') {
+    useAuthStore.setState({ user: { id: role, role, email: 'a@example.test', display_name: role, status: 'active' } } as never);
+    let enabled = platform === 'slack';
+    let hash = 'initial-hash';
+    mockWsClient.call.mockImplementation((method: string, params?: Record<string, unknown>) => {
+      if (method === 'channels.status') return Promise.resolve({ channels: [{ name: platform, connected: true }] });
+      if (method === 'channels.config_get') return Promise.resolve({
+        success: true, channel: platform, scopes: [],
+        settings: { allowed_channels: [], allowed_guilds: [], mention_only: false, auto_thread: false, agent_override: '', response_mode: 'auto', thread_archive_minutes: null },
+      });
+      if (method === 'config.raw.get') return Promise.resolve({ content: '', hash, undeclared_file_sweep: { [platform]: enabled } });
+      if (method === 'config.raw.set') {
+        enabled = Boolean((params?.undeclared_file_sweep as { enabled: boolean }).enabled);
+        hash = 'new-hash';
+        return Promise.resolve({ success: true, hash });
+      }
+      return Promise.resolve(null);
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<ChannelsPage />);
+    if (platform === 'webchat') {
+      await user.click(await screen.findByText('WebChat file delivery'));
+      return user;
+    }
+    await screen.findByText(platform);
+    await user.click(screen.getByRole('button', { name: /more/i }));
+    await user.click(await screen.findByText('Behavior & Access'));
+    return user;
+  }
+
+  it.each(['telegram', 'discord', 'slack', 'whatsapp', 'feishu', 'webchat'])('allows admins to configure %s', async platform => {
+    const user = await open(platform);
+    const panel = within(await screen.findByRole('region', { name: label }));
+    const toggle = panel.getByRole('switch', { name: label });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(toggle).toHaveAttribute('aria-checked', String(platform === 'slack'));
+    expect(panel.getByText(/Conversations share/)).toBeInTheDocument();
+    await user.click(toggle);
+    await user.click(panel.getByRole('button', { name: 'Save' }));
+    await panel.findByText('Saved');
+    expect(mockWsClient.call).toHaveBeenCalledWith('config.raw.set', {
+      file: 'config', base_hash: 'initial-hash', undeclared_file_sweep: { channel: platform, enabled: platform !== 'slack' },
+    });
+  });
+
+  it.each(['googlechat', 'line', 'teams', 'wecom', 'dingtalk'])('hides the switch for %s', async platform => {
+    await open(platform);
+    if (platform === 'googlechat') expect(await screen.findByText(/Drive links apply only/)).toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: label })).not.toBeInTheDocument();
+  });
+
+  it('hides the switch for non-admins', async () => {
+    await open('telegram', 'employee');
+    expect(screen.queryByRole('switch', { name: label })).not.toBeInTheDocument();
+    expect(mockWsClient.call).not.toHaveBeenCalledWith('config.raw.get', expect.anything());
   });
 });

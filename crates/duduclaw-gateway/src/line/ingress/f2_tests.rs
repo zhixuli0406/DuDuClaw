@@ -397,6 +397,36 @@ async fn document_notice_joins_the_answer_instead_of_pushing() {
 }
 
 #[tokio::test]
+async fn document_notice_uses_the_line_reply_homes_language() {
+    use crate::channel_sender::ChannelSender;
+
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config.toml");
+    for (language, expected) in [
+        ("en", "download it from the web Files page"),
+        (
+            "ja-JP",
+            "Web \u{306e}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{753b}\u{9762}\u{304b}\u{3089}",
+        ),
+    ] {
+        std::fs::write(&config, format!("[general]\ndefault_language = {language:?}\n"))
+            .unwrap();
+        let collector = LineNoticeCollector::for_home(home.path());
+        collector
+            .send_document_with_archive(b"a,b\n1,2\n", "report.csv", "text/csv", true)
+            .await
+            .unwrap();
+        let answer = collector.append_to("Report ready.".into());
+        assert!(answer.starts_with("Report ready.\n\n"));
+        assert!(answer.contains("report.csv") && answer.contains(expected), "{answer}");
+        assert!(
+            !answer.contains("\u{8acb}\u{5411}\u{7ba1}\u{7406}\u{54e1}\u{7d22}\u{53d6}"),
+            "{answer}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn preset_resolved_configuration_is_part_of_the_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let state = fixture_in(dir.path(), "p0-test-unused", "").await;

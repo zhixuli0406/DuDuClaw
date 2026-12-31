@@ -52,7 +52,7 @@ fn file_home(share: bool) -> tempfile::TempDir {
 
 async fn fake_file_send(home: &std::path::Path, io: &FakeFileIo, data: &[u8], mime: &str) {
     googlechat_files::deliver(home, Some("agent"), "spaces/DM", io, data,
-        "/private/報告.pdf", mime, "").await.unwrap();
+        "/private/\u{5831}\u{544a}.pdf", mime, "", true).await.unwrap();
 }
 
 #[tokio::test]
@@ -216,7 +216,7 @@ async fn gchat_unknown_delivery_agent_never_uploads() {
     let home = file_home(false);
     for agent in [None, Some("")] {
         let io = FakeFileIo::default();
-        googlechat_files::deliver(home.path(), agent, "spaces/A", &io, b"%PDF-1.7\n", "r.pdf", "application/pdf", "").await.unwrap();
+        googlechat_files::deliver(home.path(), agent, "spaces/A", &io, b"%PDF-1.7\n", "r.pdf", "application/pdf", "", true).await.unwrap();
         assert!(io.uploads.lock().unwrap().is_empty());
         assert!(io.messages.lock().unwrap()[0].contains("無法確認"));
     }
@@ -260,11 +260,11 @@ async fn gchat_content_mismatch_notice_for_every_allowed_extension() {
     for (ext, mime, valid) in gchat_allowed_files() {
         let name = format!("report.{ext}");
         let io = FakeFileIo::default();
-        googlechat_files::deliver(home.path(), Some("agent"), "spaces/A", &io, &valid, &name, mime, "").await.unwrap();
+        googlechat_files::deliver(home.path(), Some("agent"), "spaces/A", &io, &valid, &name, mime, "", true).await.unwrap();
         assert_eq!(io.uploads.lock().unwrap().len(), 1, "{ext}");
         for bad in [&b"MZ\0binary"[..], &b"\xff\xfe"[..]] {
             let io = FakeFileIo::default();
-            googlechat_files::deliver(home.path(), Some("agent"), "spaces/A", &io, bad, &name, mime, "").await.unwrap();
+            googlechat_files::deliver(home.path(), Some("agent"), "spaces/A", &io, bad, &name, mime, "", true).await.unwrap();
             assert!(io.uploads.lock().unwrap().is_empty(), "{ext}");
             assert!(io.messages.lock().unwrap()[0].contains("格式不符"), "{ext}");
         }
@@ -316,4 +316,91 @@ fn gchat_image_magic_and_text_binary_detection() {
             assert!(!mime.matches_content(&format!("r.{ext}"), data));
         }
     }
+}
+
+struct OfficeFileSender<'a> {
+    home: &'a std::path::Path,
+    io: &'a FakeFileIo,
+}
+
+#[async_trait]
+impl ChannelSender for OfficeFileSender<'_> {
+    fn channel_type(&self) -> &'static str { "googlechat" }
+    async fn send_text(&self, text: &str) -> Result<(), ChannelSendError> {
+        self.io.post(text).await
+    }
+    async fn send_photo(&self, _: &[u8], _: &str) -> Result<(), ChannelSendError> {
+        unreachable!("office documents use the document delivery path")
+    }
+    async fn request_confirmation(&self, _: &str, _: Option<&[u8]>, _: u64) -> Result<bool, ChannelSendError> {
+        Ok(false)
+    }
+    async fn send_document_with_archive(
+        &self, data: &[u8], name: &str, mime: &str, archived: bool,
+    ) -> Result<(), ChannelSendError> {
+        googlechat_files::deliver(self.home, Some("agent"), "spaces/DM", self.io, data, name, mime, "", archived).await
+    }
+}
+
+#[tokio::test]
+async fn rm263_googlechat_sweep_never_posts_archives_or_uploads() {
+    for (mode, malicious) in [("notice", false), ("drive_link", false), ("drive_link", true)] {
+        let home = file_home(true);
+        let agent = home.path().join("agents/agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(agent.join("report.docx"), gchat_zip(&["[Content_Types].xml", "word/document.xml"])).unwrap();
+        let sweep = if malicious { "[office.undeclared_file_sweep]\ngooglechat = true\nline = true\n" } else { "" };
+        std::fs::write(home.path().join("config.toml"), format!(
+            "[channels]\ngooglechat_file_delivery = {mode:?}\ngooglechat_file_folder_id = \"folder_1234567890\"\ngooglechat_file_share_with_requester = true\n{sweep}",
+        )).unwrap();
+
+        let io = FakeFileIo { recipient: Some("fixture@example.test".into()), ..Default::default() };
+        let sender = OfficeFileSender { home: home.path(), io: &io };
+        assert!(!crate::office_docs::undeclared_sweep_enabled_for_channel(home.path(), "googlechat"));
+        assert!(!crate::office_docs::undeclared_sweep_enabled_for_channel(home.path(), "line"));
+        let reply = "\u{6587}\u{4ef6} report.docx";
+        assert!(crate::office_docs::reply_mentions_document(reply));
+        assert_eq!(crate::office_docs::process_deliverables(reply, &agent, home.path(), &sender).await, reply);
+        assert_eq!(crate::office_docs::sweep_undeclared_deliverables_checked(
+            &agent, home.path(), &sender, Some(&|| panic!("capability must be checked first")),
+        ).await, 0);
+        assert!(io.uploads.lock().unwrap().is_empty());
+        assert!(io.messages.lock().unwrap().is_empty());
+        assert!(!home.path().join("tool_calls.jsonl").exists());
+        assert!(!agent.join("attachments").exists());
+    }
+}
+
+#[tokio::test]
+async fn rm263_googlechat_declared_notice_and_drive_upload() {
+    let home = file_home(true);
+    let agent = home.path().join("agents/agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    let file = agent.join("report.docx");
+    std::fs::write(&file, gchat_zip(&["[Content_Types].xml", "word/document.xml"])).unwrap();
+    let io = FakeFileIo { recipient: Some("fixture@example.test".into()), ..Default::default() };
+    let sender = OfficeFileSender { home: home.path(), io: &io };
+    let declaration = format!("Done.\n{}{}", crate::office_docs::DELIVER_MARKER, file.display());
+    assert_eq!(crate::office_docs::process_deliverables(&declaration, &agent, home.path(), &sender).await, "Done.");
+    assert_eq!(io.uploads.lock().unwrap().len(), 1);
+    assert!(io.messages.lock().unwrap()[0].contains("https://drive.google.com/"));
+    assert_eq!(audit_rows(home.path())[0]["tool_name"], "googlechat_file_delivery_intent");
+
+    let copy = [
+        ("en", "Google Drive link delivery is not enabled", "web Files page"),
+        ("zh-TW", "\u{672a}\u{555f}\u{7528}\u{96f2}\u{7aef}\u{786c}\u{789f}\u{9023}\u{7d50}\u{4ea4}\u{4ed8}", "\u{7db2}\u{9801}\u{7248}\u{6a94}\u{6848}\u{9801}"),
+        ("ja-JP", "\u{30c9}\u{30e9}\u{30a4}\u{30d6}\u{30ea}\u{30f3}\u{30af}\u{914d}\u{4fe1}", "Web \u{306e}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{753b}\u{9762}"),
+    ];
+    for (lang, reason, next) in copy {
+        for settings in ["[channels]\ngooglechat_file_delivery = 'notice'\n", "[channels]\ngooglechat_file_delivery = 'drive_link'\n"] {
+            std::fs::write(home.path().join("config.toml"), format!("[general]\ndefault_language = {lang:?}\n{settings}")).unwrap();
+            assert_eq!(crate::office_docs::process_deliverables(&declaration, &agent, home.path(), &sender).await, "Done.");
+            let messages = io.messages.lock().unwrap();
+            let notice = messages.last().unwrap();
+            assert!(notice.contains(reason) && notice.contains(next) && notice.contains("report.docx"), "{notice}");
+            assert!(!notice.contains("\u{8acb}\u{5411}\u{7ba1}\u{7406}\u{54e1}\u{7d22}\u{53d6}"), "{notice}");
+        }
+    }
+    assert_eq!(io.uploads.lock().unwrap().len(), 1);
+    assert!(agent.join("attachments").is_dir());
 }

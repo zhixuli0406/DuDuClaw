@@ -51,11 +51,18 @@ The reply text is the one hand-off point every runtime shares — Claude CLI, Co
 The protocol originally lived only in the office skills' SKILL.md files, and a live incident (2026-07-28) showed the gap: an agent produced a real `.docx`, wrote it to `~/Desktop`, and never emitted the marker. The user got prose claiming the file existed; the gateway had nothing to send or archive. Two fixes landed:
 
 - **Always-on system rule** (`deliver_rules` in `channel_reply.rs`): a static, prompt-cache-friendly block in every channel system prompt — files must be saved inside the working directory, each one gets its own `📎DELIVER:` line, and "describing the file in text" does not count as delivery. A sibling always-on block (`pacing_rules`) fixes a related field report: after a heavy task turn, a bare greeting must get a short reply, not a re-run of the previous task.
-- **The sweep**, below, for the half the prompt rule can't guarantee.
+- **Optional automatic delivery**, described below, can recover recent Office files on supported channels.
 
-## The Sweep Safety Net
+## Automatic Delivery of Undeclared Files
 
-`sweep_undeclared_deliverables` is the deterministic net for "wrote the file in the workdir but forgot the marker". After a marker-less reply that *talks about* a produced document (keyword gate: extensions, "Word"/"Excel"/"PowerPoint", zh-TW terms like 檔案/簡報/報表), the gateway scans the agent directory and delivers what it finds, exactly as if it had been declared:
+Automatic delivery of undeclared files is off by default. An administrator can turn it on per channel under **Channels → Behavior & Access → Automatically send undeclared files**. For WebChat, use **WebChat file delivery** on the Channels page. The supported channels are Telegram, Discord, Slack, WhatsApp, Feishu, and signed-in WebChat. The setting applies immediately. To enable Telegram in `config.toml`, use:
+
+```toml
+[office.undeclared_file_sweep]
+telegram = true
+```
+
+When a reply without a `📎DELIVER:` declaration mentions a document, an enabled channel can scan the answering employee’s work directory. The gateway requires a valid reply lease and a known, operational answerer. Concurrent conversations share the employee’s work directory, so a file created for one conversation may be sent to another. Google Chat Drive links only apply to declared files. The gateway never sweeps files for Google Chat, LINE, Teams, WeCom, or DingTalk.
 
 | Constraint | Value |
 |---|---|
@@ -85,7 +92,7 @@ Every file that lands in `attachments/` used to be an anonymous entry in a flat 
 | Origin | Meaning |
 |---|---|
 | `declared` | The agent hand-delivered it via `📎DELIVER:`. |
-| `swept` | `sweep_undeclared_deliverables` recovered it — the file exists but the marker was forgotten. |
+| `swept` | An enabled channel recovered the file from the answering employee’s work directory after a reply without a declaration. |
 | `uploaded` | A human sent it in through a channel (inbound attachment). |
 | `produced` | Derived read-side from the task's own change ledger — never persisted to the artifacts file itself. |
 | `unknown` | The evidence doesn't reach far enough to say. Honest, not a guess. |

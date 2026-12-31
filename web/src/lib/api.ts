@@ -11416,8 +11416,17 @@ export const api = {
       client.call('tick.sources.remove', { id }) as Promise<TickSourcesWriteResult>,
   },
   configRaw: {
-    get: (file: ConfigRawFile) =>
-      client.call('config.raw.get', { file }) as Promise<ConfigRawGetResult>,
+    get: (file: ConfigRawFile, includeUndeclaredFileSweep = false) =>
+      client.call('config.raw.get', {
+        file,
+        ...(includeUndeclaredFileSweep ? { include_undeclared_file_sweep: true } : {}),
+      }) as Promise<ConfigRawGetResult>,
+    setUndeclaredFileSweep: (channel: string, enabled: boolean, baseHash: string) =>
+      client.call('config.raw.set', {
+        file: 'config',
+        base_hash: baseHash,
+        undeclared_file_sweep: { channel, enabled },
+      }) as Promise<ConfigRawSetResult>,
     /** `acceptSubscriptionRisk` sends `accept_subscription_risk: true`, which
      *  the gateway requires when the edit adds an oauth `[[accounts]]` entry. */
     set: (file: ConfigRawFile, content: string, baseHash?: string, acceptSubscriptionRisk = false) =>
