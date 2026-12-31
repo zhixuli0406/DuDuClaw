@@ -10,6 +10,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+mod bash_private_read;
+
 /// File name of the per-agent operating-instructions slot (imported
 /// AGENTS.md / CLAUDE.md / GEMINI.md, rules, subagent bodies). Loaded into
 /// every prompt after SOUL.md / IDENTITY.md; employees cannot write it.
@@ -606,78 +608,7 @@ pub fn check_bash_private_read_in(command: &str, home: &Path, cwd: Option<&Path>
         attempted_path: path.to_path_buf(),
         reason: "無法確認去識別化私有檔案讀取範圍".into(),
     };
-    if command.contains('\0') || !home.is_absolute() || cwd.is_some_and(|p| !p.is_absolute()) {
-        return unresolved(home);
-    }
-    // Preserve case for filesystem resolution; component comparisons fold it.
-    let normalized = command.replace('\\', "/");
-    let real_home = match crate::resolve_real_path(home) {
-        Ok(path) => path,
-        Err(_) => return unresolved(home),
-    };
-    // Keep expansion characters until after the refusal check. Also retain
-    // quoted tokens so an absolute home containing spaces is not split up.
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    for c in normalized.chars() {
-        if quote == Some(c) {
-            quote = None;
-        } else if quote.is_none() && matches!(c, '\'' | '"') {
-            quote = Some(c);
-        } else if quote.is_none() && c.is_whitespace() {
-            if !word.is_empty() { words.push(std::mem::take(&mut word)); }
-        } else {
-            word.push(c);
-        }
-    }
-    if quote.is_some() { return unresolved(home); }
-    if !word.is_empty() { words.push(word); }
-    // Inspect embedded command text as well as the shell words. Removing
-    // quotes catches simple adjacent quoted path fragments.
-    let normalized = normalized.replace(['\'', '"'], "");
-    words.extend(normalized.split_whitespace().map(str::to_string));
-    for word in words.iter().flat_map(|word| word.split(|c: char| {
-        matches!(c, ';' | '&' | '|' | '=' | '<' | '>')
-    }))
-        .filter(|word| !word.is_empty()) {
-        let expansion = word.chars().any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '$' | '`'));
-        let word = word.trim_start_matches(['`', '(']);
-        let word = word.strip_prefix("$(").unwrap_or(word);
-        let alias = ["~/.duduclaw", "$HOME/.duduclaw", "${HOME}/.duduclaw",
-            "${DUDUCLAW_HOME}", "$DUDUCLAW_HOME"].into_iter().find_map(|prefix| {
-                word.strip_prefix(prefix).filter(|tail| tail.is_empty() || tail.starts_with('/'))
-            });
-        let path = if let Some(tail) = alias {
-            home.join(tail.trim_start_matches('/'))
-        } else {
-            let path = Path::new(word);
-            if path.is_absolute() { path.to_path_buf() }
-            else if let Some(cwd) = cwd { cwd.join(path) }
-            else { path.to_path_buf() }
-        };
-        let denied = || GuardDecision::BlockedCredentialRead { attempted_path: path.clone() };
-        let in_home = |p: &Path| strip_prefix_ci(p, home).is_some()
-            || strip_prefix_ci(p, &real_home).is_some();
-        if expansion && (alias.is_some() || in_home(&path) || in_home(&lexical_normalize(&path))) {
-            return denied();
-        }
-        let private = |p: &Path| strip_prefix_ci(p, &home.join("redaction")).is_some()
-            || strip_prefix_ci(p, &real_home.join("redaction")).is_some();
-        if private(&path) || private(&lexical_normalize(&path))
-            || (!path.is_absolute() && path.components().any(|p| p.as_os_str().eq_ignore_ascii_case("redaction"))) {
-            return denied();
-        }
-        if path.is_absolute() {
-            match crate::resolve_real_path(&path) {
-                Ok(real) => {
-                    if private(&real) || (expansion && in_home(&real)) { return denied(); }
-                }
-                Err(_) => return unresolved(&path),
-            }
-        }
-    }
-    GuardDecision::NotAgentFile
+    bash_private_read::check(command, home, cwd, unresolved)
 }
 
 /// Conservative PowerShell file lane, independent of Bash quoting/escape rules.
@@ -1433,6 +1364,104 @@ mod credential_read_tests {
     }
 
     #[test]
+    fn bash_private_read_accepts_literal_quoted_arguments() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("agents/tester");
+        std::fs::create_dir_all(&cwd).unwrap();
+        for command in [
+            // Brief Gate cases 1-8.
+            "echo '[1]'",
+            "echo '{}'",
+            r#"python3 tool.py search res.partner --domain '[["active","=",true]]'"#,
+            r#"echo "[1]""#,
+            r#"echo "{}""#,
+            r#"curl -X POST https://api.example.com -d '{"ids":[1,2],"ok":true}'"#,
+            "jq '.items[0].tags[]' report.json",
+            "awk '{print $1, $2}' data.tsv",
+            "grep -E '^[a-z0-9_]{3,8}$' notes.txt",
+            r#"python3 tool.py search project.project --domain '[["active","=",true]]'"#,
+            r#"python3 tool.py write --vals='{"name":"x"}'"#,
+            r#"echo "[\$literal \{x\} \`literal\`]""#,
+            r"echo \[1\] \{\}",
+            r#"bash -c "echo '[1]'""#,
+            "echo eval '[1]'",
+        ] {
+            let decision = check_bash_private_read_in(command, home.path(), Some(&cwd));
+            assert!(decision.is_allowed(), "{command}: {decision:?}");
+        }
+    }
+
+    #[test]
+    fn bash_private_read_denies_expanded_and_protected_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("agents/tester");
+        std::fs::create_dir_all(&cwd).unwrap();
+        for command in [
+            // Brief Gate cases 9-16, except the malformed quote below.
+            "cat ~/.duduclaw/[a-z]*.db",
+            "od ../../{redaction,agents}/audit.jsonl",
+            "cat 'foo'[a]",
+            r#"cat "foo"{a,b}"#,
+            r#"cat "$DUDUCLAW_HOME/redaction/audit.jsonl""#,
+            r#"cat "$FILE""#,
+            r#"cat "$(printf redaction)/audit.jsonl""#,
+            "cat `printf redaction`/audit.jsonl",
+            "sh -c 'cat ~/.duduclaw/{redaction,agents}/audit.jsonl'",
+            "bash -lc 'cat *'",
+            "eval 'cat $FILE'",
+            "cat 'red''action'/vault.db",
+            r"cat r\edaction/audit.jsonl",
+            "cat '{a,b}'{c,d}",
+            "ls [a-z]*",
+            "od ../../redaction/key[s]/*.key",
+            r#"python3 -c 'import glob; glob.glob("../../redact?on/*")'"#,
+            "tool --file='../../redaction/audit.jsonl'",
+            "FOO=~/.duduclaw/redaction/audit.jsonl",
+            r#"cat "../../redaction/vault.db""#,
+            r#"cat '..\..\REDACTION\KEYS\HR-A.KEY'"#,
+            "true; bash -c 'cat *'",
+            "env MODE=test sh -c 'cat *'",
+            "cat <'../../redaction/audit.jsonl'",
+            r#"cat "../../redaction/vault.d[b]""#,
+            r#"cat '../../redaction/audit.jsonl'\
+"#,
+        ] {
+            let decision = check_bash_private_read_in(command, home.path(), Some(&cwd));
+            assert!(matches!(decision, GuardDecision::BlockedCredentialRead { .. }),
+                "{command}: {decision:?}");
+        }
+        let spaced_home = home.path().join("home with spaces");
+        let cwd = spaced_home.join("agents/tester");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let command = format!("od '{}/redact?on/audit.jsonl'", spaced_home.display());
+        let decision = check_bash_private_read_in(&command, &spaced_home, Some(&cwd));
+        assert!(matches!(decision, GuardDecision::BlockedCredentialRead { .. }), "{decision:?}");
+    }
+
+    #[test]
+    fn bash_private_read_fails_closed_on_invalid_syntax_or_excessive_nesting() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("agents/tester");
+        std::fs::create_dir_all(&cwd).unwrap();
+        for command in [
+            "echo 'unclosed",
+            "echo \"unclosed",
+            "echo trailing\\",
+            "echo \0",
+            "echo $'unclosed",
+            r#"eval "eval 'eval true'""#,
+        ] {
+            let decision = check_bash_private_read_in(command, home.path(), Some(&cwd));
+            assert!(matches!(decision, GuardDecision::BlockedUnresolvablePath { .. }),
+                "{command:?}: {decision:?}");
+        }
+        assert!(matches!(
+            check_bash_private_read_in("echo '[1]'", home.path(), Some(Path::new("relative"))),
+            GuardDecision::BlockedUnresolvablePath { .. }
+        ));
+    }
+
+    #[test]
     fn bash_private_read_blocks_the_whole_redaction_tree() {
         let home = tempfile::tempdir().unwrap();
         for rel in ["redaction/keys/hr-a.key", "redaction/org/token.key",
@@ -1550,6 +1579,12 @@ mod credential_read_tests {
         std::os::unix::fs::symlink(home.path().join("redaction/keys"), &alias).unwrap();
         let file_alias = home.path().join("notes.txt");
         std::os::unix::fs::symlink(home.path().join("redaction/vault.db"), &file_alias).unwrap();
+        std::os::unix::fs::symlink(home.path().join("redaction/vault.db"), home.path().join("[1]"))
+            .unwrap();
+        assert!(matches!(
+            check_bash_private_read_in("cat '[1]'", home.path(), Some(home.path())),
+            GuardDecision::BlockedCredentialRead { .. }
+        ));
         for path in [alias.join("hr-a.key"), alias.join("./hr-a.key"),
             alias.join("../vault.db"), file_alias] {
             assert!(!check_credential_read(&path, home.path()).is_allowed(), "{path:?}");
@@ -1566,6 +1601,7 @@ mod credential_read_tests {
         std::os::unix::fs::symlink(home.path().join("missing"), &dangling).unwrap();
         let looping = home.path().join("looping");
         std::os::unix::fs::symlink(&looping, &looping).unwrap();
+        let cwd = home.path();
         for path in [dangling, looping] {
             assert!(matches!(check_credential_read(&path, home.path()),
                 GuardDecision::BlockedUnresolvablePath { .. }));
@@ -1573,6 +1609,10 @@ mod credential_read_tests {
                 GuardDecision::BlockedUnresolvablePath { .. }));
             assert!(matches!(check_bash_private_read("echo hello", &path),
                 GuardDecision::BlockedUnresolvablePath { .. }));
+            assert!(matches!(
+                check_bash_private_read_in("echo '[1]'", cwd, Some(&path)),
+                GuardDecision::BlockedUnresolvablePath { .. }
+            ));
         }
     }
 

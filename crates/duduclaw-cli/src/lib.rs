@@ -16098,6 +16098,34 @@ mod agent_file_guard_input_tests {
     }
 
     #[test]
+    fn agent_file_guard_accepts_quoted_bash_literals_with_employee_cwd() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("agents/tester");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let caller = HookCaller::Agent("tester".into());
+        for command in [
+            "echo '[1]'",
+            "echo '{}'",
+            r#"python3 tool.py search project.project --domain '[["active","=",true]]'"#,
+            r#"python3 tool.py write project.project --vals '{"name":"x"}'"#,
+        ] {
+            let envelope = json!({"tool_name":"Bash", "cwd":cwd, "tool_input":{"command":command}});
+            read_agent_file_guard_envelope(envelope.to_string().as_bytes()).unwrap();
+            let decision = agent_file_guard_decision("Bash", &envelope, home.path(), &caller).unwrap();
+            assert!(decision.is_allowed(), "{command}: {decision:?}");
+        }
+        for command in [
+            format!("cat '{}'", home.path().join("users.db").display()),
+            "cat 'foo'[a]".to_owned(),
+            "cat 'red''action'/vault.db".to_owned(),
+        ] {
+            let envelope = json!({"tool_name":"Bash", "cwd":cwd, "tool_input":{"command":command}});
+            let decision = agent_file_guard_decision("Bash", &envelope, home.path(), &caller).unwrap();
+            assert!(!decision.is_allowed(), "{command}: {decision:?}");
+        }
+    }
+
+    #[test]
     fn agent_file_guard_native_read_tilde_and_hard_link_regressions() {
         let home = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
