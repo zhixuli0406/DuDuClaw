@@ -107,34 +107,39 @@ pub(super) fn shell_payloads(cmd: &str, args: &[String]) -> Vec<String> {
         "eval" if !args.is_empty() => vec![args.join(" ")],
         "fish" => fish_payloads(args),
         "ash" | "bash" | "dash" | "ksh" | "sh" | "zsh" => {
-            posix_shell_payload(args).into_iter().cloned().collect()
+            posix_shell_payload(cmd, args).into_iter().cloned().collect()
         }
         _ => Vec::new(),
     }
 }
 
-fn posix_shell_payload(args: &[String]) -> Option<&String> {
+fn posix_shell_payload<'a>(shell: &str, args: &'a [String]) -> Option<&'a String> {
     let mut args = args.iter();
     let mut command_mode = false;
     while let Some(arg) = args.next() {
-        if matches!(arg.as_str(), "--" | "-") {
+        match arg.as_str() {
+            "--" | "-" | "++" => return if command_mode { args.next() } else { None },
+            "+" => continue,
+            _ => {}
+        }
+        let Some(flags) = arg.strip_prefix(['-', '+']) else {
+            return command_mode.then_some(arg);
+        };
+        if flags.starts_with('-') {
+            if matches!(arg.as_str(), "--rcfile" | "--init-file") {
+                args.next();
+            }
+            continue;
+        }
+        // Only switches before the first -o/-O option argument affect parsing.
+        let (switches, option_arg) = flags
+            .split_once(['o', 'O'])
+            .map_or((flags, None), |(switches, value)| (switches, Some(value)));
+        command_mode |= switches.contains('c');
+        if shell == "zsh" && switches.contains('b') {
             return if command_mode { args.next() } else { None };
         }
-        let plus_option = arg.starts_with('+') && arg.len() > 1;
-        if !plus_option && !arg.starts_with('-') {
-            return command_mode.then_some(arg);
-        }
-        let short_flags = (!arg.starts_with("--")).then(|| &arg[1..]);
-        if !plus_option
-            && short_flags.and_then(|flags| flags.split(['o', 'O']).next())
-                .is_some_and(|flags| flags.contains('c'))
-        {
-            command_mode = true;
-        }
-        // An option name may be attached to -o/-O or +o/+O.
-        if short_flags.is_some_and(|flags| flags.ends_with(['o', 'O']))
-            || matches!(arg.as_str(), "--rcfile" | "--init-file")
-        {
+        if option_arg == Some("") {
             args.next();
         }
     }
@@ -152,7 +157,9 @@ fn fish_payloads(args: &[String]) -> Vec<String> {
             let (flag, attached) = arg.split_once('=')
                 .map_or((arg, None), |(flag, value)| (flag, Some(value)));
             match flag {
-                "--command" | "--init-command" => {
+                flag if (flag.len() >= "--com".len() && "--command".starts_with(flag))
+                    || (flag.len() >= "--in".len() && "--init-command".starts_with(flag)) =>
+                {
                     payloads.extend(attached.or_else(|| args.next()).map(str::to_owned));
                 }
                 "--debug" | "--debug-output" | "--profile" | "--profile-startup" | "--features"
@@ -408,6 +415,92 @@ mod bash_operator_tests {
             "fish -c 'echo safe' -- -C 'duduclaw channel-ingress list'",
         ] {
             assert_eq!(bash_invokes_operator_command(command, INGRESS), None, "{command:?}");
+        }
+    }
+
+    fn assert_shell_payload_checked(launcher: &str, inner_prefix: &str) {
+        use crate::agent_guard::check_bash_private_read_in;
+        use crate::org_field_guard::bash_egress_command;
+
+        let home = tempfile::tempdir().unwrap();
+        let read = format!("{launcher}'{inner_prefix}cat *'");
+        assert!(matches!(
+            check_bash_private_read_in(&read, home.path(), Some(home.path())),
+            GuardDecision::BlockedCredentialRead { .. }
+        ), "{read:?}");
+
+        let operator = format!("{launcher}'{inner_prefix}duduclaw channel-ingress list'");
+        assert_eq!(
+            bash_invokes_operator_command(&operator, INGRESS),
+            Some("duduclaw channel-ingress"),
+            "{operator:?}"
+        );
+
+        let egress = format!("{launcher}'{inner_prefix}git fetch origin'");
+        assert!(bash_egress_command(&egress), "{egress:?}");
+    }
+
+    #[test]
+    fn plus_c_and_plus_clusters_enter_command_mode() {
+        for launcher in ["bash +c ", "sh +c ", "zsh +c ", "ksh +c ", "dash +c ", "bash +ec "] {
+            assert_shell_payload_checked(launcher, "");
+        }
+        assert_eq!(
+            bash_invokes_operator_command("bash +-command 'duduclaw channel-ingress list'", INGRESS),
+            None
+        );
+    }
+
+    #[test]
+    fn bare_plus_and_shell_specific_terminators_keep_payload_in_scope() {
+        for launcher in ["bash -c + ", "bash + -c "] {
+            assert_shell_payload_checked(launcher, "");
+        }
+        for launcher in ["zsh -c -b ", "zsh -cb ", "ksh -c ++ "] {
+            assert_shell_payload_checked(launcher, "-; ");
+        }
+        for command in ["zsh -b -c 'duduclaw channel-ingress list'", "ksh ++ -c 'duduclaw channel-ingress list'"] {
+            assert_eq!(bash_invokes_operator_command(command, INGRESS), None, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn first_o_or_uppercase_o_ends_the_short_option_cluster() {
+        for launcher in [
+            "zsh -obsdecho -c ",
+            "zsh +obsdecho -c ",
+            "zsh -c -obsdecho ",
+            "zsh -cobsdecho ",
+            "zsh +-bsdecho -c ",
+            "zsh -oBSDECHO -c ",
+            "zsh -OoptO -c ",
+            "zsh +-bsdechO -c ",
+            "bash -co pipefail ",
+            "bash +o errexit -c ",
+        ] {
+            assert_shell_payload_checked(launcher, "");
+        }
+        assert_eq!(
+            bash_invokes_operator_command("zsh -onoclobber 'duduclaw channel-ingress list'", INGRESS),
+            None
+        );
+    }
+
+    #[test]
+    fn fish_long_command_prefixes_work_with_both_value_forms() {
+        for (long, shortest) in [("--command", "--com"), ("--init-command", "--in")] {
+            for flag in (shortest.len()..=long.len()).filter_map(|end| long.get(..end)) {
+                for separator in [" ", "="] {
+                    assert_shell_payload_checked(&format!("fish {flag}{separator}"), "");
+                }
+            }
+        }
+        for flag in ["--co", "--i", "--commander", "--interactive"] {
+            assert_eq!(
+                bash_invokes_operator_command(&format!("fish {flag} 'duduclaw channel-ingress list'"), INGRESS),
+                None,
+                "{flag:?}"
+            );
         }
     }
 

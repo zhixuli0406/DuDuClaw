@@ -440,6 +440,7 @@ fn windows_colon_data(text: &str) -> bool {
     // A one-letter scheme can be a drive prefix (for example C://path).
     if let Some((scheme, _)) = text.split_once("://")
         && scheme.len() > 1
+        && !scheme.eq_ignore_ascii_case("file")
         && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
         && scheme
             .chars()
@@ -732,6 +733,17 @@ mod tests {
             assert!(windows_absolute_spelling(drive), "{drive}");
         }
         assert!(!windows_absolute_spelling(r"\$FILE"));
+    }
+
+    #[test]
+    fn windows_file_urls_are_not_classified_as_colon_data() {
+        for uri in [
+            "file:///C:/notes.txt",
+            "FiLe://server/share/notes.txt",
+            "FILE://localhost/C:/notes.txt",
+        ] {
+            assert!(!windows_colon_data(uri), "{uri}");
+        }
     }
 
     #[test]
