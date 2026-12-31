@@ -22,6 +22,8 @@ export interface InboxItem {
   readonly question?: boolean;
   /** Originating AI staff id, when the item belongs to one. */
   readonly agentId?: string;
+  /** Originating department name from real agent/request metadata, when present. */
+  readonly department?: string;
   /** Channel of origin, when applicable (failed runs). Drives group-by channel. */
   readonly channel?: string;
   readonly runId?: string;
@@ -235,6 +237,22 @@ export function distinctStatuses(items: readonly InboxItem[]): string[] {
   const set = new Set<string>();
   for (const i of items) if (i.status) set.add(i.status);
   return [...set].sort();
+}
+
+/** Distinct non-empty department names present on loaded items, sorted. */
+export function distinctDepartments(items: readonly InboxItem[]): string[] {
+  const set = new Set<string>();
+  for (const i of items) {
+    const dept = i.department?.trim();
+    if (dept) set.add(dept);
+  }
+  return [...set].sort((a, b) => a.localeCompare(b));
+}
+
+/** Filter items by department scope (`'all'` returns all items unchanged). */
+export function filterByDepartment(items: readonly InboxItem[], department: string | 'all'): InboxItem[] {
+  if (department === 'all') return [...items];
+  return items.filter((i) => i.department?.trim() === department);
 }
 
 /** Exclude archived ids (archived rows never render). */
