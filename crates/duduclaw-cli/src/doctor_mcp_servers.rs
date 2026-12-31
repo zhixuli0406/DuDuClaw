@@ -175,6 +175,7 @@ pub(crate) fn mcp_servers_check(home: &Path) -> (String, CheckStatus, String) {
         );
     }
     if found_any {
+        lines.push("\u{9019}\u{4e9b}\u{6307}\u{4ee4}\u{6703}\u{5728}\u{54e1}\u{5de5}\u{555f}\u{52d5}\u{6642}\u{4ee5}\u{4f60}\u{7684}\u{7cfb}\u{7d71}\u{4f7f}\u{7528}\u{8005}\u{8eab}\u{5206}\u{57f7}\u{884c}\u{ff0c}\u{8acb}\u{78ba}\u{8a8d}\u{6bcf}\u{4e00}\u{500b}\u{90fd}\u{662f}\u{4f60}\u{81ea}\u{5df1}\u{6216}\u{7d93}\u{6838}\u{51c6}\u{7684}\u{5b89}\u{88dd}\u{52a0}\u{5165}\u{7684}\u{3002}".into());
         lines.push(
             "\u{8acb}\u{5728}\u{516c}\u{53f8}\u{5de5}\u{5177}\u{9801}\u{6aa2}\u{8996}\u{9019}\u{4e9b}\u{9805}\u{76ee}\u{7684}\u{6838}\u{51c6}\u{8207}\u{6307}\u{6d3e}\u{72c0}\u{614b}\u{3002}\u{653f}\u{7b56}\u{672a}\u{653e}\u{884c}\u{7684}\u{9805}\u{76ee}\u{6703}\u{88ab}\u{6514}\u{622a}\u{3002}"
                 .to_string(),
@@ -273,6 +274,8 @@ mod tests {
         assert!(detail.contains("agnes: pw（指令 npx）"), "{detail}");
         assert!(!detail.contains("bob"), "{detail}");
         assert!(detail.contains("系統使用者身分執行"), "{detail}");
+        assert!(detail.contains("\u{8acb}\u{5728}\u{516c}\u{53f8}\u{5de5}\u{5177}\u{9801}\u{6aa2}\u{8996}"), "{detail}");
+        assert!(detail.contains("\u{653f}\u{7b56}\u{672a}\u{653e}\u{884c}\u{7684}\u{9805}\u{76ee}\u{6703}\u{88ab}\u{6514}\u{622a}"), "{detail}");
 
         std::fs::write(a.join(".mcp.json"), r#"{"mcpServers":{"duduclaw":{}}}"#).unwrap();
         let (_, status, _) = mcp_servers_check(home.path());

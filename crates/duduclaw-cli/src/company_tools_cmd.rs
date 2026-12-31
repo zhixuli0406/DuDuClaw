@@ -7,6 +7,15 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
+pub const OPERATOR_COMMANDS: &[duduclaw_core::OperatorCommand] =
+    &[duduclaw_core::OperatorCommand {
+        name: "duduclaw ops company-tools",
+        path: &["ops", "company-tools"],
+    }];
+
+const AI_SESSION_REFUSAL: &str =
+    "Company tools commands must be run from an operator terminal outside AI employee sessions.";
+
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub(crate) enum Mode {
     AdoptExact,
@@ -150,6 +159,15 @@ fn print_scan(result: &Value) {
 }
 
 pub(crate) async fn run(home: &Path, command: CompanyToolsCommands) -> Result<()> {
+    let mut markers = crate::ai_session_guard::command_markers();
+    markers.extend(
+        ["CODEX_THREAD_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID"]
+            .into_iter()
+            .filter(|key| crate::ai_session_guard::command_marker_is_present(key)),
+    );
+    if !markers.is_empty() {
+        return Err(DuDuClawError::Config(AI_SESSION_REFUSAL.into()));
+    }
     if matches!(&command, CompanyToolsCommands::Adopt { yes: false, .. }) {
         return Err(invalid(
             "Review the scan results and pass --yes to confirm adoption.",
@@ -245,4 +263,41 @@ pub(crate) async fn run(home: &Path, command: CompanyToolsCommands) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scan_and_adopt_refuse_ai_sessions_before_authentication() {
+        let home = tempfile::tempdir().unwrap();
+        for key in [
+            duduclaw_core::ENV_AGENT_ID,
+            "CODEX_THREAD_ID",
+            "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID",
+        ] {
+            let _session = crate::ai_session_guard::test_session(&[(key, "")]);
+            for command in [
+                CompanyToolsCommands::Scan { json: true },
+                CompanyToolsCommands::Adopt {
+                    server: "inventory".into(),
+                    agents: Vec::new(),
+                    all_matching: true,
+                    mode: Mode::AdoptExact,
+                    source_agent: None,
+                    overwrite_divergent: false,
+                    enable_if_disabled: false,
+                    yes: true,
+                },
+            ] {
+                assert!(
+                    matches!(run(home.path(), command).await,
+                    Err(DuDuClawError::Config(message)) if message == AI_SESSION_REFUSAL),
+                    "{key}"
+                );
+            }
+        }
+    }
 }

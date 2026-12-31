@@ -30,8 +30,10 @@ fn source(home: &Path, server: &str) -> Result<ToolSource, String> {
 fn server_param(params: &Value) -> Result<&str, String> {
     let server = params.get("server").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
         .ok_or("Specify a tool name (server).")?;
-    if !company_tools::is_valid_server_name(server) || matches!(server, "." | "..") {
-        return Err("Tool names must use 1-64 letters, digits, dots, underscores or hyphens and cannot be duduclaw.".into());
+    if !company_tools::is_valid_server_name(server) || matches!(server, "." | "..")
+        || duduclaw_core::mcp_proxy_rewrite::is_builtin_slot_name(server)
+    {
+        return Err("Tool names must use 1-64 letters, digits, dots, underscores or hyphens and cannot be reserved.".into());
     }
     Ok(server)
 }
@@ -123,8 +125,12 @@ impl MethodHandler {
                     // automatic fallback when the normal upgrade retry fails.
                     let report = match params.get("discard_old_registry") {
                         None | Some(Value::Bool(false)) => crate::company_tools_migrate::rebuild(&home, &ctx, true),
-                        Some(Value::Bool(true)) => crate::company_tools_migrate::discard_and_rebuild(&home, &ctx, true,
-                            params.get("discard_confirmed").and_then(Value::as_bool) == Some(true)),
+                        Some(Value::Bool(true)) => {
+                            if params.get("discard_confirmed").and_then(Value::as_bool) != Some(true) {
+                                return Err("Confirm discarding the old company tools registry separately.".into());
+                            }
+                            crate::company_tools_migrate::discard_and_rebuild(&home, &ctx, true, true)
+                        }
                         _ => return Err("放棄舊清單的選項無效。".into()),
                     }.map_err(registry_error)?;
                     Ok(json!({"success":true,"report":report}))

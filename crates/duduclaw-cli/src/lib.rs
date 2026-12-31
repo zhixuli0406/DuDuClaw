@@ -7078,6 +7078,9 @@ fn agent_file_guard_decision(
                             users_mfa_cmd::bash_decision(command, caller)
                         })
                         .or_else(|| {
+                            duduclaw_core::bash_operator_command_decision(command, caller, company_tools_cmd::OPERATOR_COMMANDS)
+                        })
+                        .or_else(|| {
                             agent_control_cmd::bash_agent_control_decision(command, &caller)
                         })
                         .or_else(|| {
@@ -15874,6 +15877,25 @@ mod removed_name_hook_tests {
         )
         .unwrap();
         assert!(d.is_allowed(), "{d:?}");
+    }
+
+    #[test]
+    fn bash_company_tools_is_blocked_through_the_hook() {
+        let home = home_with_trash();
+        for command in [
+            "duduclaw ops company-tools scan",
+            "duduclaw ops company-tools adopt",
+            "sh -c 'duduclaw ops company-tools scan'",
+            "env duduclaw ops company-tools adopt",
+        ] {
+            for caller in [agent("ceo"), HookCaller::Untrusted("unknown".into())] {
+                let decision = agent_file_guard_decision("Bash", &operator_bash(command), home.path(), &caller).unwrap();
+                assert!(matches!(decision, GuardDecision::BlockedOperatorCommand { command: "duduclaw ops company-tools", .. }),
+                    "{command}: {decision:?}");
+            }
+            let operator = agent_file_guard_decision("Bash", &operator_bash(command), home.path(), &HookCaller::Absent).unwrap();
+            assert!(operator.is_allowed(), "{command}: {operator:?}");
+        }
     }
 
     #[test]

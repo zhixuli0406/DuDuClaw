@@ -320,10 +320,12 @@ fn review(home: &Path, params: &Value, ctx: &UserContext, detailed: bool) -> Res
         let registry = registry(home)?;
         let filter_agent = params
             .get("agent_id")
+            .filter(|value| !value.is_null())
             .map(|_| agent_param(home, params, ctx))
             .transpose()?;
         let filter_server = params
             .get("server")
+            .filter(|value| !value.is_null())
             .map(|_| server_param(params))
             .transpose()?;
         let exe = duduclaw_core::resolve_duduclaw_bin();
@@ -700,6 +702,23 @@ mod tests {
         let doc = json!({"mcpServers":{"inventory":def}});
         std::fs::write(dir.join(".mcp.json"), doc.to_string()).unwrap();
         digest(&def)
+    }
+
+    #[test]
+    fn null_scan_filters_are_omitted_without_ignoring_present_filters() {
+        let home = fixture();
+        let ctx = UserContext::admin_fallback();
+        employee(home.path(), "alice", json!(["-m", "inventory"]));
+        employee(home.path(), "bob", json!(["-m", "inventory"]));
+        let unfiltered = scan(home.path(), &json!({}), &ctx).unwrap();
+        assert_eq!(unfiltered["summary"]["blocked_instances"], 2);
+        assert_eq!(scan(home.path(), &json!({"agent_id":null,"server":null}), &ctx).unwrap(), unfiltered);
+        let by_agent = scan(home.path(), &json!({"agent_id":"alice","server":null}), &ctx).unwrap();
+        assert_eq!(by_agent["summary"]["blocked_instances"], 1);
+        let other_server = scan(home.path(), &json!({"agent_id":null,"server":"other"}), &ctx).unwrap();
+        assert_eq!(other_server["summary"]["blocked_instances"], 0);
+        assert!(scan(home.path(), &json!({"agent_id":false}), &ctx).is_err());
+        assert!(scan(home.path(), &json!({"server":false}), &ctx).is_err());
     }
 
     #[test]
