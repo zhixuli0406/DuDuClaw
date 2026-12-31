@@ -167,7 +167,7 @@ mod tests {
         // The refused messages counted toward the hard limit.
         assert!(matches!(
             check_inbound_waiting_at_most(&reg, "s", "m6", cap).await,
-            Admission::Decision(BreakerDecision::Trip(_))
+            Admission::Decision(BreakerDecision::Trip(_, _))
         ));
     }
 
@@ -185,6 +185,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_channels_keep_breaker_refusals_silent_and_audit_the_deny() {
+        let body = "Repeat the external channel inventory template";
+        for channel in ["line", "telegram"] {
+            let (home, ctx, _runtime, calls) = crate::channel_reply::entry_gate_test_helpers::owned_channel(
+                duduclaw_core::types::RuntimeType::Codex,
+            ).await;
+            let breakers = ctx.circuit_breakers.as_ref().unwrap();
+            let session = format!("{channel}:4100");
+            let route = crate::channel_reply::entry_gate_test_helpers::bind_and_require_fixture_route(
+                &ctx, channel, "breaker-fixture", &session, "owned-user", "worker",
+            ).await;
+            for _ in 0..2 {
+                assert!(matches!(breakers.check_inbound(&session, body).await, BreakerDecision::Allow));
+            }
+            for _ in 0..2 {
+                let reply = crate::channel_routes::scope(
+                    Some(route.clone()),
+                    crate::channel_reply::build_reply_for_agent(
+                        body, &ctx, "worker", &session, "owned-user", None,
+                    ),
+                ).await;
+                assert!(reply.is_empty(), "{channel}: {reply}");
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            let log = std::fs::read_to_string(home.path().join("security_audit.jsonl")).unwrap();
+            let denials: Vec<_> = log.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|event| event["event_type"] == "circuit_breaker_denied").collect();
+            assert_eq!(denials.len(), 1);
+            assert_eq!(denials[0]["details"]["scope"], session);
+            assert!(!log.contains(body));
+        }
+    }
+
+    #[tokio::test]
     async fn a_bot_sender_trips_instead_of_waiting() {
         let reg = CircuitBreakerRegistry::new(config(2, 600));
         let run = async {
@@ -197,6 +231,6 @@ mod tests {
             check_inbound_waiting(&reg, "s", "c").await
         };
         let d = as_sender(SenderKind::Bot, run).await;
-        assert!(matches!(d, Admission::Decision(BreakerDecision::Trip(_))));
+        assert!(matches!(d, Admission::Decision(BreakerDecision::Trip(_, _))));
     }
 }

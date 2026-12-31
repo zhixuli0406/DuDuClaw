@@ -21,7 +21,7 @@ async fn turn(state: &Arc<WebChatState>, user: &str, sid: &str, content: &str, a
     let input = TurnInput {
         state: state.clone(), auth_user: user.into(), credential: None, user_id: user.into(),
         agent_id: "worker".into(), requested_agent: Some("worker".into()), effective_agent: Some("worker".into()),
-        sid: sid.into(), conv_nonce: None, content: content.into(),
+        sid: sid.into(), conv_nonce: None, content: content.into(), context: None,
         attachments: if attach { vec![ChatAttachment { filename: "test.txt".into(), mime: Some("text/plain".into()),
             data_base64: "dGVzdA==".into() }] } else { vec![] },
         assign_event: Some("entry".into()), resume_acl: false, arrival_seq: 1,

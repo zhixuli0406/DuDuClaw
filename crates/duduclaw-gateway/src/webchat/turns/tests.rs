@@ -787,7 +787,7 @@ fn credential_input(state: Arc<WebChatState>) -> TurnInput {
         state, auth_user: user.id, credential: None,
         user_id: "alice".into(), agent_id: "dudu".into(), requested_agent: None,
         effective_agent: None, sid: "session".into(), conv_nonce: None,
-        content: "Hello".into(), attachments: Vec::new(), assign_event: None,
+        content: "Hello".into(), context: None, attachments: Vec::new(), assign_event: None,
         resume_acl: false, arrival_seq: 1,
     }
 }
