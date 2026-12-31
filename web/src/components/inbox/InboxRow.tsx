@@ -106,6 +106,11 @@ export function InboxRow(props: InboxRowProps) {
         </div>
         <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
           <span className="truncate">{labels.typeLabel(item)}</span>
+          {item.department && (
+            <span className="truncate text-muted-foreground/90" data-testid="inbox-row-department">
+              · {item.department}
+            </span>
+          )}
           {item.type === 'approval' && item.risk && (
             <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-surface-border px-1.5">
               <span className={cn('size-1.5 rounded-full', riskDot(item.risk))} aria-hidden="true" />
@@ -130,7 +135,7 @@ export function InboxRow(props: InboxRowProps) {
             </span>
           )}
           {item.channel && (
-            <span className="truncate rounded bg-muted px-1 text-[10px] font-medium">{item.channel}</span>
+            <span className="truncate rounded bg-muted px-1.5 text-xs font-medium">{item.channel}</span>
           )}
           {processed && (
             <span title={labels.processedTooltip} aria-label={labels.processedTooltip} className="inline-flex shrink-0">
