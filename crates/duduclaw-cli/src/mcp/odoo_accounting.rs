@@ -64,7 +64,9 @@ pub(super) fn listing_inputs(tool: &str) -> Vec<Value> {
             .into_iter()
             .flat_map(|model| {
                 ["post", "unpost", "cancel", "confirm"]
-                    .map(|action| json!({"model":model,"action":action}))
+                    .into_iter()
+                    .filter(move |action| ops::state_method(model, action).is_some())
+                    .map(move |action| json!({"model":model,"action":action}))
             })
             .collect(),
         "odoo_account_reconcile" => vec![
@@ -83,6 +85,12 @@ pub(super) fn listing_inputs(tool: &str) -> Vec<Value> {
 
 pub(super) fn validate(tool: &str, args: &Value) -> Result<(), String> {
     match tool {
+        "odoo_account_move_state" if operation(tool, Some(args)).is_none() => {
+            return Err(
+                "Invalid accounting state action. Confirm is only available for account.payment"
+                    .into(),
+            );
+        }
         "odoo_account_move_draft_create" => {
             ops::draft_values(args, true)?;
         }
@@ -107,17 +115,13 @@ pub(super) fn risk(
     tool: &str,
     args: &Value,
 ) -> Option<duduclaw_odoo::module_policy::HighRiskActionKind> {
-    use duduclaw_odoo::module_policy::HighRiskActionKind::{self, *};
     let (_, model, method) = operation(tool, Some(args))?;
-    if tool == "odoo_account_move_state" && args["action"] == "confirm" {
-        return Some(Confirm);
-    }
-    HighRiskActionKind::classify(model?, method?)
+    duduclaw_odoo::module_policy::HighRiskActionKind::classify(model?, method?)
 }
 
 pub(super) fn dependencies(tool: &str, args: &Value) -> Vec<(&'static str, &'static str)> {
     let mut deps = match tool {
-        "odoo_account_move_get" => vec![(LINE, "search_read"), ("ir.attachment", "search_read")],
+        "odoo_account_move_get" => vec![(LINE, "search_read")],
         "odoo_account_move_draft_create" => {
             let mut deps = vec![(LINE, "create")];
             if args.get("reversed_entry_id").is_some() || args.get("idempotency_key").is_some() {
@@ -141,11 +145,7 @@ pub(super) fn dependencies(tool: &str, args: &Value) -> Vec<(&'static str, &'sta
             }
             deps
         }
-        "odoo_account_journal_entry_create" => vec![
-            (LINE, "create"),
-            ("account.journal", "read"),
-            ("res.company", "read"),
-        ],
+        "odoo_account_journal_entry_create" => vec![(LINE, "create"), ("account.journal", "read")],
         "odoo_account_payment_create_draft" => vec![(PAYMENT, "read")],
         "odoo_account_payment_register" => {
             let mut deps = vec![
@@ -228,7 +228,7 @@ pub(super) fn dependencies(tool: &str, args: &Value) -> Vec<(&'static str, &'sta
         .chain(new_lines)
         .any(|line| line.get("tax_ids").is_some())
     {
-        deps.push(("account.tax", "write"));
+        deps.push(("account.tax", "read"));
     }
     deps.sort_unstable();
     deps.dedup();
@@ -257,10 +257,11 @@ pub(super) async fn handle(
     home: &Path,
     digest: Option<&str>,
     recheck: impl Fn() -> Result<(), String> + Send + Sync,
+    attachment_metadata_allowed: bool,
     allow_aggregation: impl Fn(&str) -> bool + Send + Sync,
 ) -> Result<Value, String> {
     match tool {
-        "odoo_account_move_get" => ops::move_get(conn, args, true).await,
+        "odoo_account_move_get" => ops::move_get(conn, args, attachment_metadata_allowed).await,
         "odoo_account_move_draft_create" => ops::draft_create(conn, args).await,
         "odoo_account_move_draft_update" => ops::draft_update(conn, args).await,
         "odoo_account_journal_entry_create" => ops::journal_create(conn, args).await,

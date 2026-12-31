@@ -275,8 +275,11 @@ fn aging_output(
     }
     for row in partials {
         let amount = units(&row["amount"])?;
-        if amount <= 0 {
+        if amount < 0 {
             return Err("Invalid partial reconciliation amount".into());
+        }
+        if amount == 0 {
+            continue;
         }
         if let Some(debit) = related_id(&row["debit_move_id"]).and_then(|id| residuals.get_mut(&id))
         {
@@ -294,7 +297,7 @@ fn aging_output(
         if value == 0 {
             continue;
         }
-        let due = if row["date_maturity"] == false {
+        let due = if row["date_maturity"].is_null() || row["date_maturity"] == false {
             date(&row["date"])?
         } else {
             date(&row["date_maturity"])?
@@ -495,10 +498,11 @@ mod tests {
         let receivable = json!({"id":1,"balance":100,"partner_id":[19,"Buyer"],
             "date":"2026-09-01","date_maturity":"2026-11-15"});
         let payable = json!({"id":2,"balance":-200,"partner_id":[21,"Seller"],
-            "date":"2026-12-01","date_maturity":false});
+            "date":"2026-12-01","date_maturity":null});
         let partials = [
             json!({"debit_move_id":[1,"Bill"],"credit_move_id":[3,"Payment"],"amount":25}),
             json!({"debit_move_id":[4,"Payment"],"credit_move_id":[2,"Invoice"],"amount":50}),
+            json!({"debit_move_id":[4,"Payment"],"credit_move_id":[2,"Invoice"],"amount":0}),
         ];
         let ar = aging_output(&[receivable], &partials, cutoff, false).unwrap();
         assert_eq!(ar["totals"], json!([0.0, 0.0, 75.0, 0.0, 0.0]));

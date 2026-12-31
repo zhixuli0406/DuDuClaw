@@ -633,6 +633,11 @@ fn accounting_bindings() -> impl Iterator<Item = ToolBinding> {
         ("odoo_account_payment_create_draft", "account.payment", "$", &[("id", "payment_id"), ("state", "state"), ("move_id", "move_id")][..]),
         ("odoo_account_payment_register", "account.payment", "$", &[("id", "payment_id"), ("state", "state"), ("move_id", "move_id")][..]),
         ("odoo_account_payment_register", "account.payment", "$.payments[*]", &[("id", "payment_id"), ("state", "state"), ("move_id", "move_id")][..]),
+        ("odoo_account_master_read", "account.account", "$.records[*]", &[][..]),
+        ("odoo_account_master_read", "account.tax", "$.records[*]", &[][..]),
+        ("odoo_account_master_read", "account.analytic.account", "$.records[*]", &[][..]),
+        ("odoo_account_master_read", "res.currency.rate", "$.records[*]", &[][..]),
+        ("odoo_account_master_read", "account.journal", "$.records[*]", &[][..]),
     ];
     fixed.into_iter().map(|(tool, table, path, aliases)| ToolBinding {
         tool: tool.into(),
@@ -640,13 +645,7 @@ fn accounting_bindings() -> impl Iterator<Item = ToolBinding> {
         record_paths: vec![path.into()],
         key_alias: aliases.iter().map(|(key, alias)| ((*key).into(), (*alias).into())).collect(),
         free_form_names: false,
-    }).chain(std::iter::once(ToolBinding {
-        tool: "odoo_account_master_read".into(),
-        table: TableSource::FromResult("/model".into()),
-        record_paths: vec!["$.records[*]".into()],
-        key_alias: vec![],
-        free_form_names: false,
-    }))
+    })
 }
 
 // ── Built-in: DuDuClaw's own SQL connector ─────────────────────────────────

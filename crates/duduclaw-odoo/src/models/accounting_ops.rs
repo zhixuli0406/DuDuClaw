@@ -322,11 +322,12 @@ pub async fn draft_create(conn: &OdooConnector, args: &Value) -> Result<Value> {
     if let Some(key) = operation_key(args)? {
         let marker = format!("[duduclaw:{key}]");
         let reference = values["ref"].as_str().unwrap_or("");
+        let pattern = marker.replace('_', r"\_").replace('%', r"\%");
         let previous = rows(
             conn.search_read(
                 MOVE,
                 vec![
-                    json!(["ref", "ilike", marker]),
+                    json!(["ref", "ilike", pattern]),
                     json!(["partner_id", "=", values["partner_id"]]),
                     json!(["move_type", "=", values["move_type"]]),
                 ],
@@ -420,7 +421,8 @@ pub async fn journal_create(conn: &OdooConnector, args: &Value) -> Result<Value>
             "purchase_lock_date",
         ],
     )
-    .await?;
+    .await
+    .map_err(|_| "Cannot verify company lock dates")?;
     let mut found = false;
     for field in [
         "fiscalyear_lock_date",
@@ -432,7 +434,7 @@ pub async fn journal_create(conn: &OdooConnector, args: &Value) -> Result<Value>
             found = true;
             if lock != &Value::Bool(false) && date(&values["date"])? <= date(lock)? {
                 return Err(format!(
-                    "Accounting date is on or before company {field} {lock}"
+                    "Accounting date is blocked by the company lock ({field})"
                 ));
             }
         }
@@ -521,20 +523,31 @@ pub async fn move_get(conn: &OdooConnector, args: &Value, attachments: bool) -> 
     {
         return Err("Move detail exceeds 500 journal items".into());
     }
+    output["attachments"] = json!([]);
     if attachments {
         let fields = ["id", "name", "mimetype", "file_size"];
-        let mut attachments = rows(
-            conn.search_read(
+        let result = conn
+            .raw_execute_kw(
                 "ir.attachment",
-                vec![
-                    json!(["res_model", "=", MOVE]),
-                    json!(["res_id", "=", move_id]),
-                ],
-                &fields,
-                100,
+                "search_read",
+                vec![json!([["res_model", "=", MOVE], ["res_id", "=", move_id]])],
+                json!({"fields": fields, "limit": 100}),
             )
-            .await?,
-        )?;
+            .await;
+        let mut attachments = match result {
+            Ok(data) => rows(data)?,
+            Err(error)
+                if error == crate::rpc::RECORD_ACCESS_DENIED
+                    || error == crate::rpc::json2::ACL_DENIED
+                    || error.starts_with(
+                        "Odoo HTTP access gate denied this request (HTTP 403 Forbidden).",
+                    )
+                    || error.starts_with(crate::rpc::PERSONAL_ACCESS_ERROR_PREFIX) =>
+            {
+                Vec::new()
+            }
+            Err(error) => return Err(error),
+        };
         for row in &mut attachments {
             if let Some(fields_map) = row.as_object_mut() {
                 fields_map.retain(|name, _| fields.contains(&name.as_str()));
@@ -707,7 +720,6 @@ pub fn state_method(model: &str, action: &str) -> Option<&'static str> {
         (PAYMENT, "unpost") => "action_draft",
         (PAYMENT, "cancel") => "action_cancel",
         (PAYMENT, "confirm") => "action_validate",
-        (MOVE, "confirm") => "action_post",
         _ => return None,
     })
 }
@@ -832,7 +844,7 @@ pub async fn review(conn: &OdooConnector, tool: &str, args: &Value) -> Result<Ac
             let records = read_rows(conn, MOVE, &ids, MOVE_FIELDS).await?;
             let lines = move_lines(conn, &records).await?;
             for row in &records {
-                if matches!(action, "post" | "confirm") {
+                if action == "post" {
                     if row["state"] != "draft" {
                         return Err("Only draft moves can be posted".into());
                     }
@@ -1276,6 +1288,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_post_can_transition_a_draft_move_to_posted() {
+        use crate::module_policy::{HighRiskActionKind, HighRiskActionPolicy, OdooHighRiskActions};
+
+        let actions = OdooHighRiskActions {
+            post: HighRiskActionPolicy::RequireApproval,
+            confirm: HighRiskActionPolicy::AllowAuto,
+            ..Default::default()
+        };
+        let policy = |model, action| {
+            let method = state_method(model, action)?;
+            let kind = HighRiskActionKind::classify(model, method)?;
+            Some(actions.decision(kind, None))
+        };
+        assert_eq!(
+            policy(MOVE, "post"),
+            Some(HighRiskActionPolicy::RequireApproval)
+        );
+        assert_eq!(
+            policy(PAYMENT, "confirm"),
+            Some(HighRiskActionPolicy::AllowAuto)
+        );
+        assert_eq!(state_method(MOVE, "confirm"), None);
+        let conn = mocked_connector(vec![]);
+        let args = json!({"model":MOVE,"action":"confirm","ids":[12]});
+        let tool = "odoo_account_move_state";
+        assert!(review(&conn, tool, &args).await.is_err());
+        assert!(
+            execute_reviewed(&conn, tool, &args, "unused")
+                .await
+                .is_err()
+        );
+        assert!(conn.mocked_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn move_attachment_metadata_is_fixed_scoped_and_optional() {
+        let attachment = json!({"id":22,"name":"ledger.pdf","mimetype":"application/pdf","file_size":5,
+            "datas":"do-not-return"});
+        for (enabled, response, expected) in [
+            (
+                true,
+                Some(Ok(json!([attachment]))),
+                json!([{"id":22,"name":"ledger.pdf","mimetype":"application/pdf","file_size":5}]),
+            ),
+            (
+                true,
+                Some(Err(crate::rpc::RECORD_ACCESS_DENIED.to_owned())),
+                json!([]),
+            ),
+            (
+                true,
+                Some(Err(crate::rpc::json2::ACL_DENIED.to_owned())),
+                json!([]),
+            ),
+            (false, None, json!([])),
+        ] {
+            let mut responses = vec![
+                Ok(fields(&["id"])),
+                Ok(json!([{"id":12}])),
+                Ok(fields(&["id"])),
+                Ok(json!([])),
+            ];
+            responses.extend(response);
+            let conn = mocked_connector(responses);
+            let detail = move_get(&conn, &json!({"move_id":12}), enabled)
+                .await
+                .unwrap();
+            assert_eq!(detail["attachments"], expected);
+            let requests = conn.mocked_requests();
+            if enabled {
+                assert_eq!(requests.len(), 5);
+                assert_eq!(
+                    requests[4],
+                    (
+                        "ir.attachment".to_owned(),
+                        "search_read".to_owned(),
+                        vec![json!([["res_model", "=", MOVE], ["res_id", "=", 12]])],
+                        json!({"fields":["id","name","mimetype","file_size"],"limit":100})
+                    )
+                );
+            } else {
+                assert_eq!(requests.len(), 4);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn move_attachment_transport_errors_still_fail_the_request() {
+        let conn = mocked_connector(vec![
+            Ok(fields(&["id"])),
+            Ok(json!([{"id":12}])),
+            Ok(fields(&["id"])),
+            Ok(json!([])),
+            Err("Odoo JSON-2 HTTP transport error".into()),
+        ]);
+        assert_eq!(
+            move_get(&conn, &json!({"move_id":12}), true)
+                .await
+                .unwrap_err(),
+            "Odoo JSON-2 HTTP transport error",
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_idempotency_search_escapes_the_marker_and_reuses_the_exact_match() {
+        let conn = mocked_connector(vec![
+            Ok(fields(&["id", "ref"])),
+            Ok(json!([{"id":13,"ref":"An exact [duduclaw:key_1]"}])),
+        ]);
+        let args = json!({"move_type":"out_invoice","partner_id":8,"idempotency_key":"key_1",
+            "lines":[{"account_id":4,"quantity":1,"price_unit":100}]});
+        assert_eq!(
+            draft_create(&conn, &args).await.unwrap(),
+            json!({"move_id":13,"duplicate":true})
+        );
+        let requests = conn.mocked_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].2[0][0],
+            json!(["ref", "ilike", r"[duduclaw:key\_1]"])
+        );
+    }
+
+    #[tokio::test]
     async fn invalid_debits_and_unbalanced_entries_make_no_rpc() {
         for (field, invalid) in [
             ("debit", json!(1)),
@@ -1307,12 +1443,9 @@ mod tests {
             Ok(fields(&["id", "hard_lock_date"])),
             Ok(json!([{"id":1,"hard_lock_date":"2026-12-31"}])),
         ]);
-        assert!(
-            journal_create(&conn, &entry())
-                .await
-                .unwrap_err()
-                .contains("hard_lock_date")
-        );
+        let error = journal_create(&conn, &entry()).await.unwrap_err();
+        assert!(error.contains("hard_lock_date"));
+        assert!(!error.contains("2026-12-31"));
         assert!(
             conn.mocked_requests()
                 .iter()

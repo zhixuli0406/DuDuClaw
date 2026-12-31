@@ -243,6 +243,7 @@ async fn handle_odoo_tool_with_connector(
             };
             super::odoo_accounting::handle(tool, params, conn, home_dir,
                 verified_review.as_ref().map(|review| review.digest.as_str()), recheck,
+                tool == "odoo_account_move_get" && policy.accounting_attachment_metadata_allowed(),
                 |method| policy.common(duduclaw_odoo::models::accounting::LINE, method).is_ok(),
             ).await.map(|value| value.to_string())
         }

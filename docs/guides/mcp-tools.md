@@ -923,7 +923,7 @@ coverage. Vectors only ever rank passages inside the collections the call may re
 
 ### Odoo Community accounting
 
-Odoo 18 uses the configured legacy JSON-RPC transport. Odoo 19 can use JSON-2 with a bearer API key and the login that owns it. A JSON-2 call reports its own transport, authorization or method error. Draft edits, payment operations and reconciliation require explicit accounting module grants. Engine mode also checks model and action grants and sensitive-model unblocks. Journal preflight reads the target journal and its company lock dates. Move detail reads journal items and attachment metadata, which have their own read gates.
+Odoo 18 uses the configured legacy JSON-RPC transport. Odoo 19 can use JSON-2 with a bearer API key and the login that owns it. A JSON-2 call reports its own transport, authorization or method error. Draft edits, payment operations and reconciliation require explicit accounting module grants. Engine mode also checks model and action grants and sensitive-model unblocks. Journal preflight reads the target journal and checks the company lock dates privately. Move detail reads journal items and four attachment metadata fields when company refusal rules and the Odoo account permit the attachment lookup.
 
 | Tool | Scope | Main arguments |
 |---|---|---|
@@ -933,7 +933,7 @@ Odoo 18 uses the configured legacy JSON-RPC transport. Odoo 19 can use JSON-2 wi
 | `odoo_account_journal_entry_create` | `odoo:write` | `journal_id`, `date`, `lines`, optional `ref` and `narration` |
 | `odoo_account_payment_create_draft` | `odoo:write` | `payment_type`, `partner_type`, `partner_id`, `journal_id`, `date`, `amount`, optional `currency_id` and `memo` |
 | `odoo_account_payment_register` | `odoo:execute` | `move_ids`, `journal_id`, `amount`, `idempotency_key`, optional date and payment difference handling |
-| `odoo_account_move_state` | `odoo:execute` | `model` (`account.move` or `account.payment`), `ids`, `action` (`post`, `unpost`, `cancel`, `confirm`) |
+| `odoo_account_move_state` | `odoo:execute` | `model` (`account.move` or `account.payment`), `ids`, `action` (`post`, `unpost`, `cancel`, or `confirm` for `account.payment` only) |
 | `odoo_account_bank_statements` | `odoo:read` | Optional `journal_id`, `date_from`, `date_to`, `is_reconciled` and `limit` |
 | `odoo_account_reconcile` | `odoo:execute` | `mode` (`assign_outstanding`, `reconcile_lines`, `unreconcile`) and the record IDs for that mode |
 | `odoo_account_master_read` | `odoo:read` | `resource` (`accounts`, `taxes`, `analytic_accounts`, `currency_rates`, `journals`) and supported filters |

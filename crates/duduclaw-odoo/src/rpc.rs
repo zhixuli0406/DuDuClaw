@@ -155,6 +155,13 @@ fn render_http_error(status: reqwest::StatusCode) -> String {
     }
 }
 
+pub(crate) const RECORD_ACCESS_DENIED: &str = concat!(
+    "Odoo server ACL gate denied this request. ",
+    "Ask an Odoo administrator to check the Odoo service account's access rights and record rules. ",
+    "This is a policy decision; retrying the same call will not succeed. ",
+    "\u{9019}\u{662f}\u{653f}\u{7b56}\u{9650}\u{5236}\u{ff0c}\u{91cd}\u{8a66}\u{76f8}\u{540c}\u{547c}\u{53eb}\u{4e0d}\u{6703}\u{6210}\u{529f}\u{3002}",
+);
+
 /// The remote exception class identifies ACL failures precisely; wording is
 /// not used as an authorization classifier. Never expose remote tracebacks.
 fn render_rpc_error(error: &Value) -> String {
@@ -173,7 +180,7 @@ fn render_rpc_error(error: &Value) -> String {
                 .unwrap_or_else(|| "Odoo 拒絕此操作（詳細內容已隱藏）".into());
             return format!("{PERSONAL_ACCESS_ERROR_PREFIX}{summary}");
         }
-        return "Odoo server ACL gate denied this request. Ask an Odoo administrator to check the Odoo service account's access rights and record rules. This is a policy decision; retrying the same call will not succeed. 這是政策限制，重試相同呼叫不會成功。".into();
+        return RECORD_ACCESS_DENIED.into();
     }
     let msg = data
         .and_then(|d| d.get("message"))

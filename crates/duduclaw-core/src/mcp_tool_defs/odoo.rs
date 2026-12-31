@@ -111,11 +111,11 @@ pub(super) const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "odoo_account_move_state",
-        description: "Post, reset, cancel or confirm accounting records with reviewed approval",
+        description: "Post, reset or cancel accounting records, or confirm payments, with reviewed approval",
         params: &[
             ParamDef { name: "model", description: "account.move or account.payment", required: true },
             ParamDef { name: "ids", description: "Ids", required: true },
-            ParamDef { name: "action", description: "post, unpost, cancel or confirm", required: true },
+            ParamDef { name: "action", description: "post, unpost, cancel, or confirm (account.payment only)", required: true },
         ],
     },
     ToolDef {

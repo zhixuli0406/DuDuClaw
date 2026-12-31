@@ -295,6 +295,17 @@ impl ToolPolicy {
         self.common_operation(ToolKind::Generic, method_verb(method), model, method)
     }
 
+    fn accounting_preflight_read(&self, model: &str, method: &str) -> Result<(), String> {
+        let op = OdooOp { tool: ToolKind::Generic, model, method, verb: Verb::Read };
+        if let Some(refusal) = fixed_refusal(&op) { return Err(fixed_refusal_message(refusal)); }
+        if self.access.always_refuses(&op) { return Err(DENIED.into()); }
+        Ok(())
+    }
+
+    pub(super) fn accounting_attachment_metadata_allowed(&self) -> bool {
+        self.accounting_preflight_read("ir.attachment", "search_read").is_ok()
+    }
+
     fn common_tool(&self, tool: &str, model: &str, method: &str) -> Result<(), String> {
         let accounting = odoo_accounting::operation(tool, None).is_some();
         if accounting && !self.global.features_accounting {
@@ -308,6 +319,11 @@ impl ToolPolicy {
             _ => (ToolKind::Generic, method_verb(method)),
         };
         self.common_operation(kind, verb, model, method)?;
+        if tool == "odoo_account_journal_entry_create" {
+            // Company lock dates are consumed by the host before any write.
+            self.accounting_preflight_read("res.company", "read")?;
+            self.accounting_preflight_read("res.company", "fields_get")?;
+        }
         if accounting && method == "read" {
             self.common(model, "fields_get")?;
         }

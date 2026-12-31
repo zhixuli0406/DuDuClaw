@@ -183,11 +183,15 @@ fn binding_gates(
 ) -> Option<(HashMap<String, String>, HashMap<String, String>)> {
     match &binding.table {
         TableSource::Fixed(t) => {
-            if t == table {
-                Some((HashMap::new(), HashMap::new()))
-            } else {
-                None
+            if t != table {
+                return None;
             }
+            // The fixed bookkeeping tables share the same result envelope.
+            let mut result = HashMap::new();
+            if binding.tool == "odoo_account_master_read" {
+                result.insert("/model".into(), t.clone());
+            }
+            Some((HashMap::new(), result))
         }
         TableSource::FromArg(arg) => {
             let mut args = HashMap::new();
@@ -470,18 +474,19 @@ mod tests {
     #[test]
     fn res_partner_name_expands_to_search_and_partner_search() {
         let out = expand(&db_spec(&["res.partner.name"], "odoo"), &builtins()).unwrap();
-        let tools: Vec<String> = out.iter().map(|s| kind_of(s).1.clone().unwrap()).collect();
-        assert!(tools.contains(&"odoo_search".to_string()));
-        assert!(tools.contains(&"odoo_partner_search".to_string()));
-        assert!(tools.contains(&"odoo_execute".to_string()));
-        // No fixed-model tool other than partner_search is bound to res.partner.
-        assert!(!tools.contains(&"odoo_crm_leads".to_string()));
+        let mut tools: Vec<_> = out.iter().map(|s| kind_of(s).1.as_deref().unwrap()).collect();
+        tools.sort_unstable();
+        assert_eq!(tools, ["odoo_account_report", "odoo_execute", "odoo_partner_search", "odoo_search"]);
 
-        // The dynamic-model tools carry the model arg gate; the fixed one doesn't.
         for spec in &out {
             let (paths, tool, args, excl) = kind_of(spec);
-            assert_eq!(paths, &vec!["$[*].name".to_string(), "$.name".to_string()]);
             assert!(excl.is_empty());
+            if tool.as_deref() == Some("odoo_account_report") {
+                assert_eq!(paths, &["$.lines[*].partner"]);
+                assert!(args.is_empty());
+                continue;
+            }
+            assert_eq!(paths, &["$[*].name", "$.name"]);
             match tool.as_deref() {
                 Some("odoo_search") | Some("odoo_execute") => {
                     assert_eq!(args.get("model").map(String::as_str), Some("res.partner"));
@@ -489,6 +494,23 @@ mod tests {
                 Some("odoo_partner_search") => assert!(args.is_empty()),
                 other => panic!("unexpected tool {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn master_read_only_expands_fixed_tables_and_matches_the_returned_model() {
+        for table in ["account.account", "account.tax", "account.analytic.account",
+            "res.currency.rate", "account.journal"] {
+            let entry = format!("{table}.name");
+            let out = expand(&db_spec(&[&entry], "odoo"), &builtins()).unwrap();
+            let master: Vec<_> = out.iter().filter(|spec|
+                kind_of(spec).1.as_deref() == Some("odoo_account_master_read")).collect();
+            assert_eq!(master.len(), 1);
+            let RuleKind::JsonPath { match_result, paths, .. } = &master[0].kind else {
+                panic!("Expected a JSON path rule");
+            };
+            assert_eq!(match_result.get("/model").map(String::as_str), Some(table));
+            assert_eq!(paths, &["$.records[*].name"]);
         }
     }
 

@@ -745,15 +745,20 @@ mod tests {
             },
         };
         let engine = RuleEngine::from_specs(vec![spec]).unwrap();
-        // odoo_search + odoo_execute + odoo_partner_search.
-        assert_eq!(engine.structured_rule_count(), 3);
-        // All three share the operator's single rule id.
+        // The search, execute, partner lookup and accounting report share the rule.
+        assert_eq!(engine.structured_rule_count(), 4);
         assert!(
             engine
                 .rule_catalogue()
                 .iter()
                 .all(|(id, _)| id == "customers")
         );
+
+        let report = serde_json::json!({"lines":[{"partner":"Alice","total":42}]});
+        let ctx = ToolContext { tool_name: "odoo_account_report", args: None };
+        let hits = engine.apply_structured(&report, &ctx, &crate::config::SourceMode::On.into());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].pointer, "/lines/0/partner");
     }
 
     #[test]

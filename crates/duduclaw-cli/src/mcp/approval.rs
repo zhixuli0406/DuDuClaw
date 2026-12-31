@@ -91,6 +91,9 @@ fn high_risk_policy(tool: &str, args: &Value, mode: OdooApprovalMode, amount: Op
 
 pub(crate) fn reject_denied_odoo_action(home: &Path, agent: &str, tool: &str, args: &Value) -> Result<(), String> {
     use duduclaw_odoo::module_policy::HighRiskActionPolicy;
+    if tool == "odoo_account_move_state" {
+        super::odoo_accounting::validate(tool, args)?;
+    }
     if let Some(kind) = super::odoo_access::high_risk_action(tool, args) {
         let policy = super::odoo_access::ToolPolicy::load(home, agent)?;
         if policy.agent.high_risk_actions.decision(kind, None) == HighRiskActionPolicy::Deny {

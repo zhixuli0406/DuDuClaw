@@ -337,3 +337,87 @@ fn execute_high_risk_default_cannot_be_downgraded_by_action_rules() {
         assert!(static_gate_flags(dir.path(), "odoo_execute", &call, OdooApprovalMode::Engine).0);
     }
 }
+
+fn standard_accounting_policy() -> ToolPolicy {
+    let mut p = policy();
+    p.access.permission_mode = PermissionMode::Engine;
+    p.access.module_permissions = Some(toml::from_str(
+        "[accounting]\nread=true\ncreate=true\nwrite=true\n[admin_settings]\nread=false",
+    ).unwrap());
+    p.agent.unblock_models = Some(vec!["account.move".into(), "account.move.line".into()]);
+    p
+}
+
+#[test]
+fn payment_confirm_permission_cannot_authorize_posting_a_move() {
+    use super::approval::{OdooApprovalMode, odoo_requires_approval, reject_denied_odoo_action};
+    use duduclaw_odoo::module_policy::{HighRiskActionKind, HighRiskActionPolicy, OdooHighRiskActions};
+
+    let p = standard_accounting_policy();
+    let tool = "odoo_account_move_state";
+    let confirm = json!({"model":"account.move","action":"confirm","ids":[12]});
+    let post = json!({"model":"account.move","action":"post","ids":[12]});
+    let engine = identity(IdentityPermission::Engine);
+    assert!(!p.listed_for(tool, Some(&confirm), Some(Protocol::JsonRpc)));
+    assert!(p.check_call(tool, &confirm, Some(&engine)).is_err());
+    assert!(reject_denied_odoo_action(std::path::Path::new(""), "bot", tool, &confirm).is_err());
+    assert_eq!(high_risk_action(tool, &post), Some(HighRiskActionKind::Post));
+    let mode = OdooApprovalMode::Configured {
+        follow: false,
+        actions: OdooHighRiskActions {
+            post: HighRiskActionPolicy::RequireApproval,
+            confirm: HighRiskActionPolicy::AllowAuto,
+            ..Default::default()
+        },
+    };
+    assert!(odoo_requires_approval(tool, &json!({"arguments":post}), mode));
+    let payment = json!({"model":"account.payment","action":"confirm","ids":[12]});
+    assert_eq!(high_risk_action(tool, &payment), Some(HighRiskActionKind::Confirm));
+    assert!(!odoo_requires_approval(tool, &json!({"arguments":payment}), mode));
+}
+
+#[test]
+fn accounting_host_preflights_do_not_require_admin_settings_grants() {
+    let mut p = standard_accounting_policy();
+    let detail = "odoo_account_move_get";
+    let detail_args = json!({"move_id":12});
+    let journal = "odoo_account_journal_entry_create";
+    let journal_args = json!({"journal_id":5,"date":"2026-12-31","lines":[
+        {"account_id":4,"debit":100,"credit":0},{"account_id":3,"debit":0,"credit":100}
+    ]});
+    assert!(p.common("ir.attachment", "search_read").is_err());
+    assert!(p.common("res.company", "read").is_err());
+    assert!(p.accounting_attachment_metadata_allowed());
+    for (tool, args) in [(detail, &detail_args), (journal, &journal_args)] {
+        assert!(p.listed_for(tool, None, Some(Protocol::JsonRpc)));
+        assert!(p.data_preconnect_bound(tool, args, None, Protocol::JsonRpc).is_ok());
+    }
+
+    p.access.always_refuse = vec!["read:ir.attachment".into(), "read:res.company".into()];
+    assert!(!p.accounting_attachment_metadata_allowed());
+    assert!(p.data_preconnect_bound(detail, &detail_args, None, Protocol::JsonRpc).is_ok());
+    assert!(!p.listed_for(journal, None, Some(Protocol::JsonRpc)));
+    assert!(p.data_preconnect_bound(journal, &journal_args, None, Protocol::JsonRpc).is_err());
+}
+
+#[test]
+fn using_read_only_taxes_is_allowed_on_invoice_and_bill_drafts() {
+    let mut p = standard_accounting_policy();
+    p.access.read_only_models = vec!["account.tax".into()];
+    let create = "odoo_account_move_draft_create";
+    let update = "odoo_account_move_draft_update";
+    assert!(p.common("account.tax", "write").is_err());
+    for kind in ["out_invoice", "in_invoice"] {
+        let args = json!({"move_type":kind,"partner_id":8,"lines":[
+            {"account_id":4,"quantity":1,"price_unit":100,"tax_ids":[2]}
+        ]});
+        assert!(p.listed_for(create, Some(&args), Some(Protocol::JsonRpc)));
+        assert!(p.data_preconnect_bound(create, &args, None, Protocol::JsonRpc).is_ok());
+    }
+    let args = json!({"move_id":12,"invoice_line_ids":[[1,21,{"tax_ids":[2]}]]});
+    assert!(p.listed_for(update, Some(&args), Some(Protocol::JsonRpc)));
+    assert!(p.data_preconnect_bound(update, &args, None, Protocol::JsonRpc).is_ok());
+
+    p.access.always_refuse = vec!["read:account.tax".into()];
+    assert!(p.data_preconnect_bound(update, &args, None, Protocol::JsonRpc).is_err());
+}
