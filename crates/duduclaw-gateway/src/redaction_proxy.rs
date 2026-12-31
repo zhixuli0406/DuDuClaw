@@ -243,7 +243,7 @@ fn maybe_proxy_mcp_config_with_agent_dir(
         home_dir, &agent_id, &self_exe,
     );
     let produced = write_gated_mcp_config_value(
-        &parsed, &self_exe, purpose, &own_server, preserve_cli_discovery, Some((home_dir, &agent_id)),
+        &parsed, &self_exe, purpose, &own_server, preserve_cli_discovery, Some((home_dir, &agent_id, true)),
     );
     match produced {
         Ok((guard, dropped)) => {
@@ -266,7 +266,7 @@ pub(crate) fn proxy_config_for_probe(
         secret_env: duduclaw_core::mcp_proxy_rewrite::has_mcp_secret_refs(parsed),
         tool_gate: true,
     };
-    let (guard, _) = write_gated_mcp_config_value(parsed, &exe, purpose, &own, false, Some((home, agent)))?;
+    let (guard, _) = write_gated_mcp_config_value(parsed, &exe, purpose, &own, false, Some((home, agent, false)))?;
     let guard = guard.ok_or_else(|| "probe config unavailable".to_string())?;
     duduclaw_core::platform::set_owner_only(&guard)
         .map_err(|e| format!("probe config permissions failed: {e}"))?;
@@ -578,12 +578,14 @@ fn write_gated_mcp_config_value(
     purpose: ProxyPurpose,
     own_server: &Value,
     preserve_cli_discovery: bool,
-    company: Option<(&Path, &str)>,
+    company: Option<(&Path, &str, bool)>,
 ) -> Result<(Option<tempfile::TempPath>, Vec<String>), String> {
     let mut rewrite = rewrite_mcp_config_for_gate(parsed, self_exe, purpose, own_server)?;
     require_resolvable_config(&rewrite.config)?;
-    if let Some((home, agent)) = company {
-        crate::company_tools_gate::filter_rewritten(home, agent, parsed, &mut rewrite.config, self_exe);
+    if let Some((home, agent, notify)) = company {
+        crate::company_tools_gate::filter_rewritten_with_notice(
+            home, agent, parsed, &mut rewrite.config, self_exe, notify,
+        );
     }
     // A mandatory tool gate always freezes a copy, including built-in-only
     // files, so callers add strict config flags and disable ambient discovery.

@@ -1160,8 +1160,18 @@ pub fn add_server_to_config_transactional(
     agent_dir: &Path, name: &str, def: &McpServerDef,
     transaction: impl FnOnce(&McpServerDef, &mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
 ) -> Result<(), String> {
+    add_server_to_config_checked(agent_dir, name, || Ok(def.clone()), transaction)
+}
+
+/// Select and validate the definition under the same lock as its publication.
+pub fn add_server_to_config_checked(
+    agent_dir: &Path, name: &str,
+    prepare: impl FnOnce() -> Result<McpServerDef, String>,
+    transaction: impl FnOnce(&McpServerDef, &mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
     let path = agent_dir.join(".mcp.json");
     with_mcp_config_lock(&path, || {
+        let mut def = prepare()?;
         migrate_before_config_edit(agent_dir, &path)?;
         // Capture only the migrated, encrypted form; never restore plaintext.
         let previous = match std::fs::read(&path) {
@@ -1169,10 +1179,14 @@ pub fn add_server_to_config_transactional(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("Cannot read MCP config: {e}")),
         };
-        let mut config = read_mcp_config(agent_dir)?;
-        let mut def = def.clone();
+        let mut config: serde_json::Value = match &previous {
+            Some(bytes) => serde_json::from_slice(bytes).map_err(|_| "Invalid MCP configuration")?,
+            None => serde_json::json!({"mcpServers": {}}),
+        };
+        let servers = config.get_mut("mcpServers").and_then(serde_json::Value::as_object_mut)
+            .ok_or("Invalid MCP server map")?;
         protect_server_env(agent_dir, name, &mut def)?;
-        config.mcp_servers.insert(name.to_string(), def.clone());
+        servers.insert(name.to_string(), serde_json::to_value(&def).map_err(|_| "Invalid MCP definition")?);
         let json = serde_json::to_vec_pretty(&config)
             .map_err(|e| format!("Failed to serialize MCP config: {e}"))?;
         let mut written = false;

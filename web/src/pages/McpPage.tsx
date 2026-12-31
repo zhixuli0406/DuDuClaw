@@ -1,6 +1,7 @@
 import { formatDateTime, useCompanyTimeZone } from '@/lib/company-time';
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useIntl } from 'react-intl';
+import { Link } from 'react-router';
 import { cn } from '@/lib/utils';
 import { isImeComposing } from '@/lib/keyboard';
 import { useUrlState, useUrlStateNullable } from '@/lib/use-url-state';
@@ -320,6 +321,7 @@ export function McpPage() {
                   <ServerRow
                     key={`${entry.source ?? "mcp_json"}:${entry.name}`}
                     entry={entry}
+                    isAdmin={isAdmin}
                     canEdit={isAdmin && entry.source !== 'agent_toml' && !entry.read_only}
                     onEdit={() =>
                       selectedAgentId &&
@@ -431,8 +433,17 @@ export function McpStartOutcome({ result }: { result: McpStartResult }) {
 
 // ── Agent-config server row (spec §4 ListGrid) ─────────────────
 
+const POLICY_BLOCK_STATES = new Set([
+  'not_registered',
+  'disabled',
+  'not_assigned',
+  'fingerprint',
+  'registry_unreadable',
+]);
+
 export function ServerRow({
   entry,
+  isAdmin = false,
   canEdit,
   onEdit,
   onRemove,
@@ -440,6 +451,7 @@ export function ServerRow({
 }: {
   agentId?: string;
   entry: McpServerEntry;
+  isAdmin?: boolean;
   canEdit: boolean;
   onEdit: () => void;
   onRemove: () => void;
@@ -456,6 +468,17 @@ export function ServerRow({
     return () => { checkEpoch.current += 1; };
   }, [entry, agentId]);
   const result = checked ?? entry.last_start;
+  const policyBlocked = Boolean(
+    entry.source !== 'agent_toml'
+    && (
+      entry.blocked === true
+      || (entry.policy_state && entry.policy_state !== 'enabled')
+      || result?.reason_code === 'policy_denied'
+    ),
+  );
+  const policyReasonText = entry.policy_state && POLICY_BLOCK_STATES.has(entry.policy_state)
+    ? intl.formatMessage({ id: `companyTools.policyReason.${entry.policy_state}` })
+    : intl.formatMessage({ id: 'mcp.start.policy_denied' });
   const checkNow = async () => {
     if (!agentId || checking) return;
     const epoch = checkEpoch.current;
@@ -490,6 +513,22 @@ export function ServerRow({
               ? intl.formatMessage({ id: 'mcp.runtime.inProcess' }) : (({ claude: 'Claude', codex: 'Codex', grok: 'Grok' } as Record<string, string>)[r] ?? '')).filter(Boolean).join(', '),
           })}</div>}
           {entry.source === 'agent_toml' && <div>{intl.formatMessage({ id: 'mcp.agentTomlNote' })}</div>}
+          {policyBlocked && (
+            <div className="mt-1 flex flex-wrap items-center gap-2">
+              <Badge variant="secondary" className="bg-amber-500/10 text-amber-800 dark:text-amber-300">
+                <ShieldAlert className="mr-1 size-3" />
+                {intl.formatMessage({ id: 'mcp.policyBlocked' }, { reason: policyReasonText })}
+              </Badge>
+              {isAdmin && (
+                <Link
+                  to="/manage/tools?tab=tools&review=unmanaged"
+                  className="text-xs font-medium text-brand underline hover:text-brand/80"
+                >
+                  {intl.formatMessage({ id: 'mcp.policyApproveLink' })}
+                </Link>
+              )}
+            </div>
+          )}
           {result && <McpStartOutcome result={result} />}
         </div>
       </ListGridCell>

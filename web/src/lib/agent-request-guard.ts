@@ -9,7 +9,7 @@
  */
 export const AGENT_TARGET_KEYS = new Set([
   'agent_id', 'agentId', 'agent', 'agent_name', 'target_agent', 'target_agent_id',
-  'assigned_to', 'assignee', 'from_agent', 'to_agent', 'agent_ids', 'reports_to',
+  'source_agent_id', 'assigned_to', 'assignee', 'from_agent', 'to_agent', 'agent_ids', 'reports_to',
   'owner_agent_id', 'lead_agent_name', 'audit_agent', 'verifier_agent', 'agent_override',
   'default_agent', 'primary_agent_id', 'avatar_agent_id',
 ]);
@@ -38,6 +38,7 @@ export const AGENT_GUARD_READ_ONLY_METHODS = new Set([
   'browser.audit_log', 'browser.browserbase_cost', 'browser.browserbase_sessions',
   'canvas.get', 'channels.access_get', 'channels.config_get',
   'channels.status', 'chat.sessions.history', 'chat.sessions.list',
+  'company_tools.list', 'company_tools.scan_unmanaged',
   'computer_sessions.status', 'config.raw.get', 'contract.get',
   'cost.agents', 'cost.recent', 'cost.summary',
   'credentials.audit_get', 'credentials.audit_list', 'cron.list',
