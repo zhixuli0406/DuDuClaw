@@ -529,7 +529,8 @@ pub(crate) async fn resolve_owned_cron_row(
 ) -> std::result::Result<duduclaw_gateway::cron_store::CronTaskRow, Value> {
     let id = match params.get("id").filter(|value| !value.is_null()) {
         None => "",
-        Some(Value::String(id)) => id,
+        Some(Value::String(id)) if id.is_empty() => "",
+        Some(Value::String(id)) if !id.trim().is_empty() => id.trim(),
         Some(_) => return Err(tool_error("Pass the full task ID from list_cron_tasks.")),
     };
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -610,6 +611,20 @@ fn cron_owner_hidden(home: &Path, protected: bool, acting: &str, owner: &str) ->
         || (protected && personal_visibility::owner_map(home).is_err())
 }
 
+fn cron_reader_hidden(
+    home: &Path,
+    protected: bool,
+    actor: RecordActor<'_>,
+    acting: &str,
+    owner: &str,
+) -> bool {
+    match actor.agent() {
+        Some(caller) => caller != owner && cron_owner_hidden(home, protected, acting, owner),
+        // An operator key does not prove Personal employee identity or dashboard step-up.
+        None => protected && !matches!(personal_visibility::personal_owner(home, owner), Ok(None)),
+    }
+}
+
 fn check_cron_actor(home: &Path, actor: RecordActor<'_>, tool: &str)
     -> std::result::Result<(), Value> {
     check_actor_identity(home, actor, "", tool).map_err(|reason| tool_error(&reason))?;
@@ -645,20 +660,15 @@ pub(crate) async fn handle_list_cron_tasks(
     } else {
         agent_filter.to_owned()
     };
-    if let Some(caller) = actor.agent()
-        && id.is_empty()
-        && !agent_filter.is_empty()
-        && resolved_filter != caller
-    {
-        if cron_owner_hidden(home_dir, personal_protected, acting_for_target, &resolved_filter) {
-            audit_record_refused(home_dir, caller, TOOL, &resolved_filter, "personal_employee_target", &[]);
+    if id.is_empty() && !agent_filter.is_empty() {
+        if cron_reader_hidden(home_dir, personal_protected, actor, acting_for_target, &resolved_filter) {
+            audit_record_refused(home_dir, actor.id(), TOOL, &resolved_filter, "personal_employee_target", &[]);
             return tool_error("Cannot access cron tasks for the requested agent.");
         }
         if check_record_change_allowed(home_dir, actor, &resolved_filter, TOOL, RecordKind::Cron)
             .await
             .is_err()
         {
-            audit_record_refused(home_dir, caller, TOOL, &resolved_filter, "record_access_denied", &[]);
             return tool_error("Cannot access cron tasks for the requested agent.");
         }
     }
@@ -675,20 +685,15 @@ pub(crate) async fn handle_list_cron_tasks(
             Err(e) => return tool_error(&format!("lookup cron task: {e}")),
         };
         let owner = cron_row_owner(home_dir, &row).await;
-        if let Some(caller) = actor.agent()
-            && caller != owner
+        if cron_reader_hidden(home_dir, personal_protected, actor, acting_for_target, &owner) {
+            audit_record_refused(home_dir, actor.id(), TOOL, &owner, "personal_employee_target", &[]);
+            return cron_id_not_found(id);
+        }
+        if check_record_change_allowed(home_dir, actor, &owner, TOOL, RecordKind::Cron)
+            .await
+            .is_err()
         {
-            if cron_owner_hidden(home_dir, personal_protected, acting_for_target, &owner) {
-                audit_record_refused(home_dir, caller, TOOL, &owner, "personal_employee_target", &[]);
-                return cron_id_not_found(id);
-            }
-            if check_record_change_allowed(home_dir, actor, &owner, TOOL, RecordKind::Cron)
-                .await
-                .is_err()
-            {
-                audit_record_refused(home_dir, caller, TOOL, &owner, "record_access_denied", &[]);
-                return cron_id_not_found(id);
-            }
+            return cron_id_not_found(id);
         }
         if !matches_filter(&owner) {
             return cron_id_not_found(id);
@@ -711,21 +716,22 @@ pub(crate) async fn handle_list_cron_tasks(
         if !matches_filter(&owner) {
             continue;
         }
-        if let Some(caller) = actor.agent()
-            && caller != owner
-            && agent_filter.is_empty()
-        {
-            if let Some(&visible) = visible_owners.get(&owner) {
-                if !visible {
-                    continue;
+        if agent_filter.is_empty() {
+            let visible = match visible_owners.get(&owner) {
+                Some(&visible) => visible,
+                None => {
+                    let hidden = cron_reader_hidden(home_dir, personal_protected, actor, acting_for_target, &owner);
+                    let visible = if let Some(caller) = actor.agent().filter(|caller| *caller != owner) {
+                        !hidden && super::delegation::delegation_visible(home_dir, caller, &owner, TOOL).await
+                    } else {
+                        !hidden
+                    };
+                    visible_owners.insert(owner, visible);
+                    visible
                 }
-            } else {
-                let visible = !cron_owner_hidden(home_dir, personal_protected, acting_for_target, &owner)
-                    && super::delegation::delegation_visible(home_dir, caller, &owner, TOOL).await;
-                visible_owners.insert(owner, visible);
-                if !visible {
-                    continue;
-                }
+            };
+            if !visible {
+                continue;
             }
         }
         tasks.push(row);

@@ -144,7 +144,7 @@ impl GatewayResourceResolver {
         if domain != "task" {
             if let Some(id) = string(args, selector)? {
                 let optional_id = matches!(policy.name, "responsibility_get" | "list_cron_tasks");
-                let id = if optional_id { id.trim() } else { id };
+                let id = if optional_id || domain == "cron" { id.trim() } else { id };
                 if !optional_id || !id.is_empty() {
                     selected.push(format!("{domain}:{id}"));
                 }
@@ -160,7 +160,8 @@ impl GatewayResourceResolver {
         }
         // Name-based cron selectors are mutable and ambiguous. Isolated calls
         // use the immutable id; the public legacy handler remains unchanged.
-        if domain == "cron" && policy.name != "list_cron_tasks" && string(args, "id")?.is_none() {
+        if domain == "cron" && policy.name != "list_cron_tasks"
+            && string(args, "id")?.is_none_or(|id| id.trim().is_empty()) {
             return Err(VerificationError::Invalid);
         }
         if selected.is_empty() && matches!(policy.name, "capability_request" | "responsibility_followup" | "responsibility_ask") {

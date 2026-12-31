@@ -94,8 +94,11 @@ Unknown remains unknown. This is not continuous health monitoring.
 `list_cron_tasks` shows schedules the caller is authorized to read, with the
 complete task ID and a short prompt preview. AI employees can read their own
 schedules and schedules permitted by delegation and Personal visibility
-rules. An operator can inspect all schedules. In a finite Linux isolation
-scope, each row must belong to the employee and have a signed grant.
+rules. Operators can inspect all schedules on hosts without native isolation.
+Where native isolation is active, operator MCP keys can inspect shared
+schedules, and Personal schedules remain subject to the dashboard's Personal
+access controls. In a finite Linux isolation scope, each row must belong to the
+employee and have a signed grant.
 
 Pass the complete `id` to read one schedule's full prompt, timezone, trigger,
 notification destination and latest status, including for a paused schedule.

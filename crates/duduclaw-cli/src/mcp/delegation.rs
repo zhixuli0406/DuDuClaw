@@ -569,8 +569,13 @@ async fn check_delegation_for_work(
         boundaries = Box::pin(duduclaw_gateway::delegation_roles::assignment_boundaries(
             home_dir, sender, target, principal.as_deref(),
         )).await?;
-    } else {
-        duduclaw_gateway::on_behalf_of::access::check_main_target(home_dir, principal.as_deref(), target).await?;
+    } else if let Err(reason) = duduclaw_gateway::on_behalf_of::access::check_main_target(
+        home_dir, principal.as_deref(), target,
+    ).await {
+        if audit && path_kind == "list_cron_tasks" {
+            audit_record_refused(home_dir, sender, path_kind, target, "main_target_denied", &[]);
+        }
+        return Err(reason);
     }
     let org = org_snapshot(home_dir, &[sender, target]).await;
     match duduclaw_core::delegation_policy::evaluate_delegation(&read.rules, &org, sender, target,

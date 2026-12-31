@@ -894,9 +894,10 @@ async fn cron_list_scopes_summary_full_and_exact_id_to_authorized_owners() {
     ).await;
     assert!(is_error(&targeted));
     assert_eq!(audit_rows(h, "delegation_denied").len(), 2);
+    assert!(audit_rows(h, "list_cron_tasks").is_empty());
 
     let operator = handle_list_cron_tasks(
-        &serde_json::json!({"agent_id": "mkt-rep", "id": foreign}), h, OP, OP.id(), true,
+        &serde_json::json!({"agent_id": "mkt-rep", "id": foreign}), h, OP, OP.id(), false,
     ).await;
     assert!(!is_error(&operator) && text(&operator).contains("foreign-task"));
 }
@@ -914,27 +915,82 @@ async fn cron_list_fails_closed_for_invalid_identity_or_unreadable_personal_inde
     let actor = A("sales-lead");
     let listed = text(&handle_list_cron_tasks(&serde_json::json!({}), h, actor, actor.id(), true).await);
     assert!(listed.contains(&own) && !listed.contains(&child), "{listed}");
+    let operator = handle_list_cron_tasks(&serde_json::json!({"id": own}), h, OP, OP.id(), true).await;
+    assert!(is_error(&operator));
     assert!(!h.join("users.db").exists());
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn create_windows_personal_test_home(parent: &Path) -> std::path::PathBuf {
+    use duduclaw_core::windows_sqlite_security::{descriptor, token_information};
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Security::{SECURITY_ATTRIBUTES, TokenUser},
+        Storage::FileSystem::CreateDirectoryW,
+    };
+
+    let path = parent.join("private-personal");
+    let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let user = token_information(TokenUser).unwrap();
+    let security = descriptor(&user, true).unwrap();
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: security.as_ptr(),
+        bInheritHandle: 0,
+    };
+    // SAFETY: the path is NUL-terminated and the descriptor lives across the call.
+    let created = unsafe { CreateDirectoryW(path_wide.as_ptr(), &attributes) };
+    assert_ne!(created, 0, "{}", std::io::Error::last_os_error());
+    path
+}
+
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn cron_list_hides_other_personal_employees_even_from_their_org_manager() {
-    use std::os::unix::fs::PermissionsExt;
     let home = Home::new();
+    #[cfg(unix)]
     let h = home.path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(h, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    let private_home = create_windows_personal_test_home(home.path());
+    #[cfg(windows)]
+    let h = private_home.as_path();
+    #[cfg(windows)]
+    fs::rename(home.path().join("agents"), h.join("agents")).unwrap();
     let path = h.join("users.db");
+    let users = duduclaw_auth::UserDb::new(&path).unwrap();
+    let owner_a = users.create_user(
+        "owner-a@example.test", "Owner A", "password1", duduclaw_auth::UserRole::Employee,
+    ).unwrap().id;
+    let owner_b = users.create_user(
+        "owner-b@example.test", "Owner B", "password1", duduclaw_auth::UserRole::Employee,
+    ).unwrap().id;
     let mut conn = rusqlite::Connection::open(&path).unwrap();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-    for (agent, owner) in [("sales-rep", "owner-a"), ("sales-rep2", "owner-b")] {
+    for (agent, owner) in [("sales-rep", owner_a.as_str()), ("sales-rep2", owner_b.as_str())] {
         assert!(duduclaw_auth::db::insert_personal_agent_in_transaction(&tx, agent, owner).unwrap());
         assert!(duduclaw_auth::db::bind_personal_owner_in_transaction(&tx, agent, owner).unwrap());
     }
     tx.commit().unwrap();
     drop(conn);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(users);
+    // Windows sidecars inherit the protected DACL of the fresh directory.
+    #[cfg(unix)]
+    for name in ["users.db", "users.db-wal", "users.db-shm", "users.db-journal"] {
+        use std::os::unix::fs::PermissionsExt;
+        let file = h.join(name);
+        if file.exists() {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
     assert_eq!(duduclaw_gateway::personal_visibility::personal_owner(h, "sales-rep").unwrap().as_deref(),
-        Some("owner-a"));
+        Some(owner_a.as_str()));
+    assert_eq!(duduclaw_gateway::personal_visibility::personal_owner(h, "sales-rep2").unwrap().as_deref(),
+        Some(owner_b.as_str()));
 
     let hidden = seed_cron(h, "personal-task", "sales-rep").await;
     for caller in ["sales-lead", "sales-rep2"] {
@@ -951,6 +1007,25 @@ async fn cron_list_hides_other_personal_employees_even_from_their_org_manager() 
         &serde_json::json!({"id": hidden}), h, A("sales-rep"), "sales-rep", true,
     ).await;
     assert!(!is_error(&self_read) && text(&self_read).contains("personal-task"));
+
+    let shared = seed_cron(h, "shared-task", "sales-lead").await;
+    let operator_list = handle_list_cron_tasks(&serde_json::json!({"full": true}), h, OP, OP.id(), true).await;
+    assert!(!is_error(&operator_list) && text(&operator_list).contains(&shared));
+    assert!(!text(&operator_list).contains(&hidden));
+    // An operator's default employee is not evidence of Personal ownership.
+    let operator = RecordActor::Operator("sales-rep");
+    let read = handle_list_cron_tasks(
+        &serde_json::json!({"id": hidden}), h, operator, operator.id(), true,
+    ).await;
+    let missing = handle_list_cron_tasks(
+        &serde_json::json!({"id": "00000000-0000-4000-8000-000000000000"}), h, operator, operator.id(), true,
+    ).await;
+    assert!(is_error(&read));
+    assert_eq!(read, missing);
+    let targeted = handle_list_cron_tasks(
+        &serde_json::json!({"agent_id": "sales-rep"}), h, operator, operator.id(), true,
+    ).await;
+    assert!(is_error(&targeted));
 }
 
 #[tokio::test]
@@ -959,12 +1034,17 @@ async fn cron_mutations_never_fall_back_from_an_exact_id_to_a_name() {
     let h = home.path();
     let id = seed_cron(h, "standup", "sales-rep").await;
     let prefix: String = id.chars().take(8).collect();
-    for wrong_id in [prefix, "no-match".to_string()] {
+    for wrong_id in [prefix, "no-match".to_string(), " \t ".to_string()] {
         let params = serde_json::json!({"id": wrong_id, "name": "standup"});
         let out = handle_delete_cron_task(&params, h, A("sales-rep")).await;
         assert!(is_error(&out) && text(&out).contains("full task ID from list_cron_tasks"), "{out}");
         assert!(load_cron(h, &id).await.is_some());
     }
+    let out = handle_pause_cron_task(
+        &serde_json::json!({"id": format!(" {id} "), "enabled": false}), h, A("sales-rep"),
+    ).await;
+    assert!(!is_error(&out), "{out}");
+    assert!(!load_cron(h, &id).await.unwrap().enabled);
 }
 
 #[tokio::test]
