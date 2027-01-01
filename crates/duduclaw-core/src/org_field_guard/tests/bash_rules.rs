@@ -176,6 +176,32 @@ fn interpreters_with_a_home_target_stay_refused() {
 }
 
 #[test]
+fn quoted_json_punctuation_is_not_a_home_write_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("agents").join("sales-rep");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let decide = |command: &str| {
+        check_bash_protected_write_in(command, dir.path(), &me(), Some(&cwd))
+    };
+    let command = r#"python3 tool.py write project.project --vals '{"name":"x"}'"#;
+    assert!(decide(command).is_allowed());
+
+    let protected = dir.path().join("state").join("file.txt");
+    for command in [
+        format!("{command} > ../../state/file:stream"),
+        format!("{command} > ../../state/file.txt"),
+        format!("touch '{}'", protected.display()),
+        r#"python3 tool.py --vals '{"path":"../../state/file:stream"}'"#.to_owned(),
+    ] {
+        let decision = decide(&command);
+        assert!(
+            matches!(decision, GuardDecision::BlockedHomeStateWrite { .. }),
+            "{command}: {decision:?}"
+        );
+    }
+}
+
+#[test]
 fn hook_cwd_from_the_envelope_is_honoured() {
     // The cwd only counts when it is absolute, so home and cwd are spelled
     // the platform's way (`/Users/alice/…` has no drive on Windows).
