@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.90.0] - 2027-01-01
+
 ### Added
 
 - RM-259 lets administrators review and batch-adopt existing local MCP tools with `duduclaw ops company-tools`. MCP status and activity show when company policy blocks a tool.
