@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- RM-258 keeps JSON key separators in quoted Bash arguments out of Windows file-path resolution while retaining checks on actual paths and redirections.
 - WebChat accepts a separate turn context and reports circuit-breaker cooldowns without waiting for a reply timeout (RM-261).
 - RM-263 prevents undeclared Office files from generating Google Chat delivery notices or Drive uploads. Automatic delivery is opt-in per native file-capable channel.
 - Cron task listings and update receipts show complete IDs. Use the listed ID to retrieve the full prompt and schedule details.
