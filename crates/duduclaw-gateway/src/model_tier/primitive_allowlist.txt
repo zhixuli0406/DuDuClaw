@@ -912,8 +912,6 @@ duduclaw-gateway/slack.rs::slack_busy_ack#1|model-transport|Model/HTTP transport
 duduclaw-gateway/slack.rs::slack_decision_fastlane#1|model-transport|Model/HTTP transport candidate; retained for sink review|4a8c27b4c52c9aa9|transport:post=1
 duduclaw-gateway/slack.rs::slack_reaction#1|model-transport|Reviewed security boundary; classification and source pinned in the 75112 receipts|00e76b702acb9b75|transport:post=1,transport:status=1
 duduclaw-gateway/slack.rs::verified_slack_decision_account#1|model-transport|Model/HTTP transport candidate; retained for sink review|e87836028a013efb|transport:post=1
-duduclaw-gateway/stt.rs::run#1|process|Process launch/wait candidate; retained for sink review|333c568698fa4b18|transport:output=1
-duduclaw-gateway/stt.rs::transcribe#1|model-transport|Model/HTTP transport candidate; retained for sink review|af8903c74f27dace|transport:post=1,transport:send=1,transport:status=1
 duduclaw-gateway/sysd_route.rs::call_via_gateway#1|model-transport|Model/HTTP transport candidate; retained for sink review|83f0c05e3a0df4a6|transport:post=1,transport:send=1,transport:status=1
 duduclaw-gateway/sysd_route.rs::router#1|model-transport|Model/HTTP transport candidate; retained for sink review|2d157fb2ba93fe57|transport:post=1
 duduclaw-gateway/task_sandbox.rs::run#1|model-transport|Model/HTTP transport candidate; retained for sink review|1f4dd857d520100d|publication:create=1,transport:execute=1
@@ -960,11 +958,6 @@ duduclaw-gateway/tick_source_ws.rs::stream_websocket#1|model-transport|Model/HTT
 duduclaw-gateway/topology_evolution.rs::maybe_propose#1|model-transport|Model/HTTP transport candidate; retained for sink review|92b3741261de0a22|transport:request=1
 duduclaw-gateway/trigger_route/assign.rs::run#1|model-transport|Model/HTTP transport candidate; retained for sink review|5e9b01d67968fea4|transport:execute=1
 duduclaw-gateway/trigger_route/assign.rs::run_pending#1|model-transport|Model/HTTP transport candidate; retained for sink review|83b5e7daa43a9b1a|transport:execute=1
-duduclaw-gateway/tts.rs::run_tts_command#1|process|Process launch/wait candidate; retained for sink review|fea994819569774e|transport:spawn=1
-duduclaw-gateway/tts.rs::synthesize#2|model-transport|Model/HTTP transport candidate; retained for sink review|5b4bee45fdae4256|transport:post=1,transport:send=1,transport:status=1
-duduclaw-gateway/tts.rs::synthesize#3|model-transport|Model/HTTP transport candidate; retained for sink review|fd599cc71b89f396|transport:post=1,transport:send=1,transport:status=1
-duduclaw-gateway/tts.rs::synthesize#4|model-transport|Model/HTTP transport candidate; retained for sink review|3f570257294b7dd9|transport:post=1,transport:send=1,transport:status=2
-duduclaw-gateway/tts.rs::synthesize#5|process|Process launch/wait candidate; retained for sink review|9f29f00b8de377bd|publication:write_all=1,transport:spawn=1
 duduclaw-gateway/updater.rs::apply_update_inner#1|process|Process launch/wait candidate; retained for sink review|03363dce2ab8045a|transport:output=1
 duduclaw-gateway/updater.rs::check_latest_via_redirect#1|model-transport|Model/HTTP transport candidate; retained for sink review|adeb331fcccb4624|transport:send=1,transport:status=1
 duduclaw-gateway/updater.rs::fetch_asset_bytes#1|model-transport|Model/HTTP transport candidate; retained for sink review|6bf006065792ab13|transport:send=1,transport:status=1
@@ -1376,3 +1369,10 @@ duduclaw-gateway/autopilot_webhook/transport.rs::handshake#1|non-model-egress|TL
 duduclaw-gateway/autopilot_webhook/transport.rs::request#1|non-model-egress|Fixed HTTPS POST request built only from approved path and projected JSON|e693074391f7cd50|transport:post=1
 duduclaw-gateway/autopilot_webhook/transport.rs::enqueue#1|non-model-egress|One HTTP enqueue inside rule and account fences before network polling without retry|ac7d7bd56060ab1a|egress:send_request=1,transport:status=3
 duduclaw-gateway/session/scheduled_delivery.rs::send_googlechat_reminder#1|model-transport|Exact routed reminder send with source proof, current pending occurrence, delivery ticket and live transport check|931fa82dceafe314|transport:send=1
+duduclaw-voice/stt.rs::run#1|process|Process launch/wait candidate; retained for sink review|333c568698fa4b18|transport:output=1
+duduclaw-voice/stt.rs::transcribe#1|model-transport|Model/HTTP transport candidate; retained for sink review|af8903c74f27dace|transport:post=1,transport:send=1,transport:status=1
+duduclaw-voice/tts.rs::run_tts_command#1|process|Process launch/wait candidate; retained for sink review|fea994819569774e|transport:spawn=1
+duduclaw-voice/tts.rs::synthesize#2|model-transport|Model/HTTP transport candidate; retained for sink review|5b4bee45fdae4256|transport:post=1,transport:send=1,transport:status=1
+duduclaw-voice/tts.rs::synthesize#3|model-transport|Model/HTTP transport candidate; retained for sink review|fd599cc71b89f396|transport:post=1,transport:send=1,transport:status=1
+duduclaw-voice/tts.rs::synthesize#4|model-transport|Model/HTTP transport candidate; retained for sink review|3f570257294b7dd9|transport:post=1,transport:send=1,transport:status=2
+duduclaw-voice/tts.rs::synthesize#5|process|Process launch/wait candidate; retained for sink review|9f29f00b8de377bd|publication:write_all=1,transport:spawn=1

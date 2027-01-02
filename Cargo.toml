@@ -30,6 +30,8 @@ members = [
     "crates/duduclaw-import",
     "crates/duduclaw-auth",
     "crates/duduclaw-gateway",
+    "crates/duduclaw-gateway-spi",
+    "crates/duduclaw-voice",
     "crates/duduclaw-security",
     "crates/duduclaw-memory",
     "crates/duduclaw-container",
@@ -150,6 +152,8 @@ duduclaw-mcp-boundary = { path = "crates/duduclaw-mcp-boundary" }
 duduclaw-core = { path = "crates/duduclaw-core" }
 duduclaw-inference = { path = "crates/duduclaw-inference", default-features = false }
 duduclaw-gateway = { path = "crates/duduclaw-gateway", default-features = false }
+duduclaw-gateway-spi = { path = "crates/duduclaw-gateway-spi" }
+duduclaw-voice = { path = "crates/duduclaw-voice" }
 duduclaw-security = { path = "crates/duduclaw-security" }
 duduclaw-memory = { path = "crates/duduclaw-memory" }
 duduclaw-container = { path = "crates/duduclaw-container" }

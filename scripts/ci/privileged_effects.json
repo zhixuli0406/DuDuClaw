@@ -4750,7 +4750,7 @@
       "rationale": "Administrator vendor-account setup verification; this is an account probe."
     },
     {
-      "symbol": "crates/duduclaw-gateway/src/stt.rs::CommandStt::run",
+      "symbol": "crates/duduclaw-voice/src/stt.rs::CommandStt::run",
       "apis": {
         "backend_output": 1,
         "command_constructor": 1
@@ -4877,7 +4877,7 @@
       "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution."
     },
     {
-      "symbol": "crates/duduclaw-gateway/src/tts.rs::TtsProviderforPiperTtsProvider::synthesize",
+      "symbol": "crates/duduclaw-voice/src/tts.rs::TtsProviderforPiperTtsProvider::synthesize",
       "apis": {
         "backend_spawn": 1,
         "command_constructor": 1
@@ -4890,7 +4890,7 @@
       "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. E/G owns the bounded fd/input and DynamicUser worker policy integration; this process adapter does not implement or attest that worker boundary."
     },
     {
-      "symbol": "crates/duduclaw-gateway/src/tts.rs::run_tts_command",
+      "symbol": "crates/duduclaw-voice/src/tts.rs::run_tts_command",
       "apis": {
         "backend_spawn": 1,
         "command_constructor": 1
@@ -4903,7 +4903,7 @@
       "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. E/G owns the bounded fd/input and DynamicUser worker policy integration; this process adapter does not implement or attest that worker boundary."
     },
     {
-      "symbol": "crates/duduclaw-gateway/src/tts_kokoro/mod.rs::tests::root_key_refuses_models_before_ort",
+      "symbol": "crates/duduclaw-voice/src/tts_kokoro/mod.rs::tests::root_key_refuses_models_before_ort",
       "apis": {
         "command_constructor": 1,
         "terminal_output": 1

@@ -632,7 +632,7 @@ mod telegram_send;
 mod telegram_rich;
 pub mod telegram_table_format;
 pub mod tts;
-pub mod tts_kokoro;
+pub use duduclaw_voice::tts_kokoro;
 pub mod uki_patch;
 pub mod updater;
 pub mod web_extract;
