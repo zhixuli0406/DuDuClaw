@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Knowledge searches rerank passages locally and report when there is insufficient evidence to answer.
+
+### Fixed
+
+- Cross-source search preserves the same empty result shape for missing and inaccessible Wiki matches.
+
+- Knowledge search rejects flat clusters of weak matches and measures proximity from complete word boundaries.
+
 ## [1.90.0] - 2027-01-01
 
 ### Added

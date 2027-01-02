@@ -146,6 +146,12 @@ pub(crate) const CONFIG_KEY_TYPES: &[(&str, &str, Ty)] = &[
     ("knowledge", "extract_when_unavailable", OneOf(duduclaw_knowledge::limits::EXTRACT_WHEN_UNAVAILABLE_VALUES)),
     ("knowledge", "auto_retrieve", Bool),
     ("knowledge", "inject_budget_chars_max", UInt),
+    ("knowledge", "search", Table),
+    ("knowledge.search", "rerank_enabled", Bool),
+    ("knowledge.search", "abstention_enabled", Bool),
+    ("knowledge.search", "rerank_candidates", UInt),
+    ("knowledge.search", "min_relevance_score", Float),
+    ("knowledge.search", "reranker", OneOf(duduclaw_knowledge::relevance::BACKENDS)),
     ("knowledge", "embedding", Table),
     ("knowledge.embedding", "provider", OneOf(duduclaw_knowledge::embed::config::PROVIDER_VALUES)),
     ("knowledge.embedding", "local_model", Str),
@@ -425,6 +431,7 @@ pub(crate) fn check_config_types_with_stored(
     crate::runtime_config::idle_policy_from_table(table)?;
     crate::runtime_config::TimeoutPolicy::from_table(table)?;
     duduclaw_core::turn_limits::TurnPolicy::validate(table)?;
+    duduclaw_knowledge::relevance::validate_config(table)?;
     Ok(())
 }
 
@@ -470,6 +477,26 @@ mod tests {
 
     fn check(text: &str) -> Result<(), String> {
         check_config_types(text, &text.parse().unwrap())
+    }
+
+    #[test]
+    fn knowledge_search_schema_validates_types_and_ranges() {
+        check(
+            "[knowledge.search]\nmin_relevance_score = 0.18\nrerank_candidates = 30\n\
+             rerank_enabled = true\nabstention_enabled = false\nreranker = 'lexical'\n",
+        ).unwrap();
+        for (key, values) in [
+            ("min_relevance_score", &["nan", "inf", "-inf", "-0.01", "1.01", "'0.18'", "true"][..]),
+            ("rerank_candidates", &["-1", "0", "51", "1.5", "'30'"][..]),
+            ("rerank_enabled", &["1", "'true'"][..]),
+            ("abstention_enabled", &["1", "'true'"][..]),
+            ("reranker", &["'unknown'", "1"][..]),
+        ] {
+            for value in values {
+                let error = check(&format!("[knowledge.search]\n{key} = {value}\n")).unwrap_err();
+                assert!(error.contains("[knowledge.search]") && error.contains(key), "{error}");
+            }
+        }
     }
 
     #[test]

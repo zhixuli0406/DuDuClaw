@@ -330,6 +330,10 @@ pub(crate) fn render_add(v: &Value) -> Value {
 
 /// Render a search answer.
 pub(crate) fn render_search(v: &Value) -> Value {
+    with_search_status(render_search_text(v), v)
+}
+
+fn render_search_text(v: &Value) -> Value {
     if v.get("no_collections").and_then(Value::as_bool) == Some(true) {
         return text("沒有可用的知識集合：這個對話中你沒有可讀取的文件知識庫。".to_string());
     }
@@ -342,8 +346,15 @@ pub(crate) fn render_search(v: &Value) -> Value {
     if v.get("scan_capped").and_then(Value::as_bool) == Some(true) {
         out.push_str("\n（短詞比對只掃描了部分段落，結果可能不完整）");
     }
-    if hits.is_empty() {
+    if hits.is_empty()
+        || v.get("abstained").and_then(Value::as_bool) == Some(true)
+        || v.get("relevance_status").and_then(Value::as_str) == Some("no_relevant_data")
+    {
         out.push_str("\n知識庫查無相關資料。");
+        if v.get("relevance_status").is_some() {
+            out.push('\n');
+            out.push_str(duduclaw_knowledge::relevance::NO_RELEVANT_GUIDANCE);
+        }
         return text(out);
     }
     let names = v.get("collections").cloned().unwrap_or(Value::Null);
@@ -384,6 +395,17 @@ pub(crate) fn render_search(v: &Value) -> Value {
         ));
     }
     text(out)
+}
+
+fn with_search_status(mut response: Value, source: &Value) -> Value {
+    if source.get("relevance_status").is_some() {
+        let fields = ["relevance_status", "abstained", "reranked", "abstention_reason", "guidance"];
+        let status: serde_json::Map<String, Value> = fields.into_iter()
+            .filter_map(|key| source.get(key).map(|value| (key.to_string(), value.clone())))
+            .collect();
+        response["structuredContent"] = Value::Object(status);
+    }
+    response
 }
 
 /// Render a passage answer.
@@ -578,6 +600,21 @@ mod tests {
         let out = render_search(&v)["content"][0]["text"].as_str().unwrap().to_string();
         assert!(out.contains("[4] 手冊.pdf"), "{out}");
         assert!(out.contains("[2] b"), "list order without a ledger number");
+    }
+
+    #[test]
+    fn search_abstention_omits_passages_and_exposes_status() {
+        let result = render_search(&json!({
+            "hits": [{"text": "unexpected passage"}],
+            "relevance_status": "no_relevant_data",
+            "abstained": true,
+            "abstention_reason": "below_score_floor",
+        }));
+        let output = result["content"][0]["text"].as_str().unwrap();
+        assert!(!output.contains("unexpected passage"));
+        assert!(output.contains(duduclaw_knowledge::relevance::NO_RELEVANT_GUIDANCE));
+        assert_eq!(result["structuredContent"]["abstained"], true);
+        assert_eq!(result["structuredContent"]["relevance_status"], "no_relevant_data");
     }
 
     #[test]

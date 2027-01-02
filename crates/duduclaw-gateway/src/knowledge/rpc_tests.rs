@@ -365,6 +365,15 @@ async fn search_and_passage_use_the_human_side_only() {
     .unwrap();
     let chunk_id = found["hits"][0]["chunk_id"].as_i64().unwrap();
     assert_eq!(found["mode"], "keyword_only");
+    assert_eq!(found["relevance_status"], "found");
+    std::fs::write(f.home.path().join("config.toml"), "[knowledge.search]\nmin_relevance_score=1.0").unwrap();
+    let rejected = call(
+        f.home.path(), &f.viewer, "knowledge.search", json!({"query": "\u{7279}\u{4f11}\u{5047}"}),
+    ).await.unwrap();
+    assert_eq!(rejected["relevance_status"], "no_relevant_data");
+    assert_eq!(rejected["abstained"], true);
+    assert_eq!(rejected["hits"], json!([]));
+    assert!(rejected["guidance"].is_string());
     let none = call(
         f.home.path(),
         &f.stranger,

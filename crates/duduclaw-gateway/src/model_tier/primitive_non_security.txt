@@ -2491,7 +2491,7 @@ duduclaw-memory/wiki.rs::append_log_with_author_checked#1|non-security|State/fil
 duduclaw-memory/wiki.rs::ensure_scaffold_checked#1|non-security|State/file publication; no model or process terminal|68590bf3a730f606|publication:write_all=1
 duduclaw-memory/wiki.rs::remove_alias_rows#1|non-security|SQLite execute; database mutation only|46390e30318b01ec|transport:execute=1
 duduclaw-memory/wiki.rs::search_filtered_inner#1|non-security|State/file publication; no model or process terminal|574464054e44a0b2|publication:truncate=1
-duduclaw-memory/wiki.rs::search_matching#1|non-security|State/file publication; no model or process terminal|e2bd6f38d38d5d2e|publication:truncate=1
+duduclaw-memory/wiki.rs::search_matching#1|non-security|State/file publication; no model or process terminal|8618c26e997ee6a9|publication:truncate=1
 duduclaw-memory/wiki.rs::upsert_rows#1|non-security|SQLite execute; database mutation only|c09d827d8b44bf34|transport:execute=3
 duduclaw-memory/wiki_auto_registry.rs::open_lock_nofollow#1|non-security|State/file publication; no model or process terminal|088638e11b4c1d5b|publication:create=1,publication:write=1
 duduclaw-memory/wiki_fence.rs::open_lock#1|non-security|State/file publication; no model or process terminal|9486da0ff685aa79|publication:create=1,publication:truncate=1,publication:write=1

@@ -16,13 +16,14 @@ pub const DEFAULT_MAX_SOURCE_CHARS: usize = 500_000;
 /// Files accepted in one upload request.
 pub const MAX_FILES_PER_UPLOAD: usize = 20;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct KnowledgeConfig {
     /// Master switch. Off ⇒ the MCP tools are neither listed nor callable and
     /// every RPC refuses.
     pub enabled: bool,
     /// Explicit administrator opt-in; malformed or unreadable configuration is off.
     pub owner_self_add: bool,
+    pub search: crate::relevance::SearchSettings,
     pub max_source_bytes: u64,
     pub max_source_chars: usize,
     pub max_sources_per_collection: usize,
@@ -56,6 +57,7 @@ impl Default for KnowledgeConfig {
         Self {
             enabled: true,
             owner_self_add: false,
+            search: Default::default(),
             max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
             max_source_chars: DEFAULT_MAX_SOURCE_CHARS,
             max_sources_per_collection: 300,
@@ -101,6 +103,7 @@ impl KnowledgeConfig {
             return d;
         };
         Self {
+            search: crate::relevance::SearchSettings::from_knowledge(t),
             owner_self_add: t.get("owner_self_add").and_then(toml::Value::as_bool).unwrap_or(false),
             enabled: t
                 .get("enabled")
