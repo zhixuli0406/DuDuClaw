@@ -1480,14 +1480,8 @@ pub async fn notify_goal_kickoff(
     let trajectory = build_kickoff_trajectory(home_dir, approval_id).await;
     let body = kickoff_body(summary, trajectory.as_deref());
     // Kickoff is gated through the shared `ApprovalBroker`, so the
-    // object the link should land on is the unified inbox, same as
-    // `approval_notify`/`install_notify` — not `/tasks/<id>` (the task hasn't
-    // started yet and this function only has `approval_id`, not the task row).
-    let link = crate::deep_link::public_deep_link(
-        home_dir,
-        crate::deep_link::DeepLinkKind::Approval,
-        approval_id,
-    );
+    // link targets the approval item while the task is still pending.
+    let link = crate::deep_link::approval_deep_link(home_dir, approval_id);
     let card = DecisionCard {
         source: DecisionSource::Kickoff,
         decision_id: approval_id,

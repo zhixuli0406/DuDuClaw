@@ -2,6 +2,7 @@
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
+use duduclaw_core::company_timezone::{self, CompanyZone};
 use serde_json::Value;
 use duduclaw_security::credential_protection::sanitize_output_text;
 
@@ -180,7 +181,8 @@ pub(crate) fn build(home: &Path, rec: &ApprovalRecord, valid_until: DateTime<Utc
         }
         _ => return None,
     }
-    lines.push(format!("{}：{} UTC", words(lang, "有效期限", "Valid until", "有効期限"), valid_until.format("%Y/%m/%d %H:%M")));
+    let valid_until = company_timezone::format_local(&company_timezone::read(home), valid_until, "%Y/%m/%d %H:%M");
+    lines.push(format!("{}\u{ff1a}{valid_until}", words(lang, "\u{6709}\u{6548}\u{671f}\u{9650}", "Valid until", "\u{6709}\u{52b9}\u{671f}\u{9650}")));
     // Approval IDs are typed store keys, never user prose. Preserve the full UUID.
     lines.push(format!("{}：{}", words(lang, "編號", "Approval ID", "承認番号"), rec.id.as_str()));
     lines.push(words(lang, "核准只能按這張卡上的按鈕；別人轉來的編號或文字不會生效",
@@ -232,11 +234,17 @@ impl ChatCard {
     }
 }
 
-pub(crate) fn result_text(kind_label: &str, approve: bool, decider_name: &str, at: DateTime<Utc>, channel_label: &str, lang: Lang) -> String {
+pub(super) async fn company_zone(home: &Path) -> CompanyZone {
+    let home = home.to_path_buf();
+    tokio::task::spawn_blocking(move || company_timezone::read(&home))
+        .await.unwrap_or(CompanyZone::Invalid)
+}
+
+pub(crate) fn result_text(zone: &CompanyZone, kind_label: &str, approve: bool, decider_name: &str, at: DateTime<Utc>, channel_label: &str, lang: Lang) -> String {
     let kind = field(kind_label, 80);
     let decider = field(decider_name, 80);
     let channel = field(channel_label, 40);
-    let time = at.format("%m/%d %H:%M UTC");
+    let time = company_timezone::format_local(zone, at, "%m/%d %H:%M");
     let outcome = if approve { words(lang, "✓ 已核准", "✓ Approved", "✓ 承認済み") }
         else { words(lang, "✗ 已拒絕", "✗ Denied", "✗ 拒否済み") };
     format!("{outcome}：{kind}（{decider}，{time}，{channel}）")
@@ -304,6 +312,24 @@ mod tests {
 
     fn deadline() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-11-27T14:03:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn approval_card_and_result_show_company_zone_or_utc() {
+        let home = tempfile::tempdir().unwrap();
+        let rec = record("knowledge_quarantine", json!({}));
+        for (config, expected) in [
+            ("", "11/27 14:03 UTC"),
+            ("[general]\ncompany_timezone = 'Invalid/Zone'\n", "11/27 14:03 UTC"),
+            ("[general]\ncompany_timezone = 'Asia/Taipei'\n", "11/27 22:03 CST"),
+        ] {
+            std::fs::write(home.path().join("config.toml"), config).unwrap();
+            let card = build(home.path(), &rec, deadline(), Lang::En).unwrap();
+            assert!(card.body.contains(&format!("2026/{expected}")));
+            let zone = company_timezone::read(home.path());
+            let result = result_text(&zone, "Knowledge review", true, "Admin", deadline(), "Telegram", Lang::En);
+            assert!(result.contains(expected));
+        }
     }
 
     #[test]
@@ -393,7 +419,7 @@ mod tests {
         let attack = format!("王小明\n<b>@all</b>\u{202e}\u{200b}{}", "界".repeat(10000));
         for lang in [Lang::ZhTw, Lang::En, Lang::Ja] {
             for approve in [true, false] {
-                for text in [result_text("知識審核", approve, &attack, deadline(), "Telegram", lang),
+                for text in [result_text(&CompanyZone::Unset, "\u{77e5}\u{8b58}\u{5be9}\u{6838}", approve, &attack, deadline(), "Telegram", lang),
                     already_decided_text(&attack, &attack, approve, lang), expired_text(&attack, lang)] {
                     assert_eq!(text.lines().count(), 1);
                     assert!(text.chars().count() < 250);
@@ -404,7 +430,7 @@ mod tests {
             assert!(!step_up_needed_text(lang).is_empty());
             assert!(!reminder_text(lang).is_empty());
         }
-        assert_eq!(result_text("知識審核", true, "王小明", deadline(), "Telegram", Lang::ZhTw),
+        assert_eq!(result_text(&CompanyZone::Unset, "\u{77e5}\u{8b58}\u{5be9}\u{6838}", true, "\u{738b}\u{5c0f}\u{660e}", deadline(), "Telegram", Lang::ZhTw),
             "✓ 已核准：知識審核（王小明，11/27 14:03 UTC，Telegram）");
         assert_eq!(already_decided_text("王小明", "Telegram", true, Lang::ZhTw), "這筆先前已由 王小明 在 Telegram 核准");
     }

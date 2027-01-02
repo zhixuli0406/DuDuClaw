@@ -498,7 +498,7 @@ impl DailyDigestScheduler {
         // count is the only line in it a person can act on.
         let link = crate::deep_link::public_deep_link(
             &self.home_dir,
-            crate::deep_link::DeepLinkKind::Approval,
+            crate::deep_link::DeepLinkKind::ApprovalInbox,
             "",
         );
         let body = render(&stats, link.as_deref())?;

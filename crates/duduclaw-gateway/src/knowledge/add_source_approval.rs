@@ -666,23 +666,50 @@ fn mismatch() -> KbError {
     }
 }
 
-/// The plain channel notice for a pending proposal: no file name, no
-/// content, only that something waits and until when.
+/// The plain channel notice for a pending proposal.
 pub(crate) fn notice_body(rec: &ApprovalRecord, reminder: bool, deadline: &str) -> String {
+    notice_body_with_target(rec, reminder, deadline, false)
+}
+
+pub(crate) fn notice_body_with_target(
+    rec: &ApprovalRecord, reminder: bool, deadline: &str, external_workbench: bool,
+) -> String {
     let head = if reminder {
-        "⏰ 有一筆加入知識庫的請求快到期了，逾時會自動拒絕"
+        "⏰ \u{6709}\u{4e00}\u{7b46}\u{52a0}\u{5165}\u{77e5}\u{8b58}\u{5eab}\u{7684}\u{8acb}\u{6c42}\u{5feb}\u{5230}\u{671f}\u{4e86}\u{ff0c}\u{903e}\u{6642}\u{6703}\u{81ea}\u{52d5}\u{62d2}\u{7d55}"
     } else {
-        "📥 有一筆加入知識庫的請求等待審核"
+        "📥 \u{6709}\u{4e00}\u{7b46}\u{52a0}\u{5165}\u{77e5}\u{8b58}\u{5eab}\u{7684}\u{8acb}\u{6c42}\u{7b49}\u{5f85}\u{5be9}\u{6838}"
     };
-    format!(
-        "{head}\n\
-         AI 員工：{agent}\n\
-         請管理員或集合編輯者至儀表板的待辦清單處理；擁有者也可使用另外收到的私訊核准卡。\n\
-         期限：{deadline}未審核將自動拒絕\n\
-         編號：{id}",
-        agent = crate::goal_state::xml_escape(&duduclaw_core::truncate_chars(&rec.agent_id, 64)),
-        id = duduclaw_core::truncate_chars(rec.id.as_str(), 8),
-    )
+    let agent = crate::goal_state::xml_escape(&duduclaw_core::plain_line(&rec.agent_id, 64));
+    let mut lines = vec![head.to_owned(), format!("AI \u{54e1}\u{5de5}\u{ff1a}{agent}")];
+    if let Some(name) = rec.payload["collection_name"].as_str() {
+        let name = duduclaw_core::plain_line(name.trim(), 64);
+        if !name.trim().is_empty() && Some(name.as_str()) != rec.payload["collection_id"].as_str() {
+            let name: String = name.chars().map(|c| match c {
+                '@' => '\u{ff20}', '[' => '\u{ff3b}', ']' => '\u{ff3d}', '(' => '\u{ff08}',
+                ')' => '\u{ff09}', '*' => '\u{ff0a}', '_' => '\u{ff3f}', '~' => '\u{ff5e}',
+                '`' => '\u{ff40}', '\\' => '\u{ff3c}', '|' => '\u{ff5c}', _ => c,
+            }).collect();
+            let name = crate::goal_state::xml_escape(&name);
+            lines.push(format!("\u{96c6}\u{5408}\u{ff1a}{name}"));
+        }
+    }
+    let action = match rec.payload["kind"].as_str() {
+        Some("file") => "\u{65b0}\u{589e}\u{6a94}\u{6848}\u{81f3}\u{77e5}\u{8b58}\u{5eab}",
+        Some("attachment") => "\u{5c07}\u{804a}\u{5929}\u{9644}\u{4ef6}\u{52a0}\u{5165}\u{77e5}\u{8b58}\u{5eab}",
+        Some("paste") => "\u{65b0}\u{589e}\u{6587}\u{5b57}\u{81f3}\u{77e5}\u{8b58}\u{5eab}",
+        Some("url") => "\u{65b0}\u{589e}\u{7db2}\u{5740}\u{81f3}\u{77e5}\u{8b58}\u{5eab}",
+        _ => "\u{65b0}\u{589e}\u{5167}\u{5bb9}\u{81f3}\u{77e5}\u{8b58}\u{5eab}",
+    };
+    lines.push(format!("\u{52d5}\u{4f5c}\u{ff1a}{action}"));
+    lines.push(if external_workbench {
+        "\u{8acb}\u{7ba1}\u{7406}\u{54e1}\u{6216}\u{96c6}\u{5408}\u{7de8}\u{8f2f}\u{8005}\u{524d}\u{5f80}\u{5be9}\u{6838}\u{5de5}\u{4f5c}\u{53f0}\u{8655}\u{7406}\u{ff1b}\u{64c1}\u{6709}\u{8005}\u{4e5f}\u{53ef}\u{4f7f}\u{7528}\u{53e6}\u{5916}\u{6536}\u{5230}\u{7684}\u{79c1}\u{8a0a}\u{6838}\u{51c6}\u{5361}\u{3002}"
+    } else {
+        "\u{8acb}\u{7ba1}\u{7406}\u{54e1}\u{6216}\u{96c6}\u{5408}\u{7de8}\u{8f2f}\u{8005}\u{81f3}\u{5100}\u{8868}\u{677f}\u{7684}\u{5f85}\u{8fa6}\u{6e05}\u{55ae}\u{8655}\u{7406}\u{ff1b}\u{64c1}\u{6709}\u{8005}\u{4e5f}\u{53ef}\u{4f7f}\u{7528}\u{53e6}\u{5916}\u{6536}\u{5230}\u{7684}\u{79c1}\u{8a0a}\u{6838}\u{51c6}\u{5361}\u{3002}"
+    }.into());
+    lines.push(format!("\u{671f}\u{9650}\u{ff1a}{deadline}\u{ff0c}\u{672a}\u{5be9}\u{6838}\u{5c07}\u{81ea}\u{52d5}\u{62d2}\u{7d55}"));
+    let id = duduclaw_core::truncate_chars(rec.id.as_str(), 8);
+    lines.push(format!("\u{7de8}\u{865f}\u{ff1a}{id}"));
+    lines.join("\n")
 }
 
 #[cfg(test)]

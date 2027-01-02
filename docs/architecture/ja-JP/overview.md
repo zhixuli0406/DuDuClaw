@@ -117,7 +117,7 @@ DuDuClawは**マルチランタイム AI エージェントプラットフォー
 
 ### スケジューリング
 - **HeartbeatScheduler**：エージェントごとの統一スケジューリング。busポーリング + GVUサイレンスブレーカー + cron、`max_concurrent_runs` セマフォで制御。
-- **CronScheduler**：`cron_tasks.jsonl`（v1.8.12以降は `cron_tasks.db` も）を読み込み、cron式に従ってタスクを発火します。`list_cron_tasks` は全タスクを返します（v1.8.3以降、default_agentによる絞り込みは行いません）。スケジュールは `tasks_create` + `schedule` で作成します。旧来の `schedule_task` MCPツールは v1.69.0 で削除されました。
+- **CronScheduler**：`cron_tasks.jsonl`（v1.8.12以降は `cron_tasks.db` も）を読み込み、cron式に従ってタスクを発火します。`list_cron_tasks` は閲覧権限のあるスケジュールを完全な ID とともに返し、完全な ID を指定すると詳細を取得できます。スケジュールは `tasks_create` + `schedule` で作成します。旧来の `schedule_task` MCPツールは v1.69.0 で削除されました。
 - **ReminderScheduler**：一回限りのリマインダー（相対時間 `5m`/`2h`/`1d` またはISO 8601）、`direct` 静的メッセージまたは `agent_callback` ウェイクアップモード。
 
 ### Skillエコシステム

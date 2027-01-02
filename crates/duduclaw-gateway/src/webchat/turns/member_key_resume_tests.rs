@@ -43,7 +43,7 @@ async fn member_key_owner_socket_resumes_only_stored_own_webchat() {
         send(&mut socket, json!({"type":"subscribe", "session_id":id, "conv":"refused"})).await;
         assert_eq!(frame(&mut socket).await["type"], "error");
     }
-    assert!(fixture.gate.entered.try_recv().is_err(), "refused resume must never dispatch");
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err(), "refused resume must never dispatch");
     send(&mut socket, json!({"type":"subscribe", "session_id":own, "conv":"own"})).await;
     assert_eq!(frame(&mut socket).await["type"], "session_info");
     assert_eq!(frame(&mut socket).await["type"], "subscribed");
@@ -64,7 +64,7 @@ async fn member_key_owner_socket_resumes_only_stored_own_webchat() {
             "agent":"finance", "conv":"narrowed", "msg_id":"narrowed"})).await;
         assert_eq!(frame(&mut socket).await["type"], "error");
     }
-    assert!(fixture.gate.entered.try_recv().is_err());
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err());
     // Starting a new conversation remains available to this now-unchecked key.
     send(&mut socket, json!({"type":"user_message", "content":"New conversation",
         "agent":"finance", "conv":"new", "msg_id":"new"})).await;
@@ -199,7 +199,7 @@ async fn member_key_new_conversation_roundtrip(include_conversations: bool) {
         let refused = frame(&mut socket).await;
         assert_eq!(refused["type"], "error");
         assert_eq!(refused["message"], "conversation not found");
-        assert!(fixture.gate.entered.try_recv().is_err(), "new socket must not dispatch a resume");
+        assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err(), "new socket must not dispatch a resume");
     }
     socket.close(None).await.unwrap();
 }
@@ -244,7 +244,7 @@ async fn member_key_routed_existing_conversation_requires_history_permission() {
                 assert_eq!(refusal["message"], "conversation not found");
                 break;
             }
-            assert!(fixture.gate.entered.try_recv().is_err(), "routed history must not dispatch");
+            assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err(), "routed history must not dispatch");
         }
         assert!(fixture.state.ctx.session_manager.session_agent(&selected_sid).await.unwrap().is_none());
         socket.close(None).await.unwrap();

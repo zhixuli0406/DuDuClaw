@@ -256,6 +256,9 @@ fn tokenize(s: &str) -> Vec<Tok> {
                 st.flush();
                 if chars.get(i + 1) == Some(&'<') {
                     i += 1;
+                    if matches!(chars.get(i + 1), Some('-' | '<')) {
+                        i += 1;
+                    }
                 }
                 st.pending_in = true;
             }
@@ -433,14 +436,64 @@ impl Ctx<'_> {
 /// Round 5: `${DUDUCLAW_HOME}` and `${HOME}` are rewritten to their unbraced
 /// spellings first, so the `{`/`}` split below cannot cut them in half.
 fn pieces(word: &str) -> Vec<String> {
+    // A JSON key separator is punctuation, but a colon in a string can
+    // belong to a drive path or an NTFS stream and must still be scanned.
+    let json = word.trim_start().starts_with(['{', '['])
+        && word.contains(':')
+        && serde_json::from_str::<serde_json::Value>(word).is_ok();
     let word = unbrace_home_vars(word);
+    let mut in_json_string = false;
+    let mut escaped = false;
     word.split(|c: char| {
+        if json {
+            if escaped {
+                escaped = false;
+            } else if in_json_string && c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_json_string = !in_json_string;
+            } else if c == ':' && !in_json_string {
+                return true;
+            }
+        }
         c.is_whitespace()
             || matches!(c, '\'' | '"' | '(' | ')' | ',' | ';' | '=' | '<' | '>' | '`' | '{' | '}' | '[' | ']')
     })
     .filter(|p| !p.is_empty())
     .map(str::to_string)
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_separators_are_not_path_fragments() {
+        let words = command_words(r#"python3 tool.py write project.project --vals '{"name":"x"}'"#);
+        assert_eq!(pieces(words[0].last().unwrap()), ["name", "x"]);
+        assert_eq!(
+            pieces(r#"{"enabled":true,"name":":","n":17}"#),
+            ["enabled", "true", "name", ":", "n", "17"]
+        );
+        assert_eq!(
+            pieces(r#"{"drive":"C:/home/state","ads":"file:stream","name":"a\":b"}"#),
+            ["drive", "C:/home/state", "ads", "file:stream", "name", "a\\", ":b"]
+        );
+        assert_eq!(pieces(r"C:\home\state"), [r"C:\home\state"]);
+        assert_eq!(pieces("file:stream"), ["file:stream"]);
+        assert_eq!(pieces(":"), [":"]);
+        assert_eq!(pieces(r#"{"name":invalid}"#), ["name", ":invalid"]);
+    }
+
+    #[test]
+    fn quoted_json_does_not_hide_an_unquoted_redirect() {
+        let toks = tokenize(r#"python3 tool.py --vals '{"name":"x"}' > ../../state/file:stream"#);
+        assert_eq!(
+            toks.last(),
+            Some(&Tok::RedirOut("../../state/file:stream".into()))
+        );
+    }
 }
 
 /// `${DUDUCLAW_HOME}` → `$DUDUCLAW_HOME`, `${HOME}` → `$HOME`

@@ -1340,7 +1340,7 @@ async fn process_line_events(
                 // The notice joins the answer, so it goes out through the same
                 // revalidated reply / late-reply path and receipt (I-MEDIUM-3).
                 let reply = {
-                    let notices = ingress::LineNoticeCollector::default();
+                    let notices = ingress::LineNoticeCollector::for_home(&state.ctx.home_dir);
                     let text = crate::channel_reply::deliver_documents_for_reply_guarded(
                         state.ctx.as_ref(),
                         None,

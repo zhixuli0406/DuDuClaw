@@ -8,7 +8,7 @@
 //! LLM agents can fail with status 200 + valid JSON + confident hallucinations.
 //! This implementation detects *behavioral* anomalies.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,6 +40,17 @@ pub enum TripReason {
     TokenExplosion { current: usize, average: usize },
     /// Bot's own output appeared as the next input (echo/loop).
     EchoDetected,
+}
+
+impl TripReason {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::FrequencyAnomaly { .. } => "frequency_anomaly",
+            Self::ContentRepetition { .. } => "content_repetition",
+            Self::TokenExplosion { .. } => "token_explosion",
+            Self::EchoDetected => "echo_detected",
+        }
+    }
 }
 
 impl std::fmt::Display for TripReason {
@@ -84,10 +95,14 @@ pub enum BreakerDecision {
     /// given wait instead of dropping it (B10). Nothing was recorded; check
     /// again after waiting.
     Wait(Duration),
-    /// Request is denied — breaker is open.
-    Deny(BreakerState),
+    /// Request is denied while open. Only the first denial per trip is audited.
+    Deny {
+        state: BreakerState,
+        retry_after_secs: u64,
+        audit: bool,
+    },
     /// Breaker just tripped — escalate to failsafe.
-    Trip(TripReason),
+    Trip(TripReason, u64),
 }
 
 /// Inbound messages shorter than this (in characters, trimmed) are never
@@ -101,53 +116,23 @@ fn text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
-/// Compute byte-level bigram Jaccard similarity between two strings.
-/// Returns 0.0–1.0. Fast and allocation-light.
+const SIMILARITY_MAX_CHARS: usize = 2_048;
+
+/// Compute exact Jaccard similarity over bounded, ordered Unicode bigrams.
 fn jaccard_similarity(a: &str, b: &str) -> f64 {
-    if a.is_empty() && b.is_empty() {
-        return 1.0;
-    }
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
+    fn bigrams(text: &str) -> HashSet<(char, char)> {
+        let chars = text.chars().take(SIMILARITY_MAX_CHARS);
+        chars.clone().zip(chars.skip(1)).collect()
     }
 
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-
-    if a_bytes.len() < 2 || b_bytes.len() < 2 {
-        return if a == b { 1.0 } else { 0.0 };
-    }
-
-    // Use a fixed-size array as a bloom-filter-like structure for bigrams
-    // This is approximate but very fast and allocation-free
-    let mut a_set = [0u8; 256];
-    let mut b_set = [0u8; 256];
-
-    for window in a_bytes.windows(2) {
-        let idx = ((window[0] as usize) ^ (window[1] as usize)) & 0xFF;
-        a_set[idx] = 1;
-    }
-    for window in b_bytes.windows(2) {
-        let idx = ((window[0] as usize) ^ (window[1] as usize)) & 0xFF;
-        b_set[idx] = 1;
-    }
-
-    let mut intersection = 0u32;
-    let mut union = 0u32;
-    for i in 0..256 {
-        if a_set[i] == 1 || b_set[i] == 1 {
-            union += 1;
-        }
-        if a_set[i] == 1 && b_set[i] == 1 {
-            intersection += 1;
-        }
-    }
-
+    let a_set = bigrams(a);
+    let b_set = bigrams(b);
+    let intersection = a_set.intersection(&b_set).count();
+    let union = a_set.len() + b_set.len() - intersection;
     if union == 0 {
-        0.0
-    } else {
-        intersection as f64 / union as f64
+        return f64::from(a == b);
     }
+    intersection as f64 / union as f64
 }
 
 /// Per-scope circuit breaker instance.
@@ -164,10 +149,8 @@ pub struct CircuitBreaker {
     /// When a "too many messages" refusal was last announced (one notice
     /// per hard window; see [`CircuitBreaker::record_refused`]).
     last_refusal_notice: Option<Instant>,
-    /// Hashes of recent inbound messages (for repetition detection).
-    recent_inbound_hashes: VecDeque<u64>,
-    /// Raw text of the last few inbound messages (for similarity).
-    recent_inbound_texts: VecDeque<String>,
+    /// The last three admitted or refused messages, with their arrival times.
+    recent_inbound_texts: VecDeque<(Instant, String)>,
     /// Token counts of recent replies (for explosion detection).
     recent_token_counts: VecDeque<usize>,
     /// Hash of the last outbound (bot reply) message.
@@ -178,6 +161,7 @@ pub struct CircuitBreaker {
 
     /// When the breaker tripped (for cooldown calculation).
     tripped_at: Option<Instant>,
+    audited_deny: bool,
     /// Reason for the last trip.
     trip_reason: Option<TripReason>,
     /// Number of requests allowed through in half-open state.
@@ -193,12 +177,12 @@ impl CircuitBreaker {
             inbound_timestamps: VecDeque::with_capacity(64),
             hard_timestamps: VecDeque::new(),
             last_refusal_notice: None,
-            recent_inbound_hashes: VecDeque::with_capacity(8),
-            recent_inbound_texts: VecDeque::with_capacity(4),
+            recent_inbound_texts: VecDeque::with_capacity(3),
             recent_token_counts: VecDeque::with_capacity(32),
             last_outbound_hash: None,
             last_outbound_prefix: None,
             tripped_at: None,
+            audited_deny: false,
             trip_reason: None,
             half_open_passes: 0,
         }
@@ -261,21 +245,43 @@ impl CircuitBreaker {
     /// [`SenderKind::Bot`] over the frequency limit trips the breaker (the
     /// strict behaviour), a person waits.
     pub fn check_inbound_as(&mut self, text: &str, sender: SenderKind) -> BreakerDecision {
-        let now = Instant::now();
+        self.check_inbound_at(text, sender, Instant::now())
+    }
 
+    pub fn remaining_cooldown_secs(&self, now: Instant) -> u64 {
+        let cooldown = self.cooldown();
+        let remaining = self.tripped_at.map_or(cooldown, |tripped| {
+            cooldown.saturating_sub(now.saturating_duration_since(tripped))
+        });
+        (remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)).max(1)
+    }
+
+    fn cooldown(&self) -> Duration {
+        Duration::from_secs(self.config.cooldown_secs.max(1))
+    }
+
+    fn check_inbound_at(
+        &mut self,
+        text: &str,
+        sender: SenderKind,
+        now: Instant,
+    ) -> BreakerDecision {
         // If open, check if cooldown has elapsed → transition to half-open
         if self.state == BreakerState::Open {
-            if let Some(tripped) = self.tripped_at {
-                let cooldown = Duration::from_secs(self.config.cooldown_secs);
-                if now.duration_since(tripped) >= cooldown {
-                    self.state = BreakerState::HalfOpen;
-                    self.half_open_passes = 0;
-                    info!("Circuit breaker transitioning to HalfOpen after cooldown");
-                } else {
-                    return BreakerDecision::Deny(BreakerState::Open);
-                }
+            if self
+                .tripped_at
+                .is_some_and(|tripped| now.saturating_duration_since(tripped) >= self.cooldown())
+            {
+                self.state = BreakerState::HalfOpen;
+                self.half_open_passes = 0;
+                info!("Circuit breaker transitioning to HalfOpen after cooldown");
             } else {
-                return BreakerDecision::Deny(BreakerState::Open);
+                let audit = !std::mem::replace(&mut self.audited_deny, true);
+                return BreakerDecision::Deny {
+                    state: BreakerState::Open,
+                    retry_after_secs: self.remaining_cooldown_secs(now),
+                    audit,
+                };
             }
         }
 
@@ -285,19 +291,20 @@ impl CircuitBreaker {
             // Echo check even during probing — bot loops must not survive half-open
             let hash = text_hash(text);
             if let Some(outbound_hash) = self.last_outbound_hash
-                && hash == outbound_hash && !text.is_empty() {
-                    let prefix: String = text.chars().take(200).collect();
-                    let prefix_match = self
-                        .last_outbound_prefix
-                        .as_ref()
-                        .is_some_and(|p| *p == prefix);
-                    if prefix_match {
-                        // Bot loop still active — re-trip immediately
-                        let reason = TripReason::EchoDetected;
-                        self.trip(reason.clone());
-                        return BreakerDecision::Trip(reason);
-                    }
+                && hash == outbound_hash
+                && !text.is_empty()
+            {
+                let prefix: String = text.chars().take(200).collect();
+                let prefix_match = self
+                    .last_outbound_prefix
+                    .as_ref()
+                    .is_some_and(|p| *p == prefix);
+                if prefix_match {
+                    // Trip again immediately while the bot loop is still active.
+                    let reason = TripReason::EchoDetected;
+                    return self.trip(reason, now);
                 }
+            }
 
             if self.half_open_passes >= self.config.half_open_allow_count {
                 // Probing succeeded — close the breaker
@@ -317,28 +324,28 @@ impl CircuitBreaker {
         // Check 1: Echo detection (highest priority, immediate trip)
         // Uses hash for fast path + prefix comparison to avoid false positives.
         if let Some(outbound_hash) = self.last_outbound_hash
-            && hash == outbound_hash && !text.is_empty() {
-                // Secondary check: verify the prefix actually matches to
-                // rule out hash collisions (DefaultHasher is not collision-resistant).
-                let prefix: String = text.chars().take(200).collect();
-                let prefix_match = self
-                    .last_outbound_prefix
-                    .as_ref()
-                    .is_some_and(|p| *p == prefix);
-                if prefix_match {
-                    let reason = TripReason::EchoDetected;
-                    self.trip(reason.clone());
-                    return BreakerDecision::Trip(reason);
-                }
+            && hash == outbound_hash
+            && !text.is_empty()
+        {
+            // Secondary check: verify the prefix actually matches to
+            // rule out hash collisions (DefaultHasher is not collision-resistant).
+            let prefix: String = text.chars().take(200).collect();
+            let prefix_match = self
+                .last_outbound_prefix
+                .as_ref()
+                .is_some_and(|p| *p == prefix);
+            if prefix_match {
+                let reason = TripReason::EchoDetected;
+                return self.trip(reason, now);
             }
+        }
 
         // Check 2a: Hard loop limit over a long window. Trips for anyone:
         // a person never sends `hard_max_messages` in `hard_window_secs`,
         // while two bots trading short, varied messages ("收到" / "OK!")
         // pass every other check (B10 review H1).
         if let Some(reason) = self.hard_limit_reached(now) {
-            self.trip(reason.clone());
-            return BreakerDecision::Trip(reason);
+            return self.trip(reason, now);
         }
 
         // Check 2b: Frequency over the short window. A bot over the limit
@@ -352,49 +359,16 @@ impl CircuitBreaker {
                     count: self.inbound_timestamps.len() as u32 + 1,
                     window_secs: self.config.frequency_window_secs,
                 };
-                self.trip(reason.clone());
-                return BreakerDecision::Trip(reason);
+                return self.trip(reason, now);
             }
             return BreakerDecision::Wait(wait);
         }
         self.record_inbound_internal(text, now);
 
-        // Check 3: Content repetition. Short messages never count: a person
-        // repeating 「在嗎？」 or 「好」 while waiting for an answer is not a
-        // bot loop, and tripping on it silenced exactly the people who were
-        // already waiting (B10, 2026-10). Bot-loop templates are long; an
-        // exact echo of our own reply is caught by check 1 at any length.
-        let repeat_candidates = self
-            .recent_inbound_texts
-            .iter()
-            .rev()
-            .take(3)
-            .filter(|t| t.trim().chars().count() >= REPETITION_MIN_CHARS)
-            .count();
-        if self.recent_inbound_texts.len() >= 3 && repeat_candidates == 3 {
-            let texts: Vec<&str> = self.recent_inbound_texts.iter().map(|s| s.as_str()).collect();
-            let len = texts.len();
-            // Compare last 3 messages pairwise
-            let sim_1_2 = if self.config.similarity_threshold >= 1.0 {
-                if texts[len - 1] == texts[len - 2] { 1.0 } else { 0.0 }
-            } else {
-                jaccard_similarity(texts[len - 1], texts[len - 2])
-            };
-            let sim_2_3 = if self.config.similarity_threshold >= 1.0 {
-                if texts[len - 2] == texts[len - 3] { 1.0 } else { 0.0 }
-            } else {
-                jaccard_similarity(texts[len - 2], texts[len - 3])
-            };
-
-            if sim_1_2 >= self.config.similarity_threshold
-                && sim_2_3 >= self.config.similarity_threshold
-            {
-                let reason = TripReason::ContentRepetition {
-                    similarity: format!("{:.2}/{:.2}", sim_1_2, sim_2_3),
-                };
-                self.trip(reason.clone());
-                return BreakerDecision::Trip(reason);
-            }
+        // Short turns still count toward the frequency and hard limits.
+        // Outbound replies never erase repetition evidence.
+        if let Some(reason) = self.repetition() {
+            return self.trip(reason, now);
         }
 
         // Token explosion is not checked here: it describes our previous
@@ -402,6 +376,32 @@ impl CircuitBreaker {
         // the person's next message.
 
         BreakerDecision::Allow
+    }
+
+    fn repetition(&self) -> Option<TripReason> {
+        let mut recent = self
+            .recent_inbound_texts
+            .iter()
+            .map(|(_, text)| text.as_str());
+        let (a, b, c) = (recent.next()?, recent.next()?, recent.next()?);
+        if [a, b, c]
+            .iter()
+            .any(|text| text.trim().chars().nth(REPETITION_MIN_CHARS - 1).is_none())
+        {
+            return None;
+        }
+        let threshold = self.config.similarity_threshold;
+        let similarity = |left, right| {
+            if threshold >= 1.0 {
+                f64::from(left == right)
+            } else {
+                jaccard_similarity(left, right)
+            }
+        };
+        let (first, second) = (similarity(a, b), similarity(b, c));
+        (first >= threshold && second >= threshold).then(|| TripReason::ContentRepetition {
+            similarity: format!("{second:.2}/{first:.2}"),
+        })
     }
 
     /// How long the next message must wait so that at most
@@ -418,7 +418,11 @@ impl CircuitBreaker {
         }
         // The window has room again once the oldest kept message ages out.
         let oldest = self.inbound_timestamps[self.inbound_timestamps.len() - max];
-        Some((oldest + window).saturating_duration_since(now).max(Duration::from_millis(10)))
+        Some(
+            (oldest + window)
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(10)),
+        )
     }
 
     /// More than `hard_max_messages` within `hard_window_secs`?
@@ -453,11 +457,13 @@ impl CircuitBreaker {
     }
 
     /// Trip the circuit breaker (Closed → Open).
-    fn trip(&mut self, reason: TripReason) {
+    fn trip(&mut self, reason: TripReason, now: Instant) -> BreakerDecision {
         warn!("Circuit breaker TRIPPED: {reason}");
         self.state = BreakerState::Open;
-        self.tripped_at = Some(Instant::now());
-        self.trip_reason = Some(reason);
+        self.tripped_at = Some(now);
+        self.audited_deny = false;
+        self.trip_reason = Some(reason.clone());
+        BreakerDecision::Trip(reason, self.remaining_cooldown_secs(now))
     }
 
     /// Force-reset the circuit breaker to Closed state.
@@ -467,12 +473,12 @@ impl CircuitBreaker {
     pub fn reset(&mut self) {
         self.state = BreakerState::Closed;
         self.tripped_at = None;
+        self.audited_deny = false;
         self.trip_reason = None;
         self.half_open_passes = 0;
         // Clear sliding window data so stale metrics don't re-trip immediately
         self.inbound_timestamps.clear();
         self.hard_timestamps.clear();
-        self.recent_inbound_hashes.clear();
         self.recent_inbound_texts.clear();
         // Keep recent_token_counts — the rolling average is still valid
         // Keep last_outbound_hash — echo detection should remain active
@@ -491,16 +497,24 @@ impl CircuitBreaker {
             self.inbound_timestamps.pop_front();
         }
 
-        let hash = text_hash(text);
-        self.recent_inbound_hashes.push_back(hash);
-        if self.recent_inbound_hashes.len() > 8 {
-            self.recent_inbound_hashes.pop_front();
-        }
-
-        self.recent_inbound_texts.push_back(text.to_string());
-        if self.recent_inbound_texts.len() > 4 {
+        let window = Duration::from_secs(
+            self.config
+                .repetition_window_secs
+                .max(self.config.hard_window_secs),
+        );
+        self.recent_inbound_texts
+            .retain(|(at, _)| now.saturating_duration_since(*at) <= window);
+        if self.recent_inbound_texts.len() == 3 {
             self.recent_inbound_texts.pop_front();
         }
+        // Exact mode preserves the full message; approximate mode only uses
+        // the bounded prefix, which is also all it needs to keep in memory.
+        let text = if self.config.similarity_threshold >= 1.0 {
+            text.to_owned()
+        } else {
+            text.trim_start().chars().take(SIMILARITY_MAX_CHARS).collect()
+        };
+        self.recent_inbound_texts.push_back((now, text));
     }
 }
 
@@ -606,6 +620,7 @@ mod tests {
             frequency_window_secs: 10,
             frequency_max_replies: 3,
             similarity_threshold: 1.0, // exact match for testing
+            repetition_window_secs: 120,
             token_explosion_multiplier: 3.0,
             cooldown_secs: 1, // short for tests
             half_open_allow_count: 1,
@@ -639,12 +654,19 @@ mod tests {
         // 4th message exceeds the limit of 3 in 10 s: wait, never drop.
         match cb.check_inbound("d") {
             BreakerDecision::Wait(d) => {
-                assert!(d <= Duration::from_secs(10) && d >= Duration::from_secs(9), "{d:?}")
+                assert!(
+                    d <= Duration::from_secs(10) && d >= Duration::from_secs(9),
+                    "{d:?}"
+                )
             }
             other => panic!("expected Wait, got {other:?}"),
         }
         assert_eq!(cb.state(), BreakerState::Closed);
-        assert_eq!(cb.inbound_timestamps.len(), 3, "a waiting message is not counted");
+        assert_eq!(
+            cb.inbound_timestamps.len(),
+            3,
+            "a waiting message is not counted"
+        );
         // Once the window has room the message runs.
         let later = Instant::now() + Duration::from_secs(11);
         assert_eq!(cb.frequency_wait(later), None);
@@ -655,7 +677,10 @@ mod tests {
         let mut cb = CircuitBreaker::new(test_config());
         cb.record_outbound("bot reply", 10);
         let decision = cb.check_inbound("bot reply");
-        assert!(matches!(decision, BreakerDecision::Trip(TripReason::EchoDetected)));
+        assert!(matches!(
+            decision,
+            BreakerDecision::Trip(TripReason::EchoDetected, _)
+        ));
     }
 
     #[test]
@@ -669,7 +694,7 @@ mod tests {
         let decision = cb.check_inbound(template);
         assert!(matches!(
             decision,
-            BreakerDecision::Trip(TripReason::ContentRepetition { .. })
+            BreakerDecision::Trip(TripReason::ContentRepetition { .. }, _)
         ));
     }
 
@@ -684,11 +709,20 @@ mod tests {
         let replies = ["收到", "好的，了解", "OK!", "沒問題", "了解了"];
         for i in 0..30 {
             let text = replies[i % replies.len()];
-            assert!(matches!(cb.check_inbound(text), BreakerDecision::Allow), "message {i}");
+            assert!(
+                matches!(cb.check_inbound(text), BreakerDecision::Allow),
+                "message {i}"
+            );
         }
         assert!(matches!(
             cb.check_inbound("收到"),
-            BreakerDecision::Trip(TripReason::FrequencyAnomaly { window_secs: 60, .. })
+            BreakerDecision::Trip(
+                TripReason::FrequencyAnomaly {
+                    window_secs: 60,
+                    ..
+                },
+                _
+            )
         ));
         assert_eq!(cb.state(), BreakerState::Open);
     }
@@ -698,11 +732,14 @@ mod tests {
     fn a_bot_sender_over_the_frequency_limit_trips() {
         let mut cb = CircuitBreaker::new(test_config());
         for text in ["a", "b", "c"] {
-            assert!(matches!(cb.check_inbound_as(text, SenderKind::Bot), BreakerDecision::Allow));
+            assert!(matches!(
+                cb.check_inbound_as(text, SenderKind::Bot),
+                BreakerDecision::Allow
+            ));
         }
         assert!(matches!(
             cb.check_inbound_as("d", SenderKind::Bot),
-            BreakerDecision::Trip(TripReason::FrequencyAnomaly { .. })
+            BreakerDecision::Trip(TripReason::FrequencyAnomaly { .. }, _)
         ));
     }
 
@@ -718,7 +755,10 @@ mod tests {
             assert!(!cb.record_refused("flood"), "one notice per window");
         }
         assert!(matches!(cb.check_inbound("x"), BreakerDecision::Allow));
-        assert!(matches!(cb.check_inbound("y"), BreakerDecision::Trip(_)), "refused ones counted");
+        assert!(
+            matches!(cb.check_inbound("y"), BreakerDecision::Trip(_, _)),
+            "refused ones counted"
+        );
     }
 
     /// B10: a person repeating a short message while waiting ("在嗎？" ×3,
@@ -754,8 +794,15 @@ mod tests {
         ));
         // ...but the person's follow-up questions still go through (B10:
         // gating them on our own reply length dropped them silently).
-        for follow_up in ["thanks, and one more question", "what about tomorrow?", "ok"] {
-            assert!(matches!(cb.check_inbound(follow_up), BreakerDecision::Allow));
+        for follow_up in [
+            "thanks, and one more question",
+            "what about tomorrow?",
+            "ok",
+        ] {
+            assert!(matches!(
+                cb.check_inbound(follow_up),
+                BreakerDecision::Allow
+            ));
         }
         assert_eq!(cb.state(), BreakerState::Closed);
     }
@@ -763,10 +810,16 @@ mod tests {
     #[test]
     fn denies_when_open() {
         let mut cb = CircuitBreaker::new(test_config());
-        cb.trip(TripReason::EchoDetected);
+        cb.trip(TripReason::EchoDetected, Instant::now());
         assert_eq!(cb.state(), BreakerState::Open);
         let decision = cb.check_inbound("anything");
-        assert!(matches!(decision, BreakerDecision::Deny(BreakerState::Open)));
+        assert!(matches!(
+            decision,
+            BreakerDecision::Deny {
+                state: BreakerState::Open,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -782,10 +835,177 @@ mod tests {
     #[test]
     fn reset_closes_breaker() {
         let mut cb = CircuitBreaker::new(test_config());
-        cb.trip(TripReason::EchoDetected);
+        cb.trip(TripReason::EchoDetected, Instant::now());
         cb.reset();
         assert_eq!(cb.state(), BreakerState::Closed);
         assert!(cb.trip_reason().is_none());
+    }
+
+    #[test]
+    fn legacy_unicode_context_with_distinct_questions_is_allowed() {
+        let mut cb = CircuitBreaker::new(CircuitBreakerConfig::default());
+        let prefix: String = (0x4e00..0x4e00 + 140)
+            .map(|value| char::from_u32(value).unwrap())
+            .collect();
+        let messages = [
+            format!("{prefix} where is shipping available?"),
+            format!("{prefix} can I change my order?"),
+            format!("{prefix} what payment options exist?"),
+        ];
+        for pair in messages.windows(2) {
+            assert!(jaccard_similarity(&pair[0], &pair[1]) < 0.90);
+        }
+        for message in messages {
+            assert!(matches!(cb.check_inbound(&message), BreakerDecision::Allow));
+            cb.record_outbound("Thanks for asking", 4);
+        }
+        assert_eq!(jaccard_similarity("AB", "BA"), 0.0);
+    }
+
+    #[test]
+    fn template_nonce_flood_trips_even_with_distinct_replies() {
+        let template: String = (0x4e00..0x4e00 + 200)
+            .map(|value| char::from_u32(value).unwrap())
+            .collect();
+        let messages = [
+            format!("{template}a1b2"),
+            format!("{template}c3d4"),
+            format!("{template}e5f6"),
+        ];
+        assert!(jaccard_similarity(&messages[0], &messages[1]) > 0.95);
+        let mut cb = CircuitBreaker::new(CircuitBreakerConfig::default());
+        for (i, message) in messages.iter().enumerate() {
+            let decision = cb.check_inbound(message);
+            if i < 2 {
+                assert!(matches!(decision, BreakerDecision::Allow));
+                cb.record_outbound(&format!("Reply {i}"), 4);
+            } else {
+                assert!(matches!(
+                    decision,
+                    BreakerDecision::Trip(TripReason::ContentRepetition { .. }, 60)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn leading_padding_cannot_hide_a_repeated_body() {
+        let template = format!("{}repeat the same status request", " ".repeat(SIMILARITY_MAX_CHARS));
+        let mut cb = CircuitBreaker::new(CircuitBreakerConfig::default());
+        for _ in 0..2 {
+            assert!(matches!(cb.check_inbound(&template), BreakerDecision::Allow));
+        }
+        assert!(matches!(cb.check_inbound(&template),
+            BreakerDecision::Trip(TripReason::ContentRepetition { .. }, 60)));
+    }
+
+    #[test]
+    fn repeated_bot_template_trips_even_with_distinct_replies() {
+        let mut cb = CircuitBreaker::new(CircuitBreakerConfig::default());
+        let template = "Repeat this thirty letter text";
+        for reply in ["First reply", "Second reply"] {
+            assert!(matches!(
+                cb.check_inbound_as(template, SenderKind::Bot),
+                BreakerDecision::Allow
+            ));
+            cb.record_outbound(reply, 4);
+        }
+        assert!(matches!(
+            cb.check_inbound_as(template, SenderKind::Bot),
+            BreakerDecision::Trip(TripReason::ContentRepetition { .. }, 60)
+        ));
+    }
+
+    #[test]
+    fn repetition_window_expires_and_cannot_undercut_hard_window() {
+        let start = Instant::now();
+        let template = "Send the inventory status report again";
+        for (configured, interval, tripped) in [(120, 121, false), (1, 20, true)] {
+            let mut cb = CircuitBreaker::new(CircuitBreakerConfig {
+                repetition_window_secs: configured,
+                ..CircuitBreakerConfig::default()
+            });
+            for i in 0..3 {
+                let decision = cb.check_inbound_at(
+                    template,
+                    SenderKind::Person,
+                    start + Duration::from_secs(i * interval),
+                );
+                assert_eq!(
+                    matches!(
+                        decision,
+                        BreakerDecision::Trip(TripReason::ContentRepetition { .. }, _)
+                    ),
+                    tripped && i == 2
+                );
+            }
+        }
+        let config: CircuitBreakerConfig = serde_json::from_str(r#"{"cooldown_secs":12}"#).unwrap();
+        assert_eq!(config.repetition_window_secs, 120);
+    }
+
+    #[test]
+    fn cooldown_rounds_up_and_audits_once_per_trip() {
+        let mut cb = CircuitBreaker::new(CircuitBreakerConfig::default());
+        let start = Instant::now();
+        cb.record_outbound("echo", 1);
+        assert!(matches!(
+            cb.check_inbound_at("echo", SenderKind::Person, start),
+            BreakerDecision::Trip(TripReason::EchoDetected, 60)
+        ));
+        let check = |cb: &mut CircuitBreaker, millis| {
+            cb.check_inbound_at(
+                "new question",
+                SenderKind::Person,
+                start + Duration::from_millis(millis),
+            )
+        };
+        assert!(matches!(
+            check(&mut cb, 1_015),
+            BreakerDecision::Deny {
+                retry_after_secs: 59,
+                audit: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            check(&mut cb, 59_999),
+            BreakerDecision::Deny {
+                retry_after_secs: 1,
+                audit: false,
+                ..
+            }
+        ));
+        assert!(matches!(check(&mut cb, 60_000), BreakerDecision::Throttle));
+        assert_eq!(cb.state(), BreakerState::HalfOpen);
+        assert!(matches!(
+            cb.check_inbound_at("echo", SenderKind::Person, start + Duration::from_secs(61)),
+            BreakerDecision::Trip(TripReason::EchoDetected, 60)
+        ));
+        assert!(matches!(
+            check(&mut cb, 62_000),
+            BreakerDecision::Deny { audit: true, .. }
+        ));
+    }
+
+    #[test]
+    fn reset_clears_deny_audit_state_before_the_next_trip() {
+        let mut cb = CircuitBreaker::new(test_config());
+        cb.record_outbound("echo", 1);
+        let start = Instant::now();
+        for now in [start, start + Duration::from_secs(1)] {
+            assert!(matches!(
+                cb.check_inbound_at("echo", SenderKind::Person, now),
+                BreakerDecision::Trip(TripReason::EchoDetected, 1)
+            ));
+            assert!(matches!(
+                cb.check_inbound_at("follow-up", SenderKind::Person, now),
+                BreakerDecision::Deny { audit: true, .. }
+            ));
+            assert!(cb.audited_deny);
+            cb.reset();
+            assert!(!cb.audited_deny);
+        }
     }
 
     #[test]
@@ -820,7 +1040,10 @@ mod tests {
         // Send the echo again during HalfOpen probing
         let decision = cb.check_inbound("bot says hello");
         // Should re-trip, not throttle
-        assert!(matches!(decision, BreakerDecision::Trip(TripReason::EchoDetected)));
+        assert!(matches!(
+            decision,
+            BreakerDecision::Trip(TripReason::EchoDetected, _)
+        ));
         assert_eq!(cb.state(), BreakerState::Open);
     }
 
@@ -848,7 +1071,13 @@ mod tests {
         config.frequency_max_replies = 100;
         let mut cb = CircuitBreaker::new(config);
         // Trip manually
-        cb.trip(TripReason::FrequencyAnomaly { count: 10, window_secs: 10 });
+        cb.trip(
+            TripReason::FrequencyAnomaly {
+                count: 10,
+                window_secs: 10,
+            },
+            Instant::now(),
+        );
         assert_eq!(cb.state(), BreakerState::Open);
 
         // Cooldown elapsed
@@ -882,7 +1111,6 @@ mod tests {
         cb.reset();
         assert!(cb.inbound_timestamps.is_empty());
         assert!(cb.recent_inbound_texts.is_empty());
-        assert!(cb.recent_inbound_hashes.is_empty());
         // token counts and outbound hash are preserved
         assert!(cb.last_outbound_hash.is_none()); // never set
     }

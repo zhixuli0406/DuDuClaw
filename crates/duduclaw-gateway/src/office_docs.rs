@@ -303,7 +303,12 @@ pub(crate) async fn process_history_deliverables(
         async fn send_photo(&self, _: &[u8], _: &str) -> Result<(), crate::channel_sender::ChannelSendError> {
             Err(crate::channel_sender::ChannelSendError("No live WebChat socket".into()))
         }
-        async fn send_document(&self, _: &[u8], filename: &str, _: &str) -> Result<(), crate::channel_sender::ChannelSendError> {
+        async fn send_document_with_archive(
+            &self, _: &[u8], filename: &str, _: &str, archived: bool,
+        ) -> Result<(), crate::channel_sender::ChannelSendError> {
+            if !archived {
+                return Err(crate::channel_sender::ChannelSendError("Archive copy is unavailable".into()));
+            }
             let filename = crate::channel_sender::delivery_filename(filename);
             self.send_text(&format!("📎 已產生檔案「{filename}」，可至此員工的檔案頁下載。")).await
         }
@@ -356,14 +361,17 @@ pub async fn process_deliverables_checked(
         {
             Ok(Some(path)) => owned_archives.push(path),
             Ok(None) => {}
-            Err(e) => {
+            Err((error, archived)) => {
                 if !delivery_valid(check) {
                     rollback_owned_archives(&owned_archives).await;
                     return crate::channel_reply::CCR_DELIVERY_REFUSED_TEXT.to_string();
                 }
-                warn!(path = %raw, error = %e, "📎DELIVER: delivery failed — degrading to text");
-                let filename = crate::channel_sender::delivery_filename(raw);
-                notes.push(format!("⚠️ 檔案「{filename}」傳送失敗，無法在此交付，請向管理員確認。"));
+                warn!(path = %raw, %error, "📎DELIVER: delivery failed");
+                notes.push(crate::channel_sender::delivery_notice(
+                    Some(home_dir),
+                    raw,
+                    crate::channel_sender::DeliveryNotice::Failed { archived },
+                ));
             }
         }
     }
@@ -598,10 +606,7 @@ async fn deliver_one(
     sender: &dyn ChannelSender,
     origin: crate::artifacts::ArtifactOrigin,
     check: Option<&DeliveryCheck<'_>>,
-) -> Result<Option<PathBuf>, String> {
-    if !delivery_valid(check) {
-        return Err(SOURCE_CHANGED.into());
-    }
+) -> Result<Option<PathBuf>, (String, bool)> {
     let staged = stage_deliverable_checked(
         raw,
         agent_dir,
@@ -610,7 +615,8 @@ async fn deliver_one(
         Some(sender.channel_type()),
         check,
     )
-    .await?;
+    .await
+    .map_err(|error| (error, false))?;
     send_staged_document(staged, sender, check).await
 }
 
@@ -618,18 +624,18 @@ async fn send_staged_document(
     staged: StagedDeliverable,
     sender: &dyn ChannelSender,
     check: Option<&DeliveryCheck<'_>>,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<PathBuf>, (String, bool)> {
     if !delivery_valid(check) {
         staged.rollback_new_archive().await;
-        return Err(SOURCE_CHANGED.into());
+        return Err((SOURCE_CHANGED.into(), false));
     }
     let result = sender
-        .send_document(&staged.data, &staged.filename, staged.mime)
+        .send_document_with_archive(&staged.data, &staged.filename, staged.mime, staged.archived)
         .await
-        .map_err(|e| e.to_string());
+        .map_err(|error| (error.to_string(), staged.archived));
     if !delivery_valid(check) {
         staged.rollback_new_archive().await;
-        return Err(SOURCE_CHANGED.into());
+        return Err((SOURCE_CHANGED.into(), false));
     }
     result.map(|_| staged.new_archive_path)
 }
@@ -726,7 +732,7 @@ fn already_archived(agent_dir: &Path, filename: &str, size: u64) -> bool {
 /// [`SWEEP_MAX_DEPTH`]) modified within [`SWEEP_WINDOW_SECS`], excluding
 /// `attachments/` (already archived) and hidden/internal directories. Newest
 /// first, capped at [`SWEEP_MAX_FILES`].
-fn sweep_candidates(agent_dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn sweep_candidates(agent_dir: &Path) -> Vec<PathBuf> {
     const SKIP_DIRS: &[&str] = &[
         "attachments",
         "sessions",
@@ -790,12 +796,44 @@ fn sweep_candidates(agent_dir: &Path) -> Vec<PathBuf> {
 /// declare with `📎DELIVER:`. Returns how many files were sent. Failures are
 /// logged and skipped — the sweep is a net, never a new failure mode for the
 /// reply itself.
-pub async fn sweep_undeclared_deliverables(
+#[cfg(test)]
+async fn sweep_undeclared_deliverables(
     agent_dir: &Path,
     home_dir: &Path,
     sender: &dyn ChannelSender,
 ) -> usize {
-    sweep_undeclared_deliverables_checked(agent_dir, home_dir, sender, None).await
+    std::fs::write(
+        home_dir.join("config.toml"),
+        "[office.undeclared_file_sweep]\ntelegram = true\n",
+    ).unwrap();
+    sweep_undeclared_deliverables_checked(agent_dir, home_dir, sender, Some(&|| true)).await
+}
+
+pub fn undeclared_sweep_enabled_for_channel(home_dir: &Path, channel: &str) -> bool {
+    if !crate::channel_capabilities::supports(channel, crate::channel_capabilities::Capability::FileUpload) {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(home_dir.join("config.toml")) else {
+        return false;
+    };
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return false;
+    };
+    undeclared_sweep_enabled_in(&table, channel)
+}
+
+pub(crate) fn undeclared_sweep_enabled_in(table: &toml::Table, channel: &str) -> bool {
+    if !crate::channel_capabilities::supports(channel, crate::channel_capabilities::Capability::FileUpload)
+        || table.get("channels").is_some_and(|value| !value.is_table())
+    {
+        return false;
+    }
+    matches!(
+        table.get("office")
+            .and_then(|office| office.get("undeclared_file_sweep"))
+            .and_then(|sweep| sweep.get(channel)),
+        Some(toml::Value::Boolean(true))
+    )
 }
 
 pub async fn sweep_undeclared_deliverables_checked(
@@ -804,7 +842,12 @@ pub async fn sweep_undeclared_deliverables_checked(
     sender: &dyn ChannelSender,
     check: Option<&DeliveryCheck<'_>>,
 ) -> usize {
-    if !delivery_valid(check) {
+    let channel = sender.channel_type();
+    if !crate::channel_capabilities::supports(channel, crate::channel_capabilities::Capability::FileUpload) {
+        tracing::debug!(channel, "deliver sweep skipped: channel lacks native file upload");
+        return 0;
+    }
+    if check.is_none() || !delivery_valid(check) || !undeclared_sweep_enabled_for_channel(home_dir, channel) {
         return 0;
     }
     let candidates = sweep_candidates(agent_dir);
@@ -833,8 +876,8 @@ pub async fn sweep_undeclared_deliverables_checked(
                 tracing::info!(path = %path.display(), "deliver sweep: sent undeclared produced file");
                 sent += 1;
             }
-            Err(e) => {
-                warn!(path = %path.display(), error = %e, "deliver sweep: send failed — skipped");
+            Err((error, _)) => {
+                warn!(path = %path.display(), %error, "deliver sweep: send failed — skipped");
                 if !delivery_valid(check) {
                     rollback_owned_archives(&owned_archives).await;
                     return 0;
@@ -899,7 +942,7 @@ mod tests {
             Ok(false)
         }
         fn channel_type(&self) -> &'static str {
-            "recording"
+            "telegram"
         }
     }
 
@@ -1098,6 +1141,7 @@ mod tests {
         let agent_dir = home.join("agents").join("a");
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(agent_dir.join("report.xlsx"), minimal_zip_bytes()).unwrap();
+        std::fs::write(home.join("config.toml"), "[office.undeclared_file_sweep]\ntelegram = true\n").unwrap();
         let archive_dir = agent_dir.join("attachments");
         let check = || {
             std::fs::read_dir(&archive_dir)
@@ -1172,7 +1216,7 @@ mod tests {
         let p = idx.values().next().unwrap();
         assert_eq!(p.origin, crate::artifacts::ArtifactOrigin::Declared);
         assert_eq!(p.display_name, "summary.xlsx");
-        assert_eq!(p.channel.as_deref(), Some("recording"));
+        assert_eq!(p.channel.as_deref(), Some("telegram"));
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1225,7 +1269,7 @@ mod tests {
         let out = process_deliverables(&reply, &agent_dir, &home, &sender).await;
         // Text kept + honest note naming only the file.
         assert!(out.starts_with("完成。"));
-        assert!(out.contains("傳送失敗"));
+        assert!(out.contains("\u{7db2}\u{9801}\u{7248}\u{6a94}\u{6848}\u{9801}\u{4e0b}\u{8f09}"));
         assert!(out.contains("out.docx"));
         assert!(!out.contains(file.to_str().unwrap()));
 
@@ -1266,6 +1310,24 @@ mod tests {
     }
 
     // ── undeclared-deliverable sweep ────────────────────────────────
+
+    #[test]
+    fn rm263_sweep_settings_are_strict_and_reloaded_per_reply() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!undeclared_sweep_enabled_for_channel(home.path(), "telegram"));
+        for config in ["[office", "office = true", "[office]\nundeclared_file_sweep = true",
+            "channels = false\n[office.undeclared_file_sweep]\ntelegram = true",
+            "[office.undeclared_file_sweep]\ntelegram = 'yes'",
+            "[office.undeclared_file_sweep]\ntelegram = false",
+            "[office.undeclared_file_sweep]\nslack = true"]
+        {
+            std::fs::write(home.path().join("config.toml"), config).unwrap();
+            assert!(!undeclared_sweep_enabled_for_channel(home.path(), "telegram"), "{config}");
+        }
+        std::fs::write(home.path().join("config.toml"), "[office.undeclared_file_sweep]\ntelegram = true\nunknown = true").unwrap();
+        assert!(undeclared_sweep_enabled_for_channel(home.path(), "telegram"));
+        assert!(!undeclared_sweep_enabled_for_channel(home.path(), "unknown"));
+    }
 
     #[test]
     fn reply_mentions_document_gate() {
@@ -1371,7 +1433,7 @@ mod tests {
         assert!(validate_deliver_path(link.to_str().unwrap(), &agent, home.path()).is_err());
         let reply = format!("完成。\n📎DELIVER:{}", link.display());
         let out = process_deliverables(&reply, &agent, home.path(), &sender).await;
-        assert!(out.contains("傳送失敗"), "{out}");
+        assert!(out.contains("\u{7121}\u{6cd5}\u{5728}\u{6b64}\u{4ea4}\u{4ed8}"), "{out}");
         assert_eq!(sweep_undeclared_deliverables(&agent, home.path(), &sender).await, 0);
         assert!(docs.lock().unwrap().is_empty());
         assert!(!agent.join("attachments").exists() || std::fs::read_dir(agent.join("attachments")).unwrap().next().is_none());
@@ -1389,7 +1451,7 @@ mod tests {
         assert!(validate_deliver_path(through_link.to_str().unwrap(), &agent, home.path()).is_err());
         let reply = format!("完成。\n📎DELIVER:{}", through_link.display());
         let out = process_deliverables(&reply, &agent, home.path(), &sender).await;
-        assert!(out.contains("傳送失敗"), "{out}");
+        assert!(out.contains("\u{7121}\u{6cd5}\u{5728}\u{6b64}\u{4ea4}\u{4ed8}"), "{out}");
         assert!(docs.lock().unwrap().is_empty());
     }
 
@@ -1404,7 +1466,7 @@ mod tests {
 
         let reply = format!("完成。\n📎DELIVER:{}", linked.display());
         let out = process_deliverables(&reply, &agent, home.path(), &sender).await;
-        assert!(out.contains("傳送失敗"), "{out}");
+        assert!(out.contains("\u{7121}\u{6cd5}\u{5728}\u{6b64}\u{4ea4}\u{4ed8}"), "{out}");
         assert!(docs.lock().unwrap().is_empty());
     }
 
@@ -1515,7 +1577,8 @@ mod tests {
         assert_eq!(archived, 0, "a hard-rejected file must not be archived");
         // The user still learns something was attempted and why it failed.
         assert!(out.starts_with("已完成。"));
-        assert!(out.contains("傳送失敗"));
+        assert!(out.contains("\u{91cd}\u{65b0}\u{7522}\u{751f}\u{6a94}\u{6848}"));
+        assert!(!out.contains("\u{7db2}\u{9801}\u{7248}\u{6a94}\u{6848}\u{9801}\u{4e0b}\u{8f09}"));
         assert!(out.contains("empty.docx"), "{out}");
         assert!(!out.contains(file.to_str().unwrap()), "{out}");
 

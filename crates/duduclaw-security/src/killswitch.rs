@@ -58,8 +58,11 @@ pub struct CircuitBreakerConfig {
     /// Max replies within the frequency window before tripping.
     pub frequency_max_replies: u32,
     /// Content similarity threshold (0.0–1.0) for repetition detection.
-    /// Uses simple hash-based equality when >= 1.0, byte-level Jaccard otherwise.
+    /// Uses exact equality when >= 1.0, Unicode bigram Jaccard otherwise.
     pub similarity_threshold: f64,
+    /// Maximum age of a repeated message, never shorter than the hard window.
+    #[serde(default = "default_repetition_window_secs")]
+    pub repetition_window_secs: u64,
     /// Token count multiplier over rolling average to detect explosion.
     pub token_explosion_multiplier: f64,
     /// Cooldown duration after tripping (seconds) before trying half-open.
@@ -145,12 +148,17 @@ impl Default for TriggersConfig {
     }
 }
 
+fn default_repetition_window_secs() -> u64 {
+    120
+}
+
 impl Default for CircuitBreakerConfig {
     fn default() -> Self {
         Self {
             frequency_window_secs: 10,
             frequency_max_replies: 5,
             similarity_threshold: 0.95,
+            repetition_window_secs: default_repetition_window_secs(),
             token_explosion_multiplier: 3.0,
             cooldown_secs: 60,
             half_open_allow_count: 2,

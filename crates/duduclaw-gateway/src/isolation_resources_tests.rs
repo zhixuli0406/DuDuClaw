@@ -88,6 +88,27 @@ fn isolated_resolver_rejects_implicit_latest_plan() {
 }
 
 #[test]
+fn isolated_cron_mutations_trim_ids_before_matching_signed_grants() {
+    let (home, resolver, context, _bindings) = fixture();
+    let id = "11223344-1234-4abc-a123-123456789abc";
+    let grant = ResourceGrant::Task { id: text(format!("cron:{id}")).unwrap() };
+    let conn = Connection::open(home.path().join("cron_tasks.db")).unwrap();
+    conn.execute_batch("CREATE TABLE cron_tasks(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL);").unwrap();
+    conn.execute("INSERT INTO cron_tasks VALUES (?1, 'employee-a')", [id]).unwrap();
+    let mut record = context.record().clone();
+    record.resources = List::new(vec![ResourceGrant::Employee { id: record.employee }, grant.clone()]).unwrap();
+    let context = RequestContext::from_verified_record(record);
+    for tool in ["update_cron_task", "pause_cron_task", "run_cron_task", "delete_cron_task"] {
+        let policy = duduclaw_mcp_boundary::tool_policy::policy(tool).unwrap();
+        let padded = json!({"id": format!(" {id} ")});
+        assert_eq!(resolver.selected_tasks(&context, policy, &padded).unwrap(), vec![grant.clone()]);
+        for invalid in [json!({"name": "routine"}), json!({"id":" ", "name":"routine"}), json!({"id":"11223344"})] {
+            assert!(resolver.selected_tasks(&context, policy, &invalid).is_err());
+        }
+    }
+}
+
+#[test]
 fn isolated_resolver_responsibility_collection_intersects_grants_and_live_ownership() {
     let (home, resolver, context, _bindings) = fixture();
     let connection = Connection::open(home.path().join("tasks.db")).unwrap();

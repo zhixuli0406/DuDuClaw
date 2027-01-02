@@ -14,10 +14,28 @@ pub(in crate::webchat) struct TurnInput {
     pub sid: String,
     pub conv_nonce: Option<String>,
     pub content: String,
+    pub context: Option<String>,
     pub attachments: Vec<ChatAttachment>,
     pub assign_event: Option<String>,
     pub resume_acl: bool,
     pub arrival_seq: i64,
+}
+
+pub(super) fn breaker_error(notice: crate::channel_reply::BreakerSilenceNotice, widget: bool) -> ChatMessage {
+    let seconds = notice.retry_after_secs;
+    let message = match notice.code {
+        "circuit_breaker_tripped" if !widget => format!(
+            "\u{5075}\u{6e2c}\u{5230}\u{91cd}\u{8907}\u{6216}\u{7570}\u{5e38}\u{983b}\u{7387}\u{8a0a}\u{606f}\u{ff0c}\u{5c0d}\u{8a71}\u{66ab}\u{6642}\u{51b7}\u{537b}\u{4e2d}\u{ff0c}\u{8acb}\u{65bc} {seconds} \u{79d2}\u{5f8c}\u{518d}\u{8a66}\u{3002}",
+        ),
+        _ => format!("\u{5c0d}\u{8a71}\u{4ecd}\u{5728}\u{51b7}\u{537b}\u{4fdd}\u{8b77}\u{671f}\u{9593}\u{ff0c}\u{8acb}\u{65bc} {seconds} \u{79d2}\u{5f8c}\u{518d}\u{8a66}\u{3002}"),
+    };
+    ChatMessage::Error {
+        message,
+        code: Some(notice.code.into()),
+        choices: None,
+        reason: (!widget).then(|| notice.reason.into()),
+        retry_after_secs: Some(seconds),
+    }
 }
 
 struct RefuseCancelledDelivery<'a> {
@@ -115,6 +133,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         sid,
         conv_nonce,
         content,
+        context,
         mut attachments,
         assign_event,
         resume_acl: _,
@@ -159,6 +178,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     let mut originals: Vec<(String, String)> = if ticket.merged.is_empty() { Vec::new() } else {
         ticket.originals.iter().map(|(id, text, _)| (id.clone(), text.clone())).collect()
     };
+    let mut inbound_paths = Vec::new();
     if !attachments.is_empty() {
         // WP1.3: land inbound files under the resolved agent's dir.
         let attach_base = crate::channel_reply::resolve_attachment_base(
@@ -169,11 +189,14 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         let refs = crate::ccr_runtime::AUTHENTICATED_WEBCHAT_PRINCIPAL
             .scope(
                 auth_user.clone(),
-                save_webchat_attachments(&attach_base, &attachments),
+                save_owned_webchat_attachments(&attach_base, &attachments),
             )
             .await;
         let refs = match refs {
-            Ok(refs) => refs,
+            Ok((refs, paths)) => {
+                inbound_paths = paths;
+                refs
+            }
             Err(_) => {
                 sink.frame(ChatMessage::error_coded(
                     "附件無法上傳，請減少檔案數量或大小，或稍後再試。", "attachment_upload_refused",
@@ -437,6 +460,10 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     };
     let work = crate::channel_reply::WEBCHAT_ORIGINAL_MESSAGES.scope(originals,
         crate::channel_reply::WEBCHAT_TURN_DELIVERY.scope(delivery.clone(), work));
+    let work = crate::channel_reply::WEBCHAT_TURN_CONTEXT.scope(
+        crate::channel_reply::WebChatTurnContext { body: content.clone(), context },
+        crate::channel_reply::track_breaker_rejection(work),
+    );
     tokio::pin!(work);
     // The model the backend ACTUALLY answered with
     // (ProgressEvent::ModelInfo) — stamped onto the
@@ -449,7 +476,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     let mut turn_cards = cards::TurnCards::new(&auth_user, credential.as_ref());
     let mut card_tick = tokio::time::interval(std::time::Duration::from_millis(500));
     card_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (reply, deliberate_silence) = loop {
+    let ((reply, deliberate_silence), breaker_notice) = loop {
         thinking_visibility.flush_redaction(&progress, &mut sink).await;
         tokio::select! {
             r = &mut work => break r,
@@ -489,11 +516,18 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
         sink.value(serde_json::json!({"type":"turn_accepted", "user_row_id":id, "session_id":stored_sid})).await;
     }
     let guarded = reply;
+    if breaker_notice.is_some() {
+        guarded.refuse_delivery();
+    }
     // Runs before GuardedReply::drop even when cancellation drops an awaited
     // credential/commit future after begin_delivery has fenced ordinary cancel.
     let _cancel_delivery = RefuseCancelledDelivery { reply: &guarded, cancel: &ticket.delivery_cancel };
     // No await may expose a completed reply to cancellation before this fence.
-    if !ticket.begin_delivery() {
+    let can_deliver = ticket.begin_delivery();
+    if breaker_notice.is_some() {
+        rollback_owned_webchat_archives(&inbound_paths).await;
+    }
+    if !can_deliver {
         guarded.refuse_delivery();
         return;
     }
@@ -533,6 +567,10 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
             let _ = sink.send(Message::Text(json.into())).await;
         }
     }
+    if let Some(notice) = breaker_notice {
+        sink.frame(breaker_error(notice, is_widget_visitor(&auth_user))).await;
+        return;
+    }
     // O-4→O-3: split off the artifact half early — every
     // transformation below (📎DELIVER parsing, cli-noise,
     // branding, etc.) only ever operates on the text; the
@@ -558,11 +596,27 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
     // really landed in attachments/.
     let mut owned_archives: Vec<PathBuf> = Vec::new();
     let reply = {
-        let (cleaned, paths) = crate::office_docs::parse_deliverables(&reply);
+        use crate::artifacts::ArtifactOrigin;
+        let declared = reply.contains(crate::office_docs::DELIVER_MARKER);
+        let (cleaned, mut paths) = crate::office_docs::parse_deliverables(&reply);
+        let mut agent_dir = state.ctx.home_dir.join("agents").join(effective_agent_id);
+        if !declared && !is_widget_visitor(&auth_user)
+            && crate::office_docs::reply_mentions_document(&reply)
+            && crate::office_docs::undeclared_sweep_enabled_for_channel(&state.ctx.home_dir, "webchat")
+            && let Some(dir) = crate::channel_reply::resolve_answering_delivery_dir(
+                &state.ctx,
+                answered_by.as_ref().map(|answerer| answerer.id.as_str()),
+            ).await
+            && guarded.still_valid().await
+        {
+            agent_dir = dir;
+            paths.extend(crate::office_docs::sweep_candidates(&agent_dir)
+                .into_iter().filter_map(|path| path.into_os_string().into_string().ok()));
+        }
         if paths.is_empty() {
-            reply
+            if declared { cleaned } else { reply }
         } else {
-            let agent_dir = state.ctx.home_dir.join("agents").join(effective_agent_id);
+            let origin = if declared { ArtifactOrigin::Declared } else { ArtifactOrigin::Swept };
             let mut delivered: Vec<String> = Vec::new();
             let mut failed: Vec<String> = Vec::new();
             // `office_docs::DeliveryCheck` is a sync
@@ -579,6 +633,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                     &agent_dir,
                     &state.ctx.home_dir,
                     Some(&delivery_valid),
+                    origin,
                 )
                 .await
                 {
@@ -590,22 +645,14 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                         if let Some(path) = staged.owned_archive_path() {
                             owned_archives.push(path.to_path_buf());
                         }
-                        delivered.push(staged.filename)
+                        delivered.push(crate::channel_sender::delivery_filename(&staged.filename))
                     }
-                    Ok(staged) => failed.push(format!(
-                        "{}：封存副本寫入失敗，檔案仍在工作目錄",
-                        staged.filename
+                    _ if declared => failed.push(crate::channel_sender::delivery_notice(
+                        Some(&state.ctx.home_dir),
+                        p,
+                        crate::channel_sender::DeliveryNotice::Failed { archived: false },
                     )),
-                    Err(e) => {
-                        // The gate/validator message is
-                        // already zh-TW actionable; the
-                        // raw path never echoes here.
-                        let name = std::path::Path::new(p)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("檔案");
-                        failed.push(format!("{name}：{e}"));
-                    }
+                    _ => {}
                 }
             }
             if !guarded.still_valid().await {
@@ -620,9 +667,7 @@ async fn run_with_origin(input: TurnInput, mut sink: TurnSink, ticket: &Ticket) 
                         delivered.join("、")
                     ));
                 }
-                for f in &failed {
-                    notes.push(format!("⚠️ 交付被攔下——{f}"));
-                }
+                notes.extend(failed);
                 if notes.is_empty() {
                     cleaned
                 } else if cleaned.is_empty() {

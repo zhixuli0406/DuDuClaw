@@ -71,6 +71,15 @@ export function isValidPublicUrl(raw: string): boolean {
     && !value.includes('?') && !value.includes('#');
 }
 
+/** Client-side pre-check for approval.external_url. The gateway validates on save. */
+export function isValidApprovalUrl(raw: string): boolean {
+  if (/^\p{White_Space}*$/u.test(raw)) return true;
+  return new TextEncoder().encode(raw).length <= 2048
+    && /^https?:\/\/[^/]/.test(raw)
+    && !/[\p{White_Space}\p{Cc}@?#\\]|\.\.|%2[eEfF]|%5[cC]/u.test(raw)
+    && isValidPublicUrl(raw);
+}
+
 /**
  * `window.location.origin` plus the dashboard base path. Stays the bare
  * origin when the dashboard is served at the root, so nothing changes for

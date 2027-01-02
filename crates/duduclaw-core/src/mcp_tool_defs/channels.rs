@@ -104,16 +104,26 @@ pub(super) const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "list_cron_tasks",
-        description: "List scheduled cron tasks. Returns tasks owned by the calling agent (or all tasks if agent_id is omitted).",
+        description: "List scheduled cron tasks you are authorized to access, or pass id to read one task in full.",
         params: &[
             ParamDef {
                 name: "agent_id",
-                description: "Filter by agent ID (default: calling agent)",
+                description: "Filter by agent ID",
                 required: false,
             },
             ParamDef {
                 name: "enabled_only",
                 description: "Only show enabled tasks (default: false)",
+                required: false,
+            },
+            ParamDef {
+                name: "id",
+                description: "Exact task ID to inspect in full (untruncated prompt and schedule metadata)",
+                required: false,
+            },
+            ParamDef {
+                name: "full",
+                description: "Return untruncated task prompts and metadata in list mode (default: false)",
                 required: false,
             },
         ],

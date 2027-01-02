@@ -539,6 +539,15 @@ fn mark_permissions_if_edited(new_text: &str, stored: &str) -> Result<String, St
 /// applies when it reads each section.
 pub(crate) fn validate_config_table(table: &toml::Table) -> Result<(), String> {
     duduclaw_agent::account_rotator::configured_timezone(table)?;
+    if let Some(approval) = table.get("approval") {
+        let approval = approval.as_table().ok_or("[approval] must be a table")?;
+        if let Some(value) = approval.get("external_url") {
+            let raw = value.as_str().ok_or("approval.external_url must be a string")?;
+            if !raw.trim().is_empty() && crate::deep_link::valid_external_approval_base(raw).is_none() {
+                return Err(crate::deep_link::INVALID_EXTERNAL_APPROVAL_BASE.into());
+            }
+        }
+    }
     if let Some(security) = table.get("security") {
         let security = security.as_table().ok_or("[security] must be a table")?;
         if security.get("mail_requester_approval").is_some_and(|v| !v.is_bool()) {
@@ -562,6 +571,22 @@ pub(crate) fn validate_config_table(table: &toml::Table) -> Result<(), String> {
     // RM-173: conversation retention. The reader treats an invalid purge value
     // as "never purge"; refuse it here so the editor never saves a silent no-op.
     crate::session_retention::validate_table(table)?;
+    if let Some(office) = table.get("office") {
+        let office = office.as_table().ok_or("[office] must be a table")?;
+        if let Some(sweep) = office.get("undeclared_file_sweep") {
+            let sweep = sweep.as_table().ok_or("[office.undeclared_file_sweep] must be a table")?;
+            for (channel, value) in sweep {
+                if !crate::channel_capabilities::supports(channel, crate::channel_capabilities::Capability::FileUpload) {
+                    return Err(format!(
+                        "[office.undeclared_file_sweep] {channel} does not support automatic delivery of undeclared files. Google Chat Drive links require an explicit 📎DELIVER: declaration."
+                    ));
+                }
+                if !value.is_bool() {
+                    return Err(format!("[office.undeclared_file_sweep] {channel} must be a boolean"));
+                }
+            }
+        }
+    }
     crate::task_sandbox::settings::parse(table).map_err(|e| format!("[container.sandbox]: {e}"))?;
     if table.contains_key("computer_use") {
         crate::computer_use_image::parse(table).map_err(|e| format!("[computer_use]: {e}"))?;
@@ -624,6 +649,19 @@ pub(crate) fn validate_config_table(table: &toml::Table) -> Result<(), String> {
         crate::memory_privacy::MemoryPrivacyConfig::from_table(table)?;
     }
     Ok(())
+}
+
+fn patch_undeclared_file_sweep(stored: &str, patch: &Value) -> Result<String, String> {
+    let channel = patch.get("channel").and_then(Value::as_str).ok_or("Expected a channel name")?;
+    let enabled = patch.get("enabled").and_then(Value::as_bool).ok_or("Expected a boolean sweep setting")?;
+    if !crate::channel_capabilities::supports(channel, crate::channel_capabilities::Capability::FileUpload) {
+        return Err(format!("{channel} does not support automatic delivery of undeclared files. Google Chat Drive links require an explicit 📎DELIVER: declaration."));
+    }
+    let (masked, _, _) = mask_raw_toml(stored)?;
+    let mut table: toml::Table = masked.parse().map_err(|_: toml::de::Error| "The config does not parse")?;
+    super::config_commit::table_at_mut(&mut table, &["office", "undeclared_file_sweep"])?
+        .insert(channel.to_owned(), toml::Value::Boolean(enabled));
+    super::config_commit::render_preserving(&masked, &table)
 }
 
 /// ` (line L, column C)` for a toml deserialisation error, or "".
@@ -712,6 +750,7 @@ const RAW_REFUSED_KEYS: &[&str] = &[
     "dispatch.judge_command", "evolution.eval_binary", "company_tools.registry_initialized",
 ];
 const RAW_CONFIG_SENSITIVE_KEYS: &[&str] = &[
+    "approval.external_url",
     "knowledge.owner_self_add",
     "people.manager_team_history",
     "people.bound_history_privacy",
@@ -748,6 +787,11 @@ pub(crate) fn sensitive_key_changes(
     let mut check = |key: &str, out: &mut Vec<(String, Value, Value)>| {
         let (b, a) = (toml_at_json(before, key), toml_at_json(after, key));
         if b != a {
+            let (b, a) = if key == "approval.external_url" {
+                (crate::deep_link::external_approval_audit_value(&b), crate::deep_link::external_approval_audit_value(&a))
+            } else {
+                (b, a)
+            };
             out.push((key.to_string(), b, a));
         }
     };
@@ -1077,7 +1121,8 @@ fn key_changed(before: &toml::Table, after: &toml::Table, path: &str) -> bool {
 /// Protected sections/keys per file kind.
 pub(crate) fn protected_changed(file: &RawFile, before: &toml::Table, after: &toml::Table, sections: &[String]) -> bool {
     match file {
-        RawFile::Config => sections.iter().any(|s| s == "delegation" || s == "acp"),
+        RawFile::Config => sections.iter().any(|s| s == "delegation" || s == "acp")
+            || key_changed(before, after, "approval.external_url"),
         RawFile::Inference => false,
         RawFile::Agent(_) => {
             sections.iter().any(|s| s == "agent" || s == "capabilities")
@@ -1128,7 +1173,7 @@ impl MethodHandler {
     /// `config.raw.get { file }` → `{ file, exists, content, masked[], hidden_sections[], hash }`.
     pub(crate) async fn handle_config_raw_get(&self, params: Value) -> WsFrame {
         let file = params.get("file").and_then(|v| v.as_str()).unwrap_or("");
-        let (_kind, path) = match self.resolve_raw_file(file) {
+        let (kind, path) = match self.resolve_raw_file(file) {
             Ok(r) => r,
             Err(e) => return WsFrame::error_response("", &e),
         };
@@ -1143,21 +1188,30 @@ impl MethodHandler {
                 return WsFrame::error_response("", &format!("{file} does not parse, cannot display it safely: {e}"));
             }
         };
-        WsFrame::ok_response(
-            "",
-            json!({
-                "file": file,
-                "exists": path.exists(),
-                "content": content,
-                "masked": masked,
-                "hidden_sections": hidden,
-                // Send back as `base_hash` so a concurrent edit is detected.
-                "hash": content_hash(&text),
-            }),
-        )
+        let mut result = json!({
+            "file": file,
+            "exists": path.exists(),
+            "content": content,
+            "masked": masked,
+            "hidden_sections": hidden,
+            // Send back as `base_hash` so a concurrent edit is detected.
+            "hash": content_hash(&text),
+        });
+        if kind == RawFile::Config && params.get("include_undeclared_file_sweep").and_then(Value::as_bool) == Some(true) {
+            let table = match text.parse::<toml::Table>() {
+                Ok(table) => table,
+                Err(_) => return WsFrame::error_response("", "The config does not parse"),
+            };
+            for channel in ["telegram", "discord", "slack", "whatsapp", "feishu", "webchat"] {
+                result["undeclared_file_sweep"][channel] = Value::Bool(
+                    crate::office_docs::undeclared_sweep_enabled_in(&table, channel),
+                );
+            }
+        }
+        WsFrame::ok_response("", result)
     }
 
-    /// `config.raw.set { file, content, base_hash? }`.
+    /// `config.raw.set { file, content | undeclared_file_sweep, base_hash }`.
     pub(crate) async fn handle_config_raw_set(&self, params: Value, ctx: &UserContext) -> WsFrame {
         match self.config_raw_set_inner(&params, ctx).await {
             Ok(v) => WsFrame::ok_response("", v),
@@ -1168,13 +1222,6 @@ impl MethodHandler {
 
     async fn config_raw_set_inner(&self, params: &Value, ctx: &UserContext) -> Result<Value, RawSetError> {
         let file = params.get("file").and_then(|v| v.as_str()).unwrap_or("");
-        let submitted = params
-            .get("content")
-            .and_then(|v| v.as_str())
-            .ok_or("`content` (the TOML text) is required")?;
-        if submitted.len() > MAX_RAW_BYTES {
-            return Err(format!("content is larger than {MAX_RAW_BYTES} bytes").into());
-        }
         let (kind, path) = self.resolve_raw_file(file)?;
         let stored = read_text_or_empty(&path)?;
         let stored_hash = content_hash(&stored);
@@ -1186,6 +1233,19 @@ impl MethodHandler {
             .ok_or("`base_hash` (the `hash` returned by config.raw.get) is required")?;
         if base != stored_hash {
             return Err(format!("{file} changed since it was opened — reload and try again").into());
+        }
+        let patched;
+        let submitted = if let Some(patch) = params.get("undeclared_file_sweep") {
+            if kind != RawFile::Config || params.get("content").is_some() {
+                return Err("A sweep patch applies only to config.toml and cannot be combined with content".into());
+            }
+            patched = patch_undeclared_file_sweep(&stored, patch)?;
+            patched.as_str()
+        } else {
+            params.get("content").and_then(Value::as_str).ok_or("`content` (the TOML text) is required")?
+        };
+        if submitted.len() > MAX_RAW_BYTES {
+            return Err(format!("content is larger than {MAX_RAW_BYTES} bytes").into());
         }
         let prepared;
         let submitted = if matches!(kind, RawFile::Config) {
@@ -1547,6 +1607,9 @@ impl MethodHandler {
                         restart.push((*s).to_string());
                     }
                 }
+                if key_changed(before, after, "approval.external_url") {
+                    hot.push("approval.external_url".into());
+                }
                 if key_changed(before, after, "general.name") {
                     restart.push("general.name".into());
                 }
@@ -1693,6 +1756,23 @@ mod tests {
             assert!(validate_raw(&RawFile::Config, text).is_err(), "{text}");
             assert!(validate_config_table(&text.parse().unwrap()).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn approval_url_raw_editor_validates_and_audits() {
+        let before = toml::Table::new();
+        let parse = |raw: &str| format!("[approval]\nexternal_url = {raw}").parse::<toml::Table>().unwrap();
+        for valid in ["''", "'   '", "'https://workbench.example/approvals/'", "'http://127.0.0.2:8080'"] {
+            assert!(validate_config_table(&parse(valid)).is_ok(), "{valid}");
+        }
+        for invalid in ["true", "'http://workbench.example'", "'https://workbench.example/%2e'", "'https://u:p@workbench.example'"] {
+            let error = validate_config_table(&parse(invalid)).unwrap_err();
+            assert!(error.starts_with("approval.external_url"));
+            assert!(!error.contains("workbench.example"));
+        }
+        let after = parse("'https://workbench.example/approvals'");
+        let changes = sensitive_key_changes(&RawFile::Config, &before, &after).unwrap();
+        assert_eq!(changes, vec![("approval.external_url".into(), json!(false), json!(true))]);
     }
 
     #[test]
@@ -2156,6 +2236,43 @@ OPENAI_API_KEY = "sk-env-secret"
         }
         for raw in ["[security]\nmail_requester_approval=true", "[security]\nmail_requester_approval=false"] {
             assert!(validate_raw(&RawFile::Config, raw).is_ok());
+        }
+    }
+
+    #[test]
+    fn rm263_structured_patch_preserves_other_toml_including_inline_tables() {
+        let stored = "# keep\noffice = { undeclared_file_sweep = { slack = true } }\n[general]\nname = 'keep'\n";
+        let patch = json!({"channel":"telegram","enabled":true});
+        let written = patch_undeclared_file_sweep(stored, &patch).unwrap();
+        assert!(written.starts_with("# keep"));
+        let table = validate_raw(&RawFile::Config, &written).unwrap();
+        assert_eq!(table["general"]["name"].as_str(), Some("keep"));
+        for channel in ["slack", "telegram"] {
+            assert!(crate::office_docs::undeclared_sweep_enabled_in(&table, channel));
+        }
+        assert!(patch_undeclared_file_sweep(stored, &json!({"channel":"googlechat","enabled":true})).is_err());
+        assert!(patch_undeclared_file_sweep(stored, &json!({"channel":"telegram","enabled":"yes"})).is_err());
+    }
+
+    #[test]
+    fn rm263_raw_config_requires_native_channels_and_boolean_sweep_settings() {
+        let section = "[office.undeclared_file_sweep]";
+        for channel in ["telegram", "discord", "slack", "whatsapp", "feishu", "webchat"] {
+            for enabled in [false, true] {
+                validate_raw(&RawFile::Config, &format!("{section}\n{channel} = {enabled}")).unwrap();
+            }
+        }
+        for channel in ["googlechat", "line", "teams", "wecom", "dingtalk", "unknown"] {
+            for enabled in [false, true] {
+                let err = validate_raw(&RawFile::Config, &format!("{section}\n{channel} = {enabled}")).unwrap_err();
+                assert!(err.contains("does not support automatic delivery"), "{err}");
+                assert!(err.contains(channel), "{err}");
+            }
+        }
+        for config in ["office = false", "[office]\nundeclared_file_sweep = true",
+            "[office.undeclared_file_sweep]\ntelegram = 'yes'"]
+        {
+            assert!(validate_raw(&RawFile::Config, config).is_err(), "{config}");
         }
     }
 

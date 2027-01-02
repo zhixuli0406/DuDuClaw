@@ -6,6 +6,7 @@ import type { DeptGrantsMineResult, GrantGroup, MeGrantFields } from './dept-gra
 import type { ProtectedUpdateResult } from '@/lib/protected-update';
 import { beginBrandRequest, loadPublicBrand, useBrandStore, type DistributorBrand } from '@/stores/brand-store';
 import { client } from './ws-client';
+import { callCompanyToolsAdminRpc } from './company-tools-admin-guard';
 import type { SkillSignatureStatus } from './api-custom-skills';
 import { notifyDisconnectForget } from './forget-receipts';
 import { dashboardBaseUrl } from './dashboard-base';
@@ -1748,7 +1749,9 @@ export type ActivityType =
   | 'quota_outage'
   | 'quota_outage_recovered'
   | 'auth_outage'
-  | 'auth_outage_recovered';
+  | 'auth_outage_recovered'
+  | 'company_tool_blocked'
+  | 'company_tool_batch_adopted';
 
 export interface ActivityEvent {
   id: string;
@@ -3584,12 +3587,22 @@ export interface McpStartResult {
   time?: string;
 }
 
+export type CompanyToolPolicyState =
+  | 'enabled'
+  | 'not_registered'
+  | 'disabled'
+  | 'not_assigned'
+  | 'fingerprint'
+  | 'registry_unreadable';
+
 export interface McpServerEntry extends McpServerDef {
   name: string;
   source?: 'mcp_json' | 'agent_toml';
   read_only?: boolean;
   effective_runtimes?: string[];
   last_start?: McpLastStartResult | null;
+  policy_state?: CompanyToolPolicyState;
+  blocked?: boolean;
 }
 
 export interface McpAgentConfig {
@@ -3625,12 +3638,86 @@ export interface CompanyToolCatalogItem {
   required_env: string[];
   remote: boolean;
 }
+export interface CompanyToolsUnmanagedSummary {
+  blocked_instances: number;
+  affected_agents: number;
+  distinct_servers: number;
+  by_reason?: Partial<Record<Exclude<CompanyToolPolicyState, 'enabled'>, number>>;
+}
+export type CompanyToolEnvStatus = 'set' | 'not_set' | 'reference';
+export interface CompanyToolScanFinding {
+  severity: 'critical' | 'error' | 'warning' | 'info' | string;
+  rule?: string;
+  message: string;
+}
+export interface CompanyToolScanReport {
+  passed: boolean;
+  risk_level: 'low' | 'medium' | 'high' | 'critical' | string;
+  findings: CompanyToolScanFinding[];
+}
+export interface UnmanagedMcpAgentEntry {
+  agent_id: string;
+  reason: Exclude<CompanyToolPolicyState, 'enabled'> | string;
+  raw_entry_sha256: string;
+  cwd_ok: boolean;
+}
+export interface UnmanagedMcpVariant {
+  variant_id: string;
+  command_display: string;
+  args_preview: string[];
+  env_status: Record<string, CompanyToolEnvStatus>;
+  cwd_status: string;
+  scan: CompanyToolScanReport;
+  adoptable: boolean;
+  block_reasons: string[];
+  agents: UnmanagedMcpAgentEntry[];
+}
+export interface UnmanagedMcpGroup {
+  server: string;
+  kind: 'stdio' | 'remote' | 'external' | string;
+  already_registered: boolean;
+  has_divergence: boolean;
+  variants: UnmanagedMcpVariant[];
+}
+export interface CompanyToolsScanUnmanagedResult {
+  registry_state: CompanyToolsList['registry_state'];
+  summary: CompanyToolsUnmanagedSummary;
+  groups: UnmanagedMcpGroup[];
+  unreadable_files: Array<{ agent_id: string; reason: string }>;
+}
+export interface CompanyToolsAdoptBatchTarget {
+  agent_id: string;
+  raw_entry_sha256: string;
+}
+export interface CompanyToolsAdoptBatchParams {
+  server: string;
+  display_name?: string;
+  confirmed: true;
+  mode: 'adopt_exact' | 'unify_from_agent';
+  targets: CompanyToolsAdoptBatchTarget[];
+  source_agent_id?: string | null;
+  overwrite_divergent_confirmed?: boolean;
+  enable_if_disabled?: boolean;
+}
+export interface CompanyToolsAdoptBatchFailure {
+  agent_id: string;
+  code: string;
+  message: string;
+}
+export interface CompanyToolsAdoptBatchResult {
+  success: boolean;
+  server: string;
+  succeeded: string[];
+  failed: CompanyToolsAdoptBatchFailure[];
+  probe_deferred?: boolean;
+}
 export interface CompanyToolsList {
   builtin: { name: 'google' | 'github' | 'odoo'; enabled: boolean }[];
   sources: CompanyToolSource[];
   catalog: CompanyToolCatalogItem[];
   registry_state: 'ok' | 'missing' | 'unreadable' | 'migration_failed';
   admin_error?: string | null;
+  unmanaged_blocked_summary?: CompanyToolsUnmanagedSummary | null;
 }
 export interface CompanyToolEnableParams {
   server: string;
@@ -9882,22 +9969,51 @@ export const api = {
     },
   },
   companyTools: {
-    list: () => client.call('company_tools.list', {}) as Promise<CompanyToolsList>,
+    list: () => callCompanyToolsAdminRpc<CompanyToolsList>('company_tools.list', {}),
+    scanUnmanaged: (params?: { agent_id?: string; server?: string }) =>
+      callCompanyToolsAdminRpc<CompanyToolsScanUnmanagedResult>(
+        'company_tools.scan_unmanaged',
+        params ? { ...params } : {},
+      ),
+    adoptBatch: (params: CompanyToolsAdoptBatchParams) =>
+      callCompanyToolsAdminRpc<CompanyToolsAdoptBatchResult>(
+        'company_tools.adopt_batch',
+        { ...params },
+        60000,
+      ),
     enable: (params: CompanyToolEnableParams) =>
-      client.call('company_tools.enable', { ...params }) as Promise<CompanyToolMutationResult>,
-    disable: (server: string) => client.call('company_tools.disable', { server }) as Promise<CompanyToolMutationResult>,
+      callCompanyToolsAdminRpc<CompanyToolMutationResult>('company_tools.enable', { ...params }),
+    disable: (server: string) =>
+      callCompanyToolsAdminRpc<CompanyToolMutationResult>('company_tools.disable', { server }),
     assign: (server: string, agentId: string, definition?: McpServerDef) =>
-      client.call('company_tools.assign', { server, agent_id: agentId, ...(definition ? { definition } : {}) }) as Promise<CompanyToolMutationResult>,
+      callCompanyToolsAdminRpc<CompanyToolMutationResult>('company_tools.assign', {
+        server,
+        agent_id: agentId,
+        ...(definition ? { definition } : {}),
+      }),
     unassign: (server: string, agentId: string) =>
-      client.call('company_tools.unassign', { server, agent_id: agentId }) as Promise<CompanyToolMutationResult>,
+      callCompanyToolsAdminRpc<CompanyToolMutationResult>('company_tools.unassign', { server, agent_id: agentId }),
     setAuthMode: (server: string, authMode: 'company' | 'member', acknowledgeSharedRisk = false) =>
-      client.call('company_tools.set_auth_mode', { server, auth_mode: authMode, acknowledge_shared_risk: acknowledgeSharedRisk }) as Promise<CompanyToolMutationResult>,
+      callCompanyToolsAdminRpc<CompanyToolMutationResult>('company_tools.set_auth_mode', {
+        server,
+        auth_mode: authMode,
+        acknowledge_shared_risk: acknowledgeSharedRisk,
+      }),
     reconfirm: (server: string, agentId: string, fingerprint: string) =>
-      client.call('company_tools.reconfirm', { server, agent_id: agentId, fingerprint }) as Promise<CompanyToolMutationResult>,
+      callCompanyToolsAdminRpc<CompanyToolMutationResult>('company_tools.reconfirm', {
+        server,
+        agent_id: agentId,
+        fingerprint,
+      }),
     refreshTools: (server: string, agentId: string) =>
-      client.call('company_tools.refresh_tools', { server, agent_id: agentId }) as Promise<CompanyToolMutationResult>,
-    remove: (server: string) => client.call('company_tools.remove', { server, confirmed: true }) as Promise<CompanyToolMutationResult>,
-    rebuild: () => client.call('company_tools.rebuild', { confirmed: true }) as Promise<CompanyToolMutationResult>,
+      callCompanyToolsAdminRpc<CompanyToolMutationResult>('company_tools.refresh_tools', {
+        server,
+        agent_id: agentId,
+      }),
+    remove: (server: string) =>
+      callCompanyToolsAdminRpc<CompanyToolMutationResult>('company_tools.remove', { server, confirmed: true }),
+    rebuild: () =>
+      callCompanyToolsAdminRpc<CompanyToolMutationResult>('company_tools.rebuild', { confirmed: true }),
   },
   marketplace: {
     list: () =>
@@ -11300,8 +11416,17 @@ export const api = {
       client.call('tick.sources.remove', { id }) as Promise<TickSourcesWriteResult>,
   },
   configRaw: {
-    get: (file: ConfigRawFile) =>
-      client.call('config.raw.get', { file }) as Promise<ConfigRawGetResult>,
+    get: (file: ConfigRawFile, includeUndeclaredFileSweep = false) =>
+      client.call('config.raw.get', {
+        file,
+        ...(includeUndeclaredFileSweep ? { include_undeclared_file_sweep: true } : {}),
+      }) as Promise<ConfigRawGetResult>,
+    setUndeclaredFileSweep: (channel: string, enabled: boolean, baseHash: string) =>
+      client.call('config.raw.set', {
+        file: 'config',
+        base_hash: baseHash,
+        undeclared_file_sweep: { channel, enabled },
+      }) as Promise<ConfigRawSetResult>,
     /** `acceptSubscriptionRisk` sends `accept_subscription_risk: true`, which
      *  the gateway requires when the edit adds an oauth `[[accounts]]` entry. */
     set: (file: ConfigRawFile, content: string, baseHash?: string, acceptSubscriptionRisk = false) =>

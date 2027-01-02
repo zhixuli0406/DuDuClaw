@@ -117,7 +117,7 @@ Normal chat also stops with `account_config_unavailable` when the account file i
 
 ### Scheduling
 - **HeartbeatScheduler**: per-agent unified scheduling — bus polling + GVU silence breaker + cron, `max_concurrent_runs` semaphore.
-- **CronScheduler**: reads `cron_tasks.jsonl` (+ `cron_tasks.db` since v1.8.12), fires tasks on cron expression. `list_cron_tasks` returns all tasks (no longer filters by default_agent, v1.8.3). Schedules are created with `tasks_create` + `schedule`; the older `schedule_task` MCP tool was removed in v1.69.0.
+- **CronScheduler**: reads `cron_tasks.jsonl` (+ `cron_tasks.db` since v1.8.12), fires tasks on cron expression. `list_cron_tasks` returns authorized schedules with complete IDs and supports exact-ID detail reads. Schedules are created with `tasks_create` + `schedule`; the older `schedule_task` MCP tool was removed in v1.69.0.
 - **ReminderScheduler**: one-shot reminders (relative `5m`/`2h`/`1d` or ISO 8601), `direct` static message or `agent_callback` wake-up mode.
 
 ### Skill Ecosystem

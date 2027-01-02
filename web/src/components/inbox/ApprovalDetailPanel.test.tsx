@@ -1255,3 +1255,157 @@ describe('per-message draft review', () => {
       expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
     });
 });
+
+describe('PR2 ActionGrant structured preview, 1x trajectory, and external destination lock', () => {
+  it('renders plain-language email draft preview, collapses raw JSON, escapes HTML, and enforces external domain lock', () => {
+    const onApprove = vi.fn();
+    const approval = genericApproval({
+      id: 'apr-mail-1',
+      payload: {
+        name: 'mail_send',
+        arguments: {
+          to: 'client@partner.example',
+          cc: ['finance@partner.example'],
+          subject: '<b>Q4 Proposal</b>',
+          body: '<img src=x onerror=alert(1)> Please review attached quote.',
+          attachments: ['quote.pdf'],
+        },
+        action_grant: {
+          tool: 'mail_send',
+          effect: 'send',
+          args_digest: '0123456789abcdef9999999999999999',
+          args_summary: ['to = client@partner.example'],
+        },
+      },
+    });
+    const { container } = renderWithProviders(
+      <ApprovalDetailPanel approval={approval} onApprove={onApprove} onReject={vi.fn()} />,
+    );
+
+    // 3-node trajectory starts at Pending with 16-char digest.
+    const trajectory = screen.getByTestId('action-grant-trajectory');
+    expect(trajectory).toHaveTextContent(en['approval.grant.stage.pending']);
+    expect(trajectory).toHaveTextContent(en['approval.grant.stage.approved']);
+    expect(trajectory).toHaveTextContent(en['approval.grant.stage.consumed']);
+    expect(trajectory).toHaveTextContent('0123456789abcdef');
+
+    // Structured plain-language mail preview renders safely as text nodes.
+    const mailPreview = screen.getByTestId('action-grant-mail-preview');
+    expect(mailPreview).toHaveTextContent('client@partner.example');
+    expect(mailPreview).toHaveTextContent('finance@partner.example');
+    expect(mailPreview).toHaveTextContent('<b>Q4 Proposal</b>');
+    expect(mailPreview).toHaveTextContent('<img src=x onerror=alert(1)> Please review attached quote.');
+    expect(mailPreview).toHaveTextContent('quote.pdf');
+    expect(mailPreview).toHaveTextContent(en['approval.grant.preview.mailOnceNote']);
+    expect(container.querySelector('b, img')).toBeNull();
+
+    // Raw JSON lives inside a collapsed <details> block by default.
+    const rawDetails = screen.getByTestId('action-grant-raw-args') as HTMLDetailsElement;
+    expect(rawDetails.open).toBe(false);
+
+    // Fail-closed external domain lock disables Approve until explicitly confirmed.
+    const lockBox = screen.getByTestId('external-domain-lock');
+    expect(lockBox).toHaveTextContent('partner.example');
+    const approveBtn = screen.getByRole('button', { name: 'Approve' });
+    expect(approveBtn).toBeDisabled();
+    fireEvent.click(approveBtn);
+    expect(onApprove).not.toHaveBeenCalled();
+
+    // Checking the confirmation box unlocks Approve.
+    fireEvent.click(screen.getByTestId('external-domain-confirm'));
+    expect(approveBtn).toBeEnabled();
+    fireEvent.click(approveBtn);
+    expect(onApprove).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders structured outbound webhook preview and skips external lock for loopback URLs', () => {
+    const onApprove = vi.fn();
+    const externalHook = genericApproval({
+      id: 'apr-hook-ext',
+      payload: {
+        name: 'http_post',
+        arguments: { url: 'https://hooks.external.io/v1/events', method: 'post', event: 'order.paid' },
+        action_grant: { tool: 'http_post', effect: 'send', args_digest: 'fedcba9876543210', args_summary: [] },
+      },
+    });
+    const { rerender } = renderWithProviders(
+      <ApprovalDetailPanel approval={externalHook} onApprove={onApprove} onReject={vi.fn()} />,
+    );
+    const preview = screen.getByTestId('action-grant-webhook-preview');
+    expect(preview).toHaveTextContent('https://hooks.external.io/v1/events');
+    expect(preview).toHaveTextContent('POST');
+    expect(preview).toHaveTextContent('order.paid');
+    expect(preview).toHaveTextContent(en['approval.grant.preview.noRecallNote']);
+    expect(screen.getByTestId('external-domain-lock')).toHaveTextContent('hooks.external.io');
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+
+    // Checking on one card must reset when switching to another card (fail-closed).
+    fireEvent.click(screen.getByTestId('external-domain-confirm'));
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
+
+    const otherExternal = genericApproval({
+      id: 'apr-hook-ext-2',
+      payload: {
+        name: 'http_post',
+        arguments: { url: 'https://api.another.org/push' },
+        action_grant: { tool: 'http_post', effect: 'send', args_digest: '1111222233334444', args_summary: [] },
+      },
+    });
+    rerender(<ApprovalDetailPanel approval={otherExternal} onApprove={onApprove} onReject={vi.fn()} />);
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+
+    // Even when approval.id is unchanged, a changed ActionGrant digest synchronously resets verification.
+    fireEvent.click(screen.getByTestId('external-domain-confirm'));
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
+    const rotatedDigest = genericApproval({
+      id: 'apr-hook-ext-2',
+      payload: {
+        name: 'http_post',
+        arguments: { url: 'https://api.another.org/push' },
+        action_grant: { tool: 'http_post', effect: 'send', args_digest: '9999888877776666', args_summary: [] },
+      },
+    });
+    rerender(<ApprovalDetailPanel approval={rotatedDigest} onApprove={onApprove} onReject={vi.fn()} />);
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+
+    // Loopback URL without recipient_guard does not require external domain lock.
+    const localHook = genericApproval({
+      id: 'apr-hook-local',
+      payload: {
+        name: 'http_post',
+        arguments: { url: 'http://127.0.0.1:8080/internal' },
+        action_grant: { tool: 'http_post', effect: 'send', args_digest: '5555666677778888', args_summary: [] },
+      },
+    });
+    rerender(<ApprovalDetailPanel approval={localHook} onApprove={onApprove} onReject={vi.fn()} />);
+    expect(screen.queryByTestId('external-domain-lock')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
+  });
+
+  it('shows Approved (1x) until execution_result proves consumption on processed ActionGrant cards', () => {
+    const approval = genericApproval({
+      status: 'approved',
+      payload: {
+        action_grant: { tool: 'mail_send', effect: 'send', args_digest: 'abcdef0123456789', args_summary: [] },
+      },
+    });
+    const { rerender } = renderWithProviders(
+      <ApprovalDetailPanel approval={approval} processed outcome="approved" onApprove={vi.fn()} onReject={vi.fn()} />,
+    );
+    const trajectory = screen.getByTestId('action-grant-trajectory');
+    expect(trajectory.querySelector('[aria-current="step"]')).toHaveTextContent(en['approval.grant.stage.approved']);
+
+    rerender(
+      <ApprovalDetailPanel
+        approval={{ ...approval, execution_result: { outcome: 'complete', reason: null, completed: 1, not_executed: 0, message: null, items: [] } }}
+        processed
+        outcome="approved"
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('action-grant-trajectory').querySelector('[aria-current="step"]')).toHaveTextContent(
+      en['approval.grant.stage.consumed'],
+    );
+  });
+});

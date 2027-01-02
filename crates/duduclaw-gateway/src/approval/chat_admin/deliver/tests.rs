@@ -381,16 +381,18 @@ async fn chat_decision_rewrites_other_admins_but_never_consumed_card() {
         &super::super::DecisionActor::ChatAdmin(entry)).await.unwrap();
     let rec = store.get(&rec.id).await.unwrap().unwrap();
     let lang = crate::trigger_route::texts::Lang::ZhTw;
-    sync::collapse_with_sender(&store, &rec, true, Some("Admin".into()),
+    let zone = duduclaw_core::company_timezone::CompanyZone::Set("Asia/Taipei".parse().unwrap());
+    sync::collapse_with_sender(&zone, &store, &rec, true, Some("Admin".into()),
         &sync::decision_channel_label(&rec, lang), lang, &sender).await;
     let edits = sender.edits.lock().unwrap();
     assert_eq!(edits.len(), 1);
     assert!(edits[0].2.contains("已核准"));
     assert!(edits[0].2.contains("Admin"));
     assert!(edits[0].2.contains("Telegram"));
+    assert!(edits[0].2.contains(" CST"));
     let lang = crate::trigger_route::texts::Lang::ZhTw;
     let decided_at = chrono::DateTime::parse_from_rfc3339(rec.decided_at.as_deref().unwrap()).unwrap().with_timezone(&Utc);
-    assert_eq!(edits[0].2, card::result_text(card::kind_label(&rec, lang), true, "Admin", decided_at, "Telegram", lang));
+    assert_eq!(edits[0].2, card::result_text(&zone, card::kind_label(&rec, lang), true, "Admin", decided_at, "Telegram", lang));
     assert_eq!(sender.edit_destinations.lock().unwrap()[0].0, "456");
     drop(edits);
     for receipt in live {
@@ -415,7 +417,8 @@ async fn dashboard_decision_rewrites_all_cards_with_localized_dashboard_label() 
         &super::super::DecisionActor::Dashboard { user_id:f.admin.clone() }).await.unwrap();
     let rec = store.get(&rec.id).await.unwrap().unwrap();
     let lang = crate::trigger_route::texts::Lang::ZhTw;
-    sync::collapse_with_sender(&store, &rec, false, Some("Admin".into()),
+    let zone = duduclaw_core::company_timezone::CompanyZone::Set("Asia/Taipei".parse().unwrap());
+    sync::collapse_with_sender(&zone, &store, &rec, false, Some("Admin".into()),
         &sync::decision_channel_label(&rec, lang), lang, &sender).await;
     assert_eq!(sender.edits.lock().unwrap().len(), 2);
     assert!(sender.edits.lock().unwrap().iter().all(|(_, _, text)| text.contains("已拒絕") && text.contains("儀表板")));
@@ -483,7 +486,8 @@ async fn edit_failure_still_retires_and_line_needs_no_edit() {
         }
         rec.status = ApprovalStatus::Denied;
         rec.decided_at = Some(Utc::now().to_rfc3339());
-        sync::collapse_with_sender(&store, &rec, false, None, "儀表板", crate::trigger_route::texts::Lang::ZhTw, &sender).await;
+        let zone = duduclaw_core::company_timezone::CompanyZone::Set("Asia/Taipei".parse().unwrap());
+        sync::collapse_with_sender(&zone, &store, &rec, false, None, "\u{5100}\u{8868}\u{677f}", crate::trigger_route::texts::Lang::ZhTw, &sender).await;
         assert_eq!(receipt_status(&store, &receipt.card_id).await, "retired");
         assert_eq!(sender.edits.lock().unwrap().len(), usize::from(!line));
     }
@@ -537,7 +541,8 @@ async fn sync_uses_each_receipts_own_bot_or_app_and_ignores_other_purposes() {
     store.conn.lock().await.execute("UPDATE chat_admin_cards SET purpose='other' WHERE card_id=?1", [&base.card_id]).unwrap();
     rec.status = ApprovalStatus::Approved;
     rec.decided_at = Some(Utc::now().to_rfc3339());
-    sync::collapse_with_sender(&store, &rec, true, None, "Telegram", crate::trigger_route::texts::Lang::ZhTw, &sender).await;
+    let zone = duduclaw_core::company_timezone::CompanyZone::Set("Asia/Taipei".parse().unwrap());
+    sync::collapse_with_sender(&zone, &store, &rec, true, None, "Telegram", crate::trigger_route::texts::Lang::ZhTw, &sender).await;
     let edits = sender.edits.lock().unwrap();
     assert_eq!(edits.len(), 4);
     for channel in ["telegram", "googlechat", "slack", "discord"] {

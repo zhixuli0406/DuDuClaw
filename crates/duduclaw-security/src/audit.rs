@@ -1411,6 +1411,22 @@ pub fn log_circuit_breaker_trip(
     append_audit_event(home_dir, &event);
 }
 
+/// Record the first denial in a breaker cooldown without recording message text.
+pub fn log_circuit_breaker_deny(
+    home_dir: &Path,
+    agent_id: &str,
+    scope: &str,
+    retry_after_secs: u64,
+) {
+    let event = AuditEvent::new(
+        "circuit_breaker_denied",
+        agent_id,
+        Severity::Info,
+        serde_json::json!({ "scope": scope, "retry_after_secs": retry_after_secs }),
+    );
+    append_audit_event(home_dir, &event);
+}
+
 /// Log a failsafe level change event.
 pub fn log_failsafe_change(
     home_dir: &Path,
@@ -1541,6 +1557,20 @@ mod strict_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn circuit_breaker_denial_is_chained_without_message_text() {
+        let home = tempfile::tempdir().unwrap();
+        super::log_circuit_breaker_trip(home.path(), "employee", "webchat:scope", "content repetition");
+        super::log_circuit_breaker_deny(home.path(), "employee", "webchat:scope", 49);
+        let path = home.path().join("security_audit.jsonl");
+        let log = std::fs::read_to_string(&path).unwrap();
+        let row: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(row["event_type"], "circuit_breaker_denied");
+        assert_eq!(row["severity"], "info");
+        assert_eq!(row["details"], serde_json::json!({"scope": "webchat:scope", "retry_after_secs": 49}));
+        assert!(crate::audit_chain::verify_chain(&path).unwrap().is_intact());
+    }
+
     #[test]
     fn tool_writer_family_lock_child() {
         use std::io::Write;

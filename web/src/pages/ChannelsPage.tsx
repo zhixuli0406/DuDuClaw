@@ -168,6 +168,7 @@ export function ChannelsPage() {
   const intl = useIntl();
   const role = useAuthStore((state) => state.user?.role);
   const connState = useConnectionStore((s) => s.state);
+  const [webChatDeliveryOpen, setWebChatDeliveryOpen] = useState(false);
   const [channels, setChannels] = useState<ReadonlyArray<ChannelStatus>>([]);
   const [loading, setLoading] = useState(false);
   /** Set when `channels.status` threw — keeps a failed load out of the empty state. */
@@ -388,7 +389,17 @@ export function ChannelsPage() {
       )}
 
       {/* v1.68 (W2) — 網站聊天元件 (public WebChat widget) */}
-      <WebChatWidgetCard />
+      <div className="space-y-3">
+        <WebChatWidgetCard />
+        {role === 'admin' && (
+          <SettingsCard>
+            <details onToggle={event => setWebChatDeliveryOpen(event.currentTarget.open)}>
+              <summary className="cursor-pointer text-sm">{intl.formatMessage({ id: 'channels.undeclaredSweep.webchat' })}</summary>
+              {webChatDeliveryOpen && <UndeclaredFileSweepSettings platform="webchat" />}
+            </details>
+          </SettingsCard>
+        )}
+      </div>
 
       {/* Add Channel Dialog */}
       <AddChannelDialog
@@ -820,6 +831,7 @@ function TelegramBindDialog({ open, onClose }: { open: boolean; onClose: () => v
  * Shown conditionally so a Telegram/LINE admin never sees dead controls. */
 const DISCORD_ONLY_BEHAVIOR = true;
 /** v1.68: platforms that read `mention_only` / `allowed_channels`. */
+const NATIVE_FILE_UPLOAD_PLATFORMS = ['telegram', 'discord', 'slack', 'whatsapp', 'feishu'];
 const GROUP_SETTING_PLATFORMS: readonly string[] = ['telegram', 'discord', 'line', 'slack', 'feishu', 'dingtalk'];
 
 const THREAD_ARCHIVE_MINUTES: ReadonlyArray<string> = ['60', '1440', '4320', '10080'];
@@ -1125,6 +1137,72 @@ function setGoogleChatConfigValues(content: string, section: string, values: Rec
   return content.slice(0, start) + next + (end < 0 ? '' : rest.slice(end));
 }
 
+function UndeclaredFileSweepSettings({ platform }: { platform: string }) {
+  const intl = useIntl();
+  const t = (key: string) => intl.formatMessage({ id: `channels.undeclaredSweep.${key}` });
+  const [raw, setRaw] = useState<{ enabled: boolean; hash: string } | null>(null);
+  const [enabled, setEnabled] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+
+  const read = useCallback(async () => {
+    const config = await api.configRaw.get('config', true);
+    const enabled = config?.undeclared_file_sweep?.[platform];
+    if (typeof enabled !== 'boolean' || typeof config?.hash !== 'string' || !config.hash.trim()) {
+      throw new Error(intl.formatMessage({ id: 'channels.undeclaredSweep.unavailable' }));
+    }
+    return { enabled, hash: config.hash };
+  }, [intl, platform]);
+
+  useEffect(() => {
+    let active = true;
+    read().then(config => {
+      if (!active) return;
+      setRaw(config);
+      setEnabled(config.enabled);
+    }).catch(reason => { if (active) setError(formatError(reason)); });
+    return () => { active = false; };
+  }, [platform, read]);
+
+  const current = raw?.enabled ?? false;
+  const save = async () => {
+    if (!raw || saving || enabled === current) return;
+    setSaving(true);
+    setSaved(false);
+    setError(null);
+    try {
+      await api.configRaw.setUndeclaredFileSweep(platform, enabled, raw.hash);
+      setRaw(null);
+      const config = await read();
+      setRaw(config);
+      setEnabled(config.enabled);
+      setSaved(true);
+    } catch (reason) {
+      setError(formatError(reason));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <section aria-label={t('label')} className="space-y-2 border-b pb-4">
+    <SettingsRow label={t('label')} description={t('help')}>
+      <Switch aria-label={t('label')} checked={enabled} disabled={!raw || saving} onCheckedChange={value => {
+        setEnabled(value);
+        setSaved(false);
+      }} />
+    </SettingsRow>
+    <p className="text-xs text-muted-foreground">{t('risk')}</p>
+    {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+    <div className="flex items-center justify-end gap-3">
+      {saved && <span role="status" className="text-xs text-muted-foreground">{intl.formatMessage({ id: 'channels.detail.saved.inline' })}</span>}
+      <Button size="sm" variant="outline" disabled={!raw || saving || enabled === current} onClick={() => void save()}>
+        {intl.formatMessage({ id: saving ? 'common.saving' : 'common.save' })}
+      </Button>
+    </div>
+  </section>;
+}
+
 function GoogleChatFileSettings() {
   const intl = useIntl();
   const t = (key: string) => intl.formatMessage({ id: `channels.googleChatFiles.${key}` });
@@ -1196,6 +1274,7 @@ function GoogleChatFileSettings() {
         </SelectContent>
       </Select>
     </SettingsRow>
+    <p className="text-xs text-muted-foreground">{t('declaredOnly')}</p>
     {delivery === 'drive_link' && <>
       <SettingsRow label={t('folder')} description={t('folderHelp')} tier="text">
         <Input aria-label={t('folder')} aria-invalid={!folderId} disabled={disabled} value={folder} onChange={event => { setFolder(event.target.value); changed(); }} />
@@ -1403,6 +1482,9 @@ function ChannelBehaviorTab({ platform, active }: { platform: string; active: bo
                 </SelectContent>
               </Select>
             </SettingsRow>
+          )}
+          {role === 'admin' && NATIVE_FILE_UPLOAD_PLATFORMS.includes(platform) && (
+            <UndeclaredFileSweepSettings key={platform} platform={platform} />
           )}
         </SettingsCard>
       </SettingsSection>

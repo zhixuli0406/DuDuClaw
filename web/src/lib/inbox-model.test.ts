@@ -7,7 +7,9 @@ import {
   filterByTab,
   filterByCategory,
   filterByStatus,
+  filterByDepartment,
   distinctStatuses,
+  distinctDepartments,
   excludeArchived,
   excludeProcessed,
   sinkProcessed,
@@ -334,5 +336,18 @@ describe('inbox safety and priority', () => {
     const nowMs = Date.now();
     const items = [mk({ id: 'old', timestamp: new Date(nowMs - 25 * 3600000).toISOString() }), mk({ id: 'new', timestamp: new Date(nowMs).toISOString() }), mk({ id: 'passive', actionable: false, timestamp: new Date(nowMs - 25 * 3600000).toISOString() })];
     expect(filterByTab(items, 'blocked', { nowMs, readIds: new Set() }).map((i) => i.id)).toEqual(['old']);
+  });
+  it('extracts sorted distinct departments and filters items honestly without fabricating absent ones', () => {
+    const items = [
+      mk({ id: 'a', department: 'Sales' }),
+      mk({ id: 'b', department: 'Finance' }),
+      mk({ id: 'c', department: 'Sales' }),
+      mk({ id: 'd' }),
+    ];
+    expect(distinctDepartments(items)).toEqual(['Finance', 'Sales']);
+    expect(distinctDepartments([mk({ id: 'none' })])).toEqual([]);
+    expect(filterByDepartment(items, 'all').map((i) => i.id)).toEqual(['a', 'b', 'c', 'd']);
+    expect(filterByDepartment(items, 'Finance').map((i) => i.id)).toEqual(['b']);
+    expect(filterByDepartment(items, 'Sales').map((i) => i.id)).toEqual(['a', 'c']);
   });
 });

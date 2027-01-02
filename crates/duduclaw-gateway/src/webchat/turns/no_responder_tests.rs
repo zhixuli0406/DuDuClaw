@@ -33,7 +33,7 @@ async fn webchat_turn(state: &Arc<WebChatState>, auth_user: &str, sid: &str) -> 
         state: state.clone(), auth_user: auth_user.into(), credential: None,
         user_id: auth_user.into(), agent_id: String::new(), requested_agent: None,
         effective_agent: None, sid: sid.into(), conv_nonce: None,
-        content: "hello".into(), attachments: Vec::new(), assign_event: None,
+        content: "hello".into(), context: None, attachments: Vec::new(), assign_event: None,
         resume_acl: false, arrival_seq: 1,
     };
     let task = tokio::spawn(execute(input, TurnSink::new(tx, sid, None, "m"), ticket));

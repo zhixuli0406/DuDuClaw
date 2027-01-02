@@ -232,7 +232,8 @@ where F: FnOnce(PathBuf, ApprovalBroker, ApprovalRecord, String) -> Fut,
         Ok(result) => {
             // 8. Text helpers sanitize display names and kind labels.
             let name = result.display_name.unwrap_or_else(|| admin_label(lang));
-            let text = card::result_text(card::kind_label(&current, lang),
+            let zone = card::company_zone(&env.home).await;
+            let text = card::result_text(&zone, card::kind_label(&current, lang),
                 result.status == ApprovalStatus::Approved, &name, Utc::now(),
                 channel_label(result.channel.unwrap_or(channel)), lang);
             PressOutcome { reply: text.clone(), card_text: Some(text), card_link: None, refused_reason: None }

@@ -1,7 +1,7 @@
 //! Per-send Google Chat file policy and delivery, with instance-local test fakes.
 use std::path::Path;
 use async_trait::async_trait;
-use super::{ChannelSendError, GoogleChatSender, delivery_filename};
+use super::{ChannelSendError, GoogleChatSender, DeliveryNotice, delivery_filename, delivery_notice};
 use crate::google_identity::drive_write::{channel_upload, transport::{ChannelFileMime, GoogleId, CHANNEL_FILE_LIMIT}};
 pub(super) use channel_upload::{Uploaded, UploadFailure};
 
@@ -93,24 +93,29 @@ impl FileIo for LiveFileIo<'_> {
     }
 }
 
-pub(super) async fn send(sender: &GoogleChatSender, data: &[u8], name: &str, mime: &str, caption: &str) -> Result<(), ChannelSendError> {
+pub(super) async fn send(sender: &GoogleChatSender, data: &[u8], name: &str, mime: &str, caption: &str, archived: bool) -> Result<(), ChannelSendError> {
     let target = match &sender.file_creds {
         Some(creds) => crate::googlechat::PreparedNoticeText::from_file_turn(&sender.home_dir, &sender.space, creds.clone()),
         None => crate::googlechat::PreparedNoticeText::prepare_file(&sender.home_dir, sender.agent.as_deref(), &sender.space).await,
     }.map_err(|e| ChannelSendError(e.user_message(&sender.home_dir)))?;
     let io = LiveFileIo { sender, target };
-    deliver(&sender.home_dir, sender.delivery_agent.as_deref(), &sender.space, &io, data, name, mime, caption).await
+    deliver(&sender.home_dir, sender.delivery_agent.as_deref(), &sender.space, &io, data, name, mime, caption, archived).await
 }
 
 pub(super) async fn deliver(
     home: &Path, agent: Option<&str>, space: &str, io: &dyn FileIo,
-    data: &[u8], filename: &str, mime: &str, caption: &str,
+    data: &[u8], filename: &str, mime: &str, caption: &str, archived: bool,
 ) -> Result<(), ChannelSendError> {
-    // Never include host paths, markup controls or unbounded filenames in notices.
-    let name: String = delivery_filename(filename).chars().filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '`')).take(200).collect();
+    let name = delivery_filename(filename);
+    let settings = FileSettings::read(home);
+    const INVALID_SETTINGS: &str = "\u{9001}\u{6a94}\u{8a2d}\u{5b9a}\u{7121}\u{6cd5}\u{8b80}\u{53d6}\u{6216}\u{683c}\u{5f0f}\u{932f}\u{8aa4}\u{ff0c}\u{5df2}\u{505c}\u{6b62}\u{4e0a}\u{50b3}\u{ff0c}\u{8acb}\u{7ba1}\u{7406}\u{54e1}\u{6aa2}\u{67e5}\u{8a2d}\u{5b9a}\u{3002}";
+    if settings.as_ref().is_ok_and(|settings| !settings.drive_link()) {
+        let kind = if archived { DeliveryNotice::DriveDisabled } else { DeliveryNotice::Failed { archived } };
+        let notice = delivery_notice(Some(home), &name, kind);
+        return io.post(&if caption.is_empty() { notice } else { format!("{caption}\n{notice}") }).await;
+    }
     let result = async {
-        let settings = FileSettings::read(home).map_err(|_| "送檔設定無法讀取或格式錯誤，已停止上傳，請管理員檢查設定。")?;
-        if !settings.drive_link() { return Err("尚未啟用雲端硬碟連結，或未指定資料夾。請向管理員索取檔案，或改用可傳檔的通道。"); }
+        let settings = settings.map_err(|_| INVALID_SETTINGS)?;
         let mime = ChannelFileMime::parse(mime).ok_or("不支援此檔案類型，檔案未上傳。請改用支援的格式。")?;
         if data.len() > CHANNEL_FILE_LIMIT { return Err("檔案超過 25 MB，未上傳。請縮小檔案或改用其他傳檔方式。"); }
         if !mime.matches_content(&name, data) { return Err("檔案內容與副檔名或格式不符，已停止上傳。請重新產生檔案。"); }
