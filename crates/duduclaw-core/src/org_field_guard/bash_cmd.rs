@@ -47,7 +47,7 @@ pub(super) const READ_ONLY_COMMANDS: &[&str] = &[
 const PREFIX_COMMANDS: &[&str] = &[
     "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "time", "nice", "ionice",
     "stdbuf", "timeout", "caffeinate", "!", "{", "then", "do", "else", "elif", "if", "while",
-    "until",
+    "until", "coproc", "noglob", "nocorrect",
 ];
 
 /// One prefix command's option syntax: options taking a value, options that
@@ -165,9 +165,11 @@ fn skip_prefix_options<'a>(name: &str, words: &'a [String], mut i: usize, p: &mu
                 }
             }
             i += 2;
-        } else if f.len() > 2 && !f.starts_with("--") && (spec.value.contains(&&f[..2]) || spec.dest.contains(&&f[..2])) {
-            if spec.dest.contains(&&f[..2]) {
-                p.dests.push(&f[2..]);
+        } else if let Some((flag, value)) = f.split_at_checked(2).filter(|(flag, value)| {
+            !value.is_empty() && (spec.value.contains(flag) || spec.dest.contains(flag))
+        }) {
+            if spec.dest.contains(&flag) {
+                p.dests.push(value);
             }
             i += 1;
         } else if f.len() > 2
@@ -207,6 +209,12 @@ pub(super) fn command_and_args(words: &[String]) -> Option<Parsed<'_>> {
                 return Some(p);
             }
             i = skip_prefix_options(&name, words, i + 1, &mut p);
+            if name == "env" {
+                // env accepts names that the shell's assignment syntax rejects.
+                while words.get(i).and_then(|word| word.split_once('=')).is_some_and(|(key, _)| !key.is_empty()) {
+                    i += 1;
+                }
+            }
             continue;
         }
         p.cmd = name;

@@ -42,7 +42,7 @@ struct Fixture {
     url: String,
     transport: Transport,
     server: tokio::task::JoinHandle<()>,
-    gate: WaitingTurns,
+    gate: Option<WaitingTurns>,
     _home: tempfile::TempDir,
 }
 
@@ -116,7 +116,7 @@ impl Fixture {
             url,
             transport,
             server,
-            gate,
+            gate: Some(gate),
             _home: home,
         })
     }
@@ -160,7 +160,7 @@ impl Fixture {
     }
 
     async fn entered(&mut self) -> WaitingTurn {
-        tokio::time::timeout(DEADLINE, self.gate.entered.recv())
+        tokio::time::timeout(DEADLINE, self.gate.as_mut().unwrap().entered.recv())
             .await
             .expect("expected model turn never started")
             .expect("model seam closed")
@@ -236,6 +236,227 @@ async fn done(socket: &mut Socket, conv: &str, msg: &str, sid: &str) {
     );
 }
 
+type ContextCapture = (String, String, tokio::sync::oneshot::Sender<()>);
+
+struct ContextRuntime(mpsc::UnboundedSender<ContextCapture>);
+
+#[async_trait::async_trait]
+impl crate::runtime::AgentRuntime for ContextRuntime {
+    fn name(&self) -> &str { "codex" }
+
+    async fn is_available(&self) -> bool { true }
+
+    async fn execute_prepared(
+        &self,
+        prompt: &crate::session_notice::PreparedPrompt,
+        runtime: &crate::runtime::RuntimeContext,
+    ) -> std::result::Result<crate::runtime::RuntimeResponse, String> {
+        // Background utilities share this runtime registry. They must not
+        // publish a chat capture or wait for the WebSocket test to release them.
+        if crate::runtime_dispatch::in_utility_call() {
+            return Err(crate::runtime_config::utility_unavailable_error());
+        }
+        let (release, wait) = tokio::sync::oneshot::channel();
+        self.0.send((prompt.as_str().into(), runtime.system_prompt.clone(), release)).unwrap();
+        wait.await.unwrap();
+        Ok(crate::runtime::RuntimeResponse {
+            content: "Response from the fixture".into(),
+            runtime_name: "codex".into(),
+            model_used: runtime.model.clone(),
+            ..Default::default()
+        })
+    }
+}
+
+async fn context_fixture() -> (
+    Fixture,
+    crate::runtime_dispatch::testing::RegistryGuard,
+    mpsc::UnboundedReceiver<ContextCapture>,
+) {
+    use duduclaw_core::types::RuntimeType;
+    let mut fixture = Fixture::start(true).await.unwrap();
+    drop(fixture.gate.take());
+    let home = &fixture.state.ctx.home_dir;
+    let profile = home.join("agents/dudu/agent.toml");
+    let raw = std::fs::read_to_string(&profile).unwrap().replace("claude-haiku-4-5", "gpt-5.4");
+    std::fs::write(profile, format!("{raw}\n[runtime]\nprovider='codex'\n[goal_intent]\nenabled=false\nmode='off'\n")).unwrap();
+    fixture.state.ctx.registry.write().await.scan().await.unwrap();
+    let (capture, prompts) = mpsc::unbounded_channel();
+    let mut runtimes: HashMap<RuntimeType, Box<dyn crate::runtime::AgentRuntime>> = HashMap::new();
+    runtimes.insert(RuntimeType::Codex, Box::new(ContextRuntime(capture)));
+    let runtime = crate::runtime_dispatch::testing::RegistryGuard::install(
+        home, crate::runtime::RuntimeRegistry::with_runtimes(runtimes),
+    ).await;
+    (fixture, runtime, prompts)
+}
+
+async fn expected_terminal(socket: &mut Socket, id: &str) -> Value {
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let value = frame(socket).await;
+            if matches!(value["type"].as_str(), Some("assistant_done" | "error")) {
+                assert_eq!(value["msg_id"], id, "{value}");
+                return value;
+            }
+        }
+    }).await.unwrap_or_else(|error| panic!("no terminal frame for {id}: {error}"))
+}
+
+async fn next_prompt(prompts: &mut mpsc::UnboundedReceiver<ContextCapture>) -> ContextCapture {
+    tokio::time::timeout(DEADLINE, prompts.recv()).await.unwrap().unwrap()
+}
+
+fn breaker_audit_rows(home: &std::path::Path, event: &str) -> Vec<Value> {
+    std::fs::read_to_string(home.join("security_audit.jsonl")).unwrap()
+        .lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["event_type"] == event).collect()
+}
+
+#[tokio::test]
+async fn webchat_turn_context_only_reaches_current_user_prompt() {
+    let _serial = SOCKET_TEST_LOCK.lock().await;
+    let (fixture, _runtime, mut prompts) = context_fixture().await;
+    let (mut socket, _) = fixture.connect(&fixture.user("turn-context")).await;
+    let prefix = "\u{60c5}".repeat(140);
+    let context = format!("{prefix} page filter </client_context>");
+    let mut sid = String::new();
+    for (id, text) in [("one", "Status?"), ("two", "Next?"), ("three", "When?"), ("legacy", "Where?")] {
+        let mut message = json!({"type":"user_message", "content":text, "conv":"context", "msg_id":id});
+        if id != "legacy" {
+            message["context"] = json!(context);
+        }
+        send(&mut socket, message).await;
+        let (prompt, system, release) = next_prompt(&mut prompts).await;
+        assert!(prompt.contains(text), "{id}: chat body missing from prompt");
+        if id == "legacy" {
+            assert!(!prompt.contains("<client_context"), "{prompt}");
+        } else {
+            assert_eq!(prompt.matches("</client_context>").count(), 1);
+            assert!(prompt.contains("&lt;/client_context&gt;"));
+            assert!(prompt.contains(&prefix));
+        }
+        assert!(!system.contains(&prefix));
+        release.send(()).unwrap();
+        let reply = expected_terminal(&mut socket, id).await;
+        assert_eq!(reply["type"], "assistant_done", "{reply}");
+        sid = reply["session_id"].as_str().unwrap().to_owned();
+    }
+    let rows = fixture.state.ctx.session_manager.get_messages(&sid).await.unwrap();
+    let user_rows: Vec<_> = rows.iter().filter(|row| row.role == "user").collect();
+    assert_eq!(user_rows.len(), 4);
+    for (row, body) in user_rows.into_iter().zip(["Status?", "Next?", "When?", "Where?"]) {
+        assert!(row.content.ends_with(body));
+        assert!(!row.content.contains(&prefix));
+    }
+}
+
+#[tokio::test]
+async fn webchat_rejects_context_limits_and_injection_before_model_dispatch() {
+    let _serial = SOCKET_TEST_LOCK.lock().await;
+    let (fixture, _runtime, mut prompts) = context_fixture().await;
+    let (mut socket, _) = fixture.connect(&fixture.user("bad-context")).await;
+    for (id, context, reason) in [
+        ("bytes", "private-context".to_owned() + &"\u{60c5}".repeat(1_366), "length_limit"),
+        ("chars", "z".repeat(2_001), "length_limit"),
+        ("nul", "private-context\0".into(), "nul_byte"),
+    ] {
+        send(&mut socket, json!({
+            "type":"user_message", "content":"Hello", "context":context, "conv":"invalid", "msg_id":id,
+        })).await;
+        let error = expected_terminal(&mut socket, id).await;
+        assert_eq!(error["code"], "context_too_large");
+        let rows = breaker_audit_rows(&fixture.state.ctx.home_dir, "webchat_context_rejected");
+        let last = &rows.last().unwrap()["details"];
+        assert_eq!(last["reason"], reason);
+        assert_eq!(last["bytes"].as_u64(), Some(context.len() as u64));
+        assert_eq!(last["session_id"], error["session_id"]);
+        assert!(!last.to_string().contains("private-context"));
+    }
+    send(&mut socket, json!({
+        "type":"user_message", "content":" ", "context":"reference", "conv":"invalid", "msg_id":"empty",
+    })).await;
+    assert_eq!(expected_terminal(&mut socket, "empty").await["code"], "empty_message");
+    send(&mut socket, json!({
+        "type":"user_message", "content":"Hello", "context":"x = eval(y)", "conv":"invalid", "msg_id":"blocked",
+    })).await;
+    let _ = expected_terminal(&mut socket, "blocked").await;
+    assert!(prompts.try_recv().is_err());
+    let rows = breaker_audit_rows(&fixture.state.ctx.home_dir, "prompt_injection");
+    assert!(rows.iter().any(|row| row["details"]["blocked"] == true));
+}
+
+#[tokio::test]
+async fn webchat_fifo_keeps_distinct_contexts_in_separate_prompts() {
+    let _serial = SOCKET_TEST_LOCK.lock().await;
+    let (fixture, _runtime, mut prompts) = context_fixture().await;
+    let (mut socket, _) = fixture.connect(&fixture.user("context-fifo")).await;
+    send(&mut socket, json!({"type":"user_message", "content":"Begin", "conv":"fifo", "msg_id":"active"})).await;
+    let (_, _, first) = next_prompt(&mut prompts).await;
+    for (id, context) in [("alpha", "page alpha"), ("beta", "page beta")] {
+        send(&mut socket, json!({
+            "type":"user_message", "content":id, "context":context, "conv":"fifo", "msg_id":id,
+        })).await;
+    }
+    fixture.turn_count(3).await;
+    first.send(()).unwrap();
+    assert_eq!(expected_terminal(&mut socket, "active").await["type"], "assistant_done");
+    for (id, other) in [("alpha", "beta"), ("beta", "alpha")] {
+        let (prompt, _, release) = next_prompt(&mut prompts).await;
+        assert!(prompt.contains(&format!("page {id}")));
+        assert!(!prompt.contains(&format!("page {other}")));
+        release.send(()).unwrap();
+        assert_eq!(expected_terminal(&mut socket, id).await["type"], "assistant_done");
+    }
+}
+
+#[tokio::test]
+async fn webchat_breaker_trip_and_denials_are_correlated_and_audited() {
+    let _serial = SOCKET_TEST_LOCK.lock().await;
+    let (fixture, _runtime, mut prompts) = context_fixture().await;
+    let home = &fixture.state.ctx.home_dir;
+    let (mut socket, _) = fixture.connect(&fixture.user("breaker-errors")).await;
+    let content = "Please repeat the latest inventory status exactly";
+    let mut sid = String::new();
+    for id in ["first", "second", "trip", "deny", "denied-again"] {
+        send(&mut socket, json!({
+            "type":"user_message", "content":content, "context":id, "conv":"breaker", "msg_id":id,
+        })).await;
+        if matches!(id, "first" | "second") {
+            let (prompt, _, release) = next_prompt(&mut prompts).await;
+            assert!(prompt.contains(content), "{id}: chat body missing from prompt");
+            release.send(()).unwrap();
+            let done = expected_terminal(&mut socket, id).await;
+            assert_eq!(done["type"], "assistant_done", "{done}");
+            sid = done["session_id"].as_str().unwrap().into();
+            continue;
+        }
+        let error = expected_terminal(&mut socket, id).await;
+        let (code, reason) = if id == "trip" {
+            ("circuit_breaker_tripped", "content_repetition")
+        } else {
+            ("circuit_breaker_denied", "cooldown_active")
+        };
+        assert_eq!(error["code"], code, "{error}");
+        assert_eq!(error["reason"], reason);
+        assert_eq!(error["conv"], "breaker");
+        assert_eq!(error["session_id"], sid);
+        assert_eq!(error["type"], "error");
+        assert!((1..=60).contains(&error["retry_after_secs"].as_u64().unwrap()));
+    }
+    assert!(prompts.try_recv().is_err());
+    assert_eq!(breaker_audit_rows(home, "circuit_breaker_tripped").len(), 1);
+    let denied = breaker_audit_rows(home, "circuit_breaker_denied");
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0]["details"]["scope"], sid);
+    assert!(!denied[0].to_string().contains(content));
+    assert!(std::fs::read_to_string(home.join("channel_failures.jsonl")).unwrap().contains("breaker_deny"));
+    let visitor = serde_json::to_value(run::breaker_error(crate::channel_reply::BreakerSilenceNotice {
+        code: "circuit_breaker_tripped", reason: "content_repetition", retry_after_secs: 60,
+    }, true)).unwrap();
+    assert!(visitor.get("reason").is_none());
+    assert_eq!(visitor["retry_after_secs"], 60);
+}
+
 #[tokio::test]
 async fn webchat_real_socket_concurrency_fifo_user_limits_and_foreign_cancel() {
     let _serial = SOCKET_TEST_LOCK.lock().await;
@@ -280,7 +501,7 @@ async fn exercise(mut fixture: Fixture) {
     let b1 = fixture.entered().await;
     assert_eq!(b1.session_id, sid_b);
     fixture.turn_count(3).await;
-    assert!(fixture.gate.entered.try_recv().is_err());
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err());
 
     // The second socket shares Alice's three accepted-turn reservations.
     message(&mut second, "c", "c1").await;
@@ -529,7 +750,7 @@ async fn webchat_widget_ip_limit_and_reconnect_global_turn_cap() {
     assert_eq!(refused["code"], "turn_limit");
     assert_eq!(refused["request_id"], "overflow");
     fixture.turn_count(2).await;
-    assert!(fixture.gate.entered.try_recv().is_err(), "overflow must not start model work");
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err(), "overflow must not start model work");
     // Each earlier visitor still owns its turn after losing its connection.
     for held in held_turns {
         held.release.send(()).unwrap();
@@ -583,7 +804,7 @@ async fn webchat_queued_assign_arms_at_arrival_without_rearming_after_fifo_wait(
     let task = store.get_task(task_id).await.unwrap().expect("persisted assignment");
     assert_eq!(task.assigned_to, "dudu");
     assert_eq!(task.created_via.as_deref(), Some("webchat"));
-    assert!(fixture.gate.entered.try_recv().is_err(), "assignment body must not start a model turn");
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err(), "assignment body must not start a model turn");
     fixture.turn_count(2).await;
 
     first.release.send(()).unwrap();
@@ -624,7 +845,7 @@ async fn webchat_memory_socket_mfa_revocation_blocks_fifo_waiter_and_turn_frames
     // This fixture's model seam returns before that INSERT and is still held
     // before session creation; the queued turn has not entered the seam at all.
     // Waiting for either receipt here would retain SOCKET_TEST_LOCK forever.
-    assert!(fixture.gate.entered.try_recv().is_err(), "FIFO waiter must not start before revocation");
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err(), "FIFO waiter must not start before revocation");
     // turn_queued is different: the reader sends it at admission, after its
     // own credential check and before the waiter is spawned. turn_count(2)
     // returns as soon as the slot is reserved, so read that notice here —
@@ -657,7 +878,7 @@ async fn webchat_memory_socket_mfa_revocation_blocks_fifo_waiter_and_turn_frames
         "conv":"same", "msg_id":"queued-after-revocation"}).to_string().into())).await;
     running.release.send(()).unwrap();
     fixture.turn_count(0).await;
-    assert!(fixture.gate.entered.try_recv().is_err(), "revoked FIFO waiter must not start");
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err(), "revoked FIFO waiter must not start");
     // A new frame on the retired connection must close it without admitting work
     // or exposing any of the running turn's reply/progress frames.
     // The writer may already have closed the transport after observing the
@@ -675,7 +896,7 @@ async fn webchat_memory_socket_mfa_revocation_blocks_fifo_waiter_and_turn_frames
         }
     }).await.expect("revoked connection must close");
     fixture.turn_count(0).await;
-    assert!(fixture.gate.entered.try_recv().is_err());
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -704,7 +925,7 @@ async fn webchat_named_employee_ticket_and_delegation_share_exact_session_and_tu
         "sales-rep", "Sales", "@sales-rep", "specialist", "",
     );
     fixture.state.ctx.registry.write().await.scan().await.unwrap();
-    fixture.gate.capture_delegations();
+    fixture.gate.as_ref().unwrap().capture_delegations();
     let token = fixture.user("lineage-owner");
     let (mut socket, info) = fixture.connect(&token).await;
     assert_eq!(info["type"], "session_info");
@@ -769,7 +990,7 @@ async fn webchat_downstream_running_offer_stops_real_dispatch_or_can_be_left_alo
     let config = std::fs::read_to_string(&worker_config).unwrap().replace("reports_to = \"\"", "reports_to = \"dudu\"");
     std::fs::write(worker_config, config).unwrap();
     fixture.state.ctx.registry.write().await.scan().await.unwrap();
-    fixture.gate.capture_delegations();
+    fixture.gate.as_ref().unwrap().capture_delegations();
     let token = fixture.user("downstream-owner");
     let (mut socket, info) = fixture.connect(&token).await;
     assert_eq!(info["type"], "session_info");
@@ -940,7 +1161,7 @@ async fn webchat_no_assignment_and_ambiguous_assignment_create_no_turn_or_sessio
         assert_eq!(refusal["reason"], reason);
         assert_eq!(fixture.session_count(), 0);
         fixture.turn_count(0).await;
-        assert!(fixture.gate.entered.try_recv().is_err());
+        assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err());
         socket.close(None).await.unwrap();
     }
 }
@@ -976,7 +1197,7 @@ async fn webchat_personal_non_admin_cannot_reach_main_default_explicit_or_resume
         assert_eq!(fixture.session_count(), if mode == "resume" { 1 } else { 0 });
         assert!(fixture.state.ctx.session_manager.get_messages(&sid).await.unwrap().is_empty());
         fixture.turn_count(0).await;
-        assert!(fixture.gate.entered.try_recv().is_err());
+        assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err());
         socket.close(None).await.unwrap();
     }
 }
@@ -1004,7 +1225,7 @@ async fn webchat_bound_main_explicit_and_stored_resume_are_refused_without_rerou
     assert_eq!(fixture.session_count(), 1);
     assert!(fixture.state.ctx.session_manager.get_messages(&old).await.unwrap().is_empty());
     fixture.turn_count(0).await;
-    assert!(fixture.gate.entered.try_recv().is_err());
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err());
     socket.close(None).await.unwrap();
 }
 
@@ -1031,7 +1252,7 @@ async fn webchat_fifo_waiter_rechecks_revoked_non_admin_binding() {
         .all(|row| row.role != "assistant"));
     send(&mut socket, json!({"type":"subscribe", "session_id":null})).await;
     assert_eq!(frame(&mut socket).await["type"], "subscribed", "no revoked reply may precede this barrier");
-    assert!(fixture.gate.entered.try_recv().is_err());
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err());
     socket.close(None).await.unwrap();
 }
 
@@ -1069,7 +1290,7 @@ async fn webchat_schedule_command_cannot_resume_a_bound_main_schedule() {
     let rows = store.list_assign_schedules(Some(&user), 200).await.unwrap();
     assert_eq!(rows[0].status, "paused");
     assert_eq!(fixture.session_count(), 0);
-    assert!(fixture.gate.entered.try_recv().is_err());
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err());
     socket.close(None).await.unwrap();
 }
 
@@ -1105,7 +1326,7 @@ async fn non_admin_socket_target_failures_have_identical_frames() {
     }
     assert_eq!(fixture.session_count(), 0);
     fixture.turn_count(0).await;
-    assert!(fixture.gate.entered.try_recv().is_err());
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err());
     socket.close(None).await.unwrap();
 }
 
@@ -1121,7 +1342,7 @@ async fn admin_socket_unknown_target_retains_legacy_detail() {
     assert_eq!(denied["message"], "unknown agent: missing-employee");
     assert!(denied.get("code").is_none_or(Value::is_null));
     assert_eq!(fixture.session_count(), 0);
-    assert!(fixture.gate.entered.try_recv().is_err());
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err());
     socket.close(None).await.unwrap();
 }
 
@@ -1148,7 +1369,7 @@ async fn non_admin_assignment_socket_failures_have_identical_frames() {
     }
     assert_eq!(fixture.session_count(), 0);
     assert!(!fixture._home.path().join("tasks.db").exists());
-    assert!(fixture.gate.entered.try_recv().is_err());
+    assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err());
     socket.close(None).await.unwrap();
 }
 
@@ -1249,7 +1470,7 @@ async fn webchat_queued_reply_rechecks_answerer_acl_and_retracts_history() {
             state: fixture.state.clone(), auth_user: user.clone(), credential: None,
             user_id: user.clone(), agent_id: "dudu".into(), requested_agent: None,
             effective_agent: Some("finance".into()), sid: sid.clone(), conv_nonce: Some("queued".into()),
-            content: "Hello".into(), attachments: Vec::new(), assign_event: None,
+            content: "Hello".into(), context: None, attachments: Vec::new(), assign_event: None,
             resume_acl: false, arrival_seq: 1,
         };
         let task = tokio::spawn(execute(input, TurnSink::new(tx, &sid, Some("queued".into()), "queued"), ticket));
@@ -1606,7 +1827,7 @@ async fn member_key_chat_socket_closes_after_revoke_expiry_epoch_or_admin() {
                 }
             }
         }).await.expect("retired key must close the chat socket");
-        assert!(fixture.gate.entered.try_recv().is_err());
+        assert!(fixture.gate.as_mut().unwrap().entered.try_recv().is_err());
     }
 }
 

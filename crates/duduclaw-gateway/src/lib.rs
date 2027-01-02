@@ -867,6 +867,7 @@ pub mod credential_declaration;
 
 mod egress_registry;
 mod company_tools_gate;
+pub use company_tools_gate::policy_denial as company_tool_policy_denial;
 mod company_tools_install;
 mod company_tool_definition;
 #[cfg(test)]

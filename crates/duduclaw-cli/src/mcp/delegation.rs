@@ -535,7 +535,19 @@ pub(crate) async fn check_delegation_allowed(
     target: &str,
     path_kind: &str,
 ) -> std::result::Result<(), String> {
-    check_delegation_for_work(home_dir, sender, target, path_kind, false).await
+    check_delegation_for_work(home_dir, sender, target, path_kind, false, true).await
+}
+
+/// Filter collections with the same live delegation checks as explicit access.
+pub(crate) async fn delegation_visible(
+    home_dir: &Path,
+    sender: &str,
+    target: &str,
+    path_kind: &str,
+) -> bool {
+    check_delegation_for_work(home_dir, sender, target, path_kind, false, false)
+        .await
+        .is_ok()
 }
 
 /// Only ordinary task creation/hand-over opts into the main person list.
@@ -543,11 +555,11 @@ pub(crate) async fn check_delegation_allowed(
 pub(crate) async fn check_assignment_delegation_allowed(
     home_dir: &Path, sender: &str, target: &str, path_kind: &str,
 ) -> std::result::Result<(), String> {
-    check_delegation_for_work(home_dir, sender, target, path_kind, true).await
+    check_delegation_for_work(home_dir, sender, target, path_kind, true, true).await
 }
 
 async fn check_delegation_for_work(
-    home_dir: &Path, sender: &str, target: &str, path_kind: &str, assignment: bool,
+    home_dir: &Path, sender: &str, target: &str, path_kind: &str, assignment: bool, audit: bool,
 ) -> std::result::Result<(), String> {
     let read = duduclaw_core::delegation_policy::read_delegation_config(home_dir);
     let roles = super::delegation_roles::LoopbackOwnerRoles::load(home_dir, sender, &read).await;
@@ -557,8 +569,13 @@ async fn check_delegation_for_work(
         boundaries = Box::pin(duduclaw_gateway::delegation_roles::assignment_boundaries(
             home_dir, sender, target, principal.as_deref(),
         )).await?;
-    } else {
-        duduclaw_gateway::on_behalf_of::access::check_main_target(home_dir, principal.as_deref(), target).await?;
+    } else if let Err(reason) = duduclaw_gateway::on_behalf_of::access::check_main_target(
+        home_dir, principal.as_deref(), target,
+    ).await {
+        if audit && path_kind == "list_cron_tasks" {
+            audit_record_refused(home_dir, sender, path_kind, target, "main_target_denied", &[]);
+        }
+        return Err(reason);
     }
     let org = org_snapshot(home_dir, &[sender, target]).await;
     match duduclaw_core::delegation_policy::evaluate_delegation(&read.rules, &org, sender, target,
@@ -571,10 +588,15 @@ async fn check_delegation_for_work(
             // This Assign operation still uses the live human-authority bridge.
             // Its main boundary was proved above; legacy on_behalf_of callers stay Admin-only.
             let human_path = if assignment { "tasks_assign_admitted" } else { path_kind };
-            check_human_principal(home_dir, sender, target, human_path, read.rules.policy).await?;
-            super::delegation_roles::audit_allow(home_dir, sender, target, source, &roles, path_kind);
+            check_human_principal_with_audit(
+                home_dir, sender, target, human_path, read.rules.policy, audit,
+            ).await?;
+            if audit {
+                super::delegation_roles::audit_allow(home_dir, sender, target, source, &roles, path_kind);
+            }
             Ok(())
         },
+        Err(denied) if !audit => Err(denied.message_zh()),
         Err(denied) => {
             duduclaw_security::audit::append_tool_call_with_extras(
                 home_dir,

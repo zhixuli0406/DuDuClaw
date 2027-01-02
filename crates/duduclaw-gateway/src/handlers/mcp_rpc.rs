@@ -7,43 +7,41 @@ impl MethodHandler {
     // ── MCP Management ──────────────────────────────────────────
 
     pub(crate) async fn handle_mcp_list(&self) -> WsFrame {
-        use duduclaw_agent::mcp_template::{marketplace_catalog, masked_env, read_mcp_config};
+        use duduclaw_agent::mcp_template::{McpServerDef, marketplace_catalog, masked_env};
 
         let agents_dir = self.home_dir.join("agents");
         let mut agents = Vec::new();
+        let exe = duduclaw_core::resolve_duduclaw_bin();
 
         if let Ok(mut entries) = tokio::fs::read_dir(&agents_dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let dir = entry.path();
-                if !dir.is_dir() {
+                if !entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
                     continue;
                 }
                 let name = match dir.file_name().and_then(|n| n.to_str()) {
                     Some(n) if !n.starts_with('_') && !n.starts_with('.') => n.to_string(),
                     _ => continue,
                 };
-                let config = match read_mcp_config(&dir) {
-                    Ok(c) => c,
-                    Err(_) => duduclaw_agent::mcp_template::McpConfig { mcp_servers: Default::default() },
-                };
-                let mut servers: Vec<Value> = config
-                    .mcp_servers
-                    .iter()
-                    .map(|(k, v)| {
-                        // Legacy env may still be literal; new installs store
-                        // references. Answer with
-                        // set / not_set / reference per name, never the value.
-                        json!({
-                            "name": k,
-                            "command": v.command,
-                            "args": v.args,
-                            "env": masked_env(&v.env),
-                            "source": "mcp_json",
-                            "effective_runtimes": ["claude", "codex", "grok", "in_process"],
-                            "last_start": crate::mcp_start::last(&self.home_dir, &name, k),
-                        })
+                let entries = super::company_tools_rpc::unmanaged::read_servers(&self.home_dir, &name)
+                    .ok().flatten().unwrap_or_default();
+                let mut servers: Vec<Value> = entries.into_iter().map(|(server, raw)| {
+                    let policy_state = crate::company_tools_gate::policy_denial(
+                        &self.home_dir, &name, &server, &raw, &exe,
+                    );
+                    let def = serde_json::from_value::<McpServerDef>(raw).ok();
+                    json!({
+                        "name":server,
+                        "command":def.as_ref().map(|d| d.command.as_str()).unwrap_or(""),
+                        "args":def.as_ref().map(|d| d.args.as_slice()).unwrap_or_default(),
+                        "env":def.as_ref().map(|d| masked_env(&d.env)).unwrap_or_default(),
+                        "source":"mcp_json",
+                        "policy_state":policy_state.unwrap_or("enabled"),
+                        "blocked":policy_state.is_some(),
+                        "effective_runtimes":["claude","codex","grok","in_process"],
+                        "last_start":crate::mcp_start::last(&self.home_dir, &name, &server),
                     })
-                    .collect();
+                }).collect();
                 servers.extend(agent_toml_servers(&dir));
                 agents.push(json!({
                     "agent_id": name,

@@ -134,7 +134,7 @@ fn verify_tts_authority() -> Result<(), String> {
         .map_err(|_| "Isolated TTS authority unavailable".into())
 }
 
-// ── Provider trait ──────────────────────────────────────────────
+// -- Provider trait ----------------------------------------------
 
 /// Abstract TTS provider.
 #[async_trait::async_trait]
@@ -143,7 +143,7 @@ pub trait TtsProvider: Send + Sync {
     async fn synthesize(&self, text: &str, voice: &str) -> Result<Vec<u8>, String>;
 }
 
-// ── MiniMax T2A ─────────────────────────────────────────────────
+// -- MiniMax T2A -------------------------------------------------
 
 const MINIMAX_T2A_URL: &str = "https://api.minimax.io/v1/t2a_v2";
 
@@ -277,7 +277,7 @@ impl TtsProvider for MiniMaxTts {
     }
 }
 
-// ── Azure AI Speech REST ───────────────────────────────────────
+// -- Azure AI Speech REST ---------------------------------------
 
 /// Official Azure AI Speech service. Credentials remain in the gateway.
 pub struct AzureTts {
@@ -356,7 +356,7 @@ impl TtsProvider for AzureTts {
     }
 }
 
-// ── OpenAI TTS ──────────────────────────────────────────────────
+// -- OpenAI TTS --------------------------------------------------
 
 /// OpenAI TTS API provider.
 pub struct OpenAiTtsProvider {
@@ -449,9 +449,9 @@ impl TtsProvider for OpenAiTtsProvider {
     }
 }
 
-// ── Piper TTS (local ONNX, CPU-only) ───────────────────────────
+// -- Piper TTS (local ONNX, CPU-only) ---------------------------
 
-/// Piper TTS provider — lightweight local TTS via ONNX Runtime.
+/// Piper TTS provider - lightweight local TTS via ONNX Runtime.
 ///
 /// Model files are stored in `~/.duduclaw/models/piper/`.
 /// Requires the `onnx` feature in `duduclaw-inference`.
@@ -535,7 +535,7 @@ impl TtsProvider for PiperTtsProvider {
                 .write_all(text.as_bytes())
                 .await
                 .map_err(|e| format!("Piper stdin write: {e}"))?;
-            // stdin dropped here → EOF to piper
+            // stdin dropped here -> EOF to piper
         }
 
         // Read both pipes concurrently, bounding raw PCM before WAV allocation.
@@ -589,12 +589,12 @@ pub(crate) fn pcm_i16_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     buf
 }
 
-// ── TTS Router ──────────────────────────────────────────────────
+// -- TTS Router --------------------------------------------------
 
 /// TTS routing strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TtsStrategy {
-    /// Piper → Kokoro → MiniMax → OpenAI → Azure → configured command.
+    /// Piper -> Kokoro -> MiniMax -> OpenAI -> Azure -> configured command.
     LocalFirst,
     /// Local Kokoro only.
     KokoroOnly,
@@ -608,7 +608,7 @@ pub enum TtsStrategy {
     CommandOnly,
 }
 
-/// TTS Router — dispatches to the best available provider.
+/// TTS Router - dispatches to the best available provider.
 pub struct TtsRouter<P: ProductPolicyPort> {
     policy: std::marker::PhantomData<P>,
     home_dir: Option<std::path::PathBuf>,
@@ -810,7 +810,7 @@ impl<P: ProductPolicyPort> TtsProvider for TtsRouter<P> {
     }
 }
 
-// ── Tests ───────────────────────────────────────────────────────
+// -- Tests -------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -832,8 +832,8 @@ mod tests {
     #[tokio::test]
     async fn router_rejects_overlong_text_by_character_count() {
         let router = TtsRouter::new().add_provider(Box::new(VoiceEcho));
-        assert!(router.synthesize(&"字".repeat(MAX_TTS_TEXT_CHARS), "ok").await.is_ok());
-        let err = router.synthesize(&"字".repeat(MAX_TTS_TEXT_CHARS + 1), "").await.unwrap_err();
+        assert!(router.synthesize(&"\u{5b57}".repeat(MAX_TTS_TEXT_CHARS), "ok").await.is_ok());
+        let err = router.synthesize(&"\u{5b57}".repeat(MAX_TTS_TEXT_CHARS + 1), "").await.unwrap_err();
         assert!(err.contains("5000 characters"));
     }
 
@@ -1020,7 +1020,7 @@ mod tests {
         assert!(!AzureTts::valid_region("a.evil.com"));
         assert!(!AzureTts::valid_region(""));
         assert!(!AzureTts::valid_region("EastAsia"));
-        assert_eq!(AzureTts::detect_voice("你好，今天天氣真好。"), "zh-TW-HsiaoChenNeural");
+        assert_eq!(AzureTts::detect_voice("\u{4f60}\u{597d}\u{ff0c}\u{4eca}\u{5929}\u{5929}\u{6c23}\u{771f}\u{597d}\u{3002}"), "zh-TW-HsiaoChenNeural");
         assert_eq!(AzureTts::detect_voice("Hello world"), "en-US-AriaNeural");
         let ssml = AzureTts::ssml("<&>", "zh-TW-HsiaoChenNeural");
         assert!(ssml.contains("&lt;&amp;&gt;"));
@@ -1030,7 +1030,7 @@ mod tests {
     #[test]
     fn test_detect_voice_chinese() {
         assert_eq!(
-            MiniMaxTts::detect_voice("你好世界，今天天氣怎麼樣？"),
+            MiniMaxTts::detect_voice("\u{4f60}\u{597d}\u{4e16}\u{754c}\u{ff0c}\u{4eca}\u{5929}\u{5929}\u{6c23}\u{600e}\u{9ebc}\u{6a23}\u{ff1f}"),
             "Cute_Girl"
         );
     }
@@ -1045,9 +1045,9 @@ mod tests {
 
     #[test]
     fn test_detect_voice_mixed() {
-        // Less than 30% CJK → English
+        // Less than 30% CJK -> English
         assert_eq!(
-            MiniMaxTts::detect_voice("Hello 你好 world test data"),
+            MiniMaxTts::detect_voice("Hello \u{4f60}\u{597d} world test data"),
             "English_Female_1"
         );
     }

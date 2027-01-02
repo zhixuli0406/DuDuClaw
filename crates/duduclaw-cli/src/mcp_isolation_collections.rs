@@ -110,11 +110,23 @@ fn verify_live(call: &AuthorizedToolCall) -> Result<(), duduclaw_mcp_boundary::V
 mod tests;
 
 async fn list_cron(call: &AuthorizedToolCall, home: &std::path::Path, agent: &str, grants: &[String]) -> Value {
-    let refused = || crate::mcp::tool_error("無法確認排程的資源授權，已拒絕讀取。");
-    let ids: Option<Vec<String>> = grants.iter().map(|id| id.strip_prefix("cron:").map(str::to_owned)).collect();
-    let Some(ids) = ids else { return refused(); };
+    let refused = || crate::mcp::tool_error("Cron task access could not be verified.");
+    let Some(mut ids) = grants.iter().map(|id| id.strip_prefix("cron:").map(str::to_owned))
+        .collect::<Option<Vec<_>>>() else { return refused(); };
     let arguments = call.arguments();
-    let filter = arguments.get("agent_id").and_then(Value::as_str).unwrap_or("");
+    let filter = arguments.get("agent_id").and_then(Value::as_str).unwrap_or("").trim();
+    let id = match arguments.get("id").filter(|value| !value.is_null()) {
+        None => "",
+        Some(Value::String(id)) => id.trim(),
+        Some(_) => return refused(),
+    };
+    let detail = !id.is_empty();
+    if detail {
+        if !ids.iter().any(|allowed| allowed == id) || (!filter.is_empty() && filter != agent) {
+            return refused();
+        }
+        ids.retain(|allowed| allowed == id);
+    }
     let enabled = arguments.get("enabled_only").and_then(Value::as_bool)
         .or_else(|| arguments.get("enabled_only").and_then(Value::as_str).map(|s| s == "true")).unwrap_or(false);
     if verify_live(call).is_err() { return refused(); }
@@ -122,12 +134,18 @@ async fn list_cron(call: &AuthorizedToolCall, home: &std::path::Path, agent: &st
         Ok(store) => store, Err(error) => return crate::mcp::tool_error(&format!("open cron store: {error}")),
     };
     let rows = if !filter.is_empty() && filter != agent { Vec::new() } else {
-        match store.list_isolated(agent, &ids, enabled).await {
+        match store.list_isolated(agent, &ids, enabled && !detail).await {
             Ok(rows) => rows, Err(error) => return crate::mcp::tool_error(&format!("list cron tasks: {error}")),
         }
     };
     if verify_live(call).is_err() { return refused(); }
-    crate::mcp::render_cron_tasks(&rows, filter)
+    if detail {
+        return match rows.as_slice() {
+            [row] => crate::mcp::render_cron_task_detail(row),
+            _ => refused(),
+        };
+    }
+    crate::mcp::render_cron_tasks(&rows, filter, arguments["full"].as_bool() == Some(true))
 }
 
 async fn list_responsibilities(call: &AuthorizedToolCall, home: &std::path::Path, agent: &str, grants: &[String]) -> Value {

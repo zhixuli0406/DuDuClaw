@@ -592,7 +592,7 @@ async fn handle_message(payload: &serde_json::Value, state: &Arc<DingTalkState>,
         return;
     }
     let reply_text = crate::thinking::channel_presenter::with_footer(
-        guarded.text.clone(),
+        crate::channel_reply::text_only_document_reply(&state.ctx, &guarded, "dingtalk").await,
         thinking_footer.as_ref(),
     );
     group_turn.delivery(&state.ctx, guarded.answered_by.as_ref(), None)

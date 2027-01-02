@@ -1,9 +1,9 @@
-//! Speech-to-Text (STT) support — provider abstraction + two implementations.
+//! Speech-to-Text (STT) support - provider abstraction + two implementations.
 //!
 //! The API-level twin of `tts.rs`. Two providers:
-//!  1. [`OpenAiCompatStt`] — POST `{base_url}/audio/transcriptions` (multipart,
+//!  1. [`OpenAiCompatStt`] - POST `{base_url}/audio/transcriptions` (multipart,
 //!     bearer key). OpenAI Whisper and Groq Whisper both speak this shape.
-//!  2. [`CommandStt`] — a local subprocess template (e.g. `whisper-cli`); the
+//!  2. [`CommandStt`] - a local subprocess template (e.g. `whisper-cli`); the
 //!     audio is written to a scratch temp file and fed to the command, and the
 //!     transcript is read back from stdout.
 //!
@@ -34,7 +34,7 @@ static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 fn http_client() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            // Audio upload + model latency — generous but bounded.
+            // Audio upload + model latency - generous but bounded.
             .timeout(std::time::Duration::from_secs(120))
             .build()
             .unwrap_or_default()
@@ -44,7 +44,7 @@ fn http_client() -> &'static reqwest::Client {
 /// Default transcription model when `stt_model` is unset.
 pub const DEFAULT_STT_MODEL: &str = "whisper-1";
 
-// ── Provider trait ──────────────────────────────────────────────
+// -- Provider trait ----------------------------------------------
 
 /// Abstract STT provider.
 #[async_trait::async_trait]
@@ -61,7 +61,7 @@ pub trait SttProvider: Send + Sync {
     ) -> Result<String, String>;
 }
 
-// ── Provider kind parsing ───────────────────────────────────────
+// -- Provider kind parsing ---------------------------------------
 
 /// Which concrete STT provider a `[voice] stt_provider` string selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,12 +114,12 @@ pub fn check_audio_size(len: usize, max: usize) -> Result<(), String> {
     Ok(())
 }
 
-// ── Config → provider ───────────────────────────────────────────
+// -- Config -> provider -------------------------------------------
 
 /// Build the configured STT provider from `~/.duduclaw/config.toml [voice]`.
 ///
 /// Returns:
-/// - `Ok(None)` when `stt_provider` is unset/empty → caller returns HTTP 501
+/// - `Ok(None)` when `stt_provider` is unset/empty -> caller returns HTTP 501
 ///   (fail-closed; we never guess).
 /// - `Ok(Some(provider))` when configured and valid.
 /// - `Err(msg)` when configured but invalid (unknown provider, missing
@@ -131,7 +131,7 @@ pub async fn build_provider_from_config(
     let config_path = home_dir.join("config.toml");
     let content = match tokio::fs::read_to_string(&config_path).await {
         Ok(c) => c,
-        // No config file at all ⇒ treat as unset (fail-closed 501, not error).
+        // No config file at all => treat as unset (fail-closed 501, not error).
         Err(_) => return Ok(None),
     };
     let table: toml::Table = content
@@ -168,7 +168,7 @@ pub async fn build_provider_from_config(
                 return Err("stt_base_url is required for openai_compat STT".to_string());
             }
             // Key supports both plaintext `stt_api_key` and `stt_api_key_enc`
-            // (AES-256-GCM), plus `secret://` references — same resolver as
+            // (AES-256-GCM), plus `secret://` references - same resolver as
             // every other gateway secret.
             let api_key = crypto
                 .read_encrypted_config_field(home_dir, "voice", "stt_api_key")
@@ -201,7 +201,7 @@ pub async fn build_provider_from_config(
     }
 }
 
-// ── OpenAI-compatible STT (Whisper HTTP) ────────────────────────
+// -- OpenAI-compatible STT (Whisper HTTP) ------------------------
 
 /// OpenAI-compatible transcription endpoint (`/audio/transcriptions`).
 /// Works with OpenAI Whisper, Groq Whisper, and any compatible relay.
@@ -311,7 +311,7 @@ impl SttProvider for OpenAiCompatStt {
     }
 }
 
-// ── Command / local subprocess STT ──────────────────────────────
+// -- Command / local subprocess STT ------------------------------
 
 /// Local STT via a subprocess command template.
 ///
@@ -331,7 +331,7 @@ impl CommandStt {
 /// Split a command template into `(program, args)`, substituting the `{audio}`
 /// placeholder with `audio_path` (or appending it when absent). Pure + testable.
 ///
-/// Note: whitespace-splitting does not honour shell quoting — command templates
+/// Note: whitespace-splitting does not honour shell quoting - command templates
 /// must not embed spaces inside a single argument. The scratch path is a
 /// system temp file (no spaces on the supported platforms).
 pub fn build_command_args(
@@ -388,7 +388,7 @@ impl SttProvider for CommandStt {
         let tmp_str = tmp.to_string_lossy().to_string();
         let result = self.run(&tmp_str).await;
 
-        // Best-effort cleanup — always attempt, even on error.
+        // Best-effort cleanup - always attempt, even on error.
         let _ = tokio::fs::remove_file(&tmp).await;
         result
     }
@@ -434,7 +434,7 @@ impl CommandStt {
     }
 }
 
-// ── Channel voice messages ──────────────────────────────────────
+// -- Channel voice messages --------------------------------------
 
 /// A filename whose extension matches the audio's container (magic bytes),
 /// for providers that infer the format from the name.
@@ -457,7 +457,7 @@ pub fn channel_audio_filename(audio: &[u8]) -> &'static str {
 
 /// Transcribe a voice message received on a channel (Telegram, LINE).
 ///
-/// Uses the dashboard's 語音轉文字 settings (`[voice] stt_*`, the same
+/// Uses the dashboard's speech-to-text settings (`[voice] stt_*`, the same
 /// provider `/api/stt` uses). Only when no STT provider is configured does
 /// it fall back to the legacy path: OpenAI Whisper with env
 /// `OPENAI_API_KEY`. A configured-but-invalid provider is an error, not a
@@ -485,7 +485,7 @@ pub async fn transcribe_channel_audio(
     }
 }
 
-// ── Tests ───────────────────────────────────────────────────────
+// -- Tests -------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -564,7 +564,7 @@ mod tests {
 
     #[tokio::test]
     async fn build_provider_unset_returns_none() {
-        // No config.toml in an empty temp home → unset (fail-closed None).
+        // No config.toml in an empty temp home -> unset (fail-closed None).
         let home = std::env::temp_dir().join(format!(
             "duduclaw-stt-test-{}",
             uuid::Uuid::new_v4().as_simple()
@@ -573,7 +573,7 @@ mod tests {
         let got = build_provider_from_config(&home, &TestConfigCrypto).await.unwrap();
         assert!(got.is_none());
 
-        // [voice] present but no stt_provider → still None.
+        // [voice] present but no stt_provider -> still None.
         std::fs::write(home.join("config.toml"), "[voice]\ntts_voice = \"nova\"\n").unwrap();
         let got = build_provider_from_config(&home, &TestConfigCrypto).await.unwrap();
         assert!(got.is_none());

@@ -8101,7 +8101,15 @@
       "rationale": "Typed ExecutionBackend handoff; original native Command/PTY builder retained by LocalBackend. Protected launch requires trusted immutable policy/input/capability context and uses daemon run handles; missing context is refused without gateway execution. External company-tool MCP servers launch through spawn_and_handshake_bound (ToolLoopMcp) with a pending host SpawnBinding and optional AuthorizedCwd; the env is the CLI allowlist plus declared values minus proxy-private keys, so no run proof is passed."
     },
     {
-      "symbol": "crates/duduclaw-gateway/src/company_tools_install.rs::install_to_agent",
+      "symbol": "crates/duduclaw-gateway/src/company_tools_gate.rs::append_activity",
+      "apis": { "terminal_spawn": 1 },
+      "effects": ["task_or_thread"],
+      "identity": "gateway",
+      "migration": "not_process",
+      "rationale": "Tokio schedules a sanitized activity database write. No program or model is launched."
+    },
+    {
+      "symbol": "crates/duduclaw-gateway/src/company_tools_install.rs::install_with_review",
       "apis": { "terminal_spawn": 1 },
       "effects": ["task_or_thread"],
       "identity": "gateway",

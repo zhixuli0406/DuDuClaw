@@ -23,6 +23,7 @@ export { TASK_DONE_XP, celebrateTaskDone } from './task-celebrate';
 // timeline, pause-reason chip, and the goal-mode-only takeover action.
 export {
   PauseReasonChip,
+  CriteriaLedgerView,
   GoalTakeoverButton,
   GoalContractCards,
   GoalPendingKickoff,

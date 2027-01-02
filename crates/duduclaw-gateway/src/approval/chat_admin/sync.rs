@@ -38,7 +38,7 @@ pub(crate) async fn collapse_after_decision(
     let approve = match current.status {
         ApprovalStatus::Approved => true, ApprovalStatus::Denied => false, _ => approve,
     };
-    collapse_with_sender(&store, &current, approve, name, &label, lang, &Network::new(home)).await;
+    collapse_with_sender(&card::company_zone(home).await, &store, &current, approve, name, &label, lang, &Network::new(home)).await;
 }
 
 pub(crate) fn decision_channel_label(rec: &ApprovalRecord, lang: Lang) -> String {
@@ -62,14 +62,14 @@ async fn recorded_name(home: &Path, rec: &ApprovalRecord) -> Option<String> {
 }
 
 pub(super) async fn collapse_with_sender(
-    store: &ApprovalStore, rec: &ApprovalRecord, approve: bool, name: Option<String>,
+    zone: &duduclaw_core::company_timezone::CompanyZone, store: &ApprovalStore, rec: &ApprovalRecord, approve: bool, name: Option<String>,
     label: &str, lang: Lang, sender: &impl Sender,
 ) {
     let Some(at) = rec.decided_at.as_deref().and_then(|at| DateTime::parse_from_rfc3339(at).ok()) else {
         tracing::warn!("chat-admin card sync decision timestamp unavailable"); return;
     };
     let name = name.unwrap_or_else(|| press::words(lang, "管理員", "Administrator", "管理者"));
-    let text = card::result_text(card::kind_label(rec, lang), approve, &name, at.with_timezone(&Utc), label, lang);
+    let text = card::result_text(zone, card::kind_label(rec, lang), approve, &name, at.with_timezone(&Utc), label, lang);
     let live = match receipts::list_live(store, &rec.id).await {
         Ok(live) => live,
         Err(_) => { tracing::warn!("chat-admin card sync receipts unavailable"); return; }
@@ -194,6 +194,7 @@ pub(super) async fn expire_owner_edits_with_sender(home: &Path, store: &Approval
 
 pub(super) async fn maintain_live(home: &Path, store: &ApprovalStore, live: Vec<Receipt>, sender: &impl Sender) {
     let lang = press::language(home).await;
+    let zone = card::company_zone(home).await;
     let mut seen = HashSet::new();
     for receipt in live {
         if !seen.insert(receipt.approval_id.clone()) { continue; }
@@ -214,7 +215,7 @@ pub(super) async fn maintain_live(home: &Path, store: &ApprovalStore, live: Vec<
                 by.strip_prefix("dashboard:").is_some_and(|user| !user.is_empty() && !user.contains(':'))
                     || by.parse::<ledger::DecidedBy>().is_ok()) {
             let label = decision_channel_label(&rec, lang);
-            collapse_with_sender(store, &rec, rec.status == ApprovalStatus::Approved,
+            collapse_with_sender(&zone, store, &rec, rec.status == ApprovalStatus::Approved,
                 recorded_name(home, &rec).await, &label, lang, sender).await;
         } else {
             // Also reconciles direct SQL invalidations, startup migrations and
@@ -245,7 +246,8 @@ pub(crate) async fn collapse_step_up_card(home: &Path, store: &ApprovalStore, re
     let (Some(target), Some(mid)) = (target(receipt), &receipt.message_id) else { return; };
     let lang = press::language(home).await;
     let name = recorded_name(home, &current).await.unwrap_or_else(|| press::words(lang, "管理員", "Administrator", "管理者"));
-    let text = card::result_text(card::kind_label(&current, lang), current.status == ApprovalStatus::Approved,
+    let zone = card::company_zone(home).await;
+    let text = card::result_text(&zone, card::kind_label(&current, lang), current.status == ApprovalStatus::Approved,
         &name, at.with_timezone(&Utc), &decision_channel_label(&current, lang), lang);
     let message = PushedMessage { edit_chat_id: receipt.dm.clone(), message_id: mid.clone() };
     let sender = Network::new(home);

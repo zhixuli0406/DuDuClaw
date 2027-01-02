@@ -2,7 +2,7 @@
 
 use super::bash_cmd::{base_name, command_and_args, INTERPRETERS};
 use super::bash_parse::command_words;
-use super::operator_cmd::shell_payload;
+use super::operator_cmd::shell_payloads;
 
 const NETWORK_COMMANDS: &[&str] = &[
     "curl", "wget", "nc", "ncat", "netcat", "socat", "ssh", "scp", "sftp", "rsync",
@@ -53,9 +53,8 @@ fn network_at_depth(command: &str, depth: usize) -> bool {
             .filter(|arg| arg.len() <= MAX_REPARSE_BYTES)
             .any(|arg| network_at_depth(arg, depth + 1))
         { return true; }
-        if shell_payload(&parsed.cmd, parsed.args)
-            .filter(|payload| payload.len() <= MAX_REPARSE_BYTES)
-            .is_some_and(|payload| network_at_depth(&payload, depth + 1))
+        if shell_payloads(&parsed.cmd, parsed.args).iter()
+            .any(|payload| payload.len() <= MAX_REPARSE_BYTES && network_at_depth(payload, depth + 1))
         { return true; }
     }
     false
@@ -140,6 +139,12 @@ mod tests {
         // Embedded interpreter programs are deliberately not parsed.
         assert!(!bash_egress_command("python -c 'import urllib.request; urllib.request.urlopen(\"https://example.test\")'"));
         assert!(!bash_egress_command("echo hello > /dev/tcp/example.test/80"));
+    }
+
+    #[test]
+    fn egress_checks_all_fish_payloads() {
+        assert!(bash_egress_command("fish -c 'echo safe' -C 'git fetch origin'"));
+        assert!(!bash_egress_command("fish -c 'echo safe' -- -C 'git fetch origin'"));
     }
 
     #[test]

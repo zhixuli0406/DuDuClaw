@@ -245,6 +245,11 @@ port = 18889
 # public_url = ""              # Base URL used in channel deep links; empty uses
 #                              # http://localhost:<[gateway] port>
 
+# ── Approval notifications ──────────────────────────────────
+# [approval]
+# external_url = ""            # Optional HTTPS workbench base. Leave empty to
+#                              # open approval items in the dashboard inbox.
+
 # ── Reversible tool-result context (experimental) ──────────
 # Disabled until per-task cost/quality evaluation is complete. When enabled,
 # the native tool loop stores post-redaction originals locally before showing

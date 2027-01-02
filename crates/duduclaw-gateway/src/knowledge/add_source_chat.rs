@@ -49,12 +49,12 @@ fn owner_entries(home: &Path, rec: &ApprovalRecord) -> Vec<(String, String, Stri
     let Some(bindings) = rec.payload["owner_chat_bindings"].as_array() else { return vec![]; };
     let Some(cid) = rec.payload["collection_id"].as_str() else { return vec![]; };
     let Ok(conn) = schema::open_home(home) else { return vec![]; };
-    let Ok(Some(db)) = crate::decision_notify::open_user_db(home) else { return vec![]; };
+    let Ok(Some(db)) = crate::decision_notify::open_user_db_read_only(home) else { return vec![]; };
     let mut out = vec![];
     for binding in bindings {
         let Some(uid) = binding["user_id"].as_str() else { continue; };
         if !super::owner_self_add::is_direct_owner(&conn, cid, uid).unwrap_or(false) { continue; }
-        if !db.get_user(uid).ok().flatten().is_some_and(|u| u.status == UserStatus::Active) { continue; }
+        if !db.get_user(uid).ok().flatten().is_some_and(|u| u.status == UserStatus::Active && !u.must_change_password) { continue; }
         let Ok(current) = db.verified_dm_destinations_for_user(uid) else { continue; };
         for d in current.into_iter().filter(|d| private_destination(&d.channel, &d.channel_user_id)) {
             if binding["targets"].as_array().is_some_and(|targets|
@@ -126,26 +126,42 @@ pub(crate) fn card_body(rec: &ApprovalRecord, channel: &str) -> String {
         field(fields[2].0, fields[2].1), rec.id.as_str(), rec.id.as_str())
 }
 
-/// Each collection decider's verified DMs first. Departments expand to active
-/// members through the normal ACL evaluator; an admin override is not used.
-pub(crate) fn decider_targets(home: &Path, rec: &ApprovalRecord) -> Vec<(String, String, String)> {
-    let Some(cid) = rec.payload["collection_id"].as_str() else { return vec![]; };
-    let Ok(conn) = schema::open_home(home) else { return vec![]; };
-    let Ok(Some(db)) = crate::decision_notify::open_user_db(home) else { return vec![]; };
+/// Enumerate verified private destinations for current collection deciders.
+pub(crate) fn authorized_notice_targets(home: &Path, rec: &ApprovalRecord) -> Vec<(String, String, String)> {
+    let Ok(Some(db)) = crate::decision_notify::open_user_db_read_only(home) else { return vec![]; };
     let Ok(users) = db.list_users() else { return vec![]; };
     let mut targets = vec![];
-    for u in users {
-        if u.status != UserStatus::Active { continue; }
-        let role = acl::user_role(&conn, cid, &u.id, u.department.as_deref(), false).ok().flatten();
-        if role.is_none_or(|r| r < Role::Editor) { continue; }
-        if let Ok(dms) = db.verified_dm_destinations_for_user(&u.id) {
+    for user in users {
+        if !may_receive_notice(home, rec, &user) { continue; }
+        if let Ok(dms) = db.verified_dm_destinations_for_user(&user.id) {
             for d in dms.into_iter().filter(|d| private_destination(&d.channel, &d.channel_user_id)) {
-                targets.push((u.id.clone(), d.channel, d.channel_user_id));
+                targets.push((user.id.clone(), d.channel, d.channel_user_id));
             }
         }
     }
     targets.sort_by_key(|(uid, _, _)| owner_binding(rec, uid).is_none());
+    let mut seen = std::collections::HashSet::new();
+    targets.retain(|(_, channel, chat_id)| seen.insert((channel.clone(), chat_id.clone())));
     targets
+}
+
+pub(crate) fn may_receive_notice(home: &Path, rec: &ApprovalRecord, user: &duduclaw_auth::User) -> bool {
+    if user.status != UserStatus::Active || user.must_change_password {
+        return false;
+    }
+    let resolved = ResolvedUser {
+        user_id: user.id.clone(),
+        department: user.department.clone(),
+        is_admin: user.role == UserRole::Admin,
+    };
+    approval::may_decide(home, rec, &resolved).is_ok()
+}
+
+pub(crate) fn is_owner_notice_target(
+    home: &Path, rec: &ApprovalRecord, user_id: &str, channel: &str, destination: &str,
+) -> bool {
+    owner_entries(home, rec).into_iter()
+        .any(|(owner, ch, dest)| owner == user_id && ch == channel && dest == destination)
 }
 
 pub(crate) fn origin_exception(rec: &ApprovalRecord, target: &(String, String), owners: &[(String, String)]) -> bool {
@@ -156,6 +172,7 @@ pub(crate) fn origin_exception(rec: &ApprovalRecord, target: &(String, String), 
 
 /// Only an owner destination receives content, even when a fallback channel
 /// happens to be the source group. Other deciders receive metadata-free notices.
+#[cfg(test)]
 pub(crate) fn body_for_target(home: &Path, rec: &ApprovalRecord, target: &(String, String), notice: &str) -> String {
     if owner_targets(home, rec).contains(target) { card_body(rec, &target.0) } else { notice.to_owned() }
 }
@@ -165,21 +182,20 @@ pub(crate) fn body_for_target(home: &Path, rec: &ApprovalRecord, target: &(Strin
 /// authority source. Missing receipts fail closed to dashboard decisions.
 pub(crate) async fn push_owner_card(
     home: &Path, http: &reqwest::Client, rec: &ApprovalRecord,
-    channel: &str, token: &str, destination: &str,
+    user_id: &str, channel: &str, token: &str, destination: &str,
 ) -> bool {
-    if !owner_targets(home, rec).contains(&(channel.to_owned(), destination.to_owned())) { return false; }
+    if !is_owner_notice_target(home, rec, user_id, channel, destination) { return false; }
     let body = card_body(rec, channel);
     let markup = crate::channel_format::decision_markup(channel,
         crate::decision_action::DecisionSource::Approval, rec.id.as_str());
     match crate::channel_sender::send_untrusted_card(home, http, channel, token, destination, &body, markup).await {
         Ok(receipt) => {
             if let Some(receipt) = receipt {
-                let Some((uid, _, _)) = owner_entries(home, rec).into_iter()
-                    .find(|(_, ch, dest)| ch == channel && dest == destination) else { return false; };
+                if !is_owner_notice_target(home, rec, user_id, channel, destination) { return false; }
                 let Ok(conn) = schema::open_home(home) else { return false; };
                 if conn.execute("INSERT OR IGNORE INTO knowledge_owner_card_deliveries
                     (approval_id, owner_id, channel, destination, conversation) VALUES(?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![rec.id.as_str(), uid, channel, destination, receipt.edit_chat_id]).is_err() { return false; }
+                    rusqlite::params![rec.id.as_str(), user_id, channel, destination, receipt.edit_chat_id]).is_err() { return false; }
             }
             true
         }

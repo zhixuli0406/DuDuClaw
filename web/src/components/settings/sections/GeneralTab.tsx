@@ -20,7 +20,7 @@ import { type SelectOption } from '@/components/settings/controls';
 import { RowSelect, RowSwitch, RowText } from '@/pages/agent-form/form-rows';
 import { SettingRow } from './shared';
 import { changedPayload, parseTomlSubset, tomlBool, tomlStr, type FlatValues } from '@/lib/config-toml';
-import { isValidPublicUrl } from '@/lib/dashboard-base';
+import { isValidApprovalUrl, isValidPublicUrl } from '@/lib/dashboard-base';
 import { supportedTimeZones, useCompanyTimeStore } from '@/lib/company-time';
 import { useRestartRequiredStore } from '@/stores/restart-required-store';
 
@@ -51,6 +51,7 @@ export function GeneralTab() {
   // RM-129: `[dashboard] public_url` — the externally reachable dashboard
   // address (sub-path included) used for OAuth callbacks and return links.
   const [publicUrl, setPublicUrl] = useState('');
+  const [approvalUrl, setApprovalUrl] = useState('');
   const [taskEntries, setTaskEntries] = useState(false);
   const [ownChannelHistory, setOwnChannelHistory] = useState(true);
   const [persistProcess, setPersistProcess] = useState(true);
@@ -59,6 +60,7 @@ export function GeneralTab() {
   const [taskWriteback, setTaskWriteback] = useState(true);
   const [legacyEmployeeTasks, setLegacyEmployeeTasks] = useState(false);
   const publicUrlValid = isValidPublicUrl(publicUrl);
+  const approvalUrlValid = isValidApprovalUrl(approvalUrl);
   // Login/boot autostart — applied immediately via system.autostart.set (it is
   // an OS-level registration, not a config.toml field, so it bypasses Save).
   // null = unsupported platform or status not loaded yet → row hidden.
@@ -96,6 +98,7 @@ export function GeneralTab() {
         setStoredCompanyTimezone(timezone);
         setCompanyTimezoneSource(tomlStr(tables, 'general', 'company_timezone_source', ''));
         const publicUrlValue = tomlStr(tables, 'dashboard', 'public_url', '');
+        const approvalUrlValue = tomlStr(tables, 'approval', 'external_url', '');
         const taskEntriesValue = tomlBool(tables, 'dashboard', 'task_entries', false);
         const legacyEmployeeTasksValue = tomlBool(tables, 'dashboard', 'employee_tasks', false);
         const ownChannelHistoryValue = tomlBool(tables, 'people', 'own_channel_history', true);
@@ -115,9 +118,11 @@ export function GeneralTab() {
         setMemoryLanguage(memoryLanguageValue);
         setDefaultLanguage(language);
         setPublicUrl(publicUrlValue);
+        setApprovalUrl(approvalUrlValue);
         setLoaded(true);
         initialRef.current = {
           company_timezone: timezone, 'memory.language': memoryLanguageValue, default_language: language,
+          'approval.external_url': approvalUrlValue,
           'dashboard.public_url': publicUrlValue, 'dashboard.task_entries': taskEntriesValue,
           'people.own_channel_history': ownChannelHistoryValue, 'thinking.persist': persistProcessValue,
           'dashboard.task_webchat_writeback': taskWritebackValue,
@@ -162,8 +167,10 @@ export function GeneralTab() {
     const current: FlatValues = {
       default_language: defaultLanguage,
       'memory.language': memoryLanguage,
-      ...(isAdmin ? { 'dashboard.public_url': publicUrl.trim(), company_timezone: companyTimezoneValue } : {}),
       ...(isAdmin ? {
+        'dashboard.public_url': publicUrl.trim(),
+        'approval.external_url': approvalUrl,
+        company_timezone: companyTimezoneValue,
         'dashboard.task_entries': taskEntries,
         'people.own_channel_history': ownChannelHistory,
         'thinking.persist': persistProcess,
@@ -173,6 +180,10 @@ export function GeneralTab() {
     };
     if (isAdmin && !publicUrlValid) {
       toast.error(intl.formatMessage({ id: 'settings.general.publicUrl.invalid' }));
+      return;
+    }
+    if (isAdmin && !approvalUrlValid) {
+      toast.error(intl.formatMessage({ id: 'settings.general.approvalUrl.invalid' }));
       return;
     }
     const loadedCurrent = Object.fromEntries(Object.entries(current).filter(([key]) => Object.hasOwn(initialRef.current, key)));
@@ -394,6 +405,30 @@ export function GeneralTab() {
                 placeholder="https://example.com/agents/"
                 autoComplete="off"
               />
+              <SettingsRow
+                tier="text"
+                label={<label htmlFor="approval-external-url">{intl.formatMessage({ id: 'settings.general.approvalUrl.label' })}</label>}
+                description={
+                  <div id="approval-external-url-help">
+                    {intl.formatMessage({ id: 'settings.general.approvalUrl.help' })}
+                    {!approvalUrlValid && (
+                      <span role="alert" className="mt-1 block text-red-600 dark:text-red-400">
+                        {intl.formatMessage({ id: 'settings.general.approvalUrl.invalid' })}
+                      </span>
+                    )}
+                  </div>
+                }
+              >
+                <Input
+                  id="approval-external-url"
+                  aria-describedby="approval-external-url-help"
+                  aria-invalid={!approvalUrlValid}
+                  value={approvalUrl}
+                  onChange={(event) => setApprovalUrl(event.target.value)}
+                  placeholder="https://workbench.example.com/review"
+                  autoComplete="off"
+                />
+              </SettingsRow>
             </fieldset>
           )}
           {/* Login/boot autostart — hidden when unsupported or not admin */}

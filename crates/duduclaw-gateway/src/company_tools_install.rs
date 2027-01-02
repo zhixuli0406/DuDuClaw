@@ -1,44 +1,76 @@
 //! Single gateway install boundary. Call only after direct-install authorization
 //! or the final Admin signature; filing an install request never enters here.
 use std::path::Path;
-use duduclaw_agent::mcp_template::{McpServerDef, add_server_to_config_transactional};
+use duduclaw_agent::mcp_template::{McpServerDef, add_server_to_config_checked};
 use duduclaw_core::company_tools::{self, AuthMode, DefaultPolicy, Origin, SourceKind, ToolSource, Unreadable};
 
 pub(crate) fn install_to_agent(
     home: &Path, agent: &str, server: &str, def: &McpServerDef, actor: &str, origin: Origin,
+) -> Result<(), String> {
+    install_with_review(home, agent, server, actor, origin, InstallReview::default(),
+        || Ok(def.clone()), || Ok(()))
+}
+
+#[derive(Default)]
+pub(crate) struct InstallReview {
+    pub display_name: Option<String>,
+    pub enable_if_disabled: bool,
+    pub defer_probe: bool,
+    pub sealed_template: Option<String>,
+}
+
+pub(crate) fn install_with_review(
+    home: &Path, agent: &str, server: &str, actor: &str, origin: Origin,
+    review: InstallReview,
+    prepare: impl FnOnce() -> Result<McpServerDef, String>,
+    authorize: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     if !duduclaw_core::is_valid_agent_id(agent) || !company_tools::is_valid_server_name(server) {
         return Err("Invalid employee or third-party server name".into());
     }
     let agent_dir = home.join("agents").join(agent);
     if !agent_dir.is_dir() { return Err("Employee not found".into()); }
-    let mut def = def.clone();
-    // The host selects the working directory, never the submitted definition.
-    def.cwd = Some(agent_dir.canonicalize().map_err(|e| e.to_string())?);
-    company_tools::fingerprint::authorized_cwd(home, agent, &serde_json::to_value(&def)
-        .map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let remote = crate::remote_mcp::bridge_def::is_bridge_def(&def);
     let at = chrono::Utc::now().to_rfc3339();
-    add_server_to_config_transactional(&agent_dir, server, &def, |installed, write_config| {
+    let mut remote = false;
+    add_server_to_config_checked(&agent_dir, server, || {
+        authorize()?;
+        let mut def = prepare()?;
+        def.cwd = Some(agent_dir.canonicalize().map_err(|e| e.to_string())?);
+        company_tools::fingerprint::authorized_cwd(home, agent, &serde_json::to_value(&def)
+            .map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        Ok(def)
+    }, |installed, write_config| {
+        remote = crate::remote_mcp::bridge_def::is_bridge_def(installed);
         let value = serde_json::to_value(installed).map_err(|e| e.to_string())?;
         let fp = crate::company_tools_gate::mcp_fingerprint(home, agent, server, &value,
             &duduclaw_core::resolve_duduclaw_bin()).ok_or("Invalid installed MCP definition")?;
         company_tools::store::write(home, |writer| {
-            if let Some(source) = writer.source(server)? {
-                // Installing again must not silently re-enable a disabled source.
-                if !source.enabled { return Err(Unreadable("Company tool is disabled".into())); }
+            authorize().map_err(Unreadable)?;
+            if let Some(mut source) = writer.source(server)? {
+                if !source.enabled && !review.enable_if_disabled {
+                    return Err(Unreadable("Company tool is disabled".into()));
+                }
                 if source.kind != if remote { SourceKind::Remote } else { SourceKind::Stdio } {
                     return Err(Unreadable("Company tool kind mismatch".into()));
+                }
+                if !source.enabled {
+                    source.enabled = true;
+                    source.updated_at.clone_from(&at);
+                    source.updated_by = actor.into();
+                    writer.upsert_source(&source)?;
                 }
             } else {
                 writer.upsert_source(&ToolSource {
                     server: server.into(), kind: if remote { SourceKind::Remote } else { SourceKind::Stdio },
-                    display_name: None, enabled: true,
+                    display_name: review.display_name, enabled: true,
                     // Member credential routing is introduced by the remote-auth
                     // package. Preserve the existing connection contract here.
                     auth_mode: AuthMode::Company, default_policy: new_server_policy(home), origin,
                     added_at: at.clone(), added_by: actor.into(), updated_at: at.clone(), updated_by: actor.into(),
                 })?;
+                if let Some(template) = review.sealed_template {
+                    writer.set_meta(&format!("definition:{server}"), &template)?;
+                }
             }
             writer.approve_fingerprint(server, &fp, &at, actor)?;
             writer.assign(server, agent, &at, actor)?;
@@ -46,7 +78,7 @@ pub(crate) fn install_to_agent(
         }).map_err(|e| e.to_string())
     })?;
     crate::mcp_start::clear(home, agent, Some(server));
-    if !remote && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+    if !review.defer_probe && !remote && let Ok(runtime) = tokio::runtime::Handle::try_current() {
         let (home, agent, server) = (home.to_path_buf(), agent.to_owned(), server.to_owned());
         runtime.spawn(async move {
             let status = crate::mcp_start::probe(&home, &agent, &server).await;

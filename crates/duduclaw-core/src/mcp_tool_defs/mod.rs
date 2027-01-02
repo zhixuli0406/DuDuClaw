@@ -125,6 +125,7 @@ pub const EXTERNAL_TOOLS_WHITELIST: &[&str] = &[
 /// spelled out on every one of them. `param_types_name_real_params` keeps
 /// each row pointing at a parameter that exists.
 pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
+    ("list_cron_tasks", "full", "boolean"),
     ("drive_create_file", "folder", "boolean"),
     ("docs_format", "operations", "array"),
     ("my_tasks_list", "limit", "integer"),

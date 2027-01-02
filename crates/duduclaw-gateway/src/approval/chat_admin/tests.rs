@@ -508,7 +508,7 @@ async fn handshake_settings_delivery_press_rewrite_dashboard_sync() {
     assert_eq!(f.saved_receipt().await.status, "consumed");
     let rec = f.service.env.broker.get(&f.row.id).await.unwrap().unwrap();
     let sender = Recording::new(&f.service.env.broker.store);
-    sync::collapse_with_sender(&f.service.env.broker.store, &rec, true, Some("Ada".into()), "Telegram", Lang::ZhTw, &sender).await;
+    sync::collapse_with_sender(&duduclaw_core::company_timezone::CompanyZone::Unset, &f.service.env.broker.store, &rec, true, Some("Ada".into()), "Telegram", Lang::ZhTw, &sender).await;
     // The adapter rewrites the pressed card from card_text; sync skips that
     // consumed receipt. Multi-Admin rewrites use the existing P17 tests.
     assert!(sender.edits.lock().unwrap().is_empty());

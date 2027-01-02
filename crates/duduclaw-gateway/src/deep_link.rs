@@ -50,12 +50,11 @@
 //! reads `?item=<id>` (W2-5 H5 hand-off from `07-unified-decision-design.md`
 //! §6) to select the matching row and scroll it into view on load, so an
 //! approval/install/kickoff deep link lands on the unified inbox with the
-//! object already open — `id` is passed through verbatim (whatever the
-//! caller already had: a bare broker/install-request id), and `InboxPage`
+//! object already open. Callers supply a bare broker/install-request ID. `InboxPage`
 //! resolves it against its own type-prefixed item ids (`approval:<id>` /
-//! `install:<id>` / ...) with a suffix match, so this module does not need to
-//! know which of the three `DeepLinkKind::Approval` callers (kickoff/approval
-//! broker/install) is asking. `/manage/channels`, `/manage/billing` and
+//! `install:<id>` / ...) with a suffix match. An Admin can configure a separate
+//! workbench for per-item links through `approval_deep_link`.
+//! `/manage/channels`, `/manage/billing` and
 //! `/manage/logs` (`LogsPage`) are existing `ManageShell` routes.
 //! The license page is `/app/system/license` (`LicenseShell`);
 //! `/manage/license` only redirects there.
@@ -78,6 +77,8 @@ pub enum DeepLinkKind {
     /// (generic approvals, goal-loop kickoff gates) and `install_requests`
     /// rows — `/inbox?item=<id>` (H5).
     Approval,
+    /// Approval inbox overview — `/inbox`.
+    ApprovalInbox,
     /// Channel configuration/status — `/manage/channels`.
     Channels,
     /// Budget/spend — `/manage/billing`.
@@ -264,8 +265,12 @@ fn public_dashboard_base_url_with_container(
     is_containerized: impl FnOnce() -> bool,
 ) -> Option<String> {
     let table = read_config_table(home_dir)?;
-    first_valid_public_url(&table, channel_link_base, true)
-        .or_else(|| if is_containerized() { None } else { localhost_base(&table) })
+    dashboard_base_from_table(&table, is_containerized)
+}
+
+fn dashboard_base_from_table(table: &toml::Table, is_containerized: impl FnOnce() -> bool) -> Option<String> {
+    first_valid_public_url(table, channel_link_base, true)
+        .or_else(|| if is_containerized() { None } else { localhost_base(table) })
 }
 
 /// A diagnostic deep link for dashboard-side failure logs; preserves the
@@ -411,6 +416,78 @@ pub(crate) fn valid_oauth_public_base(raw: &str) -> Option<(String, String)> {
     Some((url.origin().ascii_serialization(), url.as_str().trim_end_matches('/').into()))
 }
 
+pub(crate) const INVALID_EXTERNAL_APPROVAL_BASE: &str =
+    "approval.external_url must be a plain HTTPS URL (HTTP only for localhost, 127.0.0.0/8 or ::1)";
+
+/// Audit the presence of a setting without recording its raw value.
+pub(crate) fn external_approval_audit_value(value: &serde_json::Value) -> serde_json::Value {
+    serde_json::Value::Bool(!value.is_null() && !value.as_str().is_some_and(|raw| raw.trim().is_empty()))
+}
+
+/// Validate a workbench base before the URL parser can normalize it.
+pub(crate) fn valid_external_approval_base(raw: &str) -> Option<String> {
+    if raw.len() > 2048 {
+        return None;
+    }
+    let authority = raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://"))?;
+    let lower = raw.to_ascii_lowercase();
+    if authority.split('/').next().is_none_or(str::is_empty)
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains(['@', '?', '#', '\\'])
+        || ["..", "%2e", "%2f", "%5c"].iter().any(|part| lower.contains(*part))
+    {
+        return None;
+    }
+    valid_oauth_public_base(raw).map(|(_, base)| base)
+}
+
+fn external_approval_base(
+    table: &toml::Table, is_containerized: impl FnOnce() -> bool,
+) -> Result<Option<String>, ()> {
+    let Some(approval) = table.get("approval") else { return Ok(None); };
+    let Some(value) = approval.as_table().ok_or(())?.get("external_url") else { return Ok(None); };
+    let raw = value.as_str().ok_or(())?;
+    if raw.trim().is_empty() { return Ok(None); }
+    let base = valid_external_approval_base(raw).ok_or(())?;
+    if is_containerized() && channel_link_base(&base).is_none() {
+        return Err(());
+    }
+    Ok(Some(base))
+}
+
+pub(crate) fn uses_external_approval_url(home: &Path) -> bool {
+    read_config_table(home).is_some_and(|table|
+        matches!(external_approval_base(&table, duduclaw_core::ns_guard::is_containerized), Ok(Some(_))))
+}
+
+/// Per-item chat link. A configured workbench is used only after validation.
+pub fn approval_deep_link(home_dir: &Path, id: &str) -> Option<String> {
+    approval_deep_link_with_container(home_dir, id, duduclaw_core::ns_guard::is_containerized)
+}
+
+fn approval_deep_link_with_container(
+    home_dir: &Path, id: &str, is_containerized: impl Fn() -> bool,
+) -> Option<String> {
+    if !valid_approval_id(id) {
+        return None;
+    }
+    let table = read_config_table(home_dir)?;
+    match external_approval_base(&table, &is_containerized) {
+        Ok(Some(base)) => Some(format!("{base}?item={id}")),
+        Ok(None) => with_route(dashboard_base_from_table(&table, is_containerized)?, DeepLinkKind::Approval, id),
+        Err(()) => {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| tracing::warn!("invalid or unreachable [approval] external_url for chat links"));
+            None
+        }
+    }
+}
+
+fn valid_approval_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// A full, clickable deep link for a **chat-channel message**, landing on the
 /// page that shows `id`, built on [`public_dashboard_base_url`]: a valid
 /// configured public URL in either environment, otherwise no link in a
@@ -432,7 +509,11 @@ fn with_route(base: String, kind: DeepLinkKind, id: &str) -> Option<String> {
         // (a bare `ApprovalRecord`/`InstallRequest` id, no `approval:`/
         // `install:` prefix) — `InboxPage` resolves it with a suffix match
         // against its own prefixed item ids, so no prefix is added here.
-        DeepLinkKind::Approval => format!("/inbox?item={id}"),
+        DeepLinkKind::Approval => {
+            if !valid_approval_id(id) { return None; }
+            format!("/inbox?item={id}")
+        }
+        DeepLinkKind::ApprovalInbox => "/inbox".to_string(),
         DeepLinkKind::Channels => "/manage/channels".to_string(),
         DeepLinkKind::Billing => "/manage/billing".to_string(),
         DeepLinkKind::System => "/manage/logs".to_string(),
@@ -448,6 +529,54 @@ mod tests {
 
     fn write_config(dir: &Path, content: &str) {
         std::fs::write(dir.join("config.toml"), content).unwrap();
+    }
+
+    #[test]
+    fn workbench_base_accepts_https_and_loopback_only() {
+        for (raw, expected) in [
+            ("https://workbench.example/review///", "https://workbench.example/review"),
+            ("http://localhost:8080/review", "http://localhost:8080/review"),
+            ("http://127.1.2.3", "http://127.1.2.3"),
+            ("http://[::1]", "http://[::1]"),
+        ] {
+            assert_eq!(valid_external_approval_base(raw).as_deref(), Some(expected));
+        }
+        for bad in [
+            "javascript:alert(1)", "data:text/html,test", "file:///example",
+            "http://169.254.169.254/review", "http://10.0.0.1", "http://other.example",
+            "https://user:pass@example.com/review", "https://example.com/path@name",
+            "https://example.com/a/../b", "https://example.com/a?x=1", "https://example.com/a#",
+            "https://example.com/%2e", "https://example.com/%2F", "https://example.com/%5C",
+            "https://example.com/a\\b", "https:///example.com", " https://example.com",
+            "https://example.com/\u{0085}", "https://example.com/with space",
+        ] {
+            assert!(valid_external_approval_base(bad).is_none(), "{bad:?}");
+        }
+        assert!(valid_external_approval_base(&format!("https://example.com/{}", "x".repeat(2048))).is_none());
+    }
+
+    #[test]
+    fn approval_link_reloads_config_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let link = |id: &str, container| approval_deep_link_with_container(home, id, || container);
+        for (value, native, container) in [
+            ("'https://workbench.example/review/'", Some("https://workbench.example/review?item=a-1_B"),
+                Some("https://workbench.example/review?item=a-1_B")),
+            ("'   '", Some("https://dashboard.example/inbox?item=a-1_B"), Some("https://dashboard.example/inbox?item=a-1_B")),
+            ("'http://127.0.0.2/review'", Some("http://127.0.0.2/review?item=a-1_B"), None),
+            ("'https://example.com?bad=1'", None, None),
+            ("42", None, None),
+        ] {
+            write_config(home, &format!("[dashboard]\npublic_url = 'https://dashboard.example'\n[approval]\nexternal_url = {value}\n"));
+            assert_eq!(link("a-1_B", false).as_deref(), native);
+            assert_eq!(link("a-1_B", true).as_deref(), container);
+        }
+        write_config(home, "[dashboard]\npublic_url = 'https://dashboard.example'\n");
+        assert_eq!(link("a-1_B", true).as_deref(), Some("https://dashboard.example/inbox?item=a-1_B"));
+        for invalid in ["", "a&redirect=https://other.example", "a/b", "a#fragment", &"a".repeat(129)] {
+            assert!(link(invalid, false).is_none(), "{invalid}");
+        }
     }
 
     #[test]
